@@ -15,6 +15,18 @@ export interface CortexCatalogDevice {
   core: string;
   processor: string | null;
   jtagDebug: boolean | null;
+  ap: number;
+  coreProfile: {
+    name: string;
+    architecture: string;
+    trustZone: 'no' | 'optional' | 'yes' | 'unknown';
+    fpu: 'no' | 'optional' | 'yes' | 'unknown';
+    dsp: 'no' | 'optional' | 'yes' | 'unknown';
+    helium: 'no' | 'optional' | 'yes' | 'unknown';
+    cache: 'no' | 'optional' | 'yes' | 'unknown';
+    dataWatchpoints: 'none' | 'limited' | 'full' | 'unknown';
+    cpuidPart: number | null;
+  };
   banks: CortexCatalogBank[];
   hasScript: boolean;
   hasDfpFlash: boolean;
@@ -35,6 +47,8 @@ export interface CortexProgramRequest {
   vendor?: string;
   core?: string;
   processor?: string | null;
+  securityState?: 'disabled' | 'secure' | 'non-secure';
+  swdTargetSel?: number;
   clockHz: number;
   cpuHz?: number;
   ap?: number;

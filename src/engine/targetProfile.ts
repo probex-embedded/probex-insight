@@ -31,6 +31,8 @@ export type CortexEngineProfile = {
   core: string;
   processor?: string | null;
   jtag: boolean;
+  ap: number;
+  securityState?: 'disabled' | 'secure' | 'non-secure';
 };
 export type TargetProfile = {
   cortexM?: CortexMProfile;
@@ -152,6 +154,8 @@ export function targetProfile(chip = ''): TargetProfile {
         core: device.core,
         processor: device.processor,
         jtag: device.jtagDebug === true,
+        ap: device.ap,
+        securityState: imported.securityState,
       },
     };
   }

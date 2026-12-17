@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 mod cortex_bridge;
+mod cortex_core;
 mod cortex_engine;
 mod debug_engine;
 mod debug_eval;
