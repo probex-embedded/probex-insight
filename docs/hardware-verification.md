@@ -113,6 +113,13 @@ ELF：<来源与 sha256>；是否带 DWARF：是/否
   - 结束复位后目标运行原固件；未写入 Flash。
 - 未覆盖：Flash XPI、cJTAG、HPM6750 双核、UART/RTOS/SystemView、GDB 与 MCP UI 流程。
 
+### 5.1 可见 Desktop 真机回归（2026-12-17）
+
+- 使用真实可见的 Tauri Desktop 窗口（`DISPLAY=:0`，1480×920，`visibilityState=visible`），经 `tauri-usb`/nusb 会话连接同一 ProbeX OB `PXOB-8B645F04` 与 HPM5100EVK；保存的 JTAG 偏好为 25 MHz，固件回报支持 100 kHz–30 MHz。
+- 在真实 WebView 中加载 `demo.elf`，RAM 下载后停在 `main` `0x00002c44`（42 个寄存器，`flashProgress.stage=done`）；Rust `probex_evaluate`（显式传入目标内存表）与前端 `evaluateExpression('$sp')` 均返回 `ok`、`0x00208830`。
+- 单步从 `0x00002c44` 到 `0x00002c46`；打开 Probe Bridge 与 Live Scope 面板后确认已移除的 ARM/FLM/阶跃激励控件不存在；随后复位并断开，进程正常退出。
+- 方式说明：测试驱动运行在真实可见 WebView 内，通过应用控制器与真实 Tauri USB 会话执行并检查渲染后的 DOM；未使用系统文件选择器或鼠标级点击自动化。未写 Flash。
+
 ## 6. 已知限制
 
 - 仓库当前可追溯的实板验证记录请见 [docs/targets.md](targets.md)；其余目录目标仅经过目录/配置/脚本化测试。
