@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { memoryProfile } from '../targetRegions';
+import { ramPolicy, sbaAddress } from '../targetMemory';
+import { findChipById } from '../chipDatabase';
+import {
+  buildArmRttPayload,
+  buildRiscvRttSbaPayload,
+  parseArmRttResponse,
+  parseRiscvRttSbaResponse,
+  ProbeXArmOp,
+  ProbeXRiscvOp,
+  ProbeXTunnel,
+} from '../probexProtocol';
+import type { IProbeXFrameTransport, TauriInternalsLike } from '../probeTypes';
+import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
+import type { ProbeXSessionClient } from '../probexClient';
+
+type RttClient = Pick<ProbeXSessionClient, 'getSession' | 'targetId' | 'getActiveCoreIndex' | 'request' | 'readSba'>;
+
+export class RttChannel {
+  constructor(
+    private readonly client: RttClient,
+    private readonly transport: IProbeXFrameTransport,
+    private readonly resolveBuffer: RttChannel['rvRttBuffer'],
+  ) {}
+
+  private get session() { return this.client.getSession(); }
+
+  async readSystemView(ctrl:number,receive:(data:Uint8Array,channel:number)=>void,stopped:()=>boolean){
+    const host = (window as Window & { __TAURI_INTERNALS__?: TauriInternalsLike }).__TAURI_INTERNALS__;
+    if (!host) throw Error('SystemView requires Desktop');
+    const sessionId = this.transport instanceof ProbeXTauriUsbTransport ? this.transport.usbSessionId : undefined;
+    const invoke=async(op:string,route:number[]=[])=>new Uint8Array(await host.invoke<ArrayBuffer>('trace_rtt',{op,route,sessionId}));
+    const header=await this.client.readSba(this.rttAddress(ctrl,24),24);
+    const dv=new DataView(header.buffer,header.byteOffset);
+    const up=dv.getUint32(16,true), down=dv.getUint32(20,true);
+    if(new TextDecoder().decode(header.slice(0,10))!=='SEGGER RTT'||up>16||down>16)throw Error('RTT 未初始化');
+    const name=async(index:number)=>{
+      const desc=await this.client.readSba(this.rttAddress(ctrl+24+index*24,4),4);
+      const ptr=new DataView(desc.buffer,desc.byteOffset).getUint32(0,true);
+      if(!ptr)return '';
+      const addr=this.rttAddress(ptr,8,true);
+      return new TextDecoder().decode(await this.client.readSba(addr,8)).split('\0')[0];
+    };
+    let channel=-1;
+    for(let i=0;i<Math.min(up,down);i++){
+      if(await name(i)==='SysView'&&await name(up+i)==='SysView'){channel=i;break}
+    }
+    if(channel<0)throw Error('没有找到 SysView RTT 上下行通道，请使用启用了 SEGGER SystemView 的固件');
+    const rx=await this.resolveBuffer(ctrl,channel,false,true);
+    const tx=await this.resolveBuffer(ctrl,channel,true,true);
+    const command=async(code:number)=>{
+      const reply=await this.client.request(ProbeXTunnel.RiscvDebug,ProbeXRiscvOp.RTT_WRITE_DOWN_SBA,
+        buildRiscvRttSbaPayload({...tx,channel,limit:1,downData:Uint8Array.of(code)}));
+      if(parseRiscvRttSbaResponse(reply.payload).confirmed!==1)throw Error('SystemView 命令未写入');
+    };
+    const limit=Math.min(4096,this.session!.hello.probePayloadMax-10,this.session!.limits.respMax-10);
+    const route=Array.from(buildRiscvRttSbaPayload({...rx,channel,limit}));
+    await command(2);
+    await invoke('start',route);
+    try{
+      // Drain pre-session bytes before requesting a fresh Sync/Init record.
+      await new Promise(resolve=>setTimeout(resolve,80));
+      receive(await invoke('read'),-1);
+      await command(1);
+      while(!stopped()&&this.session?.streaming){
+        await new Promise(resolve=>setTimeout(resolve,40));
+        receive(await invoke('read'),channel);
+      }
+    }finally{
+      try{if(this.session?.activeTransport)await command(2)}
+      finally{receive(await invoke('stop'),channel)}
+    }
+  }
+
+  private rttAddress(addr: number, length: number, allowFlash = false) {
+    const chip = this.client.targetId;
+    const device = findChipById(chip);
+    if (allowFlash && device && addr >= device.flashBase && addr + length <= device.flashBase + device.flashSizeKB * 1024) return addr;
+    if (!memoryProfile(chip)) return sbaAddress(this.client.targetId, this.client.getActiveCoreIndex(), addr, length);
+    const region = ramPolicy(chip, addr, length, this.client.getActiveCoreIndex());
+    if (!region) throw Error('RTT address outside target RAM');
+    return region.bus;
+  }
+
+  async rvRttBuffer(ctrl: number, channel: number, down: boolean, binary=false, current = () => true) {
+    const bus = (addr: number, length: number) => this.rttAddress(addr, length);
+    if (!Number.isInteger(channel) || channel < 0 || channel > 15 || !ctrl || (ctrl & 3)) {
+      throw new Error('Invalid RTT channel or control block');
+    }
+    const ctrlSba = bus(ctrl, 24);
+    const header = await this.client.readSba(ctrlSba, 24);
+    if (!current()) throw Error('RTT poll cancelled');
+    const view = new DataView(header.buffer, header.byteOffset);
+    const up = view.getUint32(16, true), dn = view.getUint32(20, true);
+    if (new TextDecoder().decode(header.subarray(0, 10)) !== 'SEGGER RTT' ||
+        up > 16 || dn > 16 || channel >= (down ? dn : up)) {
+      throw new Error('RTT control block not initialized or channel unavailable');
+    }
+    const address = ctrl + 24 + 24 * (channel + (down ? up : 0));
+    bus(ctrl, address + 24 - ctrl); // The firmware indexes descriptors relative to ctrlSba.
+    const desc = await this.client.readSba(bus(address, 24), 24);
+    if (!current()) throw Error('RTT poll cancelled');
+    const ring = new DataView(desc.buffer, desc.byteOffset);
+    const cpuBuf = ring.getUint32(4, true), cap = ring.getUint32(8, true);
+    const namePtr=ring.getUint32(0,true);
+    if(memoryProfile(this.client.targetId) && !binary && namePtr && channel>0){
+      const address=this.rttAddress(namePtr,8,true);
+      const name=new TextDecoder().decode(await this.client.readSba(address,8));
+      if(name==='SysView\0')throw Error('SysView 是二进制通道，请在 RTOS Trace 中采集');
+    }
+    if (!cpuBuf || cap < 2 || ring.getUint32(12, true) >= cap || ring.getUint32(16, true) >= cap) {
+      throw new Error('Invalid SEGGER RTT ring descriptor');
+    }
+    return { cpuBuf, ctrlSba, bufSba: bus(cpuBuf, cap), cap };
+  }
+
+  public async pollRttUp(ctrlAddr: number, channel = 0, current = () => true): Promise<string> {
+    const active = this.session?.activeTransport;
+    if (!active) throw new Error('请先 Attach 一个调试通道。');
+    if (active.arch === 'ARM_CORTEX_M') {
+      const res = await this.client.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.RTT,
+        buildArmRttPayload({
+          ctrlAddr,
+          clockHz: active.clockHz,
+          limit: 512,
+          channel,
+          isDown: false,
+        })
+      );
+      const parsed = parseArmRttResponse(res.payload);
+      return new TextDecoder().decode(parsed.data);
+    }
+    if (!active.rv?.rttRead) throw Error('调试器不支持 RTT 上行');
+    const buffer = await this.resolveBuffer(ctrlAddr, channel, false, false, current);
+    if (!current()) return '';
+    const res = await this.client.request(
+      ProbeXTunnel.RiscvDebug,
+      ProbeXRiscvOp.RTT_READ_UP_SBA,
+      buildRiscvRttSbaPayload({
+        channel,
+        limit: 512,
+        ...buffer,
+      })
+    );
+    const parsed = parseRiscvRttSbaResponse(res.payload);
+    if (parsed.confirmed !== parsed.data.length || parsed.confirmed > 512) throw new Error('Invalid RTT read length');
+    return new TextDecoder().decode(parsed.data);
+  }
+
+  public async writeRttDown(ctrlAddr: number, text: string, channel = 0): Promise<void> {
+    const active = this.session?.activeTransport;
+    if (!active) return;
+    const data = new TextEncoder().encode(text.endsWith('\n') ? text : `${text}\n`);
+    if (active.arch === 'ARM_CORTEX_M') {
+      await this.client.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.RTT,
+        buildArmRttPayload({
+          ctrlAddr,
+          clockHz: active.clockHz,
+          limit: data.byteLength,
+          channel,
+          isDown: true,
+          downData: data,
+        })
+      );
+      return;
+    }
+    if (!active.rv?.rttWrite) throw Error('调试器不支持 RTT 下行');
+    if (data.length > 8152) throw new Error('RTT message exceeds ProbeX payload limit');
+    const res = await this.client.request(
+      ProbeXTunnel.RiscvDebug,
+      ProbeXRiscvOp.RTT_WRITE_DOWN_SBA,
+      buildRiscvRttSbaPayload({
+        channel,
+        limit: data.byteLength,
+        ...await this.resolveBuffer(ctrlAddr, channel, true),
+        downData: data,
+      })
+    );
+    const { confirmed } = parseRiscvRttSbaResponse(res.payload);
+    if (confirmed !== data.length) throw new Error(`RTT short write: ${confirmed}/${data.length} bytes`);
+  }
+
+}

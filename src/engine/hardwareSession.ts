@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import type { ParsedElfImage, ProbeXUsbDeviceInfo } from '../types/debugger';
+import { targetProfile } from './targetProfile';
+import { extractElfFlashSegments } from './flashProgrammer';
+import { hpmImageKind } from './hpmXpiLoader';
+
+export function selectProbe(devices: ProbeXUsbDeviceInfo[], previous: string) {
+  if (previous) return previous;
+  return devices.length === 1 ? devices[0]!.serialNumber : '';
+}
+
+export function inspectFirmware(elf: ParsedElfImage, chip: string) {
+  const profile = targetProfile(chip);
+  if (!profile.memory) throw Error('未配置目标下载算法');
+  const main = elf.symbols.find((s) => s.name === 'main' && s.type === 'FUNC')?.value;
+  const rtt = elf.symbols.find((s) => /^_?SEGGER_RTT$/i.test(s.name) && s.sectionIndex !== 0)?.value;
+  const segments = extractElfFlashSegments(elf, chip);
+  const kind = hpmImageKind(segments, chip);
+  if (kind === 'flash_xip' && profile.loader !== 'xpi-v1')
+    throw Error('当前目标未绑定 Flash 下载算法，仅支持 RAM 下载');
+  // Group adjacent LMAs for display without including gaps or zero-fill sections.
+  const ranges: { start: number; end: number }[] = [];
+  for (const { address, data } of segments) {
+    const last = ranges.at(-1);
+    if (last && last.end === address) last.end += data.length;
+    else ranges.push({ start: address, end: address + data.length });
+  }
+  const bytes = segments.reduce((sum, s) => sum + s.data.length, 0);
+  return { elf, main, rtt, kind, segments, ranges, bytes };
+}

@@ -1,0 +1,1528 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { matchesPoint, makeSourceAnchor, statementLocations } from '../engine/sourceBreakpoints';
+import { sourceIndex } from '../engine/sourceIndex';
+import { deviceCapabilities } from '../engine/deviceCapabilities';
+import { useI18nStore, workspaceNotice } from '../i18n';
+import { ramPolicy } from '../engine/targetMemory';
+import { dockController } from '../workbench/dockController';
+import { stoppedWatches, widthOf, watchSpan, watchPath, sizedType, encodeScalar } from '../engine/watchTypes';
+import { localHover, watchedHover, unavailableMessage, type HoverValue } from '../engine/sourceInspection';
+import { ramPageSize, ramRange, encodeField, localBytes } from '../engine/inspection';
+import { publishingStep } from '../engine/stepTiming';
+import { compileNativeRule } from '../engine/nativeBreakpoint';
+import { StepQueue, type StepMode } from '../engine/stepQueue';
+import {
+  ElfSymbol,
+  SourceFile,
+  StackFrame,
+  LiveLocalVariable,
+  RtosTaskInfo,
+  RttLogEntry,
+  WatchValueType,
+  Watchpoint,
+} from '../types/debugger';
+import { ProbeXSessionClient, type EngineState, type ObStepCapture } from '../engine/probexClient';
+import { readStopRegisters } from '../engine/registers';
+import { canReadSvdRegister, canWriteSvdRegister, extractFieldValue } from '../engine/svdParser';
+import { decodeArmFault, decodeRiscvFault } from '../engine/faultEngine';
+import { stopLabel } from '../engine/codeNavigation';
+import { hardwareFrames } from '../engine/nativeDebug';
+import { readHardwareRtosSnapshot, readPausedContexts, type HaltedTaskReader, type RtosWalkEvidence } from '../engine/hardwareRtosParser';
+import { evaluateCExpression, EvalResult } from '../engine/expressionEvaluator';
+import { resolveBreakpointSymbolAnchor } from '../engine/projectWorkspace';
+import { ProbeXQuickAction } from '../components/ProbeBridgeView';
+import { telemetryBus } from '../services/telemetryBus';
+import { dispatchPopoutRpc, isPopoutWindow } from '../services/windowSync';
+import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
+
+const MAX_LOGS = 250;
+
+export function u32ToLeBytes(val: number): Uint8Array {
+  const buf = new Uint8Array(4);
+  new DataView(buf.buffer).setUint32(0, val >>> 0, true);
+  return buf;
+}
+
+export const encodeWatchValueBytes = encodeScalar;
+
+export function isHardwareProbeAttached(): boolean {
+  const client = telemetryBus.probexClient;
+  const sess = client?.getSession();
+  return Boolean(
+    client && client.isConnected() && sess?.activeTransport && sess.link !== 'virtual-v2'
+  );
+}
+
+export function isHardwareAttachedNow(): boolean {
+  const sess = useSessionStore.getState().probexSession;
+  if (isPopoutWindow()) {
+    return Boolean(sess?.activeTransport);
+  }
+  return Boolean(sess?.activeTransport && telemetryBus.probexClient?.isConnected());
+}
+
+export function requireHardware(): void {
+  useUiStore.getState().setErrorBanner('请先连接并附着实体 ProbeX。');
+}
+
+export function appendRttInfo(
+  message: string,
+  level: RttLogEntry['level'] = 'INFO',
+  channel: RttLogEntry['channel'] = 'RTT0'
+): void {
+  useDebugStore.getState().setRttLogs((prev) => [
+    ...prev.slice(-(MAX_LOGS - 1)),
+    {
+      id: Date.now() + telemetryBus.rttSeq++,
+      timestampMs: performance.now(),
+      channel,
+      level,
+      message,
+    },
+  ]);
+}
+
+export function clearTarget(): void {
+  steps.cancel();
+  cancelTaskRefresh();
+  telemetryBus.controlEpoch++;
+  useDebugStore.setState({waitingForStep:false});
+  telemetryBus.traceCapture?.finish();
+  telemetryBus.traceCapture = null;
+  telemetryBus.streamWatches = [];
+  const cache = telemetryBus.resetSnapshotCache(useFirmwareStore.getState().elf);
+  telemetryBus.traceArchive = null;
+  telemetryBus.waveformRing.clear();
+
+  const dbg = useDebugStore.getState();
+  for (const watch of dbg.snapshot.watchVariables) cache.restoreWatch(watch);
+  dbg.setSnapshot(cache.getSnapshot());
+  useDebugStore.setState({ gdbPoints: [], hardwareRtosSnapshot: null, rtosIssue: null });
+  dbg.setHardwareMemorySlice(null);
+  // The selected address belongs to the workspace. Only discard live bytes.
+  dbg.setHardwareCallStack(null);
+  dbg.setHardwareFaultReport(null);
+  dbg.setInspectedTaskId(null);
+  dbg.bumpTraceVersion();
+  dbg.setTraceHistory([]);
+  dbg.setSamples([]);
+  dbg.setRttLogs([]);
+  dbg.setStatus('halted');
+}
+
+// Only compatibility transports allocate comparator identifiers in JS.
+function legacyPointClient() {
+  const client = telemetryBus.probexClient;
+  return client?.nativeSession ? null : client;
+}
+
+export function clearTemporaryBreakpoints(): void {
+  const client = legacyPointClient();
+  const hwReady = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
+  useDebugStore.getState().setBreakpoints((prev) => {
+    if (!prev.some((b) => b.temporary)) return prev;
+    for (const b of prev) {
+      if (b.temporary) {
+        const slot = telemetryBus.bpHwSlotMap.get(b.id);
+        if (slot !== undefined) {
+          telemetryBus.bpHwSlotMap.delete(b.id);
+          if (hwReady && client) {
+            void client.removeTemporaryBreakpoint(slot).catch(err => useUiStore.getState().setErrorBanner(String(err)));
+          }
+        }
+      }
+    }
+    return prev.filter((b) => !b.temporary);
+  });
+}
+
+export function submitSession(client: ProbeXSessionClient, reset = false) {
+  const { breakpoints, watchpoints, snapshot, liveRunningWatch } = useDebugStore.getState();
+  return client.configureSession([...breakpoints, ...watchpoints], snapshot.watchVariables, reset, liveRunningWatch);
+}
+
+export async function restoreHardwareDebugResources(client: ProbeXSessionClient): Promise<void> {
+  if (await submitSession(client)) return;
+  const { breakpoints, watchpoints } = useDebugStore.getState();
+  const { setErrorBanner } = useUiStore.getState();
+  for (const bp of breakpoints) {
+    if (!bp.enabled) continue;
+    if (bp.extraAddresses?.length) {
+      useDebugStore.getState().setBreakpoints(prev => prev.map(p => p.id === bp.id ? {...p, enabled:false} : p));
+      setErrorBanner('此调试通道不支持多地址断点，已停用该断点');
+      continue;
+    }
+    const slot = telemetryBus.bpHwSlotMap.get(bp.id) ?? telemetryBus.bpHwSlotCounter++;
+    telemetryBus.bpHwSlotMap.set(bp.id, slot);
+    await client.installBreakpoint(bp.address >>> 0, slot).catch((err) => setErrorBanner(String(err)));
+  }
+  for (const wp of watchpoints) {
+    if (!wp.enabled) continue;
+    await client
+      .installWatchpoint(wp.address >>> 0, wp.size, wp.access, wp.slot)
+      .catch((err) => setErrorBanner(String(err)));
+  }
+}
+
+// Cancel old task walks as soon as execution changes. Never mix two stops.
+let taskEpoch = 0;
+let pageTimer: ReturnType<typeof setTimeout> | undefined;
+let taskTimer: ReturnType<typeof setTimeout> | undefined;
+// One lazy capture per stop. MCP can join or start the deferred UI walk.
+let taskInspection: (() => Promise<RtosWalkEvidence>) | undefined;
+export function inspectStoppedTasks() {
+  return taskInspection?.();
+}
+export function cancelTaskRefresh() {
+  taskInspection = undefined;
+  ++taskEpoch;
+  clearTimeout(pageTimer);
+  clearTimeout(taskTimer);
+}
+
+export function watchedSpans(live = false) {
+  const elf = useFirmwareStore.getState().elf;
+  const chip = useSessionStore.getState().selectedChipId;
+  const watches = telemetryBus.snapshotCache.getSnapshot().watchVariables;
+  const stopped = live ? stoppedWatches(watches, chip, elf, telemetryBus.probexClient?.getActiveCoreIndex()) : undefined;
+  const ranges = watches.flatMap(w => {
+    if (stopped?.has(w.id)) return [];
+    const layout = w.typeName && elf.dwarfTypes?.[w.typeName];
+    const size = layout && layout.fields ? Math.min(64,layout.byteSize) : widthOf(w.type);
+    const span = watchSpan(w.address,size);
+    return span.length <= 64 && ramRange(chip,span.address,span.length) ? [span] : [];
+  }).sort((a,b) => a.address-b.address);
+  const spans: typeof ranges = [];
+  for (const range of ranges) {
+    const last = spans.at(-1);
+    const length = last && range.address + range.length - last.address;
+    if (last && length && range.address <= last.address + last.length && length <= 64)
+      last.length = Math.max(last.length,length);
+    else spans.push(range);
+  }
+  return spans.slice(0,10);
+}
+
+export async function syncHardwareSnapshotOnHalt(
+  client: ProbeXSessionClient,
+  hintedPc?: number,
+  capture?: ObStepCapture,
+  origin: 'step' | 'external' | 'halt' | 'reset' = 'halt'
+): Promise<void> {
+  const deferTasks = origin === 'step' || origin === 'external';
+  cancelTaskRefresh();
+  const epoch = taskEpoch;
+  const elf = useFirmwareStore.getState().elf;
+  const dbg = useDebugStore.getState();
+  const { setErrorBanner } = useUiStore.getState();
+
+  try {
+    const cache = telemetryBus.snapshotCache;
+    const { core: regs, view } = await readStopRegisters(client, cache.getSnapshot().registers, capture?.registers);
+    const effectivePc = regs.pc ?? regs.PC ?? hintedPc;
+    if (effectivePc === undefined) throw Error('未读到 PC');
+
+    if (epoch !== taskEpoch || telemetryBus.probexClient !== client || telemetryBus.snapshotCache !== cache) return;
+
+    const intermediate = capture?.intermediate ?? [];
+    let lastSnap = cache.capture(effectivePc, view.rows, 1 + intermediate.length);
+    let stack: typeof dbg.hardwareCallStack = null;
+
+    const sp = elf.header.architecture === 'RISCV_RV32' ? (regs.x2 ?? 0) : (regs.SP ?? 0);
+    if (capture?.session && capture.session.generation === client.nativeSession?.generation) {
+      cache.applyNative(capture.values ?? []);
+    }
+    // The native sample is authoritative. A missing Watch must never cause a
+    // second WebView-initiated read (in particular a speculative MMIO read).
+    const watches = capture?.session ? [] : watchedSpans();
+    const spans = sp ? [{ address: sp >>> 0, length: 256 }, ...watches] : watches;
+    const current = () => epoch === taskEpoch && cache === telemetryBus.snapshotCache && client === telemetryBus.probexClient;
+    // Never include MMIO, unaligned reads or unknown memory maps in a CPU RAM batch.
+    const data = new Map<typeof spans[number], Uint8Array>();
+    if (capture?.stack && sp) data.set(spans[0]!, Uint8Array.from(capture.stack));
+    let offset = 0;
+    for (const [address, length] of capture?.watches ?? []) {
+      const span = watches.find(w => w.address === address && w.length === length);
+      if (span) data.set(span, Uint8Array.from(capture!.watch_data.slice(offset, offset + length)));
+      offset += length;
+    }
+    const chip = useSessionStore.getState().selectedChipId;
+    const hart = client.getActiveCoreIndex();
+    const batch = spans.filter(span => {
+      const { address, length } = span;
+      return !data.has(span) && !((address | length) & 3) &&
+        !!ramPolicy(chip, address, length, client.getActiveCoreIndex());
+    });
+    if (batch.length) {
+      try {
+        const bytes = await client.readHaltedRam(batch);
+        bytes?.forEach((b, i) => data.set(batch[i]!, b));
+      } catch (error) {
+        // Do not replay a failed capture. Publish the registers even if RAM was unavailable.
+        if (!current()) return;
+        setErrorBanner(String(error));
+        for (const span of batch) data.set(span, new Uint8Array());
+      }
+    }
+    for (const span of spans) {
+      if (!current()) return;
+      try {
+        const bytes = data.get(span) ?? await (elf.header.architecture === 'RISCV_RV32' && watches.includes(span)
+          ? client.readProgbuf(span.address, span.length) : client.readMemory(span.address, span.length));
+        if (!current()) return;
+        if (!bytes.length) continue;
+        if (sp && span === spans[0]) {
+          const frames = await hardwareFrames(elf, regs, sp >>> 0, bytes, capture?.stack ? capture.debug : null);
+          if (frames?.length) stack = frames;
+        } else {
+          cache.cache(span.address, bytes);
+        }
+      } catch {
+        // A stack or watch can be unmapped before initialization.
+      }
+    }
+    if (!current()) return;
+    lastSnap = cache.getSnapshot();
+    const entries = [...intermediate, effectivePc].map((pc, i) =>
+      telemetryBus.recordPcSample(pc, elf, lastSnap.cycle - intermediate.length + i));
+    const point = useDebugStore.getState().breakpoints.find(b => b.enabled && matchesPoint(b, effectivePc));
+    const cause = capture?.registers[41] === undefined ? undefined : (capture.registers[41] >>> 6) & 7;
+    // A verified reset transaction can finish with DCSR.haltreq. In that
+    // case the command receipt is more specific than the final halt cause.
+    const label = origin === 'reset' ? stopLabel(5, false) : stopLabel(cause, !!point, {
+      notice: capture?.stop_notice, cursor: point?.temporary,
+      irq: stack?.find(f => f.interrupt != null)?.interrupt, completed: capture?.source_completed,
+    });
+    if (capture?.stop_notice) appendRttInfo(capture.stop_notice, 'WARN');
+    const hits = capture?.accepted && capture.session && capture.session.generation === client.nativeSession?.generation
+      ? new Map(capture.session.hits) : null;
+    publishingStep(capture);
+    useDebugStore.setState(prev => ({
+      snapshot: lastSnap, hardwareCallStack: stack, selectedFrame: null, inspectedTaskId: null, disconnectedSnapshot: null,
+      focusAddress: prev.followPc || origin !== 'step' ? effectivePc >>> 0 : prev.focusAddress,
+      followPc: prev.followPc || origin !== 'step',
+      stopLabel: label,
+      breakpoints: hits ? prev.breakpoints.map(b => hits.has(b.id) ? {...b, hitCount:hits.get(b.id)!} : b) : prev.breakpoints,
+      hardwareRtosSnapshot: null, rtosIssue: null, hardwareMemorySlice: null, hardwareFaultReport: null,
+      profilingVersion: prev.profilingVersion + 1, coverageVersion: prev.coverageVersion + 1,
+      traceHistory: [...prev.traceHistory, ...entries].slice(-256),
+    }));
+
+    const valid = () => current() && hart === client.getActiveCoreIndex() &&
+      chip === useSessionStore.getState().selectedChipId &&
+      (!deferTasks || !useSessionStore.getState().isFlashing) && !client.getSession()?.streaming &&
+      (!deferTasks || ['halted', 'fault'].includes(useDebugStore.getState().status));
+
+    // Page reads are display work. A new step supersedes the pending page,
+    // and a late response must not overwrite a different memory window.
+    const { memoryFocusAddr: focus, memoryRevision } = useDebugStore.getState();
+    if (focus !== null) {
+      const refreshPage = async () => {
+        const wanted = () => valid() && useDebugStore.getState().memoryRevision === memoryRevision;
+        if (!wanted()) return;
+        const base = (focus & ~0xf) >>> 0;
+        try {
+          const size = ramPageSize(useSessionStore.getState().selectedChipId, base);
+          if (!size) return;
+          const page = await client.readMemoryPage(base, size);
+          if (!wanted()) return;
+          if (!client.nativeSession && elf.header.architecture !== 'RISCV_RV32') cache.cache(base, page);
+          useDebugStore.getState().setHardwareMemorySlice({
+            name: 'HW_SRAM', baseAddr: base, data: page, writable: true,
+          });
+        } catch {
+          // The selected page may be unmapped.
+        }
+      };
+      if (deferTasks) pageTimer = setTimeout(() => void refreshPage(), 50);
+      else await refreshPage();
+    }
+
+    // Watermark scans are also optional while stepping.
+    const evidence: RtosWalkEvidence = {};
+    const refreshTasks = async () => {
+      if (!valid()) return;
+      const reader: HaltedTaskReader = {
+        chip, hart,
+        isConnected: () => valid() && client.isConnected(),
+        getSession: () => client.getSession(),
+        readCurrentTask: (roots, size) => {
+          if (!valid()) throw Error('Stale task capture');
+          return client.readCurrentTask(roots, size);
+        },
+        readMemory: (addr, length) => {
+          if (!valid()) throw Error('Stale task capture');
+          if (!ramPolicy(chip, addr, length, hart)) throw Error('RTOS read outside target RAM');
+          if (client.getSession()?.activeTransport?.arch === 'RISCV_RV32') {
+            return client.readProgbuf(addr, length);
+          }
+          return client.readMemory(addr, length);
+        },
+      };
+      // Stamp the hardware walk before its first read, never after a possible step.
+      const stop = elf.symbols.some(s => ['pxCurrentTCB','rt_current_thread','OSTCBCurPtr',
+        '_tx_thread_current_ptr','_kernel','g_tcbinfo'].includes(s.name)) ? await client.engineState() : undefined;
+      if (!valid()) return;
+      if (capture && stop && (capture.session_id !== stop.sessionId || capture.revision !== stop.revision ||
+          stop.target !== 'halted' || stop.hart !== hart)) return;
+      const hwRtos = await readHardwareRtosSnapshot(reader, elf, evidence);
+      if (!valid()) return;
+      if (!hwRtos) {
+        if (evidence.list) useDebugStore.setState({rtosIssue: evidence});
+        return;
+      }
+      hwRtos.hart = stop?.hart ?? client.getActiveCoreIndex();
+      await readPausedContexts(reader, elf, hwRtos, regs, effectivePc).catch(e => {
+        evidence.partial = true;
+        if (valid()) setErrorBanner(String(e));
+      });
+      if (!valid()) return;
+      const active = hwRtos.tasks.find(t => t.state === 'Running');
+      if (active) {
+        active.pc = effectivePc;
+        active.sp = sp;
+      }
+      if (stop) {
+        try {
+          const threadCount = await client.publishTasks(stop, hwRtos.tasks);
+          if (typeof threadCount === 'number' && valid()) {
+            useSessionStore.getState().setGdbServerStatus(prev => ({ ...prev, threadCount }));
+          }
+        }
+        catch (e) { if (valid() && !String(e).includes('Stale RTOS stop')) setErrorBanner(String(e)); return; }
+      }
+      if (valid()) useDebugStore.getState().setHardwareRtosSnapshot(hwRtos);
+    };
+    if (!current()) return;
+    let pending: Promise<RtosWalkEvidence> | undefined;
+    const inspect = taskInspection = () => pending ??= refreshTasks().then(() => evidence);
+    if (deferTasks) taskTimer = setTimeout(() => void inspect().catch(e => {
+      if (valid()) setErrorBanner(String(e));
+    }), 100);
+    else await inspect();
+  } catch (err) {
+    setErrorBanner(String(err));
+  }
+}
+
+// On an ambiguous failure use the engine's last evidence, never retry the
+// mutation or keep displaying a PC that may no longer describe the target.
+async function reconcileFailure(client: ProbeXSessionClient, epoch: number) {
+  const state = await client.engineState().catch(() => undefined);
+  if (!state || epoch !== telemetryBus.controlEpoch || client !== telemetryBus.probexClient ||
+      state.programming || state.gdb) return;
+  useDebugStore.getState().setStatus(state.target);
+  if (state.target === 'halted') await syncHardwareSnapshotOnHalt(client, undefined, undefined, 'external');
+}
+
+const externalStops = new WeakMap<ProbeXSessionClient, EngineState>();
+export function reflectExternalExecution(client: ProbeXSessionClient, state: EngineState) {
+  if (telemetryBus.probexClient !== client || !client.getSession()?.activeTransport) return;
+  const session = useSessionStore.getState();
+  const previous = externalStops.get(client);
+  externalStops.set(client, state);
+  useDebugStore.setState({gdbPoints: state.gdbPoints});
+  // Comparator notifications must not cancel a pending RTOS walk or resample the CPU.
+  if (previous?.sessionId === state.sessionId && previous.revision === state.revision &&
+      previous.gdb === state.gdb && previous.target === state.target) return;
+  session.setGdbServerStatus(prev => ({ ...prev, clientConnected: state.gdb }));
+  if (state.programming || session.isFlashing || useFirmwareStore.getState().offlineCrashDump) return;
+  steps.cancel();
+  cancelTaskRefresh();
+  telemetryBus.controlEpoch++;
+  if (state.target === 'uncertain') {
+    useDebugStore.getState().setStatus('uncertain');
+    useUiStore.getState().setErrorBanner('GDB 目标状态未知，请重新暂停确认');
+    return;
+  }
+  useDebugStore.getState().setStatus(state.target);
+  if (state.target === 'halted') void syncHardwareSnapshotOnHalt(client, undefined, undefined, 'external');
+}
+
+export function resumeHardware(client: ProbeXSessionClient, current: () => boolean, cursor = false) {
+  const session = useSessionStore.getState();
+  if (session.gdbServerStatus.running) return client.resume(current);
+  return client.resumeMonitored(current, () =>
+    useDebugStore.getState().breakpoints.flatMap(bp => compileNativeRule(bp) ?? []), cursor);
+}
+
+export function runProbeQuickAction(action: ProbeXQuickAction): void {
+  if (dispatchPopoutRpc({ op: 'runProbeQuickAction', action })) return;
+  if (telemetryBus.switchingCore) return;
+  if (action === 'step') return void controlStep('inst');
+  const control = ['resume', 'reset', 'halt'].includes(action);
+  if (control) {
+    if (action === 'halt' || (action === 'reset' && steps.busy && !telemetryBus.controlPending)) steps.cancel();
+    else if (telemetryBus.executingStep || telemetryBus.controlPending) return;
+    if (action === 'resume' && ['uncertain', 'running'].includes(useDebugStore.getState().status)) return;
+    cancelTaskRefresh();
+  }
+  if (useSessionStore.getState().isFlashing || useFirmwareStore.getState().offlineCrashDump) return;
+  const client = telemetryBus.probexClient;
+  if (!client || !client.getSession()?.activeTransport) return;
+
+  if (control) {
+    const caps = deviceCapabilities(client.targetId, client.getSession());
+    if (!(action === 'reset' ? caps.reset : caps.runControl)) return;
+    telemetryBus.controlPending++;
+    telemetryBus.controlEpoch++;
+  }
+  const epoch = telemetryBus.controlEpoch;
+  const current = () => client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch;
+  void (async () => {
+    const elf = useFirmwareStore.getState().elf;
+    const { rttCtrlAddr, setProbe } = useSessionStore.getState();
+    const dbg = useDebugStore.getState();
+
+    try {
+      if (client.getSession()?.streaming) await client.stopPeriodicSampling();
+
+      if (control && !current()) return;
+      if (action === 'reset' && steps.busy) {
+        // F6 supersedes any in-flight native source run. Wait until the old
+        // owner has verified comparator removal before issuing RESET.
+        const halted = await client.tryObCapture('halt');
+        if (!halted) await client.halt(false);
+        await steps.settled();
+        if (!current()) return;
+      }
+      if (action === 'halt') {
+        const session = useSessionStore.getState();
+        const capture = !session.gdbServerStatus.running
+          ? await client.tryObCapture('halt') : undefined;
+        const res = capture ? { pc: capture.registers[32] } : await client.halt(false);
+        await steps.settled();
+        if (!current()) return;
+        dbg.setStatus('halted');
+        clearTemporaryBreakpoints();
+        await syncHardwareSnapshotOnHalt(client, res.pc, capture ?? undefined);
+      } else if (action === 'resume') {
+        await resumeHardware(client, current);
+        if (current()) dbg.setStatus('running');
+      } else if (action === 'reset') {
+        const session = useSessionStore.getState();
+        const capture = !session.gdbServerStatus.running
+          ? await client.tryObCapture('reset') : undefined;
+        const res = capture ? { pc: capture.registers[32] } : await client.resetHalt();
+        if (!current()) return;
+        dbg.setStatus('halted');
+        clearTemporaryBreakpoints();
+        await syncHardwareSnapshotOnHalt(client, res.pc, capture ?? undefined, 'reset');
+      } else if (action === 'read-regs') {
+        await syncHardwareSnapshotOnHalt(client);
+        appendRttInfo(
+          `ProbeX synced regs, stack & watch @ PC=0x${(telemetryBus.snapshotCache.getSnapshot().pc >>> 0).toString(16).padStart(8, '0')}`
+        );
+      } else if (action === 'read-mem') {
+        const base = elf.header.architecture === 'RISCV_RV32' ? 0x80000000 : 0x20000000;
+        const bytes = await client.readMemoryPage(base, 256);
+        dbg.setHardwareMemorySlice({ name: 'HW_SRAM', baseAddr: base, data: bytes, writable: true });
+        if (!client.nativeSession) dbg.setSnapshot(telemetryBus.snapshotCache.cache(base, bytes));
+        appendRttInfo(`ProbeX ReadMemory 256B @ 0x${base.toString(16).padStart(8, '0')} ok`);
+      } else if (action === 'read-fault') {
+        const f = await client.readFaultRegisters();
+        const curSnap = telemetryBus.snapshotCache.getSnapshot();
+        if (f.arch === 'ARM_CORTEX_M') {
+          const report = decodeArmFault(
+            {
+              hfsr: f.hfsr,
+              cfsr: f.cfsr,
+              mmfar: f.mmfar,
+              bfar: f.bfar,
+              shcsr: f.shcsr,
+              dfsr: f.dfsr,
+              afsr: f.afsr,
+              excReturn: 0xfffffffd,
+              stackedFrame: {
+                r0: curSnap.registers.find((r) => r.name === 'R0')?.value ?? 0,
+                r1: curSnap.registers.find((r) => r.name === 'R1')?.value ?? 0,
+                r2: curSnap.registers.find((r) => r.name === 'R2')?.value ?? 0,
+                r3: curSnap.registers.find((r) => r.name === 'R3')?.value ?? 0,
+                r12: curSnap.registers.find((r) => r.name === 'R12')?.value ?? 0,
+                lr: curSnap.registers.find((r) => r.name === 'LR')?.value ?? 0,
+                pc: curSnap.pc,
+                xpsr: curSnap.registers.find((r) => r.name === 'xPSR')?.value ?? 0x01000000,
+                sp: curSnap.registers.find((r) => r.name === 'SP')?.value ?? 0,
+              },
+            },
+            { elf, rtos: curSnap.rtos, capturedAtMs: Date.now() }
+          );
+          dbg.setHardwareFaultReport(report);
+          if (report.hasFault) dbg.setStatus('fault');
+          appendRttInfo(
+            `ProbeX Arm SCB Fault: CFSR=0x${f.cfsr.toString(16).padStart(8, '0')} HFSR=0x${f.hfsr.toString(16).padStart(8, '0')} BFAR=0x${f.bfar.toString(16).padStart(8, '0')}`,
+            f.cfsr || f.hfsr ? 'ERR' : 'INFO'
+          );
+        } else {
+          const report = decodeRiscvFault(
+            {
+              mcause: f.mcause,
+              mepc: f.mepc || curSnap.pc,
+              mtval: f.mtval,
+              mstatus: f.mstatus,
+              mtvec: f.mtvec,
+              mie: f.mie,
+              mip: f.mip,
+              savedContext: {
+                ra: curSnap.registers.find((r) => r.name === 'x1')?.value ?? 0,
+                sp: curSnap.registers.find((r) => r.name === 'x2')?.value ?? 0,
+                a0: curSnap.registers.find((r) => r.name === 'x10')?.value ?? 0,
+                a1: curSnap.registers.find((r) => r.name === 'x11')?.value ?? 0,
+                t0: curSnap.registers.find((r) => r.name === 'x5')?.value ?? 0,
+                s0: curSnap.registers.find((r) => r.name === 'x8')?.value ?? 0,
+              },
+            },
+            { elf, rtos: curSnap.rtos, capturedAtMs: Date.now() }
+          );
+          dbg.setHardwareFaultReport(report);
+          if (report.hasFault) dbg.setStatus('fault');
+          appendRttInfo(
+            `ProbeX RV32 CSR Fault: mcause=0x${f.mcause.toString(16)} mepc=0x${f.mepc.toString(16).padStart(8, '0')} mtval=0x${f.mtval.toString(16).padStart(8, '0')}`,
+            f.mcause ? 'ERR' : 'INFO'
+          );
+        }
+      } else if (action === 'poll-rtt') {
+        const text = await client.pollRttUp(rttCtrlAddr, 0);
+        if (text.trim()) {
+          appendRttInfo(text.trim());
+        } else {
+          appendRttInfo('ProbeX RTT Up channel 0: no new bytes');
+        }
+      }
+      setProbe((prev) => ({ ...prev, errorMessage: undefined }));
+    } catch (err) {
+      if (control) await reconcileFailure(client, epoch);
+      if (!current()) return;
+      setProbe((prev) => ({
+        ...prev,
+        errorMessage: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      if (control) telemetryBus.controlPending--;
+    }
+  })();
+}
+
+export function runTarget(): void {
+  if (isHardwareAttachedNow()) runProbeQuickAction('resume');
+  else requireHardware();
+}
+
+export function haltTarget(): void {
+  if (isHardwareAttachedNow()) runProbeQuickAction('halt');
+  else requireHardware();
+}
+
+export function resetTarget(): void {
+  if (isHardwareProbeAttached()) runProbeQuickAction('reset');
+  else requireHardware();
+}
+
+const steps = new StepQueue<ObStepCapture>();
+
+export function hardwareGoalAvailable() {
+  const client = telemetryBus.probexClient;
+  return !!client?.nativeSession && client.supportsCapture('runTo') && !client.hasRvTriggers() &&
+    !telemetryBus.backgroundPaused && !steps.busy && useDebugStore.getState().status === 'halted';
+}
+
+// A temporary run owns one native capture and publishes only its final stop.
+export async function runHardwareGoal(address: number, revision: number, writeSize?: number, timeoutMs?: number, monitor?: import('../engine/probexClient').EventPlan) {
+  const client = telemetryBus.probexClient;
+  if (!client || !hardwareGoalAvailable())
+    throw Error('Hardware goal requires a halted native session with no active points');
+  const epoch = ++telemetryBus.controlEpoch;
+  telemetryBus.controlPending++;
+  cancelTaskRefresh();
+  try {
+    const capture = await client.tryObCapture('runTo', address, { goal_revision: revision, write_size: writeSize, goal_timeout_ms: timeoutMs, monitor });
+    if (!capture || epoch !== telemetryBus.controlEpoch || client !== telemetryBus.probexClient)
+      throw Error('Hardware goal interrupted or unsupported');
+    await syncHardwareSnapshotOnHalt(client, undefined, capture, 'step');
+    return capture;
+  } catch (error) {
+    await reconcileFailure(client, epoch);
+    throw error;
+  } finally {
+    telemetryBus.controlPending--;
+  }
+}
+
+export async function controlStep(
+  mode: StepMode,
+  origin: 'ui' | 'mcp' = 'ui',
+  onPublished?: (capture: ObStepCapture) => void,
+): Promise<void> {
+  const c = telemetryBus.probexClient;
+  if (!c || !isHardwareProbeAttached()) return requireHardware();
+  if (!c.getSession()?.activeTransport?.rv?.step) return;
+  const { elf } = useFirmwareStore.getState();
+  const cache = telemetryBus.snapshotCache;
+  const current = () => c === telemetryBus.probexClient && cache === telemetryBus.snapshotCache &&
+    c.isConnected() && elf === useFirmwareStore.getState().elf && !useFirmwareStore.getState().offlineCrashDump &&
+    !['running', 'uncertain'].includes(useDebugStore.getState().status) && !useSessionStore.getState().isFlashing &&
+    !telemetryBus.controlPending;
+  if (!current()) return;
+  if (!telemetryBus.executingStep) telemetryBus.controlEpoch++;
+  const epoch = telemetryBus.controlEpoch;
+  telemetryBus.executingStep = true;
+  const valid = () => current() && epoch === telemetryBus.controlEpoch;
+  const nativeAllowed = () => {
+    const session = useSessionStore.getState();
+    return !session.gdbServerStatus.running;
+  };
+  const nativeWatches = () => c.nativeSession ? undefined : watchedSpans()
+    .filter(({ address, length }) => !((address | length) & 3))
+    .map(({ address, length }): [number, number] => [address, length]);
+  const publish = async (snapshot: ObStepCapture) => {
+    if (!valid()) return;
+    if (useDebugStore.getState().status !== 'halted') useDebugStore.getState().setStatus('halted');
+    await syncHardwareSnapshotOnHalt(c, undefined, snapshot, 'step');
+    if (valid()) for (const message of snapshot.messages ?? []) appendRttInfo(message, 'INFO');
+    if (valid()) onPublished?.(snapshot);
+  };
+  const execute = async (mode: StepMode, count: number, input: number) => {
+    if (!valid()) return 0;
+    cancelTaskRefresh();
+    const status = useDebugStore.getState().status;
+    if (c.getSession()?.streaming) await c.stopPeriodicSampling();
+    if (!valid()) return 0;
+    const native = nativeAllowed() && c.supportsCapture('step');
+    const watches = nativeWatches();
+    // Stopping periodic sampling may have just enabled native execution.
+    if (nativeAllowed() && (mode === 'inst' || mode === 'into') && c.canPipelineSteps()) {
+      const captured = await c.tryObCapture('step', undefined, { watches, repeat: count, input });
+      if (!captured) throw Error('Native step unavailable');
+      await publish(captured);
+      return captured.continuable ? count : 0;
+    }
+    if (native && elf.nativeImageId && (mode === 'out' || mode === 'over' || mode === 'sourceInto')) {
+      let previous = useDebugStore.getState().snapshot.pc;
+      const top = useDebugStore.getState().hardwareCallStack?.[0];
+      const inline = top?.inlineCalls;
+      if (mode === 'out' && top?.address === previous && inline?.length) {
+        // Follow the actual branch through disjoint inline ranges. A physical
+        // return breakpoint would skip the rest of the enclosing function.
+        for (let n = 0; n < 64 && valid(); n++) {
+          const capture = await c.tryObCapture('step', undefined, {
+            source: [elf.nativeImageId, false, 0], watches, input,
+          });
+          if (!capture) throw Error('Inline step unavailable');
+          const pc = capture.registers[32]!;
+          const frame = capture.debug?.frames[0];
+          const inside = frame?.functionName === top.functionName && inline.every((call, i) => {
+            const next = frame.inlineCalls?.[i];
+            return next?.name === call.name && next.callFile === call.callFile && next.callLine === call.callLine;
+          });
+          const stopped = !capture.source_completed || capture.timed_out ||
+            useDebugStore.getState().breakpoints.some(b => b.enabled && matchesPoint(b, pc));
+          if (!inside || stopped || n === 63) {
+            await publish(capture);
+            if (inside && !stopped) useUiStore.getState().setErrorBanner('内联步出达到执行上限，已暂停');
+            return !inside && !stopped ? 1 : 0;
+          }
+        }
+        return 0;
+      }
+      let capture = mode === 'out'
+        ? await c.tryObCapture('runTo', 0, { step_out: elf.nativeImageId, input })
+        : await c.tryObCapture('step', undefined, {
+            source: [elf.nativeImageId, mode === 'sourceInto', 0], watches, input,
+          });
+      if (capture) {
+        // A native plan ends at a call return or the instruction budget.
+        // Continue only on forward progress within the same DWARF row.
+        for (let n = 1; mode === 'over' && n < 16 && valid() &&
+            capture.source_completed && !capture.timed_out; n++) {
+          const pc = capture.registers[32]!;
+          if (pc <= previous || useDebugStore.getState().breakpoints.some(b => b.enabled && matchesPoint(b, pc))) break;
+          const index = sourceIndex(elf, useFirmwareStore.getState().pathRules);
+          if (index.statements.has(pc) || !index.lineAt.has(previous) || index.lineAt.get(previous) !== index.lineAt.get(pc) ||
+              index.originalAt.get(previous) !== index.originalAt.get(pc)) break;
+          const next = await c.tryObCapture('step', undefined, {
+            source: [elf.nativeImageId, false, 0], watches, input,
+          });
+          if (!next) break;
+          previous = pc;
+          capture = next;
+        }
+        await publish(capture);
+        return capture.source_completed ? 1 : 0;
+      }
+    }
+    const stop = await c.stepContext(mode === 'out');
+    if (!stop.halted || stop.pc === undefined) throw Error('目标尚未暂停');
+    if (!valid()) return 0;
+    const result: { pc?: number; capture?: ObStepCapture } =
+      mode === 'over' || mode === 'sourceInto'
+        ? await c.stepSourceOver(elf, stop.pc, native, mode === 'sourceInto')
+        : mode === 'out'
+        ? await c.stepSourceOut(stop.ra ?? 0, native, elf, stop.pc)
+        : await c.step(stop, false);
+    if (!valid()) return 0;
+    if (status !== 'halted') useDebugStore.getState().setStatus('halted');
+    await syncHardwareSnapshotOnHalt(c, result.pc, result.capture, 'step');
+    return 1;
+  };
+  if (mode === 'into' && (elf.nativeImageId || elf.instructions.length) && useFirmwareStore.getState().codeViewMode !== 'disassembly')
+    mode = 'sourceInto';
+  const owner = !steps.busy;
+  const delayed = owner && mode !== 'inst' ? window.setTimeout(() => {
+    if (valid() && steps.busy) useDebugStore.setState({waitingForStep:true});
+  }, 150) : undefined;
+  try {
+    await steps.submit(mode, execute, nativeAllowed() && c.canPipelineSteps() ? {
+      async send(count, chain, input) {
+        if (!valid() || !nativeAllowed()) throw Error('Step session changed');
+        cancelTaskRefresh();
+        const captured = await c.tryObCapture('step', undefined, { watches: nativeWatches(), repeat: count, chain, input });
+        if (!captured) throw Error('Native step unavailable');
+        return captured;
+      },
+      publish,
+    } : undefined);
+  } catch (err) {
+    if (epoch === telemetryBus.controlEpoch) {
+      useUiStore.getState().setErrorBanner(String(err));
+      if (owner) await reconcileFailure(c, epoch);
+    }
+    if (origin === 'mcp') throw err;
+  } finally {
+    if (delayed !== undefined) window.clearTimeout(delayed);
+    if (!steps.busy) {
+      telemetryBus.executingStep = false;
+      if (useDebugStore.getState().waitingForStep) useDebugStore.setState({waitingForStep:false});
+    }
+  }
+}
+
+export async function writeRegister(name: string, value: number, valid?: () => boolean): Promise<void> {
+  if (dispatchPopoutRpc({ op: 'writeRegister', name, value })) return;
+  const c = telemetryBus.probexClient;
+  const { status, snapshot } = useDebugStore.getState();
+  const { offlineCrashDump } = useFirmwareStore.getState();
+  if (!c || offlineCrashDump || status === 'uncertain' || status === 'running') return requireHardware();
+  try {
+    const reg = snapshot.registers.find((r) => r.name === name || r.alias === name);
+    if (!reg || reg.readOnly || !(await c.pollTargetHalted()).halted) {
+      throw Error('请选择已暂停目标的可写寄存器');
+    }
+    if (valid && !valid()) throw Error('停机状态已改变，请重新编辑');
+    if (reg.name === 'pc' && value & 1) throw Error('PC 必须按 2 字节对齐');
+    await c.writeCoreRegister(reg.name, value);
+    await syncHardwareSnapshotOnHalt(c);
+    if (
+      telemetryBus.snapshotCache.getSnapshot().registers.find((r) => r.name === reg.name)?.value !==
+      value >>> 0
+    ) {
+      throw Error('寄存器回读不一致');
+    }
+  } catch (err) {
+    useUiStore.getState().setErrorBanner(String(err));
+  }
+}
+
+export async function writeBytes(addr: number, bytes: Uint8Array, valid?: () => boolean): Promise<void> {
+  if (dispatchPopoutRpc({ op: 'writeBytes', addr, bytes: Array.from(bytes) })) return;
+  const c = telemetryBus.probexClient;
+  const { status } = useDebugStore.getState();
+  const { offlineCrashDump } = useFirmwareStore.getState();
+  const { selectedChipId } = useSessionStore.getState();
+  if (!c || status === 'uncertain' || status === 'running' || offlineCrashDump) return requireHardware();
+  try {
+    const region = ramPolicy(selectedChipId, addr, bytes.length, c.getActiveCoreIndex());
+    if (c.getSession()?.activeTransport?.arch === 'RISCV_RV32' && !region) throw Error('地址超出目标 RAM 范围');
+    if (!(await c.pollTargetHalted()).halted) throw Error('请先暂停目标');
+    if (valid && !valid()) throw Error('停机状态已改变，请重新编辑');
+    await c.writeMemory(addr, bytes);
+    if (region?.name === 'ILM') await c.fenceI();
+    const got = await c.readMemory(addr, bytes.length);
+    if (bytes.some((v, i) => got[i] !== v)) throw Error('内存回读不一致');
+    await syncHardwareSnapshotOnHalt(c);
+  } catch (err) {
+    useUiStore.getState().setErrorBanner(String(err));
+  }
+}
+
+export function sendTerminal(cmd: string): void {
+  if (dispatchPopoutRpc({ op: 'sendTerminal', cmd })) return;
+  const c = telemetryBus.probexClient;
+  const { offlineCrashDump } = useFirmwareStore.getState();
+  const { rttCtrlAddr } = useSessionStore.getState();
+  const { terminalChannel, setErrorBanner } = useUiStore.getState();
+  if (!c || !isHardwareAttachedNow() || offlineCrashDump) return requireHardware();
+  if (c.getSession()?.streaming) return setErrorBanner('请先停止采集再使用 RTT');
+  void c
+    .writeRttDown(rttCtrlAddr, cmd, terminalChannel)
+    .then(() => appendRttInfo('> ' + cmd, 'CMD', terminalChannel ? 'RTT1' : 'RTT0'))
+    .catch((err) => setErrorBanner(String(err)));
+}
+
+function pointsLocked(): boolean {
+  if (!useSessionStore.getState().gdbServerStatus.clientConnected) return false;
+  useUiStore.getState().setErrorBanner(workspaceNotice(useI18nStore.getState().locale,
+    'GDB 已接管调试，请断开客户端后再编辑断点和观察点'));
+  return true;
+}
+
+export function toggleBreakpoint(
+  address: number,
+  symbolName?: string,
+  sourceLocation?: string,
+  sourceFile?: SourceFile
+): void {
+  if (pointsLocked()) return;
+  const client = legacyPointClient();
+  const hwAttached = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
+  const { elf, pathRules } = useFirmwareStore.getState();
+  const index = sourceFile && sourceIndex(elf, pathRules);
+  const pc = address >>> 0;
+  const raw = index?.originalAt.get(pc);
+  const line = index?.lineAt.get(pc);
+  const sourceAnchor = sourceFile && raw && line ? makeSourceAnchor(sourceFile, raw, line) : undefined;
+  const [clean = pc, ...extraAddresses] = sourceAnchor ? statementLocations(elf, sourceAnchor.path, sourceAnchor.line) : [pc];
+  useDebugStore.getState().setBreakpoints((prev) => {
+    const exists = prev.find(b => matchesPoint(b, pc) || matchesPoint(b, clean));
+    if (exists) {
+      const slot = telemetryBus.bpHwSlotMap.get(exists.id);
+      if (hwAttached && client && slot !== undefined) {
+        telemetryBus.bpHwSlotMap.delete(exists.id);
+        void client.removeBreakpoint(slot).catch(err => useUiStore.getState().setErrorBanner(String(err)));
+      }
+      return prev.filter((b) => b.id !== exists.id);
+    }
+    if (extraAddresses.length && hwAttached) {
+      useUiStore.getState().setErrorBanner('此调试通道不支持多地址断点');
+      return prev;
+    }
+    const id = `bp-${clean.toString(16)}-${Date.now()}`;
+    if (hwAttached && client) {
+      const slot = telemetryBus.bpHwSlotCounter++;
+      telemetryBus.bpHwSlotMap.set(id, slot);
+      void client.installBreakpoint(clean, slot).catch(err => {
+        if (telemetryBus.bpHwSlotMap.get(id) !== slot || client !== telemetryBus.probexClient) return;
+        telemetryBus.bpHwSlotMap.delete(id);
+        useDebugStore.getState().setBreakpoints(points => points.filter(b => b.id !== id));
+        useUiStore.getState().setErrorBanner(String(err));
+      });
+    }
+    const anchor = resolveBreakpointSymbolAnchor(clean, elf);
+    return [
+      ...prev,
+      {
+        id,
+        address: clean,
+        enabled: true,
+        hitCount: 0,
+        symbolName: symbolName ?? anchor.symbolName,
+        symbolOffset: anchor.symbolOffset,
+        sourceLocation: sourceLocation ?? anchor.sourceLocation,
+        ...(sourceAnchor && { sourceAnchor, extraAddresses }),
+        type: 'HW',
+      },
+    ];
+  });
+}
+
+export function addBreakpointByAddress(address: number): void {
+  const sym = useFirmwareStore
+    .getState()
+    .elf.symbols.find((s) => (s.value & ~1) === (address & ~1));
+  toggleBreakpoint(address, sym?.name);
+}
+
+export function toggleBreakpointEnabled(id: string): void {
+  if (pointsLocked()) return;
+  const client = legacyPointClient();
+  const hwAttached = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
+  useDebugStore.getState().setBreakpoints((prev) =>
+    prev.map((b) => {
+      if (b.id !== id || b.unresolved) return b;
+      const nextEnabled = !b.enabled;
+      if (nextEnabled && hwAttached && b.extraAddresses?.length) {
+        useUiStore.getState().setErrorBanner('此调试通道不支持多地址断点');
+        return b;
+      }
+      if (hwAttached && client) {
+        const slot = telemetryBus.bpHwSlotMap.get(id) ?? telemetryBus.bpHwSlotCounter++;
+        telemetryBus.bpHwSlotMap.set(id, slot);
+        if (nextEnabled) {
+          void client.installBreakpoint(b.address, slot).catch(() => undefined);
+        } else {
+          void client.removeBreakpoint(slot).catch(err => useUiStore.getState().setErrorBanner(String(err)));
+        }
+      }
+      return { ...b, enabled: nextEnabled };
+    })
+  );
+}
+
+export function setBreakpointCondition(id: string, condition: string): void {
+  if (pointsLocked()) return;
+  const trimmed = condition.trim();
+  useDebugStore.getState().setBreakpoints((prev) =>
+    prev.map((b) => (b.id === id ? { ...b, condition: trimmed || undefined } : b))
+  );
+}
+
+export function setBreakpointRules(
+  id: string,
+  rules: { condition?: string; hitCondition?: string; logMessage?: string }
+): void {
+  if (pointsLocked()) return;
+  useDebugStore.getState().setBreakpoints((prev) =>
+    prev.map((bp) =>
+      bp.id === id
+        ? {
+            ...bp,
+            condition: rules.condition,
+            hitCondition: rules.hitCondition,
+            logMessage: rules.logMessage,
+          }
+        : bp
+    )
+  );
+}
+
+export function resetBreakpointHits(): void {
+  const c = telemetryBus.probexClient;
+  if (c?.nativeSession) void submitSession(c, true).catch(err => useUiStore.getState().setErrorBanner(String(err)));
+  useDebugStore.getState().setBreakpoints((prev) => prev.map((bp) => ({ ...bp, hitCount: 0 })));
+}
+
+export function deleteBreakpoint(id: string): void {
+  if (pointsLocked()) return;
+  const client = legacyPointClient();
+  const slot = telemetryBus.bpHwSlotMap.get(id);
+  if (
+    client &&
+    client.isConnected() &&
+    client.getSession()?.activeTransport &&
+    slot !== undefined
+  ) {
+    telemetryBus.bpHwSlotMap.delete(id);
+    void client.removeBreakpoint(slot).catch(err => useUiStore.getState().setErrorBanner(String(err)));
+  }
+  useDebugStore.getState().setBreakpoints((prev) => prev.filter((b) => b.id !== id));
+}
+
+export function addWatchpoint(addr: number, size: 1 | 2 | 4, access: 'write' | 'read' | 'rw'): void {
+  if (dispatchPopoutRpc({ op: 'addWatchpoint', addr, size, access }) || pointsLocked()) return;
+  const elf = useFirmwareStore.getState().elf;
+  const { setErrorBanner } = useUiStore.getState();
+
+  useDebugStore.getState().setWatchpoints((prev) => {
+    if (prev.length >= 4) {
+      setErrorBanner('硬件数据观察点最多支持 4 个比较器槽位 (DWT / Trigger Slot 0–3)。');
+      return prev;
+    }
+    const usedSlots = new Set(prev.map((w) => w.slot));
+    let slot = 0;
+    while (usedSlots.has(slot) && slot < 4) slot++;
+    const sym = elf.symbols.find((s) => (s.value >>> 0) === (addr >>> 0));
+    const nextWp: Watchpoint = {
+      id: `wp-${addr.toString(16)}-${Date.now()}`,
+      address: addr >>> 0,
+      size,
+      access,
+      enabled: true,
+      label: sym?.name,
+      slot,
+    };
+    const client = legacyPointClient();
+    if (client && client.isConnected() && client.getSession()?.activeTransport) {
+      void client
+        .installWatchpoint(nextWp.address, nextWp.size, nextWp.access, nextWp.slot)
+        .catch((err) => {
+          setErrorBanner(err instanceof Error ? err.message : String(err));
+        });
+    }
+    appendRttInfo(
+      `Watchpoint Slot ${slot} armed @ 0x${nextWp.address.toString(16).padStart(8, '0')} (${size}B ${access.toUpperCase()})`
+    );
+    return [...prev, nextWp];
+  });
+}
+
+export function toggleWatchpoint(id: string): void {
+  if (pointsLocked()) return;
+  const client = legacyPointClient();
+  const hwReady = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
+  useDebugStore.getState().setWatchpoints((prev) =>
+    prev.map((wp) => {
+      if (wp.id !== id) return wp;
+      const nextEnabled = !wp.enabled;
+      if (hwReady && client) {
+        if (nextEnabled) {
+          void client
+            .installWatchpoint(wp.address, wp.size, wp.access, wp.slot)
+            .catch(() => undefined);
+        } else {
+          void client.removeWatchpoint(wp.slot).catch(() => undefined);
+        }
+      }
+      return { ...wp, enabled: nextEnabled };
+    })
+  );
+}
+
+export function deleteWatchpoint(id: string): void {
+  if (pointsLocked()) return;
+  const client = legacyPointClient();
+  const hwReady = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
+  useDebugStore.getState().setWatchpoints((prev) => {
+    const target = prev.find((w) => w.id === id);
+    if (target && hwReady && client) {
+      void client.removeWatchpoint(target.slot).catch(() => undefined);
+    }
+    return prev.filter((w) => w.id !== id);
+  });
+}
+
+// One explicit, bounded RAM read. Never enqueue speculative pointer walks.
+export async function inspectRam(address: number, length: number, local = false) {
+  const { hardwareCallStack, selectedFrame } = useDebugStore.getState();
+  const client = telemetryBus.probexClient;
+  const chip = useSessionStore.getState().selectedChipId;
+  const cache = telemetryBus.snapshotCache;
+  const epoch = taskEpoch, command = telemetryBus.controlEpoch;
+  const valid = () => client === telemetryBus.probexClient && client?.isConnected() &&
+    client.getSession()?.activeTransport && !client.getSession()?.streaming &&
+    cache === telemetryBus.snapshotCache && epoch === taskEpoch && command === telemetryBus.controlEpoch &&
+    !telemetryBus.executingStep && !telemetryBus.controlPending && !useSessionStore.getState().isFlashing &&
+    useDebugStore.getState().status === 'halted' && !useFirmwareStore.getState().offlineCrashDump &&
+    chip === useSessionStore.getState().selectedChipId;
+  if (!client || !valid() || length > 256 || !ramRange(chip, address, length)) return;
+  const hart = client.getActiveCoreIndex();
+  const region = ramPolicy(chip, address, length, hart);
+  if (!region) return;
+  const rv = local && client.getSession()?.activeTransport?.arch === 'RISCV_RV32';
+  if (rv && !client.features.progbuf && !region.uncached) return;
+  const data = rv
+    ? await (client.features.progbuf ? client.readProgbuf(address, length) : client.readSba(address, length))
+    : await client.readMemoryPage(address, length);
+  const now = useDebugStore.getState();
+  if (local && (now.hardwareCallStack !== hardwareCallStack || now.selectedFrame !== selectedFrame ||
+    client.getActiveCoreIndex() !== hart)) return;
+  return valid() && data.length === length ? data : undefined;
+}
+
+// A jump carries the exact byte address. Only the USB read is aligned.
+// Automatic navigation never reads peripheral registers.
+export function requestHardwareMemoryPage(address: number, explicit = true): void {
+  if (dispatchPopoutRpc({ op: 'requestHardwareMemoryPage', baseAddr: address, explicit })) return;
+  const dbg = useDebugStore.getState();
+  dbg.setMemoryFocusAddr(address);
+  const { memoryRevision } = useDebugStore.getState();
+  const command = telemetryBus.controlEpoch;
+  const client = telemetryBus.probexClient;
+  const epoch = taskEpoch;
+  const cache = telemetryBus.snapshotCache;
+  const chip = useSessionStore.getState().selectedChipId;
+  const current = () => client && client === telemetryBus.probexClient && client.isConnected() &&
+    client.getSession()?.activeTransport && !client.getSession()?.streaming &&
+    !telemetryBus.controlPending && !telemetryBus.executingStep &&
+    command === telemetryBus.controlEpoch && epoch === taskEpoch && cache === telemetryBus.snapshotCache &&
+    useDebugStore.getState().memoryRevision === memoryRevision &&
+    useDebugStore.getState().status === 'halted' && !useFirmwareStore.getState().offlineCrashDump &&
+    chip === useSessionStore.getState().selectedChipId && !useSessionStore.getState().isFlashing;
+  if (!client || !current()) return;
+  const aligned = (address & ~0xf) >>> 0;
+  const ram = ramPageSize(chip, aligned);
+  if (!ram && !explicit) return;
+  const size = ram || Math.min(256, 0x100000000 - aligned);
+  void client.readMemoryPage(aligned, size).then(bytes => {
+    if (!current()) return;
+    if (!client.nativeSession && useFirmwareStore.getState().elf.header.architecture !== 'RISCV_RV32') cache.cache(aligned, bytes);
+    dbg.setHardwareMemorySlice({ name: 'HW_MEM', baseAddr: aligned, data: bytes, writable: !!ram });
+  }).catch(err => {
+    if (current()) useUiStore.getState().setErrorBanner(String(err));
+  });
+}
+
+export function runToAddress(address: number): void {
+  if (pointsLocked()) return;
+  const clean = address >>> 0;
+  const client = telemetryBus.probexClient;
+  if (!isHardwareProbeAttached() || !client) return requireHardware();
+
+  const dbg = useDebugStore.getState();
+  if (dbg.status !== 'halted' || telemetryBus.executingStep || telemetryBus.controlPending ||
+      useSessionStore.getState().isFlashing || useFirmwareStore.getState().offlineCrashDump ||
+      dbg.snapshot.pc === clean || dbg.breakpoints.some(b => b.temporary)) return;
+  const existing = dbg.breakpoints.find(b => b.enabled && matchesPoint(b, clean));
+  if (existing && (existing.condition || existing.hitCondition || existing.logMessage)) {
+    return useUiStore.getState().setErrorBanner('光标位置已有条件断点或日志断点，请先停用该断点再运行到光标');
+  }
+  if (existing) {
+    return runProbeQuickAction('resume');
+  }
+  telemetryBus.controlPending++;
+  telemetryBus.controlEpoch++;
+  const id = `bp-tmp-${clean.toString(16)}-${Date.now()}`;
+  const slot = client.nativeSession ? undefined : telemetryBus.bpHwSlotCounter++;
+  if (slot !== undefined) telemetryBus.bpHwSlotMap.set(id, slot);
+  useDebugStore.getState().setBreakpoints((prev) => [
+    ...prev.filter((b) => !b.temporary),
+    {
+      id,
+      address: clean,
+      enabled: true,
+      hitCount: 0,
+      symbolName: 'Run-to-Cursor',
+      temporary: true,
+      type: 'HW',
+    },
+  ]);
+
+  const epoch = telemetryBus.controlEpoch;
+  const current = () => epoch === telemetryBus.controlEpoch && client === telemetryBus.probexClient &&
+    !useSessionStore.getState().isFlashing && useDebugStore.getState().breakpoints.some(b => b.id === id);
+  void (async () => {
+    try {
+      if (client.getSession()?.streaming) await client.stopPeriodicSampling();
+      if (!current()) return;
+      if (slot === undefined) await client.readySession();
+      else await client.installBreakpoint(clean, slot);
+      if (!current()) return;
+      await resumeHardware(client, current, true);
+      if (current()) useDebugStore.getState().setStatus('running');
+    } catch (err) {
+      if (current()) {
+        clearTemporaryBreakpoints();
+        useUiStore.getState().setErrorBanner(String(err));
+      }
+    } finally {
+      telemetryBus.controlPending--;
+      if (!current() && client === telemetryBus.probexClient &&
+          useDebugStore.getState().breakpoints.some(b => b.id === id)) clearTemporaryBreakpoints();
+    }
+  })();
+}
+
+export function setPcHere(address: number): void {
+  const clean = address >>> 0;
+  const arch = useFirmwareStore.getState().elf.header.architecture;
+  const pcName = arch === 'RISCV_RV32' ? 'pc' : 'PC';
+  void writeRegister(pcName, clean);
+}
+
+function svdClient() {
+  const c = telemetryBus.probexClient;
+  if (!c || !isHardwareProbeAttached() || useSessionStore.getState().isFlashing ||
+      useFirmwareStore.getState().offlineCrashDump || c.getSession()?.streaming) return null;
+  return c;
+}
+
+function applySvdValues(peripheral: string, values: Map<string, number>) {
+  useFirmwareStore.getState().setCustomSvd(prev => !prev ? prev : ({
+    ...prev,
+    peripherals: prev.peripherals.map(p => p.name !== peripheral ? p : ({
+      ...p,
+      registers: p.registers.map(r => {
+        const value = values.get(r.name);
+        if (value === undefined) return r;
+        return {
+          ...r, value, prevValue: r.value,
+          fields: r.fields?.map(f => ({ ...f, value: extractFieldValue(value, f.bits) })),
+        };
+      }),
+    })),
+  }));
+}
+
+export function refreshPeripheralFromHardware(periphName: string, regName?: string): void {
+  if (dispatchPopoutRpc({ op: 'refreshPeripheralFromHardware', periphName, regName })) return;
+  const client = svdClient();
+  const svd = useFirmwareStore.getState().customSvd;
+  const periph = svd?.peripherals.find(p => p.name === periphName);
+  if (!client || !periph) return;
+  const registers = periph.registers.filter(r => (!regName || regName === r.name) && canReadSvdRegister(r));
+  if (!registers.length) return;
+  void client.readPeripheralRegisters(registers).then(vals => {
+    if (svdClient() !== client || useFirmwareStore.getState().customSvd !== svd) return;
+    applySvdValues(periphName, new Map(vals.map(v => [v.name, v.value >>> 0])));
+    appendRttInfo(`ProbeX refreshed ${periphName} (${vals.length} regs)`);
+  }).catch(err => useUiStore.getState().setErrorBanner(String(err)));
+}
+
+export function editPeripheralRegister(periphName: string, regName: string, newVal: number): void {
+  if (dispatchPopoutRpc({ op: 'editPeripheralRegister', periphName, regName, newVal })) return;
+  const client = svdClient();
+  const svd = useFirmwareStore.getState().customSvd;
+  const reg = svd?.peripherals.find(p => p.name === periphName)?.registers.find(r => r.name === regName);
+  if (!client || !reg || !canWriteSvdRegister(reg) || ['uncertain', 'running'].includes(useDebugStore.getState().status)) return;
+  void (async () => {
+    if (!(await client.pollTargetHalted()).halted) throw Error('请先暂停目标');
+    if (svdClient() !== client || useFirmwareStore.getState().customSvd !== svd) return;
+    await client.writePeripheralRegister(reg.address, u32ToLeBytes(newVal >>> 0));
+    const value = canReadSvdRegister(reg)
+      ? (await client.readPeripheralRegisters([reg]))[0]?.value : newVal >>> 0;
+    if (value === undefined) throw Error("Missing peripheral register readback");
+    if (svdClient() !== client || useFirmwareStore.getState().customSvd !== svd) return;
+    applySvdValues(periphName, new Map([[regName, value]]));
+  })().catch(err => useUiStore.getState().setErrorBanner(String(err)));
+}
+
+function unavailableLocal(frame: StackFrame | undefined, name: string): HoverValue | undefined {
+  const local = frame?.unavailableLocals?.find(v => v.name === name);
+  if (!local) return;
+  const message = workspaceNotice(useI18nStore.getState().locale,
+    unavailableMessage[local.reason]);
+  return { ok: false, unavailable: true, typeName: local.typeName, value: NaN, isFloat: false,
+    formatted: message, error: message, hex: '', watchType: 'u32' };
+}
+
+export async function evaluateExpression(expr: string): Promise<EvalResult> {
+  const { elf, offlineCrashDump } = useFirmwareStore.getState();
+  const { status, snapshot, hardwareMemorySlice, selectedFrame, hardwareCallStack } = useDebugStore.getState();
+  if (!offlineCrashDump && status === 'halted') {
+    const frame = selectedFrame ?? hardwareCallStack?.[0];
+    const local = unavailableLocal(frame, expr.trim()) ?? (frame && localHover(frame, expr.trim()));
+    if (local) return local;
+  }
+  const displayedRegisters = offlineCrashDump
+    ? offlineCrashDump.bundle.registers
+    : status === 'uncertain' || status === 'running'
+    ? []
+    : snapshot.registers;
+  const displayedMemoryRegions = offlineCrashDump
+    ? offlineCrashDump.memoryRegions
+    : hardwareMemorySlice
+    ? [hardwareMemorySlice, ...snapshot.memoryRegions]
+    : snapshot.memoryRegions;
+
+  const c = telemetryBus.probexClient;
+  if (c?.nativeSession && elf.nativeImageId && !offlineCrashDump) {
+    try {
+      const value = await c.evaluate(elf.nativeImageId, snapshot.pc, expr);
+      const now = useDebugStore.getState();
+      if (now.snapshot.cycle !== snapshot.cycle || now.status !== status || c !== telemetryBus.probexClient ||
+          elf !== useFirmwareStore.getState().elf) throw Error('调试现场已改变');
+      return value;
+    } catch (e) {
+      return { ok: false, error: String(e), value: NaN, isFloat: false, formatted: '—', hex: '', watchType: 'u32' };
+    }
+  }
+  return evaluateCExpression(expr, {
+    elf,
+    registers: displayedRegisters,
+    memoryRegions: displayedMemoryRegions,
+    readByte: offlineCrashDump ? undefined : (a) => telemetryBus.snapshotCache.readByte(a),
+  });
+}
+
+export async function evaluateHoverToken(token: string): Promise<HoverValue | null> {
+  const { elf, offlineCrashDump } = useFirmwareStore.getState();
+  if (offlineCrashDump) {
+    const result = await evaluateExpression(token);
+    return result.ok ? result : null;
+  }
+  const { snapshot, hardwareCallStack, selectedFrame, status } = useDebugStore.getState();
+  if (status !== 'halted' || telemetryBus.executingStep || telemetryBus.controlPending) return null;
+  const frame = selectedFrame ?? hardwareCallStack?.[0];
+  const root = token.split(/\.|->|\[/, 1)[0]!;
+  const missing = unavailableLocal(frame, root);
+  if (missing) return missing;
+  const vars = elf.dwarfVariables ?? [];
+  if (frame && (frame.locals?.some(v => v.name === root) ||
+      vars.some(v => v.scope === 'local' && v.subprogramName === frame.functionName && v.name === root))) {
+    return localHover(frame, token);
+  }
+  const globals = vars.filter(v => v.scope === 'global' && v.name === root && v.address !== undefined);
+  const decl = globals[0]!;
+  if (globals.some(v => v.address !== decl.address)) return null;
+  const chip = useSessionStore.getState().selectedChipId;
+  const resolved = watchPath(elf, token);
+  const canPin = (address: number, type: WatchValueType) => ramRange(chip,address,widthOf(type)) &&
+    !snapshot.watchVariables.some(w => w.address === address && w.name === token);
+  const aggregate = decl && (decl.array || elf.dwarfTypes?.[decl.typeName]?.fields?.length);
+  if (decl && aggregate && root === token) {
+    return { ok:true, value:decl.address!, isFloat:false, typeName:decl.typeName, address:decl.address,
+      formatted:decl.byteSize + ' 字节', hex:'', watchType:'u32', origin:'全局变量',
+      pin:canPin(decl.address!,'u32') ? {name:root,address:decl.address!,type:'u32'} : undefined };
+  }
+  const direct = resolved && snapshot.watchVariables.find(w => w.name === token && w.address === resolved.address);
+  const parent = decl && snapshot.watchVariables.find(w => w.name === root && w.address === decl.address);
+  const cached = (direct && watchedHover(direct,'')) ||
+    (parent && token.startsWith(root + '.') && watchedHover(parent,token.slice(root.length+1)));
+  if (cached) return {...cached, pin:resolved && canPin(resolved.address,resolved.type) ? resolved : undefined};
+  if (selectedFrame || (!decl && token !== root) || (token.includes('[') && !resolved)) return null;
+  if (!decl && elf.nativeImageId && !snapshot.registers.some(r => r.name === token || r.alias === token)) return null;
+  const result = await evaluateExpression(token);
+  if (!result.ok || result.typeName === 'code') return null;
+  const {address, watchType} = result;
+  const size = result.byteSize ?? (token === root ? decl?.byteSize : undefined);
+  const type = resolved?.type ?? sizedType(watchType,size);
+  if (!type || (resolved && resolved.address !== address)) return null;
+  const pin = address !== undefined && size && canPin(address,type) ? {name:token,address,type} : undefined;
+  return { ...result, origin:decl ? '全局变量' : undefined, pin };
+}
+
+export function addWatchSymbol(sym: ElfSymbol): void {
+  if (dispatchPopoutRpc({op: 'addWatchSymbol', index: sym.index, name: sym.name, address: sym.value})) return;
+  const decl = useFirmwareStore.getState().elf.dwarfVariables?.find(v => v.name === sym.name && v.address === sym.value);
+  const type: WatchValueType = watchPath(useFirmwareStore.getState().elf,sym.name)?.type ?? (decl?.typeName.includes('*') ? 'hex32' :
+    decl?.typeName === 'float' ? 'f32' : /^(int32_t|int|long int)$/.test(decl?.typeName ?? '') ? 'i32' : 'u32');
+  const next = telemetryBus.snapshotCache.addWatchVariable(sym.name, sym.value >>> 0, type);
+  useDebugStore.getState().setSnapshot(next);
+  useUiStore.getState().setBottomTab('watch');
+}
+
+export function addEvaluatedWatch(name: string, addr: number, type: WatchValueType, initial?: number): void {
+  const resolved = watchPath(useFirmwareStore.getState().elf,name);
+  if (resolved?.address === addr) type = resolved.type;
+  const next = telemetryBus.snapshotCache.addWatchVariable(name, addr >>> 0, type, initial);
+  useUiStore.setState({ showLocals: false });
+  useDebugStore.getState().setSnapshot(next);
+  useUiStore.getState().setBottomTab('watch');
+}
+
+export function selectStackFrame(frame: import('../types/debugger').StackFrame) {
+  const state = useDebugStore.getState();
+  if (!state.hardwareCallStack?.includes(frame)) {
+    if (!state.hardwareCallStack) jumpToAddress(frame.address);
+    return;
+  }
+  const {level, sp, address} = frame;
+  if (dispatchPopoutRpc({op: 'selectFrame', cycle: state.snapshot.cycle, frame: {level, sp, address}})) return;
+  useDebugStore.setState({ selectedFrame: frame.level ? frame : null, focusAddress: frame.address, followPc: true });
+  dockController.openOrFocusPanel('code-disasm');
+}
+
+export function toggleLiveRunningWatch() {
+  if (!dispatchPopoutRpc({op: 'toggleLiveRunningWatch'})) useDebugStore.getState().toggleLiveRunningWatch();
+}
+
+export function toggleHaltOnly(id: string) {
+  if (dispatchPopoutRpc({op: 'toggleHaltOnly', id})) return;
+  const client = telemetryBus.probexClient;
+  if (!client || useFirmwareStore.getState().offlineCrashDump) return;
+  if (client.getSession()?.streaming || telemetryBus.backgroundPaused) {
+    useUiStore.getState().setErrorBanner('请在采集或调试操作结束后切换读取方式');
+    return;
+  }
+  const dbg = useDebugStore.getState();
+  dbg.setSnapshot(telemetryBus.snapshotCache.toggleHaltOnly(id, dbg.status !== 'halted'));
+}
+
+export function toggleWatchPlot(id: string): void {
+  if (dispatchPopoutRpc({ op: 'toggleWatchPlot', id })) return;
+  useDebugStore.getState().setSnapshot(telemetryBus.snapshotCache.toggleWatchPlot(id));
+}
+
+export function changeWatchType(id: string, type: WatchValueType, layout?: string): void {
+  if (dispatchPopoutRpc({op: 'changeWatchType', id, type, layout})) return;
+  useDebugStore.getState().setSnapshot(telemetryBus.snapshotCache.changeWatchType(id, type, layout));
+}
+
+export function editWatchField(id: string, field: import('../types/debugger').WatchChildField, text: string) {
+  const bytes = encodeField(text, field.kind, field.byteSize);
+  const client = telemetryBus.probexClient, epoch = telemetryBus.controlEpoch;
+  const chip = useSessionStore.getState().selectedChipId;
+  const valid = () => {
+    const { snapshot, status, selectedFrame } = useDebugStore.getState();
+    const watch = snapshot.watchVariables.find(w => w.id === id);
+    return !!client && client === telemetryBus.probexClient && client.isConnected() && !client.getSession()?.streaming &&
+      status === 'halted' && !selectedFrame && !useFirmwareStore.getState().offlineCrashDump &&
+      !useSessionStore.getState().isFlashing && chip === useSessionStore.getState().selectedChipId &&
+      !telemetryBus.executingStep && !telemetryBus.controlPending && epoch === telemetryBus.controlEpoch &&
+      !!watch?.children?.includes(field) && watch.address + field.offset === field.address;
+  };
+  if (bytes && valid() && ramRange(chip, field.address, bytes.length))
+    void writeBytes(field.address, bytes, valid);
+}
+
+export function editWatchValue(id: string, val: number): void {
+  const target = useDebugStore.getState().snapshot.watchVariables.find((w) => w.id === id);
+  if (!target || !ramRange(useSessionStore.getState().selectedChipId,target.address,widthOf(target.type))) return;
+  const epoch = telemetryBus.controlEpoch;
+  const valid = () => {
+    const state = useDebugStore.getState();
+    return state.status === 'halted' && !state.selectedFrame && state.snapshot.watchVariables.includes(target)
+      && epoch === telemetryBus.controlEpoch && !telemetryBus.controlPending && !telemetryBus.executingStep
+      && !useSessionStore.getState().isFlashing && !telemetryBus.probexClient?.getSession()?.streaming;
+  };
+  if (valid()) void writeBytes(target.address, encodeWatchValueBytes(target.type, val),valid);
+}
+
+export function removeWatch(id: string): void {
+  if (dispatchPopoutRpc({op: 'removeWatch', id})) return;
+  useDebugStore.getState().setSnapshot(telemetryBus.snapshotCache.removeWatchVariable(id));
+}
+
+export function editLocalVariable(lv: LiveLocalVariable, text: string): void {
+  const bytes = localBytes(lv, text);
+  const frame = useDebugStore.getState().hardwareCallStack?.[0];
+  const epoch = telemetryBus.controlEpoch;
+  const valid = () => {
+    const state = useDebugStore.getState();
+    return state.status === 'halted' && !state.selectedFrame && state.hardwareCallStack?.[0] === frame &&
+      !telemetryBus.executingStep && !telemetryBus.controlPending && epoch === telemetryBus.controlEpoch &&
+      !useSessionStore.getState().isFlashing && !useFirmwareStore.getState().offlineCrashDump;
+  };
+  if (!bytes || !valid()) return;
+  if (lv.address !== undefined) {
+    if (ramRange(useSessionStore.getState().selectedChipId, lv.address, bytes.length))
+      void writeBytes(lv.address, bytes, valid);
+  } else {
+    const view = new DataView(bytes.buffer);
+    const signed = lv.watchType === 'i32';
+    const value = bytes.length === 1 && signed ? view.getInt8(0) :
+      bytes.length === 2 && signed ? view.getInt16(0, true) : view.getUint32(0, true);
+    void writeRegister(lv.locationLabel.trim(), value >>> 0, valid);
+  }
+}
+
+export function clearSamples(): void {
+  if (dispatchPopoutRpc({ op: 'clearSamples' })) return;
+  telemetryBus.waveformRing.clear();
+  useDebugStore.getState().setSamples([]);
+}
+
+export function clearFault(): void {
+  if (dispatchPopoutRpc({ op: 'clearFault' })) return;
+  const dbg = useDebugStore.getState();
+  if (dbg.status === 'fault') dbg.setStatus('halted');
+  dbg.setHardwareFaultReport(null);
+}
+
+export function clearCoverage(): void {
+  telemetryBus.coverageMap.clear();
+  const dbg = useDebugStore.getState();
+  dbg.bumpCoverageVersion();
+  dbg.setTraceHistory([]);
+}
+
+export function resetProfiling(): void {
+  if (dispatchPopoutRpc({op:'resetProfiling'})) return;
+  telemetryBus.pcSampleCounts.clear();
+  useDebugStore.getState().bumpProfilingVersion();
+}
+
+export function inspectTask(task: RtosTaskInfo): void {
+  const dbg = useDebugStore.getState();
+  dbg.setInspectedTaskId(task.id);
+  if (task.pc) dbg.setFocusAddress(task.pc >>> 0);
+}
+
+export function jumpToTaskCode(task: RtosTaskInfo): void {
+  const dbg = useDebugStore.getState();
+  dbg.setInspectedTaskId(task.id);
+  if (task.pc) dbg.setFocusAddress(task.pc >>> 0);
+  useUiStore.getState().setActiveView('workbench');
+}
+
+export function jumpToAddress(addr: number, isData = false): void {
+  if (dispatchPopoutRpc({ op: 'jumpToAddress', addr, isData })) return;
+  const dbg = useDebugStore.getState();
+  const ui = useUiStore.getState();
+  if (isData) {
+    requestHardwareMemoryPage(addr >>> 0, false);
+    ui.setBottomTab('memory');
+    ui.setActiveView('workbench');
+  } else {
+    dbg.setFocusAddress(addr >>> 0);
+    ui.setActiveView('workbench');
+  }
+}

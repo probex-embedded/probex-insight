@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { supportedTarget } from '../engine/platform';
+import { targetProfile } from '../engine/targetProfile';
+import { findChipById } from '../engine/chipDatabase';
+import { rememberLink, persistentSerial, preferredLink } from '../engine/attachPreference';
+import { create } from 'zustand';
+import {
+  GpioPinState,
+  ProbeConnectionState,
+  ProbeXUsbDeviceInfo,
+  TargetCoreSlot,
+} from '../types/debugger';
+import { detectDesktopHost } from '../engine/desktopHost';
+import { ProbeXDiscoveredSession } from '../engine/probexClient';
+import { FlashProgress } from '../engine/flashProgrammer';
+import { normalizeXpiFlashOptions, type HpmXpiFlashOptions } from '../engine/hpmXpiLoader';
+
+export const STORAGE_WS_URL_KEY = 'probex.probe.wsUrl';
+const LEGACY_WS_URL_KEY = 'ozonex.probe.wsUrl';
+export const STORAGE_BINARY_WS_URL_KEY = 'probex.probe.binaryWsUrl';
+const LEGACY_BINARY_WS_URL_KEY = 'ozonex.probe.binaryWsUrl';
+export const STORAGE_PROBEX_WS_URL_KEY = 'probex.v2.wsUrl';
+
+export interface GdbServerStatusState {
+  running: boolean;
+  port: number;
+  clientConnected: boolean;
+  packetsHandled: number;
+  threadCount: number;
+}
+
+export interface SampleHealthState {
+  rate: number;
+  gaps: number;
+  late: number;
+}
+
+function readStorage(key: string): string | null {
+  return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+}
+
+const targetKey = 'probex.manualTarget.v1';
+const serialKey = 'probex.selectedSerial.v1';
+const xpiOptionsKey = 'probex.xpiFlashOptions.v1';
+
+function loadXpiOptions(): Record<string, HpmXpiFlashOptions> {
+  const raw = readStorage(xpiOptionsKey);
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const valid: Record<string, HpmXpiFlashOptions> = {};
+    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue;
+      const v = value as Record<string, unknown>;
+      if (typeof v.header === 'number' && typeof v.opt0 === 'number' && typeof v.opt1 === 'number') {
+        try {
+          valid[id] = normalizeXpiFlashOptions({ header: v.header, opt0: v.opt0, opt1: v.opt1 });
+        } catch {
+          // Ignore malformed persisted entries
+        }
+      }
+    }
+    return valid;
+  } catch {
+    return {};
+  }
+}
+
+function persistSelection(key: string, value: string) {
+  try { localStorage.setItem(key, value); } catch { /* session only */ }
+}
+
+export function bindWebUsbSelection(serial: string) {
+  persistSelection(serialKey, persistentSerial(serial));
+  useSessionStore.setState({ selectedProbeSerial: serial });
+}
+
+function createInitialProbeState(): ProbeConnectionState {
+  const hostEnv = detectDesktopHost();
+  return {
+    mode: 'probex-v2',
+    activeBackend: 'probex-v2',
+    hostEnvironment: hostEnv,
+    nativeSandboxEnabled: hostEnv === 'browser',
+    wsUrl: readStorage(STORAGE_WS_URL_KEY) || readStorage(LEGACY_WS_URL_KEY) || 'ws://127.0.0.1:3333',
+    binaryWsUrl:
+      readStorage(STORAGE_BINARY_WS_URL_KEY) ||
+      readStorage(LEGACY_BINARY_WS_URL_KEY) ||
+      'ws://127.0.0.1:3333',
+    probexWsUrl: readStorage(STORAGE_PROBEX_WS_URL_KEY) || 'ws://127.0.0.1:3333',
+    status: 'disconnected',
+    probeName: 'ProbeX · 未连接',
+    metrics: {
+      framesRx: 0,
+      bytesRx: 0,
+      rpcTx: 0,
+      rpcRx: 0,
+      lastLatencyMs: null,
+    },
+    packets: [],
+  };
+}
+
+export function computeCoreSlots(
+  arch: 'ARM_CORTEX_M' | 'RISCV_RV32' | 'OTHER',
+  selectedChipId: string
+): TargetCoreSlot[] {
+  const cores = targetProfile(selectedChipId).cores;
+  const architecture = (findChipById(selectedChipId)?.arch ?? arch) === 'ARM_CORTEX_M' ? 'ARM_CORTEX_M' : 'RISCV_RV32';
+  if (cores) return cores.map(([apOrHart,label],index) => ({index,label,arch:architecture,apOrHart}));
+  return [{index:0,label:architecture === 'RISCV_RV32' ? 'Hart 0' : 'AP0',arch:architecture,apOrHart:0}];
+}
+
+interface SessionState {
+  probe: ProbeConnectionState;
+  probexSession: ProbeXDiscoveredSession | null;
+  wireCaptureEnabled: boolean;
+  selectedChipId: string;
+  discoveredProbes: ProbeXUsbDeviceInfo[];
+  selectedProbeSerial: string;
+  activeCoreIndex: number;
+  savedAttach?: import('../engine/workspaceCache').WorkspaceView['attach'];
+  autoReconnect: boolean;
+  isFlashing: boolean;
+  flashProgress: FlashProgress | null;
+  gdbServerStatus: GdbServerStatusState;
+  gpioPins: GpioPinState[];
+  rttCtrlAddr: number;
+  rttAutoDiscovered: boolean;
+  rttAutoPoll: boolean;
+  sampleHealth: SampleHealthState;
+  xpiFlashOverrides: Record<string, HpmXpiFlashOptions>;
+
+  setProbe: (
+    next: ProbeConnectionState | ((prev: ProbeConnectionState) => ProbeConnectionState)
+  ) => void;
+  setProbexSession: (sess: ProbeXDiscoveredSession | null) => void;
+  setWireCaptureEnabled: (enabled: boolean) => void;
+  setSelectedChipId: (chipId: string | ((prev: string) => string)) => void;
+  setDiscoveredProbes: (list: ProbeXUsbDeviceInfo[]) => void;
+  setSelectedProbeSerial: (sn: string | ((prev: string) => string)) => void;
+  setActiveCoreIndex: (idx: number) => void;
+  toggleAutoReconnect: () => void;
+  setIsFlashing: (v: boolean) => void;
+  setFlashProgress: (p: FlashProgress | null) => void;
+  setGdbServerStatus: (
+    st: GdbServerStatusState | ((prev: GdbServerStatusState) => GdbServerStatusState)
+  ) => void;
+  setGpioPins: (pins: GpioPinState[] | ((prev: GpioPinState[]) => GpioPinState[])) => void;
+  setRttCtrlAddr: (addr: number, autoDiscovered?: boolean) => void;
+  setRttAutoPoll: (v: boolean | ((prev: boolean) => boolean)) => void;
+  setSampleHealth: (h: SampleHealthState) => void;
+  setXpiFlashOptions: (chipId: string, options: HpmXpiFlashOptions | null) => void;
+}
+
+const initialTarget = supportedTarget(readStorage(targetKey) ?? '')?.id ?? '';
+const initialSerial = readStorage(serialKey) ?? '';
+
+export const useSessionStore = create<SessionState>((set) => ({
+  probe: createInitialProbeState(),
+  probexSession: null,
+  wireCaptureEnabled: false,
+  selectedChipId: initialTarget,
+  discoveredProbes: [],
+  selectedProbeSerial: initialSerial,
+  savedAttach: preferredLink(initialSerial, initialTarget),
+  activeCoreIndex: 0,
+  autoReconnect: true,
+  isFlashing: false,
+  flashProgress: null,
+  gdbServerStatus: {
+    running: false,
+    port: 3333,
+    clientConnected: false,
+    packetsHandled: 0,
+    threadCount: 0,
+  },
+  gpioPins: [
+    { pin: 0, name: 'nRST', high: true, output: true },
+    { pin: 1, name: 'BOOT0', high: false, output: true },
+    { pin: 2, name: 'PWR_EN', high: true, output: true },
+    { pin: 3, name: 'AUX0', high: false, output: true },
+  ],
+  rttCtrlAddr: 0x80001000,
+  rttAutoDiscovered: false,
+  rttAutoPoll: false,
+  sampleHealth: { rate: 0, gaps: 0, late: 0 },
+  xpiFlashOverrides: loadXpiOptions(),
+
+  setProbe: (next) =>
+    set((s) => ({ probe: typeof next === 'function' ? next(s.probe) : next })),
+  setProbexSession: (probexSession) => set(s => {
+    const active = probexSession?.activeTransport;
+    if (!active) return { probexSession, activeCoreIndex: 0 };
+    if (!s.selectedProbeSerial) return { probexSession };
+    const before = s.savedAttach;
+    if (before && before.serial === s.selectedProbeSerial && before.chip === s.selectedChipId &&
+        before.kind === active.kind && before.clockHz === active.clockHz) return { probexSession };
+    const savedAttach = { serial: s.selectedProbeSerial, chip: s.selectedChipId, kind: active.kind, clockHz: active.clockHz };
+    rememberLink(savedAttach);
+    return { probexSession, savedAttach };
+  }),
+  setWireCaptureEnabled: (wireCaptureEnabled) => set({ wireCaptureEnabled }),
+  setSelectedChipId: (chipId) =>
+    set((s) => {
+      if (s.probexSession || s.isFlashing || s.probe.status === 'connecting') return s;
+      const selectedChipId = typeof chipId === 'function' ? chipId(s.selectedChipId) : chipId;
+      if (selectedChipId && !supportedTarget(selectedChipId)) return s;
+      persistSelection(targetKey, selectedChipId);
+      return {selectedChipId, activeCoreIndex: selectedChipId === s.selectedChipId ? s.activeCoreIndex : 0};
+    }),
+  setDiscoveredProbes: (discoveredProbes) => set({ discoveredProbes }),
+  setSelectedProbeSerial: (sn) =>
+    set((s) => {
+      if (s.probexSession || s.probe.status === 'connecting' || s.isFlashing) return s;
+      const selectedProbeSerial = typeof sn === 'function' ? sn(s.selectedProbeSerial) : sn;
+      if (selectedProbeSerial === s.selectedProbeSerial) return s;
+      persistSelection(serialKey, persistentSerial(selectedProbeSerial));
+      return { selectedProbeSerial };
+    }),
+  setActiveCoreIndex: (activeCoreIndex) => set({ activeCoreIndex }),
+  toggleAutoReconnect: () => set((s) => ({ autoReconnect: !s.autoReconnect })),
+  setIsFlashing: (isFlashing) => set({ isFlashing }),
+  setFlashProgress: (flashProgress) => set({ flashProgress }),
+  setGdbServerStatus: (st) =>
+    set((s) => ({
+      gdbServerStatus: typeof st === 'function' ? st(s.gdbServerStatus) : st,
+    })),
+  setGpioPins: (pins) =>
+    set((s) => ({ gpioPins: typeof pins === 'function' ? pins(s.gpioPins) : pins })),
+  setRttCtrlAddr: (addr, autoDiscovered) =>
+    set((s) => ({
+      rttCtrlAddr: addr >>> 0,
+      rttAutoDiscovered: autoDiscovered !== undefined ? autoDiscovered : s.rttAutoDiscovered,
+    })),
+  setRttAutoPoll: (v) =>
+    set((s) => ({ rttAutoPoll: typeof v === 'function' ? v(s.rttAutoPoll) : v })),
+  setSampleHealth: (sampleHealth) => set({ sampleHealth }),
+  setXpiFlashOptions: (chipId, options) =>
+    set((s) => {
+      const next = { ...s.xpiFlashOverrides };
+      if (options) next[chipId] = normalizeXpiFlashOptions(options);
+      else delete next[chipId];
+      persistSelection(xpiOptionsKey, JSON.stringify(next));
+      return { xpiFlashOverrides: next };
+    }),
+}));

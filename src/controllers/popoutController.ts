@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { selectCore } from './probeSessionController';
+import { openWatchWaveform } from './watchWaveform';
+import type { PopoutRpcCommand } from '../services/windowSync';
+import { useDebugStore, useFirmwareStore, useSessionStore } from '../stores';
+import {
+  addWatchpoint,
+  addWatchSymbol,
+  changeWatchType,
+  clearFault,
+  clearSamples,
+  editPeripheralRegister,
+  jumpToAddress,
+  refreshPeripheralFromHardware,
+  resetProfiling,
+  removeWatch,
+  requestHardwareMemoryPage,
+  runProbeQuickAction,
+  selectStackFrame,
+  sendTerminal,
+  toggleHaltOnly,
+  toggleLiveRunningWatch,
+  toggleWatchPlot,
+  writeBytes,
+  writeRegister,
+} from './debugExecutionController';
+
+/**
+ * Executes an incoming bidirectional RPC command from a detached multi-monitor pop-out window.
+ */
+export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
+  switch (cmd.op) {
+    case 'followPc': {
+      const { snapshot, focusAddress } = useDebugStore.getState();
+      useDebugStore.setState(
+        cmd.follow
+          ? { followPc: true, selectedFrame: null, focusAddress: snapshot.pc }
+          : { followPc: false, focusAddress: focusAddress ?? snapshot.pc }
+      );
+      break;
+    }
+    case 'resetProfiling':
+      return resetProfiling();
+    case 'selectCore': {
+      const s = useSessionStore.getState();
+      if (
+        s.probexSession?.activeTransport &&
+        !s.isFlashing &&
+        !s.probexSession.streaming &&
+        Number.isSafeInteger(cmd.hart) &&
+        cmd.hart >= 0
+      )
+        void selectCore(cmd.hart);
+      break;
+    }
+    case 'writeRegister':
+      void writeRegister(cmd.name, cmd.value);
+      break;
+    case 'writeBytes':
+      void writeBytes(cmd.addr, new Uint8Array(cmd.bytes));
+      break;
+    case 'requestHardwareMemoryPage':
+      requestHardwareMemoryPage(cmd.baseAddr, cmd.explicit);
+      break;
+    case 'sendTerminal':
+      sendTerminal(cmd.cmd);
+      break;
+    case 'jumpToAddress':
+      jumpToAddress(cmd.addr, cmd.isData);
+      break;
+    case 'runProbeQuickAction':
+      runProbeQuickAction(cmd.action);
+      break;
+    case 'selectFrame': {
+      const state = useDebugStore.getState();
+      const frame = state.hardwareCallStack?.find(
+        (f) => f.level === cmd.frame.level && f.sp === cmd.frame.sp && f.address === cmd.frame.address
+      );
+      if (state.snapshot.cycle === cmd.cycle && frame) selectStackFrame(frame);
+      break;
+    }
+    case 'addWatchSymbol': {
+      const symbol = useFirmwareStore
+        .getState()
+        .elf.symbols.find(
+          (s) =>
+            s.index === cmd.index && s.name === cmd.name && s.value === cmd.address && s.type === 'OBJECT'
+        );
+      if (symbol) addWatchSymbol(symbol);
+      break;
+    }
+    case 'removeWatch':
+      return removeWatch(cmd.id);
+    case 'changeWatchType':
+      return changeWatchType(cmd.id, cmd.type, cmd.layout);
+    case 'toggleLiveRunningWatch':
+      return toggleLiveRunningWatch();
+    case 'toggleHaltOnly':
+      return toggleHaltOnly(cmd.id);
+    case 'openWatchWaveform':
+      return openWatchWaveform(cmd.id);
+    case 'toggleWatchPlot':
+      toggleWatchPlot(cmd.id);
+      break;
+    case 'clearSamples':
+      clearSamples();
+      break;
+    case 'clearFault':
+      clearFault();
+      break;
+    case 'editPeripheralRegister':
+      editPeripheralRegister(cmd.periphName, cmd.regName, cmd.newVal);
+      break;
+    case 'refreshPeripheralFromHardware':
+      refreshPeripheralFromHardware(cmd.periphName, cmd.regName);
+      break;
+    case 'addWatchpoint':
+      addWatchpoint(cmd.addr, cmd.size, cmd.access);
+      break;
+  }
+}

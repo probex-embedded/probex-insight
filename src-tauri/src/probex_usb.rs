@@ -1,0 +1,1123 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! ProbeX USB V2.0 Native Bulk Transport (VID 0x34B7, PID 0x8003, IF 0, OUT 0x02 / IN 0x81)
+//!
+//! Exposes `ProbeXUsbState::transact_v2_frame` via a broadcast fan-out so both the WebView
+//! and the built-in Rust GDB RSP server can share the live USB Bulk session.
+
+use crate::debug_engine::{Control, DebugEngine};
+use crate::gdb_server::threads::Threads;
+use crate::usb_bulk::{device_key, UsbBulk};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::ipc::Channel;
+use tauri::{Manager, State};
+use tokio::sync::{broadcast, Mutex};
+
+const RPC_TIMEOUT: &str = "ProbeX V2.0 RPC 超时";
+
+#[derive(Serialize)]
+pub struct ProbeXDeviceDesc {
+    pub vid: u16,
+    pub pid: u16,
+    pub serial_number: String,
+    pub product_name: String,
+    pub manufacturer_name: String,
+}
+
+#[path = "hpm6750.rs"]
+mod secondary_core;
+
+// Firmware has one last_mutation per session, shared across harts. The
+// Desktop, native worker and GDB use distinct logical ID ranges. Assign a
+// wire ID only under the USB lock, in actual transmission order.
+#[derive(Default)]
+struct TriggerOrder {
+    sequence: u32,
+    latest: Option<(u32, u32)>,
+    high: [u32; 3],
+}
+impl TriggerOrder {
+    fn packet(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+        if body.len() < 9 {
+            return Err("Short RV32 native command".into());
+        }
+        let id = u32::from_le_bytes(body[1..5].try_into().unwrap());
+        let hart = u32::from_le_bytes(body[5..9].try_into().unwrap());
+        let owner = ((id >> 30) as usize).min(2);
+        match body[0] {
+            1 | 2 | 4 | 6 => {
+                if id <= self.high[owner] {
+                    return Err("Stale trigger mutation".into());
+                }
+                self.sequence = self
+                    .sequence
+                    .checked_add(1)
+                    .ok_or("Trigger sequence exhausted")?;
+                self.latest = Some((id, hart));
+                self.high[owner] = id;
+            }
+            3 if self.latest == Some((id, hart)) => {}
+            3 => return Err("Expired trigger receipt".into()),
+            _ => return Err("Invalid trigger mutation".into()),
+        }
+        let mut packet = body.to_vec();
+        packet[1..5].copy_from_slice(&self.sequence.to_le_bytes());
+        Ok(packet)
+    }
+}
+#[test]
+fn trigger_order_survives_client_and_hart_handoffs() {
+    let mut order = TriggerOrder::default();
+    let mut send = |action: u8, id: u32, hart: u32| {
+        let mut req = vec![action];
+        req.extend_from_slice(&id.to_le_bytes());
+        req.extend_from_slice(&hart.to_le_bytes());
+        order
+            .packet(&req)
+            .map(|v| u32::from_le_bytes(v[1..5].try_into().unwrap()))
+    };
+    assert_eq!(send(1, 1, 1).unwrap(), 1);
+    assert_eq!(send(1, 0x80000001, 1).unwrap(), 2);
+    assert_eq!(send(3, 0x80000001, 1).unwrap(), 2);
+    assert!(send(3, 0x80000001, 0).is_err());
+    assert!(send(3, 1, 1).is_err());
+    assert_eq!(send(2, 0x80000002, 1).unwrap(), 3);
+    assert_eq!(send(2, 2, 1).unwrap(), 4);
+    assert!(send(2, 2, 1).is_err());
+    assert_eq!(send(6, 0x40000001, 0).unwrap(), 5);
+    assert_eq!(send(3, 0x40000001, 0).unwrap(), 5);
+}
+
+struct ActiveUsbHandle {
+    cpu1: Option<secondary_core::Parked>,
+    workbench: session::Session,
+    snapshot: Option<NativeSnapshot>,
+    engine: DebugEngine,
+    gdb_operation: u32,
+    trigger_order: TriggerOrder,
+    threads: std::sync::Arc<Threads>,
+    gdb_points: Vec<(u8, u32, u32)>,
+    desktop_points: std::collections::HashMap<(u32, u8), ([u8; 14], Vec<u8>)>,
+    external: Option<tokio::sync::watch::Sender<(u64, crate::debug_engine::Target, bool)>>,
+    trace: Option<TraceReader>,
+    bulk: UsbBulk,
+    reader: tauri::async_runtime::JoinHandle<()>,
+    rx_broadcast: broadcast::Sender<Vec<u8>>,
+}
+
+// The order lock is never held across await. The USB lock owns the device.
+// Publishing a pause/cancel therefore does not wait behind a USB exchange.
+#[derive(Default)]
+struct CommandOrder {
+    session: u32,
+    last_started: u64,
+    halt: u64,
+    last_halt_started: u64,
+    cancelled_monitor: u64,
+}
+
+impl CommandOrder {
+    fn open(&mut self) -> Result<u32, String> {
+        let session = self
+            .session
+            .checked_add(1)
+            .ok_or("USB session counter exhausted")?;
+        *self = Self {
+            session,
+            ..Default::default()
+        };
+        Ok(session)
+    }
+
+    fn verify(&self, session: u32) -> Result<(), String> {
+        if session == 0 || self.session != session {
+            return Err("Stale USB session".into());
+        }
+        Ok(())
+    }
+
+    fn cancelled(&self, session: u32, serial: u64, action: CaptureAction) -> bool {
+        self.session != session
+            || serial < self.halt
+            || (matches!(
+                action,
+                CaptureAction::Monitor | CaptureAction::Resume | CaptureAction::RunTo
+            ) && serial <= self.cancelled_monitor)
+    }
+
+    fn start(&mut self, session: u32, serial: u64, action: CaptureAction) -> Result<bool, String> {
+        self.verify(session)?;
+        if self.cancelled(session, serial, action) {
+            return Ok(false);
+        }
+        // A passive monitor acquiring the USB mutex first must never veto F6.
+        if action == CaptureAction::Halt && serial > self.last_halt_started {
+            self.last_halt_started = serial;
+            self.last_started = self.last_started.max(serial);
+            return Ok(true);
+        }
+        if serial <= self.last_started {
+            return Err("Stale or duplicate debug command".into());
+        }
+        self.last_started = serial;
+        Ok(true)
+    }
+}
+
+#[path = "debug_worker.rs"]
+mod worker;
+type DebugWorker = tokio::sync::mpsc::Sender<worker::Job>;
+
+pub struct ProbeXUsbState {
+    pub(crate) images: crate::debug_image::Images,
+    progress: tokio::sync::Notify,
+    step_slots: tokio::sync::Semaphore,
+    worker: std::sync::Mutex<Option<(u32, DebugWorker)>>,
+    active: Mutex<Option<ActiveUsbHandle>>,
+    order: std::sync::Mutex<CommandOrder>,
+    tag_counter: AtomicU16,
+}
+
+impl Default for ProbeXUsbState {
+    fn default() -> Self {
+        Self {
+            progress: Default::default(),
+            images: Default::default(),
+            step_slots: tokio::sync::Semaphore::new(16),
+            active: Mutex::new(None),
+            worker: Default::default(),
+            order: Default::default(),
+            tag_counter: AtomicU16::new(0x9000),
+        }
+    }
+}
+
+impl ProbeXUsbState {
+    fn order(&self) -> Result<std::sync::MutexGuard<'_, CommandOrder>, String> {
+        self.order
+            .lock()
+            .map_err(|_| "Debug command order unavailable".into())
+    }
+
+    pub async fn restore_cpu1(&self) -> Result<(), String> {
+        if let Some(handle) = self.active.lock().await.as_mut() {
+            secondary_core::restore(self, handle).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn current_session(&self) -> Option<u32> {
+        let guard = self.active.lock().await;
+        guard.as_ref()?;
+        Some(self.order().ok()?.session)
+    }
+
+    pub async fn gdb_threads(&self, session: Option<u32>) -> Option<std::sync::Arc<Threads>> {
+        let guard = self.active.lock().await;
+        if let Some(session) = session {
+            self.order().ok()?.verify(session).ok()?;
+        }
+        let h = guard.as_ref()?;
+        let hart = h.engine.selected_hart();
+        if h.engine.target == crate::debug_engine::Target::Halted
+            && h.threads.revision == h.engine.revision
+            && h.threads.hart == hart
+        {
+            Some(h.threads.clone())
+        } else {
+            Some(std::sync::Arc::new(Threads {
+                hart,
+                ..Default::default()
+            }))
+        }
+    }
+    pub async fn update_threads(&self, session: u32, t: Threads) -> Result<usize, String> {
+        t.validate()?;
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let h = guard.as_mut().ok_or("USB closed")?;
+        if h.engine.target != crate::debug_engine::Target::Halted
+            || h.engine.revision != t.revision
+            || h.engine.selected_hart() != t.hart
+        {
+            return Err("Stale RTOS stop".into());
+        }
+        let n = t.tasks.len();
+        h.threads = std::sync::Arc::new(t);
+        Ok(n)
+    }
+    pub async fn publish_points(&self, session: u32, mut points: Vec<(u8, u32, u32)>) {
+        let mut guard = self.active.lock().await;
+        if self.order().and_then(|o| o.verify(session)).is_err() {
+            return;
+        }
+        if let Some(h) = guard.as_mut() {
+            points.sort_unstable();
+            if h.gdb_points == points {
+                return;
+            }
+            h.gdb_points = points;
+            if let Some(tx) = &h.external {
+                tx.send_replace((h.engine.revision, h.engine.target, true));
+            }
+        }
+    }
+
+    pub async fn claim_gdb(&self, expected: u32) -> Result<(u32, std::sync::Arc<()>), String> {
+        let mut guard = self.active.lock().await;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if handle.trace.is_some() {
+            return Err("Trace active".into());
+        }
+        let session = self.order()?.session;
+        if session != expected {
+            return Err("GDB target changed".into());
+        }
+        let lease = handle.engine.claim_gdb()?;
+        if let Some(tx) = &handle.external {
+            tx.send_replace((handle.engine.revision, handle.engine.target, true));
+        }
+        Ok((session, lease))
+    }
+
+    pub async fn release_gdb(&self, session: u32, lease: std::sync::Arc<()>, clean: bool) {
+        let mut guard = self.active.lock().await;
+        if self.order().and_then(|o| o.verify(session)).is_err() {
+            return;
+        }
+        drop(lease);
+        if let Some(handle) = guard.as_mut() {
+            handle.gdb_points.clear();
+            if !clean {
+                handle.engine.temporary = true;
+                handle.engine.invalidate();
+                eprintln!("GDB comparator cleanup unconfirmed, reconnect required");
+            }
+            if let Some(tx) = &handle.external {
+                tx.send_replace((handle.engine.revision, handle.engine.target, false));
+            }
+        }
+    }
+
+    // Each client owns only the comparators for which it holds a receipt.
+    // The workbench reserves the lower half of the operation ID space.
+    pub async fn gdb_trigger(
+        &self,
+        session: u32,
+        install: bool,
+        args: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if !handle.engine.gdb_active()
+            || handle.engine.target != crate::debug_engine::Target::Halted
+        {
+            return Err("GDB trigger requires a halted hart".into());
+        }
+        // An empty removal ticket is a borrowed comparator. Only Desktop
+        // owns its firmware fingerprint and can remove it after lease release.
+        let hart = handle.engine.selected_hart();
+        if install
+            && ((hart == 0 && handle.workbench.armed_spec(args))
+                || handle
+                    .desktop_points
+                    .iter()
+                    .any(|((core, _), (spec, _))| *core == hart && spec == args))
+        {
+            return Ok(Vec::new());
+        }
+        let id = handle
+            .gdb_operation
+            .checked_add(1)
+            .ok_or("GDB operation ID exhausted")?;
+        handle.gdb_operation = id;
+        let receipt = executor::trigger(
+            self,
+            handle,
+            if install { 1 } else { 2 },
+            id,
+            args,
+            &mut Vec::new(),
+        )
+        .await?;
+        if install {
+            executor::removal_args(&receipt).inspect_err(|_| {
+                // A successful mutation without a usable handle cannot be undone safely.
+                handle.engine.temporary = true;
+                handle.engine.invalidate();
+            })
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn gdb_ram(&self, session: u32, map: &str, address: u32, length: usize) -> bool {
+        let guard = self.active.lock().await;
+        let Some(h) = guard.as_ref() else {
+            return false;
+        };
+        let Some(len) = (address & 3)
+            .checked_add(length as u32)
+            .and_then(|x| x.checked_add(3))
+        else {
+            return false;
+        };
+        self.order().is_ok_and(|o| o.session == session)
+            && h.engine.gdb_active()
+            && session::cpu_span(map, h.engine.selected_hart(), address & !3, len & !3)
+    }
+
+    pub async fn transact_v2_frame(
+        &self,
+        session: u32,
+        tunnel_id: u8,
+        opcode: u8,
+        aux: u8,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard
+            .as_mut()
+            .ok_or_else(|| "ProbeX USB 尚未打开".to_string())?;
+        if !handle.engine.gdb_active() {
+            return Err("GDB lease expired".into());
+        }
+        let op = Control::decode(tunnel_id, opcode, payload);
+        if op.is_none() && handle.engine.target != crate::debug_engine::Target::Halted {
+            return Err("GDB access requires a halted target".into());
+        }
+        let changed = !observer(tunnel_id, opcode) && op.is_none();
+        if changed {
+            handle.snapshot = None;
+            handle.engine.revision += 1;
+            handle.engine.interrupt();
+        }
+        let before = handle.engine.revision;
+        if let Some(op) = op {
+            handle.engine.admit_external(op)?;
+        }
+        let result = self
+            .exchange(handle, tunnel_id, opcode, aux, payload, timeout_ms)
+            .await;
+        if changed || handle.engine.revision != before {
+            if let Some(tx) = &handle.external {
+                tx.send_replace((handle.engine.revision, handle.engine.target, true));
+            }
+        }
+        result
+    }
+
+    async fn exchange(
+        &self,
+        handle: &mut ActiveUsbHandle,
+        tunnel_id: u8,
+        opcode: u8,
+        aux: u8,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        let packet = self
+            .exchange_packet(handle, tunnel_id, opcode, aux, payload, timeout_ms)
+            .await?;
+        if packet[7] != 0 || packet[1] & 4 != 0 {
+            return Err(format!("ProbeX 状态错误 0x{:02X}", packet[7]));
+        }
+        Ok(packet[8..].to_vec())
+    }
+
+    async fn exchange_packet(
+        &self,
+        handle: &mut ActiveUsbHandle,
+        tunnel_id: u8,
+        opcode: u8,
+        aux: u8,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        let native;
+        let payload =
+            if (tunnel_id, opcode) == (1, 0x3a) && matches!(payload.first(), Some(1..=4 | 6)) {
+                native = handle.trigger_order.packet(payload)?;
+                native.as_slice()
+            } else {
+                payload
+            };
+        let op = Control::decode(tunnel_id, opcode, payload);
+        if let Some(op) = op {
+            handle.engine.begin(op)?;
+        }
+        let received = self
+            .transfer(handle, tunnel_id, opcode, aux, payload, timeout_ms)
+            .await;
+        if let Some(op) = op {
+            match &received {
+                Ok(pkt) if pkt[7] == 0 && pkt[1] & 4 == 0 => {
+                    handle.engine.commit(op, payload, &pkt[8..])?;
+                }
+                _ => handle.engine.invalidate(),
+            }
+        }
+        received
+    }
+
+    async fn transfer(
+        &self,
+        handle: &ActiveUsbHandle,
+        tunnel_id: u8,
+        opcode: u8,
+        aux: u8,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        let bulk = &handle.bulk;
+        let mut rx = handle.rx_broadcast.subscribe();
+        // WebView allocates 1..=0x7fff. 0xffff belongs to the RTT reader.
+        let tag = self
+            .tag_counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(if n == 0xfffe { 0x8000 } else { n + 1 })
+            })
+            .unwrap();
+        let payload_len = payload.len() as u16;
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.push(tunnel_id);
+        frame.push(0x00);
+        frame.extend_from_slice(&tag.to_le_bytes());
+        frame.extend_from_slice(&payload_len.to_le_bytes());
+        frame.push(opcode);
+        frame.push(aux);
+        frame.extend_from_slice(payload);
+
+        bulk.send(frame).await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(RPC_TIMEOUT.to_string());
+            }
+            match tokio::time::timeout(deadline - now, rx.recv()).await {
+                Ok(Ok(pkt)) => {
+                    if pkt.len() >= 8 {
+                        let resp_tunnel = pkt[0];
+                        let resp_tag = u16::from_le_bytes([pkt[2], pkt[3]]);
+                        if resp_tunnel == tunnel_id
+                            && resp_tag == tag
+                            && pkt[6] == opcode
+                            && pkt[1] & 3 == 1
+                        {
+                            let resp_len = u16::from_le_bytes([pkt[4], pkt[5]]) as usize;
+                            if pkt.len() != 8 + resp_len {
+                                return Err("ProbeX response length mismatch".into());
+                            }
+                            return Ok(pkt);
+                        }
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err("ProbeX USB 会话已关闭".to_string());
+                }
+                Err(_) => return Err(RPC_TIMEOUT.to_string()),
+            }
+        }
+    }
+}
+
+#[path = "debug_executor.rs"]
+pub(crate) mod executor;
+#[path = "debug_session.rs"]
+pub(crate) mod session;
+use executor::{CaptureAction, NativeSnapshot, StepPlan, TemporaryPoint};
+
+#[tauri::command]
+pub async fn probex_cancel_monitor(
+    state: State<'_, ProbeXUsbState>,
+    session_id: u32,
+    id: u64,
+) -> Result<(), String> {
+    let mut order = state.order()?;
+    order.verify(session_id)?;
+    order.cancelled_monitor = order.cancelled_monitor.max(id);
+    Ok(())
+}
+
+// The temporary comparator belongs to this operation until the matching
+// removal receipt. Neither a slow WebView nor a failed capture skips cleanup.
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri binds named IPC fields and injected state separately"
+)]
+pub async fn probex_ob_capture(
+    state: State<'_, ProbeXUsbState>,
+    action: CaptureAction,
+    session_id: u32,
+    serial: u64,
+    point: Option<TemporaryPoint>,
+    plan: Option<StepPlan>,
+    on_running: Option<tauri::ipc::JavaScriptChannelId>,
+    base: Option<u64>,
+    webview: tauri::Webview,
+) -> Result<worker::CaptureReply, String> {
+    let submitted = std::time::Instant::now();
+    let app = webview.app_handle().clone();
+    let notify = on_running.map(|id| {
+        Box::new(move |serial| {
+            tauri::async_runtime::spawn(async move {
+                let _ = id.channel_on(webview).send(serial);
+            });
+        }) as Box<dyn FnOnce(u64) + Send>
+    });
+    // F6 bypasses both the mailbox and all step credits. Publish cancellation
+    // before contending for USB even if every queued step is awaiting a reply.
+    if action == CaptureAction::Halt {
+        let result = executor::execute(
+            &state,
+            action,
+            (session_id, serial),
+            point,
+            plan,
+            notify,
+            submitted,
+        )
+        .await;
+        state.progress.notify_waiters();
+        return result.map(worker::CaptureReply::snapshot);
+    }
+    let _credit = if action == CaptureAction::Step {
+        Some(
+            state
+                .step_slots
+                .try_acquire()
+                .map_err(|_| "Step queue full")?,
+        )
+    } else {
+        None
+    };
+    let tx = state
+        .worker
+        .lock()
+        .map_err(|_| "Debug worker unavailable")?
+        .as_ref()
+        .filter(|(id, _)| *id == session_id)
+        .map(|(_, tx)| tx.clone())
+        .ok_or("Debug session changed")?;
+    let (done, receipt) = tokio::sync::oneshot::channel();
+    tx.try_send(worker::Job {
+        app,
+        session: session_id,
+        serial,
+        action,
+        point,
+        plan,
+        notify,
+        submitted,
+        base,
+        done,
+    })
+    .map_err(|_| "Debug worker busy or closed")?;
+    drop(tx);
+    receipt
+        .await
+        .map_err(|_| "Debug worker stopped, verify target state")?
+}
+
+#[tauri::command]
+pub async fn probex_v2_list_devices(vid: u16, pid: u16) -> Result<Vec<ProbeXDeviceDesc>, String> {
+    let list = nusb::list_devices()
+        .map_err(|e| format!("Failed to enumerate USB devices: {e}"))?
+        .filter(|d| d.vendor_id() == vid && d.product_id() == pid)
+        .map(|d| ProbeXDeviceDesc {
+            vid: d.vendor_id(),
+            pid: d.product_id(),
+            serial_number: device_key(&d),
+            product_name: d
+                .product_string()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("ProbeX USB {:04X}:{:04X}", vid, pid)),
+            manufacturer_name: d
+                .manufacturer_string()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "ProbeX".to_string()),
+        })
+        .collect();
+    Ok(list)
+}
+
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri binds named IPC fields and injected state separately"
+)]
+pub async fn probex_v2_open(
+    vid: u16,
+    pid: u16,
+    serial_number: Option<String>,
+    on_frame: Channel<Vec<u8>>,
+    on_external: Option<tauri::ipc::JavaScriptChannelId>,
+    packed_steps: Option<bool>,
+    webview: tauri::Webview,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<(String, u32), String> {
+    let mut guard = state.active.lock().await;
+    if let Some(prev) = guard.as_mut() {
+        secondary_core::restore(&state, prev).await?;
+    }
+    let session_id = state.order()?.open()?;
+    state.progress.notify_waiters();
+    if let Some(prev) = guard.take() {
+        prev.reader.abort();
+        let _ = prev.reader.await;
+    }
+    state
+        .worker
+        .lock()
+        .map_err(|_| "Debug worker unavailable")?
+        .take();
+    let bulk = UsbBulk::open(vid, pid, serial_number)?;
+    let worker = worker::open(packed_steps.unwrap_or(false))?;
+    *state
+        .worker
+        .lock()
+        .map_err(|_| "Debug worker unavailable")? = Some((session_id, worker));
+    let product_label = bulk.label.clone();
+    let reader_bulk = bulk.clone();
+    let (rx_broadcast, _) = broadcast::channel::<Vec<u8>>(128);
+    let reader_tx = rx_broadcast.clone();
+    // IPC delivery has its own bounded queue. If the consumer disappears or
+    // overflows, close its channel explicitly rather than stalling Bulk IN,
+    // silently losing individual replies, or cancelling native cleanup.
+    let (frames, mut pending) = tokio::sync::mpsc::channel(256);
+    tauri::async_runtime::spawn(async move {
+        while let Some(frame) = pending.recv().await {
+            if on_frame.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    let reader = tauri::async_runtime::spawn(async move {
+        let mut webview = Some(frames);
+        while let Ok(data) = reader_bulk.receive().await {
+            if data.is_empty() {
+                continue;
+            }
+            if reader_tx.receiver_count() != 0 {
+                let _ = reader_tx.send(data.clone());
+            }
+            // Replies consumed by Rust must not also enqueue WebView IPC events.
+            if data.len() >= 8 && data[1] & 3 == 1 && data[3] & 0x80 != 0 {
+                continue;
+            }
+            if webview
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(data).is_err())
+            {
+                webview = None;
+            }
+        }
+    });
+    let external = on_external.map(|id| {
+        let channel = id.channel_on(webview);
+        let (tx, mut rx) =
+            tokio::sync::watch::channel((0, crate::debug_engine::Target::Uncertain, false));
+        tauri::async_runtime::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let value = *rx.borrow_and_update();
+                if channel.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    });
+    *guard = Some(ActiveUsbHandle {
+        cpu1: None,
+        workbench: Default::default(),
+        snapshot: None,
+        external,
+        engine: DebugEngine::default(),
+        gdb_operation: 0x8000_0000,
+        trigger_order: Default::default(),
+        threads: Default::default(),
+        gdb_points: Vec::new(),
+        desktop_points: Default::default(),
+        trace: None,
+        bulk,
+        reader,
+        rx_broadcast,
+    });
+    Ok((product_label, session_id))
+}
+
+// Unknown or mixed operations cannot be treated as reads while a debugger
+// owns execution. Use the same classification to invalidate cached stops.
+// Both owners release the USB mutex while waiting. Unknown operations
+// must still be refused when another caller acquires it between polls.
+fn lease_allows(read_only: bool, control: Option<Control>) -> bool {
+    read_only || control.is_some_and(|op| op.passive() || op.halt())
+}
+
+#[test]
+fn temporary_and_gdb_leases_allow_only_observers_and_halt() {
+    let allows = |tunnel, op, body: &[u8]| {
+        lease_allows(observer(tunnel, op), Control::decode(tunnel, op, body))
+    };
+    for op in [7, 8, 12, 0x12, 0x1c, 0x27] {
+        assert!(allows(1, op, &[]));
+    }
+    for op in [
+        6, 9, 10, 11, 0x11, 0x13, 0x1d, 0x28, 0x2d, 0x30, 0x38, 0x39, 0x3a, 0xff,
+    ] {
+        assert!(!allows(1, op, &[6]));
+    }
+    assert!(!allows(0, 0x23, &[]));
+    assert!(!allows(99, 1, &[]));
+}
+
+fn observer(tunnel: u8, op: u8) -> bool {
+    matches!(
+        (tunnel, op),
+        (
+            1,
+            0x01 | 0x05 | 0x07 | 0x0c | 0x12 | 0x1c | 0x1e | 0x27 | 0x3b..=0x3e
+        )
+    )
+}
+
+#[test]
+fn raw_writes_cannot_masquerade_as_observers() {
+    for op in [0x11, 0x13, 0x1d, 0x1f, 0x28, 0x39, 0x3a, 0xff] {
+        assert!(!observer(1, op));
+    }
+    assert!(observer(1, 0x1c));
+    assert!(!observer(3, 9));
+}
+
+#[tauri::command]
+pub async fn probex_v2_send(
+    session_id: u32,
+    serial: u64,
+    frame: Vec<u8>,
+    startup: Option<String>,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<Option<Vec<u8>>, String> {
+    if frame.len() < 8
+        || frame.len() != 8 + u16::from_le_bytes([frame[4], frame[5]]) as usize
+        || frame[3] & 0x80 != 0
+        || frame[1] & 3 != 0
+    {
+        return Err("Invalid USB request".into());
+    }
+    // HPMicro release: refuse ARM, WCH and non-RISC-V CONFIGURE before USB I/O.
+    if matches!(frame[0], 3 | 4)
+        || (frame[0] == 0 && frame[6] == 0x21 && !matches!(frame.get(8), Some(1 | 2)))
+    {
+        return Err("Unsupported target transport".into());
+    }
+    let control = Control::decode(frame[0], frame[6], &frame[8..]);
+    if control.is_some_and(Control::halt) {
+        let mut order = state.order()?;
+        order.verify(session_id)?;
+        order.halt = order.halt.max(serial);
+    }
+    let mut guard = state.active.lock().await;
+    {
+        let mut order = state.order()?;
+        order.verify(session_id)?;
+        if let Some(op) = control.filter(|op| !op.passive()) {
+            let kind = match op {
+                op if op.halt() => CaptureAction::Halt,
+                op if op.advances() => CaptureAction::Step,
+                _ => CaptureAction::Reset,
+            };
+            if !order.start(session_id, serial, kind)? {
+                return Err("Cancelled by HALT".into());
+            }
+        }
+    }
+    let handle = guard.as_mut().ok_or("ProbeX USB 尚未打开")?;
+    let read_only = observer(frame[0], frame[6]);
+    if !lease_allows(read_only, control) {
+        if handle.engine.gdb_active() {
+            return Err("GDB owns execution".into());
+        }
+        if handle.engine.temporary {
+            return Err("Temporary step active".into());
+        }
+    }
+    // Serialize Desktop trigger mutations through the same USB lock as
+    // acquisition of a GDB lease. Record only confirmed installations.
+    if (frame[0], frame[6]) == (1, 0x3a) && frame.len() >= 17 && matches!(frame[8], 1..=4) {
+        let hart = u32::from_le_bytes(frame[13..17].try_into().unwrap());
+        if hart != handle.engine.selected_hart() {
+            return Err("Wrong trigger hart".into());
+        }
+        let args = &frame[17..];
+        let mut pkt = state
+            .exchange_packet(handle, 1, 0x3a, frame[7], &frame[8..], 3000)
+            .await?;
+        if pkt[7] == 0 && pkt[1] & 4 == 0 && pkt.get(8..10) == Some(&[0, 0]) {
+            if frame[8] == 1 {
+                if let (Ok(spec), Ok(remove)) = (args.try_into(), executor::removal_args(&pkt[8..]))
+                {
+                    handle
+                        .desktop_points
+                        .insert((hart, remove[0]), (spec, remove));
+                }
+            } else if let Some(&slot) = args.first().filter(|_| frame[8] == 2) {
+                if handle
+                    .desktop_points
+                    .get(&(hart, slot))
+                    .is_some_and(|(_, r)| r == args)
+                {
+                    handle.desktop_points.remove(&(hart, slot));
+                }
+            }
+        }
+        pkt[2..4].copy_from_slice(&frame[2..4]);
+        return Ok(Some(pkt));
+    }
+    if let Some(op) = control {
+        handle.engine.admit_external(op)?;
+        if matches!(op, Control::Release | Control::Configure) {
+            secondary_core::restore(&state, handle).await?;
+        }
+        let prepare = op == Control::Select
+            && startup.as_deref() == Some("rom-park-v1")
+            && frame[8..] == 1u32.to_le_bytes()
+            && handle.cpu1.is_none();
+        if op == Control::Select {
+            if handle.engine.programming {
+                return Err("Programming active".into());
+            }
+            handle.snapshot = None;
+        }
+        // Consume the internal tag in Rust. Restore the caller's tag only after
+        // committing evidence, preserving wire errors and existing JS decoders.
+        let result = async {
+            if prepare {
+                secondary_core::prepare(&state, handle).await?;
+            }
+            state
+                .exchange_packet(handle, frame[0], frame[6], frame[7], &frame[8..], 3000)
+                .await
+        }
+        .await;
+        if prepare && !matches!(&result, Ok(p) if p[7] == 0 && p[1] & 4 == 0) {
+            secondary_core::restore(&state, handle).await?;
+        }
+        let mut pkt = result?;
+        pkt[2..4].copy_from_slice(&frame[2..4]);
+        return Ok(Some(pkt));
+    }
+    if matches!((frame[0], frame[6]), (1, 0x2d)) && frame.len() > 8 {
+        if handle.engine.gdb_active() || handle.engine.temporary || handle.engine.programming {
+            return Err("Debug session busy".into());
+        }
+        handle.engine.interrupt();
+    }
+    // Writes can change registers or memory without changing the halt state.
+    if !read_only {
+        // Invalidate pending task walks on actual Desktop writes, without
+        // treating unrelated stream/telemetry operations as a new CPU stop.
+        if matches!((frame[0], frame[6]), (1, 0x11 | 0x13 | 0x1d | 0x1f | 0x28)) {
+            handle.engine.revision += 1;
+        }
+        handle.snapshot = None;
+    }
+    handle.bulk.send(frame).await?;
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn probex_programming(
+    session_id: u32,
+    active: bool,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<(), String> {
+    let mut guard = state.active.lock().await;
+    state.order()?.verify(session_id)?;
+    let handle = guard.as_mut().ok_or("USB closed")?;
+    handle.engine.program(active)
+}
+
+#[tauri::command]
+pub async fn probex_native_snapshot(
+    session_id: u32,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<Option<NativeSnapshot>, String> {
+    let guard = state.active.lock().await;
+    state.order()?.verify(session_id)?;
+    let handle = guard.as_ref().ok_or("USB closed")?;
+    Ok(handle.current_snapshot().cloned())
+}
+
+#[tauri::command]
+pub async fn probex_debug_state(
+    session_id: u32,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<serde_json::Value, String> {
+    let guard = state.active.lock().await;
+    state.order()?.verify(session_id)?;
+    let engine = &guard.as_ref().ok_or("USB closed")?.engine;
+    let mut snapshot = serde_json::json!(engine);
+    snapshot["sessionId"] = session_id.into();
+    snapshot["gdbPoints"] = serde_json::json!(guard.as_ref().unwrap().gdb_points);
+    snapshot["triggerSequence"] = guard.as_ref().unwrap().trigger_order.sequence.into();
+    snapshot["gdb"] = engine.gdb_active().into();
+    snapshot["session"] = guard.as_ref().unwrap().workbench.view();
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn probex_v2_close(
+    session_id: u32,
+    state: State<'_, ProbeXUsbState>,
+) -> Result<(), String> {
+    let mut guard = state.active.lock().await;
+    state.order()?.verify(session_id)?;
+    state
+        .worker
+        .lock()
+        .map_err(|_| "Debug worker unavailable")?
+        .take();
+    state.progress.notify_waiters();
+    if let Some(mut handle) = guard.take() {
+        let cleanup = session::clear(&state, &mut handle).await;
+        let restored = secondary_core::restore(&state, &mut handle).await;
+        // Cancel the pending IN transfer even when the probe is completely idle.
+        handle.reader.abort();
+        let _ = handle.reader.await;
+        return restored.and(cleanup);
+    }
+    Ok(())
+}
+
+// A single native reader drains the named SysView RTT ring while the WebView
+// is busy drawing. A reserved tag prevents duplicate delivery to JS.
+struct TraceReader {
+    data: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: tauri::async_runtime::JoinHandle<Result<(), String>>,
+}
+impl Drop for TraceReader {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+#[tauri::command]
+pub async fn trace_rtt(
+    session_id: u32,
+    state: State<'_, ProbeXUsbState>,
+    op: String,
+    route: Vec<u8>,
+) -> Result<tauri::ipc::Response, String> {
+    let mut guard = state.active.lock().await;
+    state.order()?.verify(session_id)?;
+    let handle = guard.as_mut().ok_or("ProbeX disconnected")?;
+    if op == "start" {
+        if handle.engine.temporary
+            || handle.engine.programming
+            || handle.engine.gdb_active()
+            || handle.trace.is_some()
+            || route.len() != 27
+            || route[0] > 15
+            || u16::from_le_bytes([route[1], route[2]]) > 8152
+        {
+            return Err("Invalid RTT stream".into());
+        }
+        // The sleeping monitor checks this epoch under the same lock before
+        // its next exchange. Hand off cleanly instead of reporting USB loss.
+        handle.engine.interrupt();
+        let data = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let buffer = data.clone();
+        let stopping = stop.clone();
+        let bulk = handle.bulk.clone();
+        let mut rx = handle.rx_broadcast.subscribe();
+        let worker = tauri::async_runtime::spawn(async move {
+            let mut req = vec![1, 0, 255, 255, 27, 0, 0x31, 0];
+            req.extend(route);
+            loop {
+                bulk.send(req.clone()).await?;
+                let pkt = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let pkt = rx.recv().await.map_err(|e| e.to_string())?;
+                        if is_trace_reply(&pkt) {
+                            return Ok::<_, String>(pkt);
+                        }
+                    }
+                })
+                .await
+                .map_err(|_| "SystemView RTT timeout")??;
+                if pkt.len() < 18 || pkt[7] != 0 || pkt[1] & 3 != 1 {
+                    return Err(format!("SystemView RTT response {:?}", &pkt[..8]));
+                }
+                let count = u16::from_le_bytes([pkt[8], pkt[9]]) as usize;
+                if pkt.len() != 18 + count {
+                    return Err("Invalid RTT length".into());
+                }
+                {
+                    let mut buf = buffer.lock().map_err(|e| e.to_string())?;
+                    if buf.len() + count > 8 * 1024 * 1024 {
+                        return Err("SystemView 接收积压超过 8 MiB，采集已停止".into());
+                    }
+                    buf.extend_from_slice(&pkt[18..]);
+                }
+                if stopping.load(Ordering::Acquire) && count == 0 {
+                    return Ok(());
+                }
+                if count < 512 {
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+            }
+        });
+        handle.trace = Some(TraceReader { data, stop, worker });
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    }
+    let reader = handle.trace.as_mut().ok_or("No RTT reader")?;
+    let data = reader.data.clone();
+    if op == "stop" || reader.worker.inner().is_finished() {
+        reader.stop.store(true, Ordering::Release);
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut reader.worker).await;
+        handle.trace.take();
+        result
+            .map_err(|_| "SystemView stop timeout")?
+            .map_err(|e| e.to_string())??;
+    }
+    let bytes = std::mem::take(&mut *data.lock().map_err(|e| e.to_string())?);
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+fn is_trace_reply(data: &[u8]) -> bool {
+    data.len() >= 8 && data[0] == 1 && data[2..4] == [255, 255] && data[6] == 0x31
+}
+
+#[test]
+fn native_and_compatibility_commands_share_one_order() {
+    let mut scheduler = CommandOrder::default();
+    let id = scheduler.open().unwrap();
+    assert!(scheduler.start(id, 7, CaptureAction::Step).unwrap());
+    assert!(scheduler.start(id, 7, CaptureAction::Reset).is_err());
+    scheduler.halt = 10;
+    assert!(!scheduler.start(id, 9, CaptureAction::Step).unwrap());
+    assert!(scheduler.start(id, 11, CaptureAction::Monitor).unwrap());
+    assert!(scheduler.start(id, 10, CaptureAction::Halt).unwrap());
+    assert!(scheduler.start(id, 10, CaptureAction::Halt).is_err());
+    scheduler.cancelled_monitor = 12;
+    assert!(!scheduler.start(id, 12, CaptureAction::Monitor).unwrap());
+    assert!(scheduler.cancelled(id, 12, CaptureAction::RunTo));
+    assert!(!scheduler.cancelled(id, 13, CaptureAction::RunTo));
+    assert!(!scheduler.cancelled(id, 12, CaptureAction::Step));
+    assert!(scheduler.cancelled(id, 9, CaptureAction::RunTo));
+    let next = scheduler.open().unwrap();
+    assert!(scheduler.start(id, 13, CaptureAction::Halt).is_err());
+    assert!(scheduler.start(next, 1, CaptureAction::Step).unwrap());
+}

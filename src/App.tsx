@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { asyncCallback } from './engine/asyncCallback';
+import { McpActivity } from './components/Mcp';
+import {
+    AlertTriangle,
+    Download,
+    FileCode2,
+    History,
+    Plug,
+    RefreshCw,
+    Unplug,
+    Upload,
+    X,
+} from 'lucide-react';
+import React, { useMemo, useRef } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { CommandPalette } from './components/CommandPalette';
+import { ConnectionSettings } from './components/ConnectionSettings';
+import { DebugToolbar } from './components/DebugToolbar';
+import { StatusBar } from './components/StatusBar';
+import { TopBar } from './components/TopBar';
+import {
+    buildCommandPaletteActions,
+    connectProbeX,
+    controlStep,
+    disconnectProbeX,
+    exportCrashDump,
+    exportProfile,
+    flashCurrentElf,
+    haltTarget,
+    importCrashDump,
+    importProfile,
+    jumpToAddress,
+    loadElfFile,
+    openWorkspaceFiles,
+    requestWebUsbProbe,
+    runProbeQuickAction,
+    runTarget,
+    scanProbes,
+    selectSourceFile,
+    useWorkbenchEffects,
+} from './controllers';
+import { useI18n, useWorkspaceText, workspaceNotice } from './i18n';
+import { telemetryBus } from './services/telemetryBus';
+import {
+    computeActiveSourceFiles,
+    computeDownloadPlan,
+    useDebugStore,
+    useFirmwareStore,
+    useSessionStore,
+    useUiStore,
+} from './stores';
+import { getThemeById } from './theme/themes';
+import { Badge, Banner, Button, IconButton, Select } from './ui';
+import { dockController } from './workbench/dockController';
+import { WorkbenchDock } from './workbench/WorkbenchDock';
+
+function WorkbenchEffects({ files }: { files: ReturnType<typeof computeActiveSourceFiles> }) {
+  useWorkbenchEffects(files);
+  return null;
+}
+
+export default function App() {
+  const tr = useWorkspaceText();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const { t, locale } = useI18n();
+
+  const ui = useUiStore();
+  // Opening a source tab during a step only invalidates the code panel.
+  const fw = useFirmwareStore(useShallow(s => ({
+    elf: s.elf, localSourceFiles: s.localSourceFiles, pathRules: s.pathRules,
+    diskElfPending: s.diskElfPending, importFailed: s.importFailed, isParsingElf: s.isParsingElf,
+    offlineCrashDump: s.offlineCrashDump, customSvd: s.customSvd,
+    setOfflineCrashDump: s.setOfflineCrashDump,
+  })));
+  const sess = useSessionStore(useShallow(s => ({
+    selectedChipId: s.selectedChipId, probexSession: s.probexSession, isFlashing: s.isFlashing,
+    hostEnvironment: s.probe.hostEnvironment, connectionStatus: s.probe.status,
+    discoveredProbes: s.discoveredProbes, selectedProbeSerial: s.selectedProbeSerial,
+    setSelectedProbeSerial: s.setSelectedProbeSerial,
+  })));
+  const dbg = useDebugStore(useShallow(s => ({
+    peripherals: s.snapshot.peripherals, status: s.status,
+    hasFault: (s.hardwareFaultReport ?? s.snapshot.fault).hasFault,
+    breakpoints: s.breakpoints, setStatus: s.setStatus,
+  })));
+
+  const activeTheme = useMemo(() => getThemeById(ui.themeId), [ui.themeId]);
+  const activeSourceFiles = useMemo(
+    () => computeActiveSourceFiles(fw.elf, fw.localSourceFiles, fw.pathRules),
+    [fw.elf, fw.localSourceFiles, fw.pathRules]
+  );
+
+  const downloadPlan = useMemo(
+    () =>
+      computeDownloadPlan(
+        fw.elf,
+        sess.selectedChipId,
+        fw.importFailed,
+        fw.isParsingElf,
+        fw.offlineCrashDump
+      ),
+    [fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump]
+  );
+
+  const offline = !!sess.selectedProbeSerial && !sess.probexSession &&
+    !sess.discoveredProbes.some(d => d.serialNumber === sess.selectedProbeSerial);
+  const canDownload = Boolean(downloadPlan?.segments && !fw.diskElfPending && !sess.isFlashing && !fw.isParsingElf);
+  const destination = fw.isParsingElf
+    ? tr("解析中")
+    : fw.importFailed
+    ? tr("导入失败")
+    : downloadPlan?.error
+    ? tr("地址无效")
+    : downloadPlan?.label;
+  const destinationHint = downloadPlan?.error ?? downloadPlan?.detail;
+
+  const displayedPeripherals = fw.customSvd
+    ? fw.customSvd.peripherals
+    : dbg.peripherals;
+  const hardwareAttachedNow = Boolean(
+    sess.probexSession?.activeTransport && telemetryBus.probexClient?.isConnected()
+  );
+
+  const commandPaletteActions = useMemo(
+    () =>
+      buildCommandPaletteActions({
+        density: ui.density,
+        selectedChipId: sess.selectedChipId,
+        onTriggerLoadElf: () => openWorkspaceFiles('elf', fileInputRef.current),
+      }),
+    [ui.density, sess.selectedChipId]
+  );
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    ui.setIsDraggingFile(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) void loadElfFile(file);
+  };
+
+  return (
+    <div
+      inert={sess.isFlashing}
+      aria-busy={sess.isFlashing}
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!ui.isDraggingFile) ui.setIsDraggingFile(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) ui.setIsDraggingFile(false);
+      }}
+      onDrop={handleDrop}
+      className="h-screen w-screen flex flex-col bg-oz-canvas text-oz-text overflow-hidden relative"
+    >
+      <WorkbenchEffects files={activeSourceFiles} />
+      {/* Hidden ELF file picker */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".elf,.axf,.out,.bin,*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void loadElfFile(f);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Top Navigation & Perspective Switcher */}
+      <TopBar
+        density={ui.density}
+        hostEnvironment={sess.hostEnvironment}
+        hasActiveFault={fw.offlineCrashDump?.bundle.fault.hasFault ?? dbg.hasFault}
+        onOpenCommandPalette={() => ui.setCommandPaletteOpen(true)}
+      />
+
+      {/* Debugger Control Strip */}
+      <DebugToolbar
+        elf={fw.elf}
+        status={dbg.status}
+        breakpointCount={dbg.breakpoints.filter((b) => b.enabled).length}
+        activeTheme={activeTheme}
+        density={ui.density}
+        onSelectTheme={ui.setThemeId}
+        onToggleDensity={ui.toggleDensity}
+        connected={hardwareAttachedNow}
+        targetControls={
+          <>
+            <Button
+              variant="secondary"
+              mono
+              onClick={() => openWorkspaceFiles('elf', fileInputRef.current)}
+              title={fw.elf.restoredFromCache ? tr("本机缓存副本，未检查磁盘更新。点击重新选择 ELF。") :
+                fw.elf.fileSize ? tr("切换 ELF 固件") + ' · ' + fw.elf.fileName : t('nav.openElf')}
+              className="max-w-[168px]"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
+              {fw.elf.restoredFromCache && <span className="text-[10px] text-oz-warning-text shrink-0">{tr("缓存")}</span>}
+              <span className="truncate">{fw.elf.fileSize ? fw.elf.fileName : t('nav.openElf')}</span>
+            </Button>
+            <Select
+              aria-label={t('toolbar.selectProbe')}
+              className="max-w-[180px]"
+              disabled={!!sess.probexSession || sess.connectionStatus === 'connecting'}
+              value={sess.selectedProbeSerial}
+              onChange={(e) => sess.setSelectedProbeSerial(e.target.value)}
+            >
+              <option value="">{t('toolbar.selectProbe')}</option>
+              {offline && <option value={sess.selectedProbeSerial}>{tr('离线')} · {sess.selectedProbeSerial}</option>}
+              {sess.discoveredProbes.map((d) => (
+                <option key={d.id} value={d.serialNumber}>
+                  {d.productName} · {d.serialNumber}
+                </option>
+              ))}
+            </Select>
+            <IconButton
+              variant="secondary"
+              title={sess.hostEnvironment === 'tauri' ? t('toolbar.refreshProbe') : tr('授权 / 扫描 ProbeX WebUSB 设备')}
+              aria-label={t('toolbar.refreshProbe')}
+              onClick={sess.hostEnvironment === 'tauri' ? scanProbes : requestWebUsbProbe}
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-oz-muted" />
+            </IconButton>
+            <ConnectionSettings />
+            <Button
+              variant={sess.probexSession ? 'warning' : 'secondary'}
+              title={!sess.probexSession && !sess.selectedChipId ? tr('请先选择目标设备') : undefined}
+              disabled={fw.isParsingElf || sess.connectionStatus === 'connecting' ||
+                (!sess.probexSession && (!sess.selectedChipId ||
+                  (sess.hostEnvironment === 'tauri' && (offline || !sess.selectedProbeSerial))))}
+              onClick={asyncCallback(async () =>
+                sess.probexSession
+                  ? disconnectProbeX()
+                  : connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb')
+              )}
+            >
+              {sess.probexSession ? (
+                <>
+                  <Unplug className="w-3.5 h-3.5" />
+                  {t('toolbar.disconnect')}
+                </>
+              ) : (
+                <>
+                  <Plug className="w-3.5 h-3.5 text-oz-accent-text" />
+                  {t('toolbar.connect')}
+                </>
+              )}
+            </Button>
+            <Button
+              variant="accent"
+              title={`${t('toolbar.downloadDebug')} (Ctrl+F5)`}
+              disabled={!hardwareAttachedNow || !canDownload}
+              onClick={() => flashCurrentElf(true, true)}
+            >
+              <Download className="w-3.5 h-3.5" />
+              {t('toolbar.downloadDebug')}
+            </Button>
+            {destination && (
+              <Badge tone="neutral" data-testid="destination" title={destinationHint}>
+                {t('toolbar.destination')} · {destination}
+              </Badge>
+            )}
+          </>
+        }
+        onRun={runTarget}
+        onHalt={haltTarget}
+        onStepOver={() => void controlStep('over')}
+        onStepInto={() => void controlStep('into')}
+        onStepOut={() => void controlStep('out')}
+        onInstStep={() => void controlStep('inst')}
+        onReset={() => runProbeQuickAction('reset')}
+        onOpenFaultInspector={() => dockController.openOrFocusPanel('fault-inspector')}
+        onExportProfile={exportProfile}
+        onImportProfile={(file) => void importProfile(file)}
+        offlineDumpActive={fw.offlineCrashDump !== null}
+        onExportCrashDump={exportCrashDump}
+        onImportCrashDump={(file) => void importCrashDump(file)}
+      />
+
+      <McpActivity />
+      {/* Contextual Status & Confirmation Banners */}
+      {ui.confirmDownload && downloadPlan?.kind === 'flash_xip' && (
+        <Banner
+          tone="warning"
+          role="alertdialog"
+          icon={<AlertTriangle className="w-4 h-4" />}
+          actions={
+            <>
+              <Button variant="secondary" size="xs" onClick={() => ui.setConfirmDownload(null)}>
+                {tr("取消")}
+              </Button>
+              <Button
+                variant="warning"
+                size="xs"
+                disabled={ui.confirmDownload.elf !== fw.elf || !hardwareAttachedNow || !canDownload}
+                onClick={() => flashCurrentElf(true, true, true)}
+              >
+                {tr("确认烧录")}
+              </Button>
+            </>
+          }
+        >
+          <span className="font-mono">
+            {tr("即将写入 Flash XIP ·")} {ui.confirmDownload.elf.fileName} · {destinationHint} ·{' '}
+            {sess.probexSession?.deviceLabel}
+          </span>
+        </Banner>
+      )}
+
+      {fw.offlineCrashDump && (
+        <Banner
+          tone="warning"
+          icon={<History className="w-3.5 h-3.5" />}
+          actions={
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={() => {
+                fw.setOfflineCrashDump(null);
+                dbg.setStatus('halted');
+              }}
+            >
+              {tr("退出离线复盘")}
+            </Button>
+          }
+        >
+          <span className="font-mono truncate block">
+            {tr("离线故障复盘模式 ·")} {fw.offlineCrashDump.bundle.elfFileName} {tr("· 采集于")}{' '}
+            {fw.offlineCrashDump.bundle.capturedAt.slice(0, 19).replace('T', ' ')} · PC=0x
+            {(fw.offlineCrashDump.bundle.pc >>> 0).toString(16).padStart(8, '0')}
+            {fw.offlineCrashDump.bundle.notes ? ` · ${fw.offlineCrashDump.bundle.notes}` : ''}
+          </span>
+        </Banner>
+      )}
+
+      {ui.diskNotice && <Banner tone="info">{workspaceNotice(locale, ui.diskNotice)}</Banner>}
+      {fw.isParsingElf && (
+        <Banner tone="info">
+          <span className="font-mono">
+            {tr("正在后台 Worker 线程解析 ELF 节区、反汇编与 DWARF .debug_line 源码行号表...")}
+          </span>
+        </Banner>
+      )}
+
+      {sess.probexSession?.reconnectRequired && (
+        <Banner tone="danger" role="alert" icon={<AlertTriangle className="w-4 h-4" />}
+          actions={<Button variant="warning" onClick={asyncCallback(() => disconnectProbeX())}>{t('toolbar.disconnect')}</Button>}>
+          <span>{tr('无法确认临时断点已清除。请断开调试器，重新连接后再继续。')}</span>
+        </Banner>
+      )}
+      {ui.errorBanner && !sess.probexSession?.reconnectRequired && (
+        <Banner
+          tone="danger"
+          role="alert"
+          icon={<AlertTriangle className="w-4 h-4" />}
+          actions={
+            <IconButton
+              variant="ghost"
+              size="xs"
+              aria-label={tr("关闭错误提示")}
+              onClick={() => ui.setErrorBanner(null)}
+              className="text-oz-danger-text hover:text-oz-danger-text"
+            >
+              <X className="w-3.5 h-3.5" />
+            </IconButton>
+          }
+        >
+          <span>{ui.errorBanner}</span>
+        </Banner>
+      )}
+
+      {/* Ozone-grade Dockable Multi-Panel Workbench */}
+      <WorkbenchDock />
+
+      {/* 24px Desktop Instrument Status Bar */}
+      <StatusBar />
+
+      {/* Global Ctrl+K Command & Symbol Palette */}
+      <CommandPalette
+        open={ui.commandPaletteOpen}
+        onClose={() => ui.setCommandPaletteOpen(false)}
+        actions={commandPaletteActions}
+        symbols={fw.elf.symbols}
+        sourceFiles={activeSourceFiles}
+        peripherals={displayedPeripherals}
+        onJumpToCode={(addr) => {
+          jumpToAddress(addr, false);
+          dockController.openOrFocusPanel('code-disasm');
+        }}
+        onJumpToMemory={(addr) => {
+          jumpToAddress(addr, true);
+          dockController.openOrFocusPanel('memory-hex');
+        }}
+        onOpenSourceFile={(path) => {
+          selectSourceFile(path);
+          dockController.openOrFocusPanel('code-disasm');
+        }}
+      />
+
+      {/* Drag & Drop Overlay */}
+      {ui.isDraggingFile && (
+        <div className="absolute inset-0 z-50 bg-oz-canvas/90 border-2 border-dashed border-oz-accent flex items-center justify-center pointer-events-none">
+          <div className="text-center space-y-2">
+            <Upload className="w-10 h-10 text-oz-accent-text mx-auto" />
+            <div className="font-display text-lg font-semibold text-oz-text">
+              {tr("释放以解析本地 ELF 二进制固件")}
+            </div>
+            <div className="text-xs font-mono text-oz-muted">
+              {tr("当前版本已实现 HPMicro RV32 小端 ELF32 调试")}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

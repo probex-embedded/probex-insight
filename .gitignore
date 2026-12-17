@@ -1,0 +1,32 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# Developer-local registry settings
+/.cargo/config.toml
+/.npmrc
+
+# Editor / IDE state and local tool caches (machine-specific, never commit)
+.vscode/
+.idea/
+.fleet/
+.zed/
+.cursor/
+.windsurf/
+.history/
+.settings/
+.project
+.classpath
+*.iml
+*.code-workspace
+.claude/settings.local.json
+.codex/
+.agents/
+.aws/

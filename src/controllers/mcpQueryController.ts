@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { create } from 'zustand';
+import {
+  codeAround,
+  layout,
+  memoryData,
+  ramReadPlan,
+  resolveAddress,
+  sourceQuery,
+  symbolAddress,
+  type QueryArgs,
+} from '../engine/mcpQueries';
+import { localHover } from '../engine/sourceInspection';
+import { hex32 } from '../engine/mcpTrace';
+import { watchPath, widthOf } from '../engine/watchTypes';
+import { telemetryBus } from '../services/telemetryBus';
+import { useDebugStore, useFirmwareStore } from '../stores';
+import { computeActiveSourceFiles } from '../stores/useFirmwareStore';
+import { dockController } from '../workbench/dockController';
+import { inspectStoppedTasks } from './debugExecutionController';
+import { selectSourceFile } from './workspaceIoController';
+
+type Stop = { stopId: string | null; hart?: number; target: string; pc: string | null };
+export type QueryName = 'insight_source' | 'insight_inspect' | 'insight_evaluate';
+type Result = {
+  expression: string;
+  byteSize?: number;
+  formatted?: string;
+  error?: string;
+  ok: boolean;
+  method?: string;
+  typeName?: string;
+};
+type Preview = { snapshot?: ReturnType<typeof useDebugStore.getState>['snapshot']; items: Result[] };
+export const useQueryPreview = create<Preview>(() => ({ items: [] }));
+export function clearQueryPreview() {
+  useQueryPreview.setState({ snapshot: undefined, items: [] });
+}
+
+export async function queryStop(
+  name: QueryName,
+  args: QueryArgs & { stopId?: string },
+  before: Stop,
+  session: (allowFault: boolean) => Promise<Stop>,
+  enabled: () => boolean,
+) {
+  const fw = useFirmwareStore.getState();
+  const { elf } = fw;
+  const client = telemetryBus.probexClient;
+  const { stopId, hart } = before;
+  const { snapshot, hardwareCallStack } = useDebugStore.getState();
+  if (
+    !stopId ||
+    args.stopId !== stopId ||
+    !client ||
+    hart === undefined ||
+    !elf.nativeImageId ||
+    fw.diskElfPending ||
+    fw.importFailed ||
+    fw.isParsingElf ||
+    Number(before.pc) !== snapshot.pc
+  )
+    throw Error('Current stop and ELF required');
+  const valid = () =>
+    enabled() &&
+    client === telemetryBus.probexClient &&
+    useDebugStore.getState().snapshot === snapshot &&
+    useFirmwareStore.getState().elf === elf;
+  async function verify() {
+    const after = await session(true),
+      now = useFirmwareStore.getState();
+    if (
+      !valid() ||
+      after.stopId !== stopId ||
+      after.target !== before.target ||
+      now.diskElfPending ||
+      now.importFailed ||
+      now.localSourceFiles !== fw.localSourceFiles ||
+      now.pathRules !== fw.pathRules
+    )
+      throw Error('Stop or image changed during inspection');
+  }
+  const { pc } = snapshot;
+  async function memory(address: number, length: number) {
+    const plan = ramReadPlan(elf, before.target, hart!, address, length, client!.features);
+    if (!valid()) throw Error('Inspection interrupted');
+    const bytes = await (plan.method === 'SBA'
+      ? client!.readSba(plan.address, plan.length)
+      : client!.readProgbuf(plan.address, plan.length));
+    if (bytes.length !== plan.length) throw Error('Short RAM response');
+    return {
+      data: bytes.slice(address - plan.address, address - plan.address + length),
+      method: plan.method,
+      bus: hex32(plan.bus + address - plan.address),
+    };
+  }
+  if (name === 'insight_source') {
+    const files = fw.localSourceFiles.length
+      ? computeActiveSourceFiles(elf, fw.localSourceFiles, fw.pathRules)
+      : [];
+    const result = sourceQuery(elf, files, pc, args, hardwareCallStack?.[0]);
+    await verify();
+    if ('focus' in result) {
+      if (result.focus !== undefined) useDebugStore.getState().setFocusAddress(result.focus);
+      if ('file' in result) selectSourceFile(result.file, args.format === 'mixed' ? 'mixed' : 'source');
+      else fw.setCodeViewMode('disassembly');
+      dockController.openOrFocusPanel('code-disasm');
+    }
+    return { ...before, ...result };
+  }
+  if (name === 'insight_inspect') {
+    const address = symbolAddress(elf, args.target!, pc);
+    const length = args.length ?? 64;
+    const info = resolveAddress(elf, address, args.format === 'memory' ? length : 1);
+    if (args.format === 'memory') {
+      const { data, method, bus } = await memory(address, length);
+      const content = memoryData(data, args.scalar ?? 'u32');
+      await verify();
+      useDebugStore.setState((s) => ({
+        hardwareMemorySlice: { baseAddr: address, data, name: 'MCP', writable: false },
+        memoryFocusAddr: address,
+        memoryRevision: s.memoryRevision + 1,
+      }));
+      dockController.openOrFocusPanel('memory-hex');
+      return {
+        ...before,
+        ...info,
+        ...content,
+        method,
+        bus,
+        summary: method + ' · ' + hex32(address) + ' · ' + length + ' B',
+        evidence: content.ascii,
+      };
+    }
+    const code = args.format === 'code' ? codeAround(elf, address) : undefined;
+    await verify();
+    if (code) {
+      useDebugStore.getState().setFocusAddress(address);
+      fw.setCodeViewMode('disassembly');
+      dockController.openOrFocusPanel('code-disasm');
+    }
+    return {
+      ...before,
+      ...info,
+      code,
+      summary: [hex32(address), ...info.symbols.map((s) => s.name)].join(' · '),
+      evidence: code?.find((row) => row.address === hex32(address))?.instruction,
+    };
+  }
+  if (args.thread) await inspectStoppedTasks();
+  const rtos = useDebugStore.getState().hardwareRtosSnapshot;
+  const task = rtos?.tasks.find((t) => t.id === args.thread);
+  if (args.thread && !task) throw Error('No validated task with this ID');
+  const saved = !!task && task.id !== rtos?.activeTaskId;
+  const frames = saved ? task.stackFrames : hardwareCallStack;
+  const index = args.frame ?? 0;
+  const frame = frames?.[index];
+  if ((saved || index) && !frame) throw Error('No saved frame at this index');
+  const pending: string[] = [];
+  const items: Result[] = [];
+  for (const input of args.expressions!) {
+    const expression = input.trim();
+    const failed = (error: string) => ({ expression, ok: false, error });
+    const root = expression.split(/[.[]/)[0];
+    const local = frame && localHover(frame, expression);
+    const unavailable = frame?.unavailableLocals?.find((v) => v.name === root);
+    if (unavailable) {
+      items.push(failed(unavailable.reason));
+      continue;
+    }
+    if (local) {
+      items.push({
+        ...local,
+        expression,
+        method: 'DWARF snapshot',
+        byteSize: frame!.locals!.find((v) => v.name === expression)!.byteSize,
+      });
+      continue;
+    }
+    if (frame?.locals?.some((v) => v.name === root)) {
+      items.push(failed('Ambiguous or non-addressable local'));
+      continue;
+    }
+    const objects = frame?.objects?.filter((v) => v.name === root) ?? [];
+    const globals =
+      elf.dwarfVariables?.filter((v) => v.scope === 'global' && v.name === root && v.address !== undefined) ??
+      [];
+    if (objects.length > 1 || (!objects.length && globals.some((v) => v.address !== globals[0]!.address))) {
+      items.push(failed('Ambiguous variable'));
+      continue;
+    }
+    const object = objects[0];
+    const variable = object ? elf.dwarfVariables?.[object.index] : globals[0];
+    if (
+      variable &&
+      expression === root &&
+      (variable.array || variable.localFields?.length || elf.dwarfTypes?.[variable.typeName]?.fields?.length)
+    ) {
+      const address = object?.address ?? variable.address!;
+      items.push({
+        expression,
+        ok: true,
+        method: 'DWARF layout',
+        formatted: variable.typeName + ' @ ' + hex32(address),
+        ...layout(elf, variable, address),
+      });
+      continue;
+    }
+    if (object || saved || index) {
+      // Saved frames must never fall through to the live hart's register context.
+      const path = variable && watchPath(elf, expression, object && { ...variable, address: object.address });
+      if (!path) {
+        items.push(failed('Unavailable path in selected frame'));
+        continue;
+      }
+      const byteSize = widthOf(path.type);
+      const { data, method } = await memory(path.address, byteSize);
+      const raw = memoryData(data, path.type);
+      const value = raw.values[0];
+      const bits = '0x' + raw.hex.split(' ').reverse().join('');
+      const row = {
+        expression,
+        ok: true,
+        formatted: path.type === 'hex32' ? bits : String(value),
+        value,
+        hex: bits,
+        address: path.address,
+        byteSize,
+        method,
+        typeName: path.type,
+      };
+      items.push(row);
+      continue;
+    }
+    pending.push(expression);
+    items.push({ expression, ok: false });
+  }
+  if (pending.length) {
+    if (!valid()) throw Error('Stop changed');
+    const replies = await client.evaluateBatch(elf.nativeImageId, pc, Number(stopId.split('/')[2]), pending);
+    if (replies.length !== pending.length) throw Error('Incomplete evaluation');
+    for (const item of items) if (!item.ok && !item.error) Object.assign(item, replies.shift());
+  }
+  await verify();
+  useQueryPreview.setState({ snapshot, items });
+  dockController.openOrFocusPanel('watch-locals');
+  const evidence = items.map((r) => r.expression + ' = ' + (r.formatted ?? r.error)).join(' · ');
+  return {
+    ...before,
+    items,
+    thread: task?.id ?? rtos?.activeTaskId,
+    frame: index,
+    function: frame?.functionName,
+    frames: frames?.map((f) => ({ function: f.functionName, pc: hex32(f.address) })),
+    summary: evidence.slice(0, 110),
+    evidence,
+  };
+}

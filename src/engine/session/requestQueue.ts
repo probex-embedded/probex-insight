@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { supportsFrame } from '../platform';
+import { targetProfile } from '../targetProfile';
+import {
+  decodeProbeXFrame,
+  describeProbeXFrame,
+  encodeProbeXFrame,
+  formatHexPreview,
+  isSessionFaultFrame,
+  ProbeXFlags,
+  ProbeXFrame,
+  ProbeXRiscvOp,
+  ProbeXStatus,
+  ProbeXTunnel,
+  statusName,
+} from '../probexProtocol';
+import type {
+  ProbeXConnectionLink,
+  ProbeXDiscoveredSession,
+  IProbeXFrameTransport,
+  ProbeXClientCallbacks,
+} from '../probeTypes';
+
+export class ProbeXResponseError extends Error {
+  constructor(readonly frame: ProbeXFrame) {
+    super(`ProbeX error ${statusName(frame.aux)} (tunnel=0x${frame.tunnelId.toString(16)} op=0x${frame.opcode.toString(16)})`);
+  }
+}
+
+export class ProbeXTimeout extends Error {}
+
+interface PendingReq {
+  tunnelId: number;
+  opcode: number;
+  resolve: (frame: ProbeXFrame) => void;
+  reject: (err: Error) => void;
+  startedAt: number;
+  timer: number;
+}
+
+export abstract class RequestQueue {
+  protected abstract handleStreamFrame(frame: ProbeXFrame, raw: Uint8Array): void;
+  protected abstract samplingFailed(message: string): void;
+
+  protected transport: IProbeXFrameTransport;
+  protected callbacks: ProbeXClientCallbacks;
+  private nextTag = 1;
+  private pending = new Map<number, PendingReq>();
+  protected session: ProbeXDiscoveredSession | null = null;
+  abstract getActiveStreamTag(): number | null;
+  protected wireLoggingEnabled = true;
+  get targetId() { return this.callbacks.targetChipId?.() ?? ''; }
+  constructor(transport: IProbeXFrameTransport, callbacks: ProbeXClientCallbacks) {
+    this.transport = transport;
+    this.callbacks = callbacks;
+  }
+
+  public setWireLoggingEnabled(enabled: boolean): void {
+    this.wireLoggingEnabled = enabled;
+  }
+
+  public isWireLoggingEnabled(): boolean {
+    return this.wireLoggingEnabled;
+  }
+
+  public getSession(): ProbeXDiscoveredSession | null {
+    return this.session;
+  }
+
+  public isConnected(): boolean {
+    return this.transport.isOpen();
+  }
+
+  public getLinkKind(): ProbeXConnectionLink {
+    return this.transport.linkKind;
+  }
+
+  protected allocTag(): number {
+    const tag = this.nextTag;
+    this.nextTag = this.nextTag >= 0x7fff ? 1 : this.nextTag + 1;
+    return tag;
+  }
+
+  protected allowsFrame(tunnel: number, opcode: number, payload: Uint8Array) {
+    return supportsFrame(this.targetId, tunnel, opcode, payload);
+  }
+
+  public async request(
+    tunnelId: number,
+    opcode: number,
+    payload: Uint8Array = new Uint8Array(0),
+    aux = 0,
+    timeoutMs = 3500
+  ): Promise<ProbeXFrame> {
+    if (!this.transport.isOpen()) {
+      throw new Error('ProbeX V2.0 session is not connected');
+    }
+    if (this.session?.reconnectRequired && !(tunnelId === ProbeXTunnel.RiscvDebug &&
+        (opcode === ProbeXRiscvOp.HALT || opcode === ProbeXRiscvOp.GET_HART_STATUS))) {
+      throw Error('Disconnect and reconnect before continuing');
+    }
+    if (!this.allowsFrame(tunnelId, opcode, payload))
+      throw Error('当前版本不支持此调试接口');
+    const tag = this.allocTag();
+    const frame: ProbeXFrame = {
+      tunnelId,
+      flags: ProbeXFlags.REQ,
+      tag,
+      opcode,
+      aux,
+      payload,
+    };
+    const encoded = encodeProbeXFrame(frame);
+
+    this.callbacks.onMetricsDelta({ rpcTx: 1 });
+    if (this.wireLoggingEnabled) {
+      this.callbacks.onWireLog({
+        direction: 'TX',
+        raw: formatHexPreview(encoded, 28),
+        summary: describeProbeXFrame(frame),
+      });
+    }
+
+    const promise = new Promise<ProbeXFrame>((resolve, reject) => {
+      const timer = globalThis.setTimeout(() => {
+        this.pending.delete(tag);
+        reject(
+          new ProbeXTimeout(
+            `ProbeX timeout waiting for tunnel=0x${tunnelId.toString(16)} op=0x${opcode.toString(16)} tag=${tag}`
+          )
+        );
+      }, timeoutMs) as unknown as number;
+      this.pending.set(tag, { tunnelId, opcode, resolve, reject, startedAt: performance.now(), timer });
+    });
+
+    const prepareCpu1 = tunnelId === ProbeXTunnel.RiscvDebug && opcode === ProbeXRiscvOp.SELECT_HART &&
+      targetProfile(this.targetId).release === 'rom-park-v1' &&
+      this.session?.activeTransport?.idcodeOrDpidr === targetProfile(this.targetId).idcode;
+    void this.transport.sendFrame(encoded, prepareCpu1 || undefined).catch((err) => {
+      const pending = this.pending.get(tag);
+      if (pending) {
+        this.pending.delete(tag);
+        globalThis.clearTimeout(pending.timer);
+        pending.reject(err);
+      }
+    });
+    return promise;
+  }
+
+  public async sendRawRequest(
+    tunnelId: number,
+    opcode: number,
+    payload: Uint8Array,
+    aux = 0
+  ): Promise<ProbeXFrame> {
+    return this.request(tunnelId, opcode, payload, aux);
+  }
+
+  protected handleIncomingBytes(raw: Uint8Array): void {
+    const frame = decodeProbeXFrame(raw);
+    if (!frame) return;
+
+    this.callbacks.onMetricsDelta({ framesRx: 1, bytesRx: raw.byteLength });
+
+    if (isSessionFaultFrame(frame)) {
+      this.callbacks.onWireLog({
+        direction: 'SYS',
+        raw: formatHexPreview(raw, 16),
+        summary: 'SESSION_FAULT (tag=0, LENGTH_MISMATCH) — session reset required',
+      });
+      this.rejectAllPending(new Error('ProbeX SESSION_FAULT (LENGTH_MISMATCH)'));
+      return;
+    }
+
+    const typeBits = frame.flags & ProbeXFlags.TYPE_MASK;
+
+    if (typeBits === ProbeXFlags.STREAM) {
+      this.handleStreamFrame(frame, raw);
+      return;
+    }
+
+    if (frame.tag === this.getActiveStreamTag() && frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP &&
+        typeBits === ProbeXFlags.RESP && frame.aux !== ProbeXStatus.OK) {
+      this.samplingFailed(statusName(frame.aux));
+      return;
+    }
+    const pending = this.pending.get(frame.tag);
+    if (this.wireLoggingEnabled) {
+      this.callbacks.onWireLog({
+        direction: 'RX',
+        raw: formatHexPreview(raw, 28),
+        summary: describeProbeXFrame(frame),
+      });
+    }
+
+    if (!pending || typeBits !== ProbeXFlags.RESP || frame.tunnelId !== pending.tunnelId ||
+        frame.opcode !== pending.opcode) return;
+    this.pending.delete(frame.tag);
+    globalThis.clearTimeout(pending.timer as unknown as ReturnType<typeof setTimeout>);
+    const latencyMs = performance.now() - pending.startedAt;
+    this.callbacks.onMetricsDelta({ rpcRx: 1, latencyMs });
+
+    if ((frame.flags & ProbeXFlags.ERROR) !== 0 || frame.aux !== ProbeXStatus.OK) {
+      pending.reject(new ProbeXResponseError(frame));
+      return;
+    }
+    pending.resolve(frame);
+  }
+
+  protected rejectAllPending(err: Error): void {
+    for (const [, p] of this.pending) {
+      globalThis.clearTimeout(p.timer as unknown as ReturnType<typeof setTimeout>);
+      p.reject(err);
+    }
+    this.pending.clear();
+  }
+
+}

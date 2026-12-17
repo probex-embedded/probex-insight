@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! Local RSP adapter. The USB session owns execution, hart selection and receipts.
+#[path = "rsp.rs"]
+mod rsp;
+use crate::probex_usb::ProbeXUsbState;
+use crate::rv32;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, State};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const TUNNEL_RISCV_DEBUG: u8 = 0x01;
+#[path = "gdb_threads.rs"]
+pub mod threads;
+use threads::{Thread, Threads};
+#[derive(Clone, Serialize)]
+pub struct GdbServerStatus {
+    pub running: bool,
+    pub bind_addr: String,
+    pub port: u16,
+    pub arch: String,
+    pub client_connected: bool,
+    pub packets_handled: u64,
+    pub thread_count: usize,
+}
+
+pub struct GdbServerState {
+    task: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    running: Arc<AtomicBool>,
+    client_connected: Arc<AtomicBool>,
+    packets_handled: Mutex<u64>,
+    port: Arc<Mutex<u16>>,
+}
+
+impl Default for GdbServerState {
+    fn default() -> Self {
+        Self {
+            task: Default::default(),
+            running: Arc::new(AtomicBool::new(false)),
+            client_connected: Arc::new(AtomicBool::new(false)),
+            packets_handled: Mutex::new(0),
+            port: Arc::new(Mutex::new(3333)),
+        }
+    }
+}
+
+async fn send(stream: &mut (impl tokio::io::AsyncWrite + Unpin), frame: &str) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), stream.write_all(frame.as_bytes())).await,
+        Ok(Ok(()))
+    )
+}
+
+fn build_target_xml() -> String {
+    let mut xml = String::with_capacity(2048);
+    xml.push_str("<?xml version=\"1.0\"?>");
+    xml.push_str("<target version=\"1.0\">");
+    xml.push_str("<architecture>riscv:rv32</architecture>");
+    xml.push_str("<feature name=\"org.gnu.gdb.riscv.cpu\">");
+    for i in 0..32u32 {
+        let name = match i {
+            0 => "zero".to_string(),
+            1 => "ra".to_string(),
+            2 => "sp".to_string(),
+            3 => "gp".to_string(),
+            4 => "tp".to_string(),
+            _ => format!("x{}", i),
+        };
+        xml.push_str(&format!(
+            "<reg name=\"{}\" bitsize=\"32\" regnum=\"{}\"/>",
+            name, i
+        ));
+    }
+    xml.push_str("<reg name=\"pc\" bitsize=\"32\" regnum=\"32\" type=\"code_ptr\"/>");
+    xml.push_str("</feature>");
+    xml.push_str("</target>");
+    xml
+}
+
+fn slice_qxfer(content: &str, offset_hex: &str, len_hex: &str) -> String {
+    let offset = usize::from_str_radix(offset_hex, 16).unwrap_or(0);
+    let len = usize::from_str_radix(len_hex, 16).unwrap_or(1024).min(1536);
+    let bytes = content.as_bytes();
+    if offset >= bytes.len() {
+        return "l".to_string();
+    }
+    let end = (offset + len).min(bytes.len());
+    let prefix = if end >= bytes.len() { 'l' } else { 'm' };
+    format!("{}{}", prefix, String::from_utf8_lossy(&bytes[offset..end]))
+}
+
+fn bytes_to_hex(data: &[u8]) -> String {
+    let mut s = String::with_capacity(data.len() * 2);
+    for b in data {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+// A TCP connection cannot follow a reopened probe.
+struct GdbUsb<'a> {
+    usb: &'a ProbeXUsbState,
+    memory: Option<&'a str>,
+    session: u32,
+}
+
+type Point = (u8, u32, u32);
+
+// Each implementation is bound to one session. Protocol parsing, receipts,
+// retransmission and disconnect cleanup are shared by TCP and replay.
+trait Target {
+    async fn current(&self) -> bool;
+    async fn threads(&self) -> Option<Arc<Threads>>;
+    async fn writable(&self, addr: u32, len: usize) -> bool;
+    async fn trigger(&self, install: bool, args: &[u8]) -> Result<Vec<u8>, String>;
+    async fn publish(&self, points: Vec<Point>);
+    async fn transact_v2_frame(
+        &self,
+        tunnel: u8,
+        op: u8,
+        aux: u8,
+        body: &[u8],
+        timeout: u64,
+    ) -> Result<Vec<u8>, String>;
+
+    async fn registers(&self) -> Option<Vec<u8>> {
+        let data = self
+            .transact_v2_frame(1, rv32::REG_BATCH, 0, &rv32::batch(rv32::CORE), 1500)
+            .await
+            .ok()?;
+        Some(
+            rv32::registers(&data, rv32::CORE)
+                .ok()?
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+        )
+    }
+
+    async fn control(&self, action: u8) -> Result<bool, String> {
+        // 0x3a is a trigger transaction, not a hart control command.
+        let (op, body): (u8, &[u8]) = match action {
+            1 => (8, &[]),
+            2 => (9, &[]),
+            3 => (10, &[1]),
+            6 => (7, &[]),
+            _ => return Err("Invalid control".into()),
+        };
+        let reply = self
+            .transact_v2_frame(TUNNEL_RISCV_DEBUG, op, 0, body, 1000)
+            .await?;
+        Ok(reply.get(8).ok_or("Short hart control reply")? & 1 != 0)
+    }
+}
+
+impl Target for GdbUsb<'_> {
+    async fn current(&self) -> bool {
+        self.usb.current_session().await == Some(self.session)
+    }
+    async fn threads(&self) -> Option<Arc<Threads>> {
+        self.usb.gdb_threads(Some(self.session)).await
+    }
+    async fn writable(&self, addr: u32, len: usize) -> bool {
+        let Some(map) = self.memory else { return false };
+        self.usb.gdb_ram(self.session, map, addr, len).await
+    }
+    async fn trigger(&self, install: bool, args: &[u8]) -> Result<Vec<u8>, String> {
+        self.usb.gdb_trigger(self.session, install, args).await
+    }
+    async fn publish(&self, points: Vec<Point>) {
+        self.usb.publish_points(self.session, points).await;
+    }
+    async fn transact_v2_frame(
+        &self,
+        tunnel: u8,
+        op: u8,
+        aux: u8,
+        body: &[u8],
+        timeout: u64,
+    ) -> Result<Vec<u8>, String> {
+        self.usb
+            .transact_v2_frame(self.session, tunnel, op, aux, body, timeout)
+            .await
+    }
+}
+
+#[derive(Default)]
+struct GdbSessionContext {
+    rv_points: HashMap<(u8, u32, u32), Vec<u8>>,
+    awaiting_stop: bool,
+    thread_aware: bool,
+    selected_thread: u32,
+    resume_thread: u32,
+    cursor: usize,
+}
+
+impl GdbSessionContext {
+    async fn stop_reply(&self, usb: &impl Target, signal: u8) -> String {
+        // Simple clients expect Sxx. GDB needs the active thread even on
+        // the initial stop, before it has enumerated tasks.
+        if !self.thread_aware {
+            return format!("S{signal:02x}");
+        }
+        match usb.threads().await {
+            Some(threads) => format!("T{signal:02x}thread:{:x};", threads.active()),
+            None => "E01".into(),
+        }
+    }
+}
+
+fn rv_point_args(kind: u8, addr: u32, size: u32) -> Option<[u8; 14]> {
+    let access = match kind {
+        0 | 1 if addr & 1 == 0 => 4,
+        2 => 2,
+        3 => 1,
+        4 => 3,
+        _ => return None,
+    };
+    let mut args = [0; 14];
+    args[..4].copy_from_slice(&[access, 1, 0, 1]);
+    let mut address = addr;
+    if access != 4 {
+        if !matches!(size, 1 | 2 | 4) || addr & (size - 1) != 0 {
+            return None;
+        }
+        if size > 1 {
+            args[8] = 1;
+            address |= size / 2 - 1;
+        }
+    }
+    args[10..].copy_from_slice(&address.to_le_bytes());
+    Some(args)
+}
+
+// A single hart can only execute one action. GNU GDB may append a
+// default continue for other threads when stepping a specific thread.
+fn run_action(cmd: &str) -> Option<&str> {
+    let Some(actions) = cmd.strip_prefix("vCont;") else {
+        return Some(cmd);
+    };
+    if matches!(actions, "c" | "s" | "t") {
+        return Some(actions);
+    }
+    let (action, thread) = actions.split_once(':')?;
+    let thread = if action == "s" {
+        thread.strip_suffix(";c").unwrap_or(thread)
+    } else {
+        thread
+    };
+    (matches!(action, "c" | "s" | "t")
+        && (thread == "-1"
+            || (!thread.is_empty()
+                && thread.bytes().all(|b| b.is_ascii_hexdigit())
+                && u32::from_str_radix(thread, 16).is_ok())))
+    .then_some(action)
+}
+
+#[test]
+fn reject_ambiguous_run_requests() {
+    assert_eq!(run_action("vCont;s:1;c"), Some("s"));
+    assert_eq!(run_action("vCont;c:-1"), Some("c"));
+    for cmd in ["vCont;s:", "vCont;c:xyz", "vCont;t:1;c", "vCont;s:1;s:2"] {
+        assert_eq!(run_action(cmd), None);
+    }
+}
+
+async fn handle_gdb_command(
+    cmd: &str,
+    raw_cmd_bytes: &[u8],
+    usb: &impl Target,
+    ctx: &mut GdbSessionContext,
+) -> String {
+    if !usb.current().await {
+        return "E01".into();
+    }
+
+    if cmd.starts_with("qSupported") {
+        if let Some(features) = cmd.strip_prefix("qSupported:") {
+            ctx.thread_aware |= features
+                .split(';')
+                .any(|feature| feature == "QThreadEvents+");
+        }
+        return "PacketSize=1000;vContSupported+;QStartNoAckMode+;qXfer:features:read+".to_string();
+    }
+    if let Some(rest) = cmd.strip_prefix("qXfer:features:read:target.xml:") {
+        let mut parts = rest.split(',');
+        let off = parts.next().unwrap_or("0");
+        let len = parts.next().unwrap_or("400");
+        return slice_qxfer(&build_target_xml(), off, len);
+    }
+    if cmd == "?" {
+        return match usb.control(6).await {
+            Ok(true) => ctx.stop_reply(usb, 5).await,
+            _ => "E01".into(),
+        };
+    }
+    if cmd == "qAttached" {
+        return "1".to_string();
+    }
+    let Some(threads) = usb.threads().await else {
+        return "E01".into();
+    };
+    if cmd == "qfThreadInfo" {
+        ctx.thread_aware = true;
+    }
+    if let Some(response) = threads.query(
+        cmd,
+        &mut ctx.selected_thread,
+        &mut ctx.resume_thread,
+        &mut ctx.cursor,
+    ) {
+        return response;
+    }
+    if (cmd.starts_with('P') || cmd.starts_with('M') || cmd == "X")
+        && !threads.can_run(ctx.selected_thread)
+    {
+        return "E01".into();
+    }
+    if cmd.starts_with("vFlash") {
+        return "E01".into();
+    }
+    if cmd == "g" || cmd.starts_with('p') {
+        let idx = if cmd == "g" {
+            None
+        } else {
+            let Some(n) = rsp::number(&cmd[1..]) else {
+                return "E01".into();
+            };
+            match n {
+                0..=32 => Some(n as usize),
+                _ => return "E01".into(),
+            }
+        };
+        if let Some(saved) = threads.saved(ctx.selected_thread, idx) {
+            return saved;
+        }
+        let Some(regs) = usb.registers().await else {
+            return "E01".into();
+        };
+        return match idx {
+            Some(i) => bytes_to_hex(&regs[i * 4..i * 4 + 4]),
+            None => bytes_to_hex(&regs),
+        };
+    }
+    if let Some(rest) = cmd.strip_prefix('P') {
+        let Some((reg, hex)) = rest.split_once('=') else {
+            return "E01".into();
+        };
+        let (Some(reg), Some(data)) = (rsp::number(reg), rsp::hex(hex.as_bytes())) else {
+            return "E01".into();
+        };
+        let Some(body) = rv32::write_register(reg as usize, &data) else {
+            return "E01".into();
+        };
+        return match usb
+            .transact_v2_frame(1, rv32::WRITE_REGS, 0, &body, 1000)
+            .await
+        {
+            Ok(reply) if reply == [1, 0, 0] => "OK",
+            _ => "E01",
+        }
+        .into();
+    }
+    if let Some(rest) = cmd.strip_prefix('m') {
+        let Some((addr, len)) = rsp::span(rest) else {
+            return "E01".into();
+        };
+        let Some(body) = rv32::memory(addr, len, None) else {
+            return "E01".into();
+        };
+        return match usb
+            .transact_v2_frame(1, rv32::READ_CPU, 0, &body, 1500)
+            .await
+        {
+            Ok(data) if data.len() == len => bytes_to_hex(&data),
+            _ => "E0E".into(),
+        };
+    }
+    if cmd.starts_with(['M', 'X']) {
+        let Some((addr, data)) = rsp::write(raw_cmd_bytes) else {
+            return "E01".into();
+        };
+        let ok = {
+            if !usb.writable(addr, data.len()).await {
+                return "E0E".into();
+            }
+            let Some(body) = rv32::memory(addr, data.len(), Some(&data)) else {
+                return "E01".into();
+            };
+            matches!(usb.transact_v2_frame(1,rv32::WRITE_CPU,0,&body,1500).await,Ok(reply) if reply.is_empty())
+        };
+        return if ok { "OK" } else { "E0E" }.into();
+    }
+    if matches!(cmd.as_bytes(), [b'Z' | b'z', b'0'..=b'4', b',', ..]) {
+        let install = cmd.starts_with('Z');
+        let kind = cmd.as_bytes()[1] - b'0';
+        let Some((address, width)) = cmd[3..].split_once(',') else {
+            return "E01".into();
+        };
+        let (Ok(addr), Ok(size)) = (
+            u32::from_str_radix(address, 16),
+            u32::from_str_radix(width, 16),
+        ) else {
+            return "E01".into();
+        };
+        let key = (kind, addr, size);
+        if install {
+            if ctx.rv_points.contains_key(&key) {
+                return "OK".into();
+            }
+            let Some(args) = rv_point_args(kind, addr, size) else {
+                return "E01".into();
+            };
+            match usb.trigger(true, &args).await {
+                Ok(remove) => {
+                    ctx.rv_points.insert(key, remove);
+                }
+                Err(_) => return "E0E".into(),
+            }
+        } else if let Some(remove) = ctx.rv_points.get(&key) {
+            if !remove.is_empty() && usb.trigger(false, remove).await.is_err() {
+                return "E01".into();
+            }
+            ctx.rv_points.remove(&key);
+        }
+        return "OK".into();
+    }
+    let Some(action) = run_action(cmd) else {
+        return "E01".into();
+    };
+    if action == "t" && cmd.starts_with("vCont;") {
+        ctx.awaiting_stop = false;
+        return match usb.control(1).await {
+            Ok(true) => ctx.stop_reply(usb, 2).await,
+            _ => "E01".into(),
+        };
+    }
+    if matches!(action, "s" | "c") {
+        let id = match cmd
+            .split_once(':')
+            .map(|(_, v)| v.split(';').next().unwrap())
+        {
+            Some("-1") => 0,
+            Some(v) => rsp::number(v).unwrap_or(u32::MAX),
+            None if cmd.starts_with("vCont;") => 0,
+            None => ctx.resume_thread,
+        };
+        if !threads.can_run(id) {
+            return "E01".into();
+        }
+        ctx.selected_thread = 0;
+        ctx.resume_thread = 0;
+    }
+    if action == "s" {
+        return match usb.control(3).await {
+            Ok(true) => ctx.stop_reply(usb, 5).await,
+            _ => "E01".into(),
+        };
+    }
+    if action == "c" {
+        return match usb.control(2).await {
+            Ok(true) => ctx.stop_reply(usb, 5).await,
+            Ok(false) => {
+                ctx.awaiting_stop = true;
+                String::new()
+            }
+            Err(_) => "E01".into(),
+        };
+    }
+    if cmd == "QStartNoAckMode" || cmd == "k" || cmd == "D" || cmd == "vCont?" {
+        if cmd == "vCont?" {
+            return "vCont;c;s;t".to_string();
+        }
+        return "OK".to_string();
+    }
+    String::new()
+}
+
+async fn serve_gdb_client(
+    stream: TcpStream,
+    memory: Option<String>,
+    expected_session: u32,
+    app: AppHandle,
+) {
+    let server = app.state::<GdbServerState>();
+    let state = app.state::<ProbeXUsbState>();
+    let Ok((session, lease)) = state.claim_gdb(expected_session).await else {
+        return;
+    };
+    let usb = GdbUsb {
+        usb: &state,
+        session,
+        memory: memory.as_deref(),
+    };
+    let _ = stream.set_nodelay(true);
+    let clean = serve_session(stream, &usb, &server).await;
+    state.release_gdb(session, lease, clean).await;
+}
+
+async fn serve_session(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    usb: &impl Target,
+    server: &GdbServerState,
+) -> bool {
+    let running = &server.running;
+    let packets_handled = &server.packets_handled;
+    let mut buf = [0u8; 4096];
+    let mut decoder = rsp::Decoder::default();
+    let mut replies = rsp::Replies::default();
+    let mut last_request = None;
+    let mut ctx = GdbSessionContext::default();
+    'socket: while running.load(Ordering::Relaxed) {
+        if !usb.current().await {
+            break;
+        }
+        let delay = if ctx.awaiting_stop { 12 } else { 200 };
+        match tokio::time::timeout(Duration::from_millis(delay), stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
+                for &byte in &buf[..n] {
+                    use rsp::Event::*;
+                    let Some(event) = decoder.push(byte) else {
+                        continue;
+                    };
+                    let mut close = false;
+                    let response = match event {
+                        Ack => {
+                            replies.pending = None;
+                            last_request = None;
+                            continue;
+                        }
+                        Nack => {
+                            if let Some(frame) = &replies.pending {
+                                if !send(&mut stream, frame).await {
+                                    break 'socket;
+                                }
+                            }
+                            continue;
+                        }
+                        Invalid => {
+                            if replies.no_ack || !send(&mut stream, "-").await {
+                                break 'socket;
+                            }
+                            continue;
+                        }
+                        Interrupt => {
+                            ctx.awaiting_stop = false;
+                            last_request = None;
+                            match usb.control(1).await {
+                                Ok(true) => ctx.stop_reply(usb, 2).await,
+                                _ => "E01".into(),
+                            }
+                        }
+                        Packet(raw) => {
+                            if !replies.no_ack {
+                                if !send(&mut stream, "+").await {
+                                    break 'socket;
+                                }
+                                if last_request.as_ref() == Some(&raw) {
+                                    if let Some(frame) = &replies.pending {
+                                        if !send(&mut stream, frame).await {
+                                            break 'socket;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            let cmd = if raw.starts_with(b"X") {
+                                "X"
+                            } else if raw.is_ascii() {
+                                std::str::from_utf8(&raw).unwrap_or("")
+                            } else {
+                                "invalid-encoding"
+                            };
+                            if let Ok(mut count) = packets_handled.lock() {
+                                *count += 1;
+                            }
+                            let result = if cmd == "invalid-encoding"
+                                || (ctx.awaiting_stop && !cmd.starts_with("vCont;t"))
+                            {
+                                "E01".into()
+                            } else {
+                                let reply = handle_gdb_command(cmd, &raw, usb, &mut ctx).await;
+                                if reply == "OK" && cmd.starts_with(['Z', 'z']) {
+                                    let points = ctx.rv_points.keys().copied().collect();
+                                    usb.publish(points).await;
+                                }
+                                reply
+                            };
+                            if cmd == "QStartNoAckMode" && result == "OK" {
+                                replies.no_ack = true;
+                            }
+                            close = matches!(cmd, "D" | "k");
+                            if !replies.no_ack {
+                                last_request = Some(raw);
+                            }
+                            if ctx.awaiting_stop && result.is_empty() {
+                                continue;
+                            }
+                            result
+                        }
+                    };
+                    if !send(&mut stream, &replies.frame(&response)).await || close {
+                        break 'socket;
+                    }
+                }
+            }
+            Err(_) if ctx.awaiting_stop => {
+                let result = match usb.control(6).await {
+                    Ok(false) => continue,
+                    Ok(true) => ctx.stop_reply(usb, 5).await,
+                    Err(_) => "E01".into(),
+                };
+                ctx.awaiting_stop = false;
+                if !send(&mut stream, &replies.frame(&result)).await {
+                    break;
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    // Firmware requires a halted hart to restore comparator fingerprints.
+    // If a client disappears with owned points, recover them before releasing
+    // execution. Never resume an ambiguous stop on the client's behalf.
+    let mut clean = true;
+    if ctx.rv_points.values().any(|r| !r.is_empty()) && !matches!(usb.control(6).await, Ok(true)) {
+        clean = matches!(usb.control(1).await, Ok(true));
+    }
+    for remove in ctx.rv_points.values() {
+        if remove.is_empty() {
+            continue;
+        }
+        clean &= usb.trigger(false, remove).await.is_ok();
+    }
+    clean
+}
+
+#[tauri::command]
+pub async fn probex_gdb_server_start(
+    port: u16,
+    arch: Option<String>,
+    memory: Option<String>,
+    app: AppHandle,
+    state: State<'_, GdbServerState>,
+) -> Result<GdbServerStatus, String> {
+    let mut task = state.task.lock().await;
+    if state.running.load(Ordering::SeqCst) {
+        return probex_gdb_server_status(state.clone(), app.state()).await;
+    }
+    let expected_session = app
+        .state::<ProbeXUsbState>()
+        .current_session()
+        .await
+        .ok_or("Attach a target before starting GDB")?;
+    let bind_port = if port == 0 { 3333 } else { port };
+    if arch.as_deref() != Some("RISCV_RV32") {
+        return Err("Only HPMicro RV32 targets are enabled".into());
+    }
+    if !memory
+        .as_deref()
+        .is_some_and(crate::probex_usb::session::known_map)
+    {
+        return Err("GDB requires a supported target memory map".into());
+    }
+    let bind_addr = format!("127.0.0.1:{}", bind_port);
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .map_err(|e| format!("无法监听 GDB RSP 端口 {}: {}", bind_addr, e))?;
+
+    if let Ok(mut p) = state.port.lock() {
+        *p = bind_port;
+    }
+    if let Ok(mut cnt) = state.packets_handled.lock() {
+        *cnt = 0;
+    }
+    state.running.store(true, Ordering::SeqCst);
+
+    let usb = app.state::<ProbeXUsbState>();
+    let count = usb
+        .gdb_threads(Some(expected_session))
+        .await
+        .map_or(0, |t| t.tasks.len());
+    let running = Arc::clone(&state.running);
+    let client_connected = Arc::clone(&state.client_connected);
+
+    *task = Some(tauri::async_runtime::spawn(async move {
+        while running.load(Ordering::SeqCst) {
+            if app.state::<ProbeXUsbState>().current_session().await != Some(expected_session) {
+                break;
+            }
+            match tokio::time::timeout(Duration::from_millis(200), listener.accept()).await {
+                Ok(Ok((stream, _peer))) => {
+                    client_connected.store(true, Ordering::SeqCst);
+                    serve_gdb_client(stream, memory.clone(), expected_session, app.clone()).await;
+                    client_connected.store(false, Ordering::SeqCst);
+                }
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+        client_connected.store(false, Ordering::SeqCst);
+        running.store(false, Ordering::SeqCst);
+    }));
+    drop(task);
+
+    Ok(server_status(&state, count))
+}
+
+#[tauri::command]
+pub async fn probex_gdb_server_stop(
+    state: State<'_, GdbServerState>,
+) -> Result<GdbServerStatus, String> {
+    let mut task = state.task.lock().await;
+    state.running.store(false, Ordering::SeqCst);
+    if let Some(handle) = task.take() {
+        let _ = handle.await;
+    }
+    state.client_connected.store(false, Ordering::SeqCst);
+    drop(task);
+    Ok(server_status(&state, 0))
+}
+
+#[tauri::command]
+pub async fn probex_gdb_update_threads(
+    session_id: u32,
+    revision: u64,
+    hart: u32,
+    threads: Vec<Thread>,
+    usb: State<'_, ProbeXUsbState>,
+) -> Result<usize, String> {
+    usb.update_threads(
+        session_id,
+        Threads {
+            revision,
+            hart,
+            tasks: threads,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn probex_gdb_server_status(
+    state: State<'_, GdbServerState>,
+    usb: State<'_, ProbeXUsbState>,
+) -> Result<GdbServerStatus, String> {
+    let thread_count = usb.gdb_threads(None).await.map_or(0, |t| t.tasks.len());
+    Ok(server_status(&state, thread_count))
+}
+fn server_status(state: &GdbServerState, thread_count: usize) -> GdbServerStatus {
+    let port = state.port.lock().map(|p| *p).unwrap_or(3333);
+    let packets_handled = state.packets_handled.lock().map(|c| *c).unwrap_or(0);
+    GdbServerStatus {
+        running: state.running.load(Ordering::SeqCst),
+        bind_addr: format!("127.0.0.1:{}", port),
+        port,
+        arch: "RISCV_RV32".into(),
+        client_connected: state.client_connected.load(Ordering::SeqCst),
+        packets_handled,
+        thread_count,
+    }
+}
+
+#[test]
+fn gdb_uses_rv32_trigger_layouts_and_napot_ranges() {
+    let instruction = rv_point_args(1, 0x2c46, 2).unwrap();
+    assert_eq!(
+        instruction,
+        [4, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x46, 0x2c, 0, 0]
+    );
+    let write = rv_point_args(2, 0x21fc00, 4).unwrap();
+    assert_eq!(write, [2, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0xfc, 0x21, 0]);
+    assert!(rv_point_args(2, 0x21fc01, 4).is_none());
+    assert!(rv_point_args(1, 0x2c47, 2).is_none());
+    assert!(rv_point_args(4, 0x21fc00, 0).is_none());
+}
+
+#[test]
+fn target_description_matches_the_rv32_register_packet() {
+    let xml = build_target_xml();
+    assert!(xml.contains("<architecture>riscv:rv32</architecture>"));
+    assert_eq!(xml.matches("<reg ").count(), 33);
+    assert!(xml.contains("regnum=\"32\""));
+}
+
+#[cfg(test)]
+mod replay;

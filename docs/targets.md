@@ -1,0 +1,106 @@
+# 支持的 SoC、能力矩阵与目标移植指南
+
+ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（涵盖 HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及对应官方 EVK 开发板）。所有 HPMicro 目标均使用统一的目标档案、能力协商模型与统一 XPI Flash 加载器。
+
+---
+
+## 1. 支持的 SoC 系列与开发板
+
+| 芯片系列 | 内核数 | 内核 ISA（按厂商 `coreArch` 规范化） | 内置开发板 | 内存映射 | 下载与复位 |
+| --- | :---: | --- | --- | --- | --- |
+| **HPM5100 系列** | 1 | RV32IMAFC + Zba/Zbb/Zbc/Zbs + XAndes（D25，单精度 FPU） | `hpm5100evk`（支持 cJTAG OScan1） | `hpm5151` | RAM 下载 + 统一 XPI Flash（`0xF00E0000`，`0xFCF90002 / 0x5 / 0x1000`）；复位策略 `ndm` |
+| **HPM5300 系列** | 1 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D25） | `hpm5301evklite`、`hpm5300evk` | `hpm5301` / `hpm5361` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90002 / 0x5 / 0x1000`） |
+| **HPM5E00 系列** | 1 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm5e00evk` | `hpm5e31` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，支持 `0x80000000` 与混合 Bank `0xB0000000`） |
+| **HPM6200 系列** | 1 | RV32IMAFDC + XAndes（D45） | `hpm6200evk` | `hpm6280` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`） |
+| **HPM6300 系列** | 1 | RV32IMAFDC + XAndes（D45） | `hpm6300evk` | `hpm6360` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`） |
+| **HPM6700/6400 系列** | 1–2 | RV32IMAFDC + XAndes（D45） | `hpm6750evk`、`hpm6750evk2`、`hpm6750evkmini` | `hpm6750` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`）；双核型号支持 CPU1 停驻释放 `rom-park-v1` |
+| **HPM6800 系列** | 1 | RV32IMAFDC + XAndes（D45） | `hpm6800evk` | `hpm6880` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90001 / 0x7 / 0x0`） |
+| **HPM6E00 系列** | 2 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm6e00evk` | `hpm6e80` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90001 / 0x7 / 0x0`） |
+| **HPM6P00 系列** | 1 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm6p00evk` | `hpm6p81` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90002 / 0x5 / 0x1000`） |
+
+> **说明**
+> - **统一 XPI Flash 加载器与自动探测**：HPMicro 全系列目录目标共用同一个位置无关的 RV32 统一加载器镜像 [`public/loaders/hpm_xpi_flash.bin`](../public/loaders/hpm_xpi_flash.bin)（SHA-256 校验固定）。运行时由 [`src/engine/hpmXpiLoader.ts`](../src/engine/hpmXpiLoader.ts) 传入目标显式声明的 `flash_init(flash_base, header, opt0, opt1, controller_base)` 配置参数，经目标 BootROM API 自动探测板载 NOR Flash 的容量、页大小与扇区大小（`flash_get_info`），再执行增量擦除、编程与回读校验，并在加载器占用 Core 0 ILM 时优先使用 Program Buffer 访问 CPU 本地内存。
+> - **调试接口**：HPMicro 全系列支持 4 线 JTAG；仅 **HPM5100 系列**支持 2 线 cJTAG（OScan1），其余系列（含 HPM6200、HPM6700/6400 等）均不支持 cJTAG。
+> - **芯片模式与开发板模式的区别**：开发板模式额外声明板载 NOR Flash 标称容量，下载前即可按板卡容量静态预检；芯片模式适用于自定义板卡，静态放行控制器地址窗口并在连接后以 `flash_get_info` 实测容量为准校验镜像范围。
+> - **固件下载**：所有 HPMicro 目录目标在探针固件支持复位事务（`resetTransaction`）与 `FENCE.I`、选中核 0 且未处于波形采样时，均支持 RAM 映像下载与统一 XPI Flash 烧录。
+> - **RTOS ABI**：所有 HPMicro 目录目标统一配置 `andes-rv32` RTOS ABI，可识别 FreeRTOS / ThreadX / µC/OS-III / RT-Thread 等已适配端口；具体功能仍取决于固件符号与目标能力位。
+> - 多款 HPMicro SoC（包括 HPM5100 与 HPM6700/6400 等系列）共用相同的 JTAG IDCODE（`0x1000563D`）；连接前请在顶栏或 **Hardware & Flash** 核对所选的具体目标型号。
+> - 协议与解析层（ELF/DWARF/SVD/FLM）在代码结构上保留了对 ARM Cortex-M 的复用能力，现阶段开放的目标支持范围为 HPMicro RV32 全系列，后续可按移植指南扩展其他架构。
+> - **ISA 元数据与校验模式**：各系列的 `coreArch` 由 `hpm_socs.yaml` 同步写入 `hpm-catalog.json`，目标选择器展示该 ISA 并自动应用到 ELF Inspector。ISA 面板提供“自动（显示覆盖）”（合并 SoC、ELF 属性与已解码指令，不报超出）、“按所选 SoC 校验”（仅以目标 ISA 为基线标出超集指令）以及由目标目录动态生成的 HPMicro 家族预设（D25 / D45+B / D45，含 `XAndes` 开关）；HPM5100（D25）仅支持单精度 FPU（HPM SDK 禁止 double FPU），目标校验基线不启用 D。
+
+### 1.1 统一内存映射与缓存策略
+
+前后端统一读取 [`src-tauri/src/hpm-catalog.json`](../src-tauri/src/hpm-catalog.json)（同步自 `probex-solution` 的 `boards.json` `workspace` 定义），获取各系列的片上 RAM 区间、硬件非缓存属性（`uncached`）与必要的 SBA 总线地址转换。区间为半开区间 `[start, end)`：
+
+- 硬件固定非缓存的 `ILM`、`DLM`、`AHB SRAM` 默认允许运行态 SBA 实时采样（Live Watch / SignalWave）；
+- 受 PMA 配置影响的 `AXI` / `Shared` / `APB` 等区域运行态默认禁止后台 SBA 读取，需停机经 Program Buffer 读取，或由 ELF `.noncacheable*` 段显式声明。
+
+---
+
+## 2. 调试器支持与动态能力矩阵
+
+ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**ProbeX Lite**、**ProbeX Plus**）。连接后，工作台通过 [`deviceCapabilities.ts`](../src/engine/deviceCapabilities.ts) 依据「目标档案 × 调试接口 × 调试器固件声明的能力位」一次性解析出本次会话的可用功能，并在 **Hardware & Flash** 展示能力摘要：
+
+| 功能模块 | 启用前提条件 |
+| --- | --- |
+| **运行控制 / 单步** | 调试器支持 RV32 执行控制与 `STEP` 能力 |
+| **复位（Reset）** | 目标配置 `reset: 'ndm'` 时需固件支持复位事务（`resetTransaction`），其余目标只需运行控制 |
+| **Live Watch (20 Hz)** | 固件支持强制 SBA 读取（`MEMORY_SBA_ONLY`）；可缓存或未确认属性的 RAM 自动降级为停机 Program Buffer 读取 |
+| **SignalWave 波形采样** | 固件支持周期区域采样（`0x2D`），启动时目标处于运行态且至少勾选 1 个可采样标量通道 |
+| **SEGGER RTT 终端** | 固件支持通过 SBA 读取控制块描述符；上行轮询与下行发送按能力位分别判断 |
+| **SEGGER SystemView** | Desktop 原生 USB + 双向 RTT 能力 + 已声明目标内存映射 + 停止内置 GDB 服务 + 固件含 `SysView` RTT 通道 |
+| **RTOS Awareness** | 目标已连接且目标档案配置了 `rtosAbi`（HPMicro 全系列配置 `andes-rv32`） |
+| **内置 GDB RSP 服务** | Desktop 原生 USB + 运行控制 + 已声明目标内存映射，目标暂停后可启动 |
+| **固件下载（RAM）** | 目标属于受支持的 HPMicro 目标档案 + 真实硬件链路（非虚拟探针）+ 固件支持复位事务与 `FENCE.I` + 当前选中核 0 + 未处于波形采集中 |
+| **XPI Flash 烧录** | 在上述固件下载条件基础上，目标具备显式声明的 XPI Bank 配置参数（HPMicro 全系列目录目标共用统一加载器 `xpi-v1`，按目标参数初始化并自动探测 NOR Flash 容量与扇区信息） |
+| **多核切换** | 目标配置包含多核拓扑 + 未处于周期波形采集中 |
+
+---
+
+## 3. 浏览器 WebUSB 与桌面端能力差异
+
+| 功能 | 浏览器 WebUSB | Desktop |
+| --- | --- | --- |
+| 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与会话管理，支持原生单步采集 |
+| ELF 与源码 | 手动提供文件，使用 TypeScript 解析。DWARF 5 的 `strx`、`addrx` 索引和复杂变量位置可能无法还原 | 使用 object 和 gimli，支持授权目录内按需关联源码及优化变量求值 |
+| 调用栈 | 支持基础 CFI 回溯，优化代码的帧和局部变量可能不完整 | 原生回溯与任务上下文解析，支持更多位置表达式 |
+| 采集与外部工具 | RTT 取决于探针能力。无原生 SystemView 采集、内置 GDB 服务或本机 MCP | 支持符合条件的 SystemView 采集、GDB 服务及本机 MCP，LAN 禁用 |
+
+两端都需要手动选择目标。具体能力取决于目标配置、固件和探针。
+
+---
+
+## 4. 目标目录元数据（`hpm-catalog.json`）
+
+`src-tauri/src/hpm-catalog.json` 同步自探针固件的目标目录（`probex-solution/host-tools/crates/probex-targets` 的 `boards.json` 与 `xpi_manifest.json`，许可声明见 [PROBEX-SOLUTION-NOTICE.txt](PROBEX-SOLUTION-NOTICE.txt)），提供 HPMicro 全系列的芯片 RAM 基础区间、开发板型号、Flash 容量与 XPI 配置参数等元数据。
+
+- **运行时加载方式**：Rust（[`debug_session.rs`](../src-tauri/src/debug_session.rs)）与 TypeScript（[`targetRegions.ts`](../src/engine/targetRegions.ts)）统一直接读取 `hpm-catalog.json` 中由 `boards.json` `workspace` 同步生成的完整 RAM 区间、缓存属性（`uncached`）、SBA 总线别名（`bus`）与 IDCODE，无需任何针对单个板卡的手工覆盖表。
+- **支持范围**：目录中的全部 HPMicro 芯片与开发板均作为本项目支持目标启用；`sync-hpm-catalog.mjs` 会交叉校验 `xpi_manifest.json` 的 `flash_banks` 与 `flash_configurations` 并写入 `xpiBanks`，`targetProfile.ts` 自动为每个目录目标生成内存、核拓扑、IDCODE、RTOS ABI 与统一 `xpi-v1` 参数档案（HPM6400 与 HPM6700 属同一 HPM6700/6400 系列，共享相同的内存映射与 XPI0 参数）。
+
+日常构建直接读取仓库内置 JSON，无需相邻仓库。如需同步或校验上游目录数据：
+
+```bash
+# 默认从相邻目录读取，也可通过 PROBEX_SOLUTION 指定路径
+node scripts/sync-hpm-catalog.mjs
+node scripts/sync-hpm-catalog.mjs --check
+```
+
+---
+
+## 5. 新增目标 SoC / 开发板移植指南
+
+如需为新的 SoC 或开发板添加正式支持，请按以下 5 个步骤提交改动：
+
+1. **注册目标与显式档案**：
+   - 在 [`src/engine/chipDatabase.ts`](../src/engine/chipDatabase.ts) 注册设备基本信息，并在 [`src/engine/targetProfile.ts`](../src/engine/targetProfile.ts) 为其配置核拓扑（`cores`）、内存表键（`memory`）、复位策略（`reset`）、副核释放策略（`release`）、IDCODE 与 RTOS ABI（`rtosAbi`）。只有显式配置的目标才会启用副核释放或下载算法；
+   - HPMicro 新板卡/SoC 无需重新编译 Flash 加载器二进制：在 `probex-solution` 的 `boards.json` 与 `xpi_manifest.json` 中声明 `flash_banks` / `flash_configurations` 后，运行 `node scripts/sync-hpm-catalog.mjs` 即可将 `xpiBanks` 参数同步至 [`src-tauri/src/hpm-catalog.json`](../src-tauri/src/hpm-catalog.json)，由统一加载器 [`src/engine/hpmXpiLoader.ts`](../src/engine/hpmXpiLoader.ts) 传入 `flash_init` 并自动探测板载 Flash；切勿根据地址或共享 IDCODE 猜测控制器基址与选项字；
+   - 在 [`src/engine/platform.ts`](../src/engine/platform.ts) 确认当前版本开放的目标支持列表（HPMicro RV32 全系列），并同步更新本文件第 1 节的支持列表。
+2. **同步前后端共享内存映射与缓存策略**：
+   - 在 `probex-solution` 的 `boards.json` `workspace` 中声明该系列的全部片上 RAM 区间、`cpu_cache` 标志及（仅在存在 SLV 别名窗口时）每核 `sba_start`，再运行 `node scripts/sync-hpm-catalog.mjs` 同步至 [`src-tauri/src/hpm-catalog.json`](../src-tauri/src/hpm-catalog.json)；
+   - Rust（`debug_session.rs`）与 TypeScript（`targetRegions.ts`）共用同一份 `hpm-catalog.json`；未声明 `uncached` 的 RAM 区域默认不会参与运行态 SBA 批量采样。
+3. **映射协议能力位（不要按产品名硬编码）**：
+   - 协议位解码统一放在 [`src/engine/rvCapabilities.ts`](../src/engine/rvCapabilities.ts)，会话能力组合放在 [`src/engine/deviceCapabilities.ts`](../src/engine/deviceCapabilities.ts)；通用操作不得依赖调试器名称或序列号分支判断。
+4. **核对 RTOS 栈布局（如适用）**：
+   - 在 [`src/engine/rtosAbi.ts`](../src/engine/rtosAbi.ts) 维护任务与保存寄存器上下文布局。FreeRTOS 优先读取 DWARF 结构体偏移，仅在移植层与 ELF 符号匹配时解析保存寄存器。
+5. **补齐测试与回归**：
+   - 补充 `tests/` 前端单元测试与 `src-tauri/` Rust 单元测试，确保全部 CI 检查通过。

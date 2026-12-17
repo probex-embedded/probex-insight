@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import catalog from '../../src-tauri/src/hpm-catalog.json';
+import { findChipById, LEGACY_CHIP_ALIASES } from './chipDatabase';
+
+export const xpiReferenceTarget = 'hpm5100evk';
+export type XpiBankConfig = {
+  readonly name: string;
+  readonly flashBase: number;
+  readonly length: number;
+  readonly controllerBase: number;
+  readonly header: number;
+  readonly opt0: number;
+  readonly opt1: number;
+};
+export type TargetProfile = {
+  swo?: boolean;
+  builtinFlash?: 'stm32h7' | 'stm32f4' | 'stm32g4' | 'stm32f1_ch32' | 'nrf52';
+  memory?: string;
+  cores?: readonly [number, string][];
+  reset?: 'ndm';
+  loader?: 'xpi-v1';
+  xpiBanks?: readonly XpiBankConfig[];
+  release?: 'rom-park-v1';
+  idcode?: number;
+  rtosAbi?: 'andes-rv32';
+};
+
+// Only explicitly qualified parts opt into a loader or core-release sequence.
+// A shared TAP ID or a family memory alias alone never authorizes either.
+const profiles: Record<string, TargetProfile> = {
+  hpm6400: {
+    memory: 'hpm6750xvmx',
+    cores: [[0, 'Hart 0 · HPM6400']],
+    loader: 'xpi-v1',
+    xpiBanks: catalog.hpm6750xvmx.xpiBanks,
+    rtosAbi: 'andes-rv32',
+  },
+  stm32f407vg: { swo: true, builtinFlash: 'stm32f4' },
+  stm32h743vi: { swo: true, builtinFlash: 'stm32h7' },
+  stm32g474re: { swo: true, builtinFlash: 'stm32g4' },
+  stm32u575ri: { swo: true, builtinFlash: 'stm32g4' },
+  gd32f303rc: { builtinFlash: 'stm32f1_ch32' },
+  gd32vf103vbt6: { builtinFlash: 'stm32f1_ch32' },
+  ch32v307vct6: { builtinFlash: 'stm32f1_ch32' },
+  nrf52840: { swo: true, builtinFlash: 'nrf52' },
+  stm32h747xi: {
+    swo: true,
+    builtinFlash: 'stm32h7',
+    cores: [
+      [0, 'AP0 · Cortex-M7 (480MHz)'],
+      [3, 'AP3 · Cortex-M4 (240MHz)'],
+    ],
+  },
+  rp2040: {
+    cores: [
+      [0, 'AP0 · Core 0'],
+      [1, 'AP1 · Core 1'],
+    ],
+  },
+  rp2350: {
+    cores: [
+      [0, 'AP0 · Core 0'],
+      [1, 'AP1 · Core 1'],
+    ],
+  },
+};
+
+for (const [key, device] of Object.entries(catalog)) {
+  const id = key as keyof typeof catalog;
+  const xpi = device.xpiBanks.length ? { loader: 'xpi-v1' as const, xpiBanks: device.xpiBanks } : {};
+  const qualified: Partial<TargetProfile> =
+    device.basePart === 'HPM5151'
+      ? { cores: [[0, `Hart 0 · ${device.part}`]], reset: 'ndm' }
+      : device.basePart === 'HPM6750'
+        ? { release: 'rom-park-v1' }
+        : {};
+  profiles[id] = {
+    memory: id,
+    idcode: Number(device.idcode),
+    cores: Array.from({ length: device.cores }, (_, i): [number, string] => [i, 'Hart ' + i]),
+    rtosAbi: 'andes-rv32',
+    ...xpi,
+    ...qualified,
+  };
+}
+
+// Register legacy short base-part aliases (e.g. hpm6750 -> hpm6750xvmx, hpm5151 -> hpm5151xpex).
+for (const [baseId, canonicalId] of LEGACY_CHIP_ALIASES) {
+  if (!Object.hasOwn(profiles, baseId) && Object.hasOwn(profiles, canonicalId)) {
+    profiles[baseId] = profiles[canonicalId]!;
+  }
+}
+
+// All catalogued HPMicro boards share the unified XPI loader and pass their
+// explicit per-board flash_init bank parameters (controller base & option words).
+for (const [id, part] of Object.entries(catalog)) {
+  for (const board of part.boards) {
+    const xpi = board.xpiBanks.length ? { loader: 'xpi-v1' as const, xpiBanks: board.xpiBanks } : {};
+    profiles[board.id] = { ...profiles[id]!, ...xpi };
+  }
+}
+const familyMemory: TargetProfile = { memory: 'hpm6750xvmx' };
+const generic: TargetProfile = {};
+export function targetProfile(chip = ''): TargetProfile {
+  const id = chip.toLowerCase();
+  if (Object.hasOwn(profiles, id)) return profiles[id]!;
+  return /^hpm(?:67|64)[a-z0-9]{2}$/.test(id) ? familyMemory : generic;
+}
+
+// Target trace hardware and the active debug transport must both permit ITM.
+export function supportsSwo(chip: string, connectedArch?: string) {
+  return (
+    targetProfile(chip).swo === true &&
+    findChipById(chip)?.arch === 'ARM_CORTEX_M' &&
+    (connectedArch === undefined || connectedArch === 'ARM_CORTEX_M')
+  );
+}

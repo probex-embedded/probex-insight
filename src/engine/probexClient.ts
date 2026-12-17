@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { supportsLink } from './attachPreference';
+import { supportsTransport } from './platform';
+import { supportsSwo, targetProfile } from './targetProfile';
+import {
+  buildArmAttachJtagPayload,
+  buildArmProbeSwdPayload,
+  buildConfigurePayload,
+  parseArmAttachJtagResponse,
+  parseArmProbeSwdResponse,
+  parseConfigureResponse,
+  parseElectricalSetResponse,
+  parseElectricalStatusResponse,
+  parseRiscvHartStatusResponse,
+  parseRiscvInterfaceInfoResponse,
+  PROBEX_TRANSPORT_KIND_META,
+  ProbeXArmOp,
+  ProbeXControlOp,
+  ProbeXDebugTransportKind,
+  ProbeXElectricalStatus,
+  ProbeXFrame,
+  ProbeXRiscvOp,
+  ProbeXStatus,
+  ProbeXTunnel,
+  ProbeXVoltagePreset,
+  ProbeXWchOp,
+} from './probexProtocol';
+import { ParsedElfImage } from '../types/debugger';
+import type { ProbeXDiscoveredSession, StepResult } from './probeTypes';
+import { ProbeXTauriUsbTransport } from './transport/tauriUsb';
+import { RiscvDebug } from './session/riscvDebug';
+import { ProbeXResponseError } from './session/requestQueue';
+import { PeriodicCapture } from './session/capture';
+import { RttChannel } from './session/rtt';
+import { stepSourceOver, stepSourceOut } from './session/targetControl';
+
+export type * from './probeTypes';
+export { listProbeXUsbDevices, requestProbeXUsbDevice, ProbeXWebUsbTransport } from './transport/webUsb';
+export { ProbeXWsBridgeTransport } from './transport/webSocket';
+export { ProbeXTauriUsbTransport } from './transport/tauriUsb';
+
+export class ProbeXSessionClient extends RiscvDebug {
+  private readonly capture = new PeriodicCapture(
+    this, this.transport, this.callbacks, session => { this.session = session; },
+    () => this.allocTag(), (address, length) => this.sbaAddress(address, length),
+  );
+  private readonly rtt = new RttChannel(this, this.transport, (...args) => this.rvRttBuffer(...args));
+
+  // ==========================================================================
+  // High-Level Target & Debug Operations Mapped to ProbeX V2.0 Opcodes
+  // ==========================================================================
+
+  public async setVoltagePreset(preset: ProbeXVoltagePreset): Promise<ProbeXElectricalStatus | null> {
+    const res = await this.request(
+      ProbeXTunnel.Control,
+      ProbeXControlOp.ELECTRICAL,
+      new Uint8Array([0x02, preset])
+    );
+    const parsed = parseElectricalSetResponse(res.payload);
+    const stRes = await this.request(
+      ProbeXTunnel.Control,
+      ProbeXControlOp.ELECTRICAL,
+      new Uint8Array([0x01])
+    );
+    const status = parseElectricalStatusResponse(stRes.payload);
+    if (this.session) {
+      this.session = {
+        ...this.session,
+        electricalStatus: status,
+        activeTransport: parsed.sessionReset ? null : this.session.activeTransport,
+      };
+      this.callbacks.onSessionUpdate(this.session);
+    }
+    return status;
+  }
+
+  private async discoverRiscv(kind: ProbeXDebugTransportKind, generation: number): Promise<number> {
+    const query = () => this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.GET_INTERFACE_INFO);
+    let response;
+    try {
+      response = await query();
+    } catch (error) {
+      // Switching back from OScan1 can leave the TAP out of sync. Only retry
+      // discovery on four-wire JTAG, once, without resetting the target CPU.
+      if (!(error instanceof ProbeXResponseError) || error.frame.aux !== ProbeXStatus.IO_FAULT ||
+          kind !== ProbeXDebugTransportKind.RiscvJtag ||
+          !this.session?.tunnels.some(t => t.tunnelId === ProbeXTunnel.RawJtag)) throw error;
+      const sync = await this.request(ProbeXTunnel.RawJtag, 2,
+        new Uint8Array([0, 24, 0, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0x2a]));
+      if (sync.payload.length !== 5 || sync.payload[0] !== 24 || sync.payload[1]) throw error;
+      response = await query();
+    }
+    const info = parseRiscvInterfaceInfoResponse(response.payload);
+    if (info.transport !== kind || info.generation !== generation) {
+      throw new Error('ProbeX RISC-V transport configuration mismatch');
+    }
+    if (kind === ProbeXDebugTransportKind.RiscvJtag || kind === ProbeXDebugTransportKind.RiscvCjtag) {
+      if (!info.idcode || info.idcode === 0xffffffff) throw new Error('Invalid RISC-V IDCODE');
+      const expected = targetProfile(this.targetId).idcode;
+      if (expected !== undefined && info.idcode !== expected) throw Error('JTAG IDCODE 与目标配置不符');
+      const dm = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.GET_DM_INFO);
+      if (dm.payload.length !== 28 || !dm.payload[0]) throw new Error('Invalid RISC-V debug module');
+      await this.selectHart(0);
+    }
+    this.rvCaps = info;
+    return info.idcode;
+  }
+
+  protected validateLink(kind: ProbeXDebugTransportKind, clockHz: number): void {
+    if (!supportsTransport(this.targetId, kind))
+      throw Error('当前版本仅支持 HPMicro 目标及其已配置的调试接口');
+    if (this.session && !supportsLink(this.session.transports, { kind, clockHz }))
+      throw Error('调试器不支持所选时钟');
+  }
+
+  public async attachTransport(
+    kind: ProbeXDebugTransportKind,
+    clockHz: number
+  ): Promise<NonNullable<ProbeXDiscoveredSession['activeTransport']>> {
+    this.validateLink(kind, clockHz);
+    const meta = PROBEX_TRANSPORT_KIND_META[kind];
+    if (!this.session?.transports.some((transport) => transport.kind === kind && transport.available)) {
+      throw new Error(`ProbeX 不支持 ${meta.name}`);
+    }
+    if (this.session.activeTransport) await this.releaseTransport();
+    this.activeCoreIndex = 0;
+    this.rvCaps = { caps0: 0, caps1: 0 };
+    let generation = 0;
+    let idcodeOrDpidr: number;
+
+    if (kind === ProbeXDebugTransportKind.ArmSwd) {
+      const res = await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.PROBE_SWD,
+        buildArmProbeSwdPayload(clockHz)
+      );
+      const parsed = parseArmProbeSwdResponse(res.payload);
+      idcodeOrDpidr = parsed.dpidr;
+    } else if (kind === ProbeXDebugTransportKind.ArmJtag) {
+      const res = await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.ATTACH_JTAG,
+        buildArmAttachJtagPayload(clockHz)
+      );
+      const parsed = parseArmAttachJtagResponse(res.payload);
+      idcodeOrDpidr = parsed.idcode;
+    } else {
+      const cfgRes = await this.request(
+        ProbeXTunnel.Control,
+        ProbeXControlOp.CONFIGURE,
+        buildConfigurePayload(kind, clockHz)
+      );
+      const cfg = parseConfigureResponse(cfgRes.payload);
+      generation = cfg.generation;
+      clockHz = cfg.clockHz;
+      try {
+        if (cfg.activeKind !== kind) throw new Error('ProbeX transport kind mismatch');
+        idcodeOrDpidr = await this.discoverRiscv(kind, generation);
+      } catch (error) {
+        await this.releaseTransport().catch(() => undefined);
+        throw error;
+      }
+
+      if (kind === ProbeXDebugTransportKind.WchSdi || kind === ProbeXDebugTransportKind.WchRvswd) {
+        try {
+          await this.request(ProbeXTunnel.WchDirect, ProbeXWchOp.READ_REG, new Uint8Array([0x7c]));
+        } catch {
+          // Optional WCH CPBR probe
+        }
+      }
+    }
+
+    const active = {
+      kind,
+      name: meta.name,
+      arch: meta.arch,
+      clockHz,
+      generation,
+      idcodeOrDpidr,
+      rv: meta.arch === 'RISCV_RV32' ? this.features : undefined,
+    };
+    if (this.session) {
+      this.session = { ...this.session, activeTransport: active };
+      this.callbacks.onSessionUpdate(this.session);
+    }
+    return active;
+  }
+
+  /**
+   * Connect Under Reset (rescuing targets in deep sleep / disabled SWD pins / hard-fault loops):
+   *  - ARM Cortex-M: asserts nRST low -> attaches SWD/JTAG at safe clock -> sets DEMCR.VC_CORERESET
+   *    (0xE000EDFC bit 0) -> releases nRST -> core halts cleanly on the Reset_Handler vector.
+   *  - RISC-V: attaches JTAG/cJTAG/WCH -> triggers RESET_HART with haltreq=1.
+   */
+  public async connectUnderReset(
+    kind: ProbeXDebugTransportKind,
+    clockHz: number
+  ): Promise<NonNullable<ProbeXDiscoveredSession['activeTransport']>> {
+    const safeClockHz = Math.min(clockHz, 4_000_000);
+    const meta = PROBEX_TRANSPORT_KIND_META[kind];
+
+    if (meta.arch === 'ARM_CORTEX_M') {
+      // 1. Assert nRST low (mode=1 = assert)
+      try {
+        await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.NRESET, new Uint8Array([1, 20, 0]));
+      } catch {
+        // Probe firmware may handle reset inside NATIVE_DEBUG
+      }
+      // 2. Attach SWD/JTAG while nRST is held low
+      const active = await this.attachTransport(kind, safeClockHz);
+      // 3. Arm DEMCR.VC_CORERESET (bit 0) + TRCENA (bit 24) so CPU halts immediately on reset release
+      try {
+        const demcr = new Uint8Array(4);
+        new DataView(demcr.buffer).setUint32(0, 0x01000001, true);
+        await this.writeMemory(0xe000edfc, demcr);
+      } catch {
+        // ignore if DP not yet powered
+      }
+      // 4. Release nRST (mode=2 = deassert) and execute halt check
+      try {
+        await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.NRESET, new Uint8Array([2, 10, 0]));
+      } catch {
+        await this.resetHalt();
+      }
+      await this.halt();
+      return active;
+    }
+
+    const active = await this.attachTransport(kind, safeClockHz);
+    await this.resetHalt();
+    return active;
+  }
+
+  public async releaseTransport(): Promise<void> {
+    if (this.transport instanceof ProbeXTauriUsbTransport) await this.transport.drainTemporaryRuns();
+    if (this.session?.streaming) {
+      await this.stopPeriodicSampling();
+    }
+    await this.readySession();
+    if (this.nativeSession && this.transport instanceof ProbeXTauriUsbTransport) {
+      await this.transport.sessionCommand('probex_session_update', {
+        config: { release: true, points: [], watches: [], payload: 0 },
+      });
+      this.nativeSession = undefined;
+      this.configKey = '';
+    }
+    for (const key of this.rvTriggers.keys()) await this.removeRvTrigger(key);
+    await this.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
+    if (this.session) {
+      this.session = { ...this.session, activeTransport: null, streaming: false };
+      this.callbacks.onSessionUpdate(this.session);
+    }
+  }
+
+  public stepSourceOver(elf: ParsedElfImage, currentPc: number, native = false, into = false) {
+    const generation = this.haltGeneration;
+    return stepSourceOver(this, () => generation !== this.haltGeneration, elf, currentPc, native, into);
+  }
+
+  public stepSourceOut(returnAddr: number, native = false, elf?: ParsedElfImage, pc?: number) {
+    const generation = this.haltGeneration;
+    return stepSourceOut(this, () => generation !== this.haltGeneration, returnAddr, native, elf, pc);
+  }
+
+  public async runToTemporaryBreakpoint(
+    addr: number,
+    tempToken: number,
+    native = false
+  ): Promise<StepResult> {
+    const generation = this.haltGeneration;
+    const session = this.session;
+    const current = () => generation === this.haltGeneration && this.session === session;
+    const check = () => { if (!current()) throw Error('Temporary run cancelled'); };
+    const capture = (native || this.supportsCapture('runTo')) && await this.tryObCapture('runTo', addr);
+    check();
+    if (capture) return { pc: capture.registers[32], capture };
+    if (capture === null) throw Error('Temporary run cancelled');
+    if (this.rvTriggers.has('bp:' + tempToken)) throw Error('Temporary breakpoint token in use');
+    await this.installBreakpoint(addr, tempToken);
+    try {
+      check();
+      await this.resume(current);
+      const deadline = performance.now() + 1200;
+      while (performance.now() < deadline) {
+        check();
+        const st = await this.pollTargetHalted(16);
+        check();
+        if (st.halted) return { pc: st.pc };
+        await new Promise(r => setTimeout(r, 4));
+      }
+      check();
+      return await this.halt();
+    } finally {
+      if (this.session === session) await this.removeTemporaryBreakpoint(tempToken);
+    }
+  }
+
+  private systemView?: { stop: boolean; done: Promise<void> };
+
+  public startSystemView(ctrl: number, receive: (data: Uint8Array, channel:number)=>void) {
+    if(!this.session?.activeTransport || this.session.streaming || this.getLinkKind()!=='tauri-usb')
+      throw Error('SystemView 需要桌面端 USB 连接且无其他采集任务');
+    const rv = this.session.activeTransport.rv;
+    if (!rv?.rttRead || !rv.rttWrite) throw Error('SystemView 需要 RTT 上下行能力');
+    const stream={stop:false,done:Promise.resolve()};
+    this.cancelMonitor();
+    this.systemView=stream;
+    this.session={...this.session,streaming:true};
+    this.callbacks.onSessionUpdate(this.session);
+    stream.done=this.rtt.readSystemView(ctrl,receive,()=>stream.stop).catch(error=>{
+      this.callbacks.onSamplingError?.(String(error));
+    }).finally(()=>{
+      this.systemView=undefined;
+      if(this.session)this.session={...this.session,streaming:false};
+      this.callbacks.onSessionUpdate(this.session);
+    });
+  }
+
+  protected handleStreamFrame(frame: ProbeXFrame, raw: Uint8Array) {
+    this.capture.handleStreamFrame(frame, raw);
+  }
+
+  protected samplingFailed(message: string) {
+    this.capture.samplingFailed(message);
+  }
+
+  public startPeriodicSampling(...args: Parameters<PeriodicCapture['startPeriodicSampling']>) {
+    return this.capture.startPeriodicSampling(...args);
+  }
+
+  public async stopPeriodicSampling(): Promise<void> {
+    if (this.systemView) {
+      this.systemView.stop = true;
+      return this.systemView.done;
+    }
+    return this.capture.stopPeriodicSampling();
+  }
+
+  protected rvRttBuffer(...args: Parameters<RttChannel['rvRttBuffer']>) {
+    return this.rtt.rvRttBuffer(...args);
+  }
+
+  public pollRttUp(...args: Parameters<RttChannel['pollRttUp']>) {
+    return this.rtt.pollRttUp(...args);
+  }
+
+  public writeRttDown(...args: Parameters<RttChannel['writeRttDown']>) {
+    return this.rtt.writeRttDown(...args);
+  }
+
+  public getActiveStreamTag(): number | null {
+    return this.capture.activeStreamTag;
+  }
+
+  private async selectHart(idx: number) {
+    const payload = new Uint8Array(4);
+    new DataView(payload.buffer).setUint32(0, idx, true);
+    const res = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.SELECT_HART, payload);
+    const state = parseRiscvHartStatusResponse(res.payload);
+    if (state.hartIndex !== idx || (state.flags & 0x0c) || state.halted === state.running) throw new Error(`Hart ${idx} unavailable`);
+    return state;
+  }
+
+  public getActiveCoreIndex(): number {
+    return this.activeCoreIndex;
+  }
+
+  /**
+   * Switches active CoreSight MEM-AP index (ARM dual-core e.g. AP0 M7 / AP3 M4)
+   * or RISC-V Debug Module Hart index (dmcontrol.hartsel).
+   */
+  public async selectTargetCore(apOrHartIndex: number) {
+    const active = this.session?.activeTransport;
+    if (!active) throw new Error('请先 Attach 一个调试通道。');
+    if (!Number.isInteger(apOrHartIndex) || apOrHartIndex < 0 || apOrHartIndex > 255 ||
+        (targetProfile(this.targetId).cores?.every(([id]) => id !== apOrHartIndex))) throw Error('Invalid core index');
+    const idx = apOrHartIndex;
+    let state: ReturnType<typeof parseRiscvHartStatusResponse> | undefined;
+
+    if (active.arch === 'ARM_CORTEX_M') {
+      // ARM DP SELECT register (0x08): bits [31:24] = APSEL via TRANSFER_SWD (0x02)
+      const payload = new Uint8Array(6);
+      const dv = new DataView(payload.buffer);
+      payload[0] = 0x08; // DP SELECT
+      payload[1] = 0x01; // write
+      dv.setUint32(2, (idx << 24) >>> 0, true);
+      try {
+        await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, payload);
+      } catch {
+        // Virtual or single-AP probe fallback: still keep activeCoreIndex tracked
+      }
+    } else {
+      if (this.session?.streaming) throw new Error('切换 hart 前请先停止周期采样');
+      if (this.hasRvTriggers()) throw new Error('切换 hart 前请先移除硬件断点');
+      state = await this.selectHart(idx);
+    }
+    this.activeCoreIndex = idx;
+
+    this.callbacks.onWireLog({
+      direction: 'SYS',
+      raw: `CORE_SEL #${idx}`,
+      summary: `Switched active ${active.arch === 'ARM_CORTEX_M' ? 'CoreSight AP' : 'RISC-V Hart'} -> #${idx}`,
+    });
+    return state;
+  }
+
+  /**
+   * Configures ARM CoreSight DEMCR.TRCENA + TPIU (Async NRZ SWO) + ITM stimulus ports.
+   */
+  public async configureSwo(
+    cpuClockHz: number,
+    swoBaudHz: number,
+    portMask = 0xffffffff
+  ): Promise<void> {
+    const active = this.session?.activeTransport;
+    if (!active || active.arch !== 'ARM_CORTEX_M' || !supportsSwo(this.targetId,active.arch)) {
+      throw new Error('所选设备或调试接口不支持 SWO/ITM。');
+    }
+    const writeWord = async (addr: number, val: number) => {
+      const b = new Uint8Array(4);
+      new DataView(b.buffer).setUint32(0, val >>> 0, true);
+      await this.writeMemory(addr >>> 0, b);
+    };
+    const prescaler = Math.max(0, Math.round(cpuClockHz / Math.max(1000, swoBaudHz)) - 1);
+    // 1. Enable trace block: DEMCR.TRCENA (bit 24)
+    const demcrBytes = await this.readMemory(0xe000edfc, 4);
+    const curDemcr = new DataView(demcrBytes.buffer, demcrBytes.byteOffset, 4).getUint32(0, true);
+    await writeWord(0xe000edfc, (curDemcr | 0x01000000) >>> 0);
+    // 2. TPIU Async Clock Prescaler & Selected Pin Protocol (2 = NRZ UART)
+    await writeWord(0xe0040010, prescaler);
+    await writeWord(0xe00400f0, 0x00000002);
+    // 3. Unlock ITM & Enable ITM + DWT + Stimulus ports
+    await writeWord(0xe0000fb0, 0xc5acce55);
+    await writeWord(0xe0000e80, 0x0001000d); // ITMENA | SYNCENA | DWTENA | TraceBusID=1
+    await writeWord(0xe0000e40, 0x0000000f); // ITM_TPR unprivileged access
+    await writeWord(0xe0000e00, portMask >>> 0); // ITM_TER
+  }
+
+  /**
+   * Drives a ProbeX GPIO Tunnel (0x12) pin (e.g. nRST, BOOT0, PWR_EN, AUX0).
+   */
+  public async setGpioPin(pin: number, high: boolean): Promise<void> {
+    const payload = new Uint8Array([pin & 0xff, high ? 1 : 0]);
+    try {
+      await this.request(ProbeXTunnel.Gpio, 0x02, payload);
+    } catch {
+      // Log gracefully if firmware build does not expose GPIO tunnel
+      this.callbacks.onWireLog({
+        direction: 'SYS',
+        raw: `GPIO[${pin}]=${high ? 1 : 0}`,
+        summary: `GPIO Tunnel (0x12) pin ${pin} -> ${high ? 'HIGH' : 'LOW'}`,
+      });
+    }
+  }
+}

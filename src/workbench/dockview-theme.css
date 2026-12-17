@@ -1,0 +1,81 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
+/* ==========================================================================
+   ProbeX Insight Dockview Theme Bridge
+   Maps all Dockview v8 semantic CSS tokens directly to --oz-* theme tokens.
+   ========================================================================== */
+
+.dockview-theme-probex {
+  --dv-paneview-active-outline-color: var(--oz-accent);
+  --dv-tabs-and-actions-container-font-size: 11px;
+  --dv-tabs-and-actions-container-height: 29px;
+  --dv-drag-over-background-color: var(--oz-accent-soft);
+  --dv-drag-over-border-color: var(--oz-accent);
+  --dv-tabs-container-scrollbar-color: var(--oz-scroll-thumb);
+  --dv-icon-hover-background-color: var(--oz-hover);
+  --dv-floating-box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --dv-group-view-background-color: var(--oz-panel);
+  --dv-tabs-and-actions-container-background-color: var(--oz-surface);
+  --dv-activegroup-visiblepanel-tab-background-color: var(--oz-panel);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--oz-surface);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--oz-panel);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--oz-surface);
+  --dv-tab-divider-color: var(--oz-border);
+  --dv-activegroup-visiblepanel-tab-color: var(--oz-text);
+  --dv-activegroup-hiddenpanel-tab-color: var(--oz-text-muted);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--oz-text-secondary);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--oz-text-muted);
+  --dv-separator-border: var(--oz-border);
+  --dv-paneview-header-border-color: var(--oz-border);
+  --dv-sash-color: transparent;
+  --dv-active-sash-color: var(--oz-accent);
+  --dv-active-sash-transition-duration: 120ms;
+  --dv-active-sash-transition-delay: 80ms;
+  --dv-border-radius: 0px;
+  --dv-tab-border-radius: 0px;
+  --dv-tab-font-size: 11px;
+  --dv-tab-close-icon-size: 12px;
+  --dv-floating-border: 1px solid var(--oz-border-strong);
+  --dv-floating-group-border: 1px solid var(--oz-border-strong);
+  --dv-context-menu-background-color: var(--oz-panel);
+  --dv-context-menu-color: var(--oz-text);
+}
+
+.dockview-theme-probex[data-density="standard"] {
+  --dv-tabs-and-actions-container-height: 33px;
+  --dv-tabs-and-actions-container-font-size: 12px;
+  --dv-tab-font-size: 12px;
+}
+
+.dockview-theme-probex .dv-tabs-and-actions-container {
+  border-bottom: 1px solid var(--oz-border);
+}
+
+.dockview-theme-probex .dv-tab {
+  font-family: var(--font-sans);
+  font-weight: 500;
+  padding: 0 10px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.dockview-theme-probex .dv-tab:hover {
+  color: var(--oz-text);
+  background-color: var(--oz-surface-alt);
+}
+
+.dockview-theme-probex .dv-groupview.dv-active-group > .dv-tabs-and-actions-container .dv-tab.dv-active-tab {
+  box-shadow: inset 0 2px 0 0 var(--oz-accent);
+  color: var(--oz-text);
+}
+
+.dockview-theme-probex .dv-groupview:not(.dv-active-group) > .dv-tabs-and-actions-container .dv-tab.dv-active-tab {
+  box-shadow: inset 0 2px 0 0 var(--oz-border-strong);
+}
+
+.dockview-theme-probex .dv-content-container {
+  background-color: var(--oz-canvas);
+}
+
+.dockview-theme-probex .dv-drop-target-selection {
+  border: 1px dashed var(--oz-accent);
+  background-color: var(--oz-accent-soft);
+}

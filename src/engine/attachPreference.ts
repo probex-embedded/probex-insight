@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { supportsTransport } from './platform';
+import { PROBEX_TRANSPORT_KIND_META, type ProbeXDebugTransportRecord } from './probexProtocol';
+import type { WorkspaceView } from './workspaceCache';
+
+export type AttachPreference = NonNullable<WorkspaceView['attach']>;
+const key = (serial: string, chip: string) => 'probex.link.v1.' + JSON.stringify([serial, chip]);
+
+// Address-based USB keys are valid only for the current enumeration.
+export function persistentSerial(serial: string) {
+  return /^(WEBUSB-\d+|USB-\d+:\d+)$/.test(serial) ? '' : serial;
+}
+
+export function rememberLink(pref: AttachPreference) {
+  if (!persistentSerial(pref.serial)) return;
+  try { localStorage.setItem(key(pref.serial, pref.chip), JSON.stringify(pref)); } catch { /* session only */ }
+}
+
+export function preferredLink(serial: string, chip: string, fallback?: AttachPreference): AttachPreference | undefined {
+  if (!serial) return;
+  let stored;
+  if (persistentSerial(serial)) {
+    try { stored = JSON.parse(localStorage.getItem(key(serial, chip)) ?? 'null'); } catch { /* session only */ }
+  }
+  return [stored, fallback].find(p => p?.serial === serial && p.chip === chip &&
+    Number.isInteger(p.kind) && supportsTransport(chip, p.kind) && PROBEX_TRANSPORT_KIND_META[p.kind as keyof typeof PROBEX_TRANSPORT_KIND_META] &&
+    Number.isInteger(p.clockHz) && p.clockHz > 0 && p.clockHz <= 100_000_000);
+}
+
+export function supportsLink(transports: ProbeXDebugTransportRecord[], link: Pick<AttachPreference, 'kind' | 'clockHz'>) {
+  return transports.some(t => t.available && t.kind === link.kind &&
+    (!t.maxHz || link.clockHz <= t.maxHz) && t.supportedFrequenciesHz.includes(link.clockHz));
+}

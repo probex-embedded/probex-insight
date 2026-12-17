@@ -1,0 +1,1868 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+// Minimal localStorage polyfill for Node test runtime
+const memStorage = new Map<string, string>();
+if (typeof globalThis.localStorage === 'undefined') {
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: {
+      getItem: (k: string) => memStorage.get(k) ?? null,
+      setItem: (k: string, v: string) => void memStorage.set(k, String(v)),
+      removeItem: (k: string) => void memStorage.delete(k),
+      clear: () => memStorage.clear(),
+    },
+    configurable: true,
+  });
+}
+
+import { formatU16, formatWord32 } from '../src/panels/MemoryFormatters';
+import { getThemeById, THEMES } from '../src/theme/themes';
+import { translate, MessageKey } from '../src/i18n';
+import { telemetryBus } from '../src/services/telemetryBus';
+import { computeActiveSourceFiles, computeDownloadPlan, useFirmwareStore } from '../src/stores/useFirmwareStore';
+import { computeCoreSlots, useSessionStore } from '../src/stores/useSessionStore';
+import { emptyElf } from '../src/engine/workbenchSnapshot';
+import type { ParsedElfImage, SourceFile } from '../src/types/debugger';
+
+test('MemoryFormatters decodes U16, U32, and IEEE-754 F32 in both LE and BE', () => {
+  assert.equal(formatU16(0x34, 0x12, true), '1234');
+  assert.equal(formatU16(0x34, 0x12, false), '3412');
+
+  assert.equal(formatWord32([0x78, 0x56, 0x34, 0x12], 'u32', true), '12345678');
+  assert.equal(formatWord32([0x78, 0x56, 0x34, 0x12], 'u32', false), '78563412');
+
+  // 1.5f in IEEE-754 = 0x3FC00000
+  assert.equal(formatWord32([0x00, 0x00, 0xc0, 0x3f], 'f32', true), '1.500');
+  assert.equal(formatWord32([0x3f, 0xc0, 0x00, 0x00], 'f32', false), '1.500');
+});
+
+test('All 5 themes provide complete semantic CanvasThemePalette tokens with 8 channel colors', () => {
+  assert.equal(THEMES.length, 5);
+  for (const theme of THEMES) {
+    assert.ok(theme.canvas.bg);
+    assert.ok(theme.canvas.rulerBg);
+    assert.ok(theme.canvas.laneHeaderBg);
+    assert.ok(theme.canvas.selectedLaneBg);
+    assert.ok(theme.canvas.zebraBg);
+    assert.ok(theme.canvas.labelText);
+    assert.ok(theme.canvas.barLabelText);
+    assert.equal(theme.canvas.channelColors.length, 8);
+    assert.equal(new Set(theme.canvas.channelColors).size, 8);
+  }
+  assert.equal(getThemeById('non-existent').id, 'obsidian');
+});
+
+test('i18n dictionary covers all core workbench keys in both zh-CN and en-US', () => {
+  const keys: MessageKey[] = [
+    'nav.panels',
+    'nav.newMemory',
+    'nav.openElf',
+    'toolbar.run',
+    'toolbar.halt',
+    'toolbar.stepOver',
+    'toolbar.downloadDebug',
+    'dock.popout',
+    'serial.nativeConnect',
+  ];
+  for (const k of keys) {
+    const zh = translate('zh-CN', k);
+    const en = translate('en-US', k);
+    assert.ok(zh.length > 0, `zh-CN missing ${k}`);
+    assert.ok(en.length > 0, `en-US missing ${k}`);
+    assert.notEqual(zh, en, `Expected distinct translation for ${k}`);
+  }
+});
+
+test('TelemetryBus aggregates PC hotspot profiling, C++ demangling, and instruction coverage', () => {
+  telemetryBus.pcSampleCounts.clear();
+  telemetryBus.coverageMap.clear();
+
+  const mockElf: ParsedElfImage = {
+    ...emptyElf,
+    symbols: [
+      {
+        index: 1,
+        name: '_ZN5Motor3Pid6UpdateEf',
+        value: 0x08001000,
+        size: 0x40,
+        type: 'FUNC',
+        bind: 'GLOBAL',
+        sectionIndex: 1,
+        sectionName: '.text',
+      },
+      {
+        index: 2,
+        name: 'main',
+        value: 0x08001100,
+        size: 0x20,
+        type: 'FUNC',
+        bind: 'GLOBAL',
+        sectionIndex: 1,
+        sectionName: '.text',
+      },
+    ],
+    instructions: [
+      {
+        address: 0x08001004,
+        bytes: new Uint8Array([0x00, 0xbf]),
+        bytesHex: '00bf',
+        mnemonic: 'nop',
+        operands: '',
+        size: 2,
+      },
+    ],
+  };
+
+  const entry = telemetryBus.recordPcSample(0x08001005, mockElf, 100);
+  telemetryBus.recordPcSample(0x08001005, mockElf, 200);
+  telemetryBus.recordPcSample(0x08001005, mockElf, 300);
+  telemetryBus.recordPcSample(0x08001104, mockElf, 400);
+
+  assert.equal(entry.address, 0x08001004);
+  assert.equal(entry.mnemonic, 'nop');
+  assert.equal(telemetryBus.coverageMap.get(0x08001004), 3);
+
+  const { profilingHotspots, profilingTotalSamples } = telemetryBus.computeProfilingHotspots();
+  assert.equal(profilingTotalSamples, 4);
+  assert.equal(profilingHotspots.length, 2);
+  assert.equal(profilingHotspots[0]!.samples, 3);
+  assert.equal(Math.round(profilingHotspots[0]!.percent), 75);
+  assert.ok(profilingHotspots[0]!.demangledName.includes('Motor::Pid::Update'));
+});
+
+test('computeActiveSourceFiles remaps build-server DWARF paths onto locally mounted sources', () => {
+  const elf: ParsedElfImage = {
+    ...emptyElf,
+    dwarfAddressLines: [
+      [0x08000200, 'C:\\ci\\workspace\\fw\\src\\main.c', 2],
+      [0x08000204, 'C:\\ci\\workspace\\fw\\src\\main.c', 2],
+    ],
+  };
+  const localFiles: SourceFile[] = [
+    {
+      name: 'main.c',
+      path: 'src/main.c',
+      language: 'c',
+      isLocalMounted: true,
+      lines: [
+        { file: 'main.c', line: 1, text: 'int main(void) {', addresses: [] },
+        { file: 'main.c', line: 2, text: '  return 0;', addresses: [] },
+      ],
+    },
+  ];
+
+  const mapped = computeActiveSourceFiles(elf, localFiles, [
+    { id: 'r1', fromPrefix: 'C:/ci/workspace/fw/', toPrefix: '' },
+  ]);
+  assert.deepEqual(mapped[0]!.lines[1]!.addresses, [0x08000200, 0x08000204]);
+});
+
+test('computeCoreSlots resolves multi-core AP/Hart topology per chip family', () => {
+  assert.equal(computeCoreSlots('RISCV_RV32', 'hpm5100evk').length, 1);
+  const h7 = computeCoreSlots('ARM_CORTEX_M', 'stm32h747xi');
+  assert.equal(h7.length, 2);
+  assert.equal(h7[1]!.apOrHart, 3);
+  assert.equal(computeCoreSlots('ARM_CORTEX_M', 'rp2040').length, 2);
+});
+
+import { parseDwarfLineSection } from '../src/engine/dwarfLineParser';
+import { disassembleCodeSection } from '../src/engine/disassembler';
+
+test('DWARF rows use the last view at a PC, include zero and exclude sequence ends', () => {
+  const header = [
+    1, 1, 1, 251, 14, 13, ...Array(12).fill(0), 0,
+    ...Buffer.from('main.c'), 0, 0, 0, 0, 0,
+  ];
+  const program = [
+    0, 5, 2, 0, 0, 0, 0, // set address 0
+    1, 3, 34, 1, // two rows at 0, the second selects line 35
+    2, 4, 3, 1, 1, // advance to PC 4, line 36
+    2, 20, 0, 1, 1, // end sequence at PC 24
+  ];
+  const unit = [4, 0, header.length, 0, 0, 0, ...header, ...program];
+  const { addressToLine } = parseDwarfLineSection(Uint8Array.of(unit.length, 0, 0, 0, ...unit), true, 32);
+  assert.deepEqual([...addressToLine].map(([pc, loc]) => [pc, loc.line, loc.endAddress]),
+    [[0, 35, 4], [4, 36, 24]]);
+});
+
+test('disassembly includes code beyond the old 2500 instruction cutoff', () => {
+  const code = new Uint8Array(6000);
+  const decoded = disassembleCodeSection(code, 0x1000, 'RISCV_RV32', true, []);
+  assert.equal(decoded.at(-1)?.address, 0x1000 + 5998);
+});
+
+test('mounted files with duplicate names use unique directory suffixes and never merge', () => {
+  const source = (path: string): SourceFile => ({
+    path, name: 'main.c', language: 'c',
+    lines: [{ line: 1, file: 'main.c', text: 'int main(void)', addresses: [] }],
+  });
+  const elf: ParsedElfImage = { ...emptyElf, dwarfAddressLines: [
+    [8, '/ci/app/./main.c', 1], [4, '/ci/app/main.c', 1], [10, '/ci/boot/main.c', 1],
+  ] };
+  const mapped = computeActiveSourceFiles(elf, [source('project/app/main.c'), source('project/boot/main.c')], []);
+  assert.deepEqual(mapped.map(f => f.lines[0]!.addresses), [[4, 8], [10]]);
+  assert.deepEqual(computeActiveSourceFiles(elf, [source('main.c')], [])[0]!.lines[0]!.addresses, []);
+});
+
+test('hardware selection starts empty and stays locked while a connection opens', () => {
+  const initial = useSessionStore.getInitialState();
+  assert.equal(initial.selectedChipId, '');
+  assert.equal(computeDownloadPlan({ ...emptyElf, fileSize: 128 }, '', false, false, null), null);
+  const before = useSessionStore.getState();
+  try {
+    before.setSelectedProbeSerial('probe-A');
+    before.setSelectedChipId('hpm6750');
+    before.setProbe(p => ({ ...p, status: 'connecting' }));
+    before.setSelectedProbeSerial('probe-B');
+    before.setSelectedChipId('hpm5100evk');
+    assert.equal(useSessionStore.getState().selectedProbeSerial, 'probe-A');
+    assert.equal(useSessionStore.getState().selectedChipId, 'hpm6750');
+  } finally {
+    useSessionStore.setState({ probe: before.probe });
+    before.setSelectedProbeSerial(before.selectedProbeSerial);
+    before.setSelectedChipId(before.selectedChipId);
+  }
+});
+
+test('auto ISA follows SoC and ELF; strict validation and family presets stay opt-in', () => {
+  const initial = useFirmwareStore.getState();
+  const session = useSessionStore.getState();
+  const fw = useFirmwareStore.getState;
+  try {
+    const elf = {
+      ...initial.elf,
+      header: { ...initial.elf.header, architecture: 'RISCV_RV32' as const },
+      instructions: [],
+    };
+    session.setSelectedChipId('hpm5100evk');
+    initial.setElf(elf);
+    assert.equal(fw().activePresetId, 'auto');
+    assert.equal(fw().riscvSubset.F, true);
+    assert.equal(fw().riscvSubset.D, false);
+    assert.equal(fw().riscvSubset.Zba, true);
+    assert.equal(fw().riscvSubset.Zbc, true);
+    assert.equal(fw().riscvSubset.Zicsr, true);
+    assert.equal(fw().riscvSubset.XAndes, true);
+
+    session.setSelectedChipId('hpm6750');
+    assert.equal(fw().riscvSubset.F, true);
+    assert.equal(fw().riscvSubset.D, true);
+    assert.equal(fw().riscvSubset.Zba, false);
+    assert.equal(fw().riscvSubset.XAndes, true);
+
+    const declared = { ...fw().riscvSubset, D: false, Zba: true };
+    session.setSelectedChipId('hpm5100evk');
+    initial.setElf({
+      ...elf,
+      header: { ...elf.header, riscvExtensions: declared },
+      instructions: [{ address: 0, bytes: Uint8Array.of(2, 96), bytesHex: '02 60',
+        size: 2, mnemonic: 'c.flwsp', operands: 'ft0, 0(sp)', isaExt: 'C+F+D' }],
+    });
+    assert.equal(fw().riscvSubset.D, true);
+    assert.equal(fw().riscvSubset.Zba, true);
+    assert.equal(declared.D, false);
+
+    // Strict validation uses only the selected SoC baseline, ignoring ELF/decoded extensions.
+    initial.setRiscvPreset('strict');
+    assert.equal(fw().activePresetId, 'strict');
+    assert.equal(fw().riscvSubset.D, false);
+    assert.equal(fw().riscvSubset.F, true);
+    assert.equal(fw().riscvSubset.Zba, true);
+    assert.equal(fw().riscvSubset.Zicsr, true);
+
+    // Strict mode follows the selected SoC.
+    session.setSelectedChipId('hpm6750');
+    assert.equal(fw().activePresetId, 'strict');
+    assert.equal(fw().riscvSubset.D, true);
+    assert.equal(fw().riscvSubset.Zba, false);
+    assert.equal(fw().riscvSubset.XAndes, true);
+
+    // Family presets are fixed compatibility profiles and survive chip switches.
+    const presets = riscvSubsetPresets();
+    assert.equal(presets.length, 3);
+    const d25 = presets.find((p) => !p.extensions.D);
+    assert.ok(d25);
+    assert.ok(d25!.extensions.Zba && d25!.extensions.XAndes);
+    initial.setRiscvPreset(d25!.id);
+    assert.equal(fw().activePresetId, d25!.id);
+    assert.equal(fw().riscvSubset.D, false);
+    session.setSelectedChipId('hpm6750');
+    assert.equal(fw().riscvSubset.D, false);
+
+    initial.setRiscvPreset('auto');
+    assert.equal(fw().activePresetId, 'auto');
+    assert.equal(fw().riscvSubset.D, true);
+    initial.toggleRiscvExtension('D');
+    assert.equal(fw().activePresetId, 'custom');
+    assert.equal(fw().riscvSubset.D, false);
+    initial.setRiscvPreset('auto');
+    assert.equal(fw().activePresetId, 'auto');
+    assert.equal(fw().riscvSubset.D, true);
+    assert.equal(fw().riscvSubset.XAndes, true);
+  } finally {
+    session.setSelectedChipId(session.selectedChipId);
+    useFirmwareStore.setState(initial);
+  }
+});
+
+test('every HPMicro family exposes catalog ISA data and matching extension capabilities', () => {
+  const expectB = new Set(['HPM5100', 'HPM5300', 'HPM5E00', 'HPM6E00', 'HPM6P00']);
+  for (const chip of targetChoices('HPMicro', 'chip')) {
+    assert.match(chip.coreArch ?? '', /^RV32IMAFDC_/i, chip.id);
+    assert.ok(chip.riscvIsa, chip.id);
+    const ext = parseRiscvIsaString(chip.riscvIsa);
+    assert.equal(ext.I && ext.M && ext.A && ext.F && ext.C, true, chip.id);
+    assert.equal(ext.D, chip.family !== 'HPM5100', chip.id);
+    const hasB = expectB.has(chip.family);
+    assert.equal(ext.Zba, hasB, chip.id);
+    assert.equal(ext.Zbb, hasB, chip.id);
+    assert.equal(ext.Zbc, hasB, chip.id);
+    assert.equal(ext.Zbs, hasB, chip.id);
+    assert.equal(ext.Zicsr && ext.Zifencei && ext.XAndes, true, chip.id);
+  }
+  for (const board of targetChoices('HPMicro', 'board')) {
+    assert.ok(board.coreArch, board.id);
+    assert.ok(board.riscvIsa, board.id);
+    assert.equal(board.coreArch, supportedTarget(board.socId)?.coreArch, board.id);
+  }
+  const parsed = parseRiscvIsaString(
+    'rv32i2p1_m2p0_a2p1_c2p0_b1p0_zicsr2p0_zifencei2p0_zmmul1p0_zca1p0_zba1p0_zbb1p0_zbc1p0_zbs1p0',
+  );
+  assert.deepEqual(
+    [parsed.I, parsed.M, parsed.A, parsed.C, parsed.Zicsr, parsed.Zifencei, parsed.Zba, parsed.Zbb, parsed.Zbc, parsed.Zbs],
+    [true, true, true, true, true, true, true, true, true, true],
+  );
+  const andes = parseRiscvIsaString('rv32imafdcp');
+  assert.equal(andes.D && andes.XAndes, true);
+});
+
+test('popout sync sends ELF only on handshake and firmware replacement', async () => {
+  const { startMainWindowSyncHost } = await import('../src/services/windowSync');
+  const messages: import('../src/services/windowSync').WindowSyncSnapshot[] = [];
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const initial = useDebugStore.getState();
+  const ui = useUiStore.getState();
+  const savedChannel = globalThis.BroadcastChannel;
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const fw = useFirmwareStore.getState();
+  const session = useSessionStore.getState();
+  let hello: (panel?: string) => void = () => {};
+  let bye = () => {};
+  let flush: (() => void) | undefined;
+  class Channel {
+    onmessage?: (event: { data: { kind: string; client: string; panel?: string } }) => void;
+    constructor() {
+      hello = panel => this.onmessage?.({ data: { kind: 'POPOUT_HELLO', client: 'test', panel } });
+      bye = () => this.onmessage?.({ data: { kind: 'POPOUT_BYE', client: 'test' } });
+    }
+    postMessage(msg: typeof messages[number]) { messages.push(msg); }
+    close() {}
+  }
+  Object.defineProperty(globalThis, 'window', {configurable:true, value:{
+    setTimeout: (callback: () => void) => { flush = callback; return 1; },
+    clearTimeout: () => {},
+  }});
+  globalThis.BroadcastChannel = Channel as unknown as typeof BroadcastChannel;
+  const stop = startMainWindowSyncHost();
+  try {
+    session.setSelectedChipId(session.selectedChipId);
+    assert.equal(typeof flush, 'undefined');
+    hello();
+    assert.equal(messages[0]!.elf, fw.elf);
+    session.setSelectedChipId(session.selectedChipId);
+    assert.ok(flush);
+    flush();
+    assert.equal('elf' in messages[1]!, false);
+    const next = { ...fw.elf };
+    fw.setElf(next);
+    flush();
+    assert.equal(messages[2]!.elf, next);
+    hello();
+    assert.equal(messages[3]!.elf, next);
+
+    const frame = { level: 1, address: 0x102, sp: 0x8000, functionName: 'main' };
+    useDebugStore.setState({
+      hardwareCallStack: [frame], selectedFrame: frame, stopLabel: '单步完成',
+      disconnectedSnapshot: initial.snapshot, liveRunningWatch: false, followPc: false,
+    });
+    useUiStore.setState({diskNotice: 'Updated'});
+    flush();
+    const payload = structuredClone(messages[4]!);
+    assert.deepEqual(Object.keys(payload.debug).sort(), Object.entries(initial)
+      .filter(([, value]) => typeof value !== 'function').map(([key]) => key).sort());
+    assert.equal(payload.debug.selectedFrame, payload.debug.hardwareCallStack?.[0]);
+    assert.equal(payload.debug.liveRunningWatch, false);
+    assert.equal(payload.debug.stopLabel, '单步完成');
+    assert.equal(payload.debug.disconnectedSnapshot, payload.debug.snapshot);
+    assert.equal(payload.diskNotice, 'Updated');
+    assert.equal('offlineCrashDump' in payload, false);
+    assert.equal('elf' in payload, false);
+    bye();
+    flush = undefined;
+    initial.toggleLiveRunningWatch();
+    assert.equal(flush, undefined);
+    hello();
+    assert.equal(messages[5]!.elf, next);
+    assert.equal('profiles' in messages[5]!, false);
+    assert.equal('coverage' in messages[5]!, false);
+    hello('profiling');
+    assert.ok(messages[6]!.profiles instanceof Map);
+    assert.equal('coverage' in messages[6]!, false);
+    initial.bumpCoverageVersion();
+    assert.ok(flush);
+    (flush as () => void)();
+    assert.equal('profiles' in messages[7]!, false);
+    initial.bumpProfilingVersion();
+    (flush as () => void)();
+    assert.ok(messages[8]!.profiles instanceof Map);
+    hello('code-disasm');
+    assert.ok(messages[9]!.coverage instanceof Map);
+    assert.equal('profiles' in messages[9]!, false);
+  } finally {
+    stop();
+    useDebugStore.setState(initial, true);
+    useUiStore.setState(ui, true);
+    useFirmwareStore.setState(fw);
+    globalThis.BroadcastChannel = savedChannel;
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+import { StepQueue } from '../src/engine/stepQueue';
+import { compileNativeRule } from '../src/engine/nativeBreakpoint';
+import type { Breakpoint } from '../src/types/debugger';
+
+test('step queue batches adjacent instructions only, drains FIFO, stops on cancellation', async () => {
+  const q = new StepQueue();
+  const seen: string[] = [];
+  const dispatch = async (mode: string, count: number) => {
+    seen.push(mode + count);
+    if (mode === 'out') q.cancel();
+    return count;
+  };
+  await Promise.all((['inst','inst','over','inst','out','into'] as const).map(m => q.submit(m, dispatch)));
+  assert.deepEqual(seen, ['inst2','over1','inst1','out1']);
+  assert.equal(q.busy, false);
+  await Promise.all(Array.from({length: 10}, () => q.submit('inst', dispatch)));
+  assert.deepEqual(seen.slice(-2), ['inst8','inst2']);
+});
+
+test('step queue does not replay on failure or cancellation before dispatch', async () => {
+  const q = new StepQueue();
+  let ran = 0;
+  const fail = async () => { ran++; throw Error('unknown target state'); };
+  const first = q.submit('inst', fail);
+  q.cancel();
+  await first;
+  assert.equal(ran, 0);
+  await assert.rejects(q.submit('inst', fail), /unknown target/);
+  assert.equal(ran, 1);
+  assert.equal(q.busy, false);
+});
+
+test('native gate accepts RV32 register comparisons and hit gates only', () => {
+  const base: Breakpoint = { address: 0x80000004, enabled: true, type: 'HW', id: 'b', hitCount: 2 };
+  const gate = compileNativeRule({ ...base, condition: '$sp > 0x200000', hitCondition: 'hit % 4 == 3' });
+  assert.equal(gate?.reg, 2);
+  assert.deepEqual(gate?.condition, ['>', 0x200000, 0]);
+  assert.deepEqual(gate?.gate, ['%', 4, 3]);
+  assert.deepEqual(compileNativeRule({ ...base, condition: '$hit != 4' })?.condition, ['!=',4,0]);
+  assert.deepEqual(compileNativeRule({ ...base, hitCondition: '9' })?.gate, ['>=',9,0]);
+  for (const condition of ['x32 == 0', 'x1 && x2', '*ptr', 'count > 9', 'a0 < -1', 'x0==4294967296'])
+    assert.equal(compileNativeRule({ ...base, condition }), undefined);
+  assert.equal(compileNativeRule({ ...base, hitCondition: '%0' }), undefined);
+  assert.equal(compileNativeRule({ ...base, condition: 'x0 == 0', logMessage: '{hit}' }), undefined);
+});
+
+test('instruction index preserves image order across overlaps, high addresses and Thumb aliases', async () => {
+  const { instructionAt } = await import('../src/engine/instructionIndex');
+  const rows = [4, 5, 8, 0x80000000, 0, 2, 4, 4, 0xfffffff0].map(address =>
+    ({ address, bytes: new Uint8Array(2), bytesHex: '0000', mnemonic: 'nop', operands: '', size: 2 as const }));
+  for (const addr of [0, 1, 2, 4, 5, 7, 8, 0x80000000, 0xfffffff1, 0xffffffff]) {
+    assert.equal(instructionAt(rows, addr), rows.find(r => r.address === addr));
+    assert.equal(instructionAt(rows, addr, true), rows.find(r => (r.address & ~1) === (addr & ~1)));
+  }
+  assert.equal(instructionAt([], 0), undefined);
+});
+
+test('native steps submit while the first result is withheld; source commands remain barriers', async () => {
+  type Snap = { continuable: boolean; pc: number };
+  const q = new StepQueue<Snap>();
+  const events: string[] = [];
+  const finish: ((s: Snap) => void)[] = [];
+  const native = {
+    async send(count: number) {
+      events.push('send' + count);
+      return new Promise<Snap>(done => finish.push(done));
+    },
+    async publish(s: Snap) { events.push('show' + s.pc); },
+  };
+  const submit = (mode: 'inst' | 'into' | 'over') =>
+    q.submit(mode, async () => { events.push('over'); return 1; }, native);
+  const pending = submit('inst');
+  await Promise.resolve();
+  const queued = [submit('inst'), submit('inst'), submit('into'), submit('over')];
+  await Promise.resolve();
+  assert.deepEqual(events, ['send1', 'send2', 'send1']);
+  finish[2]!({ continuable: true, pc: 8 });
+  finish[1]!({ continuable: true, pc: 6 });
+  finish[0]!({ continuable: true, pc: 2 });
+  await Promise.all([pending, ...queued]);
+  assert.deepEqual(events, ['send1', 'send2', 'send1', 'show8', 'over']);
+});
+
+test('a non-step stop terminates a native pipeline even when later receipts reject', async () => {
+  const q = new StepQueue<{ continuable: boolean }>();
+  const published: boolean[] = [];
+  let sends = 0;
+  const pending = Array.from({ length: 16 }, () => q.submit('inst', async () => assert.fail(), {
+    async send(count) {
+      assert.equal(count, 8);
+      if (++sends === 2) throw Error('Step chain stopped');
+      return { continuable: false };
+    },
+    async publish(s) { published.push(s.continuable); },
+  }));
+  assert.throws(() => q.submit('inst', async () => 1), /已满/);
+  await Promise.all(pending);
+  assert.equal(sends, 2);
+  assert.deepEqual(published, [false]);
+  assert.equal(q.busy, false);
+});
+
+test('cancellation discards submitted results and a failed chain is never replayed', async () => {
+  const q = new StepQueue<{ continuable: boolean }>();
+  let sends = 0;
+  const submit = () => q.submit('inst', async () => assert.fail(), {
+    async send() {
+      if (++sends === 1) q.cancel();
+      else throw Error('lost command');
+      return { continuable: true };
+    },
+    async publish() { assert.fail('cancelled snapshot'); },
+  });
+  await submit();
+  await assert.rejects(submit(), /lost command/);
+  assert.equal(sends, 2);
+});
+
+import { parseElfAsync } from '../src/engine/elfAsyncLoader';
+import { buildRiscvRv32gcbDemoElf } from '../src/engine/demoFirmwareBuilder';
+import { finishElf, hardwareFrameBatch, hardwareFrames } from '../src/engine/nativeDebug';
+
+test('desktop uses native line ranges and reuses frames only for the matching image and PC', async () => {
+  const { rawBytes: bytes, instructions } = buildRiscvRv32gcbDemoElf();
+  const [first, second] = instructions;
+  assert.ok(first && second);
+  const pc = first.address;
+  const calls: string[] = [];
+  const frame = { level: 0, functionName: 'entry', sp: 0x200000, address: pc };
+  const stop = { id: 41, pc, frames: [frame], plan: { line: [pc], call: null, out: null } };
+  const host = {
+    invoke(cmd: string, args: unknown) {
+      calls.push(cmd);
+      if (cmd === 'probex_index_elf') {
+        assert.equal(args, bytes);
+        return { id: 41, files: ['demo/main.c'], rows: [[pc, second.address, 0, 37]],
+          unitCount: 1, types: {}, variables: [] };
+      }
+      if (cmd === 'probex_finish_elf') {
+        assert.deepEqual(args, { id: 41, activate: true });
+        return;
+      }
+      assert.equal(cmd, 'probex_debug_stops');
+      return (args as { contexts: unknown[] }).contexts.map(() => stop);
+    },
+  };
+  const previous = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
+  Object.defineProperty(globalThis, '__TAURI_INTERNALS__', { configurable: true, value: host });
+  try {
+    const elf = await parseElfAsync(bytes, 'demo.elf');
+    await finishElf(elf.nativeImageId, true);
+    assert.deepEqual(elf.dwarfAddressLines, [[pc, 'demo/main.c', 37]]);
+    assert.equal(elf.instructions[0]!.sourceFile, 'main.c');
+    assert.equal(elf.instructions[1]!.sourceLine, undefined);
+    const frames = (capture: typeof stop) => hardwareFrames(elf, { pc }, frame.sp, new Uint8Array(8), capture);
+    assert.equal(await frames(stop), stop.frames);
+    assert.deepEqual(calls, ['probex_index_elf', 'probex_finish_elf']);
+    await frames({ ...stop, id: 40 });
+    await frames({ ...stop, pc: pc + 2 });
+    assert.deepEqual(calls.slice(2), ['probex_debug_stops', 'probex_debug_stops']);
+    const context = { registers: { pc }, sp: frame.sp, bytes: new Uint8Array(8) };
+    assert.equal((await hardwareFrameBatch(elf, [context, context])).length, 2);
+    assert.deepEqual(calls.slice(4), ['probex_debug_stops']);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', previous);
+    else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
+  }
+});
+
+test('panel frames publish immediately, coalesce bursts, and never delay the first stop after reset', async () => {
+  const { panelFrames } = await import('../src/engine/panelFrames');
+  const callbacks = new Map<number, FrameRequestCallback>();
+  const seen: number[] = [];
+  let sequence = 0, value = 0;
+  const frames = panelFrames(() => seen.push(value), cb => {
+    const id = sequence++;
+    callbacks.set(id, cb);
+    return id;
+  }, id => callbacks.delete(id));
+  const tick = () => {
+    const pending = [...callbacks.values()];
+    callbacks.clear();
+    for (const cb of pending) cb(0);
+  };
+  for (value = 1; value < 1000; value++) frames.update();
+  assert.deepEqual(seen, [1]);
+  assert.equal(callbacks.size, 1);
+  value = 999;
+  tick();
+  assert.deepEqual(seen, [1, 999]);
+  value = 1000;
+  frames.update();
+  frames.reset();
+  assert.equal(callbacks.size, 0);
+  value = 1;
+  frames.update();
+  assert.deepEqual(seen, [1, 999, 1]);
+  tick();
+  assert.equal(callbacks.size, 0);
+  assert.deepEqual(seen, [1, 999, 1]);
+});
+
+test('desktop delivery timings join by session and serial, reject missing and duplicate replies', async () => {
+  const { deliveryReport } = await import('./fixtures/deliveryReport');
+  const frames = Array.from({ length: 63 }, (_, serial) => ({
+    session: 1, serial, frames: 1, full: serial === 62 ? 21 : 10,
+  }));
+  const encoded = frames.map(({ serial }) => [1, serial, serial * 10000 + 250]);
+  const callbacks = frames.map(({ serial }) => [1, serial, serial * 11]).reverse();
+  const lines = (events: number[][]) => [
+    'Delivery encoded ' + JSON.stringify(encoded),
+    'Delivery dispatch ' + JSON.stringify(events),
+    'Delivery frame-boundaries ' + JSON.stringify(frames),
+  ];
+  const report = deliveryReport(lines([...callbacks, [2, 0, 123]]));
+  assert.deepEqual(report.encodedToCallback, [30.75, 58.75, 61.75]);
+  assert.deepEqual(report.late.map((s: { id: string }) => s.id), ['1/62']);
+  assert.throws(() => deliveryReport(lines(callbacks.slice(1))), /Unmatched/);
+  assert.throws(() => deliveryReport(lines([...callbacks, callbacks[0]!])), /Duplicate/);
+});
+
+test('virtual source list includes the destination in its first render before scroll events', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { VirtualList } = await import('../src/ui/VirtualList');
+  const items = Array.from({ length: 1000 }, (_, index) => index);
+  const render = (focusIndex: number) => renderToStaticMarkup(createElement(VirtualList<number>, {
+    items, rowHeight: 20, overscan: 3, focusIndex,
+    renderRow: index => 'row-' + index + '!',
+  }));
+  for (const index of [777, 999]) {
+    const markup = render(index);
+    assert.ok(markup.includes('row-' + index + '!'));
+    assert.ok(!markup.includes('row-0!'));
+  }
+  assert.ok(render(-1).includes('row-0!'));
+});
+
+test('code windows preserve context and keep the target visible near both ends', async () => {
+  const { windowTop } = await import('../src/engine/codeNavigation');
+  assert.equal(windowTop(200, 18, 20, 400, 200), 200);
+  assert.equal(windowTop(200, -1, 20, 400, 200), 200);
+  for (const viewport of [20, 39, 180, 420, 4040]) {
+    for (const row of [0, 1, 3, 22, 198, 199]) {
+      const top = windowTop(1800, row, 20, viewport, 200);
+      assert.ok(top >= 0 && top <= row * 20 && top + viewport >= (row + 1) * 20);
+      assert.equal(windowTop(top, row, 20, viewport, 200), top);
+    }
+  }
+});
+
+test('caller context exposes only recovered read-only PC and SP, stop reason requires evidence', async () => {
+  const { callerRegisters, stopLabel } = await import('../src/engine/codeNavigation');
+  const rows = callerRegisters({ level: 1, address: 0x102, sp: 0x8000, functionName: 'main' });
+  assert.deepEqual(rows.map(r => [r.name, r.value, r.readOnly]), [['PC', 0x102, true], ['SP', 0x8000, true]]);
+  assert.equal(stopLabel(2, true), '断点命中');
+  assert.equal(stopLabel(2, false), '硬件触发');
+  assert.equal(stopLabel(4, true), '单步完成');
+  assert.equal(stopLabel(2, false, {completed:true}), '单步完成');
+  assert.equal(stopLabel(2, true, {completed:true}), '断点命中');
+  assert.equal(stopLabel(2, true, {cursor:true}), '已到达光标');
+  assert.equal(stopLabel(2, true, {notice:'未确认原任务'}), '未确认原任务');
+  assert.equal(stopLabel(4, false, {irq:7}), '中断现场 IRQ 7');
+  assert.equal(stopLabel(3, false, {irq:7}), '请求暂停');
+  assert.equal(stopLabel(undefined, true), null);
+});
+
+test('resuming drops the selected caller and explicit session cleanup forgets retained context', async () => {
+  const { useDebugStore } = await import('../src/stores/useDebugStore');
+  const initial = useDebugStore.getState();
+  const caller = { level: 1, address: 0x102, sp: 0x8000, functionName: 'main' };
+  try {
+    useDebugStore.setState({ selectedFrame: caller, stopLabel: '断点命中', followPc: false });
+    initial.setStatus('running');
+    assert.equal(useDebugStore.getState().selectedFrame, null);
+    assert.equal(useDebugStore.getState().stopLabel, null);
+    useDebugStore.setState({ disconnectedSnapshot: initial.snapshot });
+    initial.setHardwareCallStack(null);
+    assert.equal(useDebugStore.getState().disconnectedSnapshot, null);
+    assert.equal(useDebugStore.getState().followPc, true);
+  } finally {
+    useDebugStore.setState(initial, true);
+  }
+});
+
+test('inspection reads stop at RAM bank boundaries and reject unverified ranges', async () => {
+  const { ramRange, ramPageSize } = await import('../src/engine/inspection');
+  const chip = 'hpm5100evk';
+  assert.equal(ramPageSize(chip, 0x21fff0), 16);
+  assert.equal(ramPageSize(chip, 0x200000), 256);
+  assert.equal(ramPageSize(chip, 0x220000), 0);
+  assert.equal(ramPageSize(chip, 0xf4001800), 0);
+  assert.equal(ramRange(chip, 0x21fffe, 4), false);
+  assert.equal(ramRange(chip, 0xffffffff, 4), false);
+  assert.equal(ramRange('unknown', 0x20000000, 4), false);
+  assert.equal(ramRange('stm32f407vg', 0x20000000, 4), true);
+});
+
+test('native Watch preserves current and previous bits across type and display switches', async () => {
+  const { WorkbenchSnapshot, emptyElf } = await import('../src/engine/workbenchSnapshot');
+  const { displayValue, valueChanged } = await import('../src/engine/inspection');
+  const cache = new WorkbenchSnapshot(emptyElf);
+  const address = 0x200000;
+  const id = cache.addWatchVariable('word', address, 'u32').watchVariables[0]!.id;
+  for (const value of [0x3f800000, 0xc0000000]) cache.applyNative([{address, type: 'u32', value, bits: value}]);
+  const w = cache.changeWatchType(id, 'f32').watchVariables[0]!;
+  assert.equal(w.value, -2);
+  assert.equal(w.prevValue, 1);
+  assert.equal(displayValue(w.value, w.type, 'hex'), '0xc0000000');
+  assert.equal(displayValue(w.value, w.type, 'bin').replaceAll(' ', ''), '11' + '0'.repeat(30));
+  assert.equal(cache.changeWatchType(id, 'i32').watchVariables[0]!.value, -1073741824);
+  cache.applyNative([{address, type:'i32', value:0x7fc00001, bits:0x7fc00001}]);
+  assert.ok(Number.isNaN(cache.changeWatchType(id, 'f32').watchVariables[0]!.value));
+  assert.equal(cache.changeWatchType(id, 'hex32').watchVariables[0]!.value, 0x7fc00001);
+  cache.applyNative([]);
+  assert.ok(Number.isNaN(cache.changeWatchType(id, 'u32').watchVariables[0]!.value));
+  assert.equal(valueChanged(NaN, NaN), false);
+  assert.equal(valueChanged(1, NaN), false);
+});
+
+test('field deltas follow member identity and reset on the next unchanged sample', async () => {
+  const { WorkbenchSnapshot, emptyElf } = await import('../src/engine/workbenchSnapshot');
+  const cache = new WorkbenchSnapshot(emptyElf);
+  const address = 0x200000;
+  cache.addWatchVariable('object', address, 'u32');
+  const field = (n: number) => ({name:'sub.x',address,offset:0,typeName:'unsigned',valueText:String(n),rawValue:n});
+  const sample = (n: number) => cache.applyNative([{address,type:'u32',value:n,children:[field(n)]}]).watchVariables[0]!.children![0]!;
+  assert.ok(!sample(0).changed);
+  assert.equal(sample(1).previousText, '0');
+  assert.ok(!sample(1).changed);
+  cache.applyNative([]);
+  assert.ok(!sample(2).changed);
+});
+
+test('watch input requires a complete in-range value of the edited type', async () => {
+  const { parseWatchInput } = await import('../src/engine/inspection');
+  assert.equal(parseWatchInput('0xffffffff', 'hex32'), 4294967295);
+  assert.equal(parseWatchInput('FFg', 'hex32'), undefined);
+  assert.equal(parseWatchInput('1.25e-3', 'f32'), 0.00125);
+  assert.equal(parseWatchInput('1e90', 'f32'), undefined);
+  assert.equal(parseWatchInput('-2147483648', 'i32'), -2147483648);
+  assert.equal(parseWatchInput('-2147483649', 'i32'), undefined);
+  assert.equal(parseWatchInput('1.3', 'u32'), undefined);
+  assert.equal(parseWatchInput('-1', 'u32'), undefined);
+});
+
+test('workspace identity isolates same-name ELFs and migrates a legacy profile only once', async () => {
+  const { workspaceKey, readProfile, profileKey, sameBuildFamily } = await import('../src/engine/workspaceCache');
+  const elf = {...emptyElf, fileName:'isolated.elf', fileSize:3};
+  const a = await workspaceKey(elf.fileName, Uint8Array.of(1,2,3));
+  const b = await workspaceKey(elf.fileName, Uint8Array.of(1,2,4));
+  assert.notEqual(a,b);
+  assert.equal(a, await workspaceKey(elf.fileName, Uint8Array.of(1,2,3)));
+  const data = JSON.stringify({version:2, architecture:elf.header.architecture, elfFileName:elf.fileName, memory:0, breakpoints:[], watchpoints:[]});
+  const legacy = 'probex.profile.v1.' + elf.fileName;
+  const migration = 'probex.migrated.' + elf.fileName;
+  try {
+    localStorage.setItem(legacy, data);
+    assert.equal(readProfile(a,elf)?.memory,0);
+    localStorage.setItem(profileKey(a),data);
+    localStorage.setItem(migration,a);
+    assert.equal(readProfile(b,elf),undefined);
+    localStorage.setItem(profileKey(b),'broken');
+    assert.equal(readProfile(b,elf),undefined);
+    assert.equal(readProfile(a,elf)?.memory,0);
+    assert.equal(sameBuildFamily(elf,elf),false);
+  } finally {
+    for (const k of [legacy,migration,profileKey(a),profileKey(b)]) localStorage.removeItem(k);
+  }
+});
+
+test('restoring a Watch definition keeps its layout and channel choice without stale samples', async () => {
+  const { WorkbenchSnapshot } = await import('../src/engine/workbenchSnapshot');
+  const elf: ParsedElfImage = {...emptyElf, dwarfTypes: { S:{name:'S',kind:'struct',byteSize:4,
+    fields:[{name:'x',kind:'uint',byteSize:4,offset:0,typeName:'unsigned'}]} }};
+  const cache = new WorkbenchSnapshot(elf);
+  const definition = {address:0x200000,name:'foo',type:'hex32' as const,typeName:'S',plotEnabled:false};
+  const w = cache.restoreWatch(definition).watchVariables[0]!;
+  assert.equal(w.typeName,'S');
+  assert.equal(w.plotEnabled,false);
+  assert.ok(Number.isNaN(w.value));
+  assert.equal(w.bits, undefined);
+  assert.equal(cache.restoreWatch(definition).watchVariables.length, 1);
+});
+
+test('disk replacement waits for two matching stamps, including delete/rename during a build', async () => {
+  const { StableChanges } = await import('../src/engine/workspaceFiles');
+  const edits = new StableChanges();
+  const file = { id: 0, path: 'demo.elf', stamp: 'first' };
+  const check = (stamp: string | null) => edits.changes([file], {0: stamp});
+  assert.deepEqual(check('partial'), []);
+  assert.deepEqual(check(null), []);
+  assert.deepEqual(check('partial'), []);
+  assert.deepEqual(check('complete'), []);
+  assert.deepEqual(check('complete'), [{ ...file, stamp:'complete' }]);
+  assert.deepEqual(check('first'), []);
+});
+
+test('pre-connect preferences are scoped to serial and chip and require a supported clock', async () => {
+  const {preferredLink, rememberLink, supportsLink, persistentSerial} = await import('../src/engine/attachPreference');
+  assert.equal(persistentSerial('USB-001:057'), '');
+  assert.equal(persistentSerial('WEBUSB-2'), '');
+  assert.equal(persistentSerial('PXOB-2'), 'PXOB-2');
+  const pref = {serial:'demo-1',chip:'hpm5100evk',kind:1,clockHz:25000000};
+  rememberLink(pref);
+  assert.deepEqual(preferredLink(pref.serial,pref.chip), pref);
+  assert.equal(preferredLink('demo-2',pref.chip,pref),undefined);
+  assert.equal(preferredLink(pref.serial,'other',pref),undefined);
+  const link = {kind:1, name:'JTAG', available:true, flags:0, maxHz:25000000,
+    freqBitmap:[0,0,0,0] as [number,number,number,number],supportedFrequenciesHz:[25000000]};
+  assert.equal(supportsLink([link],pref),true);
+  assert.equal(supportsLink([{...link,available:false}],pref),false);
+  assert.equal(supportsLink([{...link,maxHz:10000000}],pref),false);
+  assert.equal(supportsLink([link],{...pref,clockHz:12000000}),false);
+});
+
+test('array pages never read past the last element or wrap the address space', async () => {
+  const {arrayPage,arrayValues} = await import('../src/engine/inspection');
+  const a = {kind:'int',stride:2,count:35} as const;
+  assert.deepEqual(arrayPage(0x200000,a,32),{address:0x200040,length:6});
+  assert.equal(arrayPage(0x200000,a,35), undefined);
+  assert.equal(arrayPage(0xfffffffe,a,0), undefined);
+  assert.deepEqual(arrayValues(Uint8Array.of(0,255,255,1,0).subarray(1),a),[-1,1]);
+});
+
+test('field writes preserve exact width and reject invalid values', async () => {
+  const {encodeField} = await import('../src/engine/inspection');
+  assert.deepEqual(encodeField('-128','int',1),Uint8Array.of(128));
+  assert.deepEqual(encodeField('0x1234','uint',2),Uint8Array.of(52,18));
+  assert.equal(encodeField('-129','int',1),undefined);
+  assert.equal(encodeField('65536','uint',2),undefined);
+  assert.equal(encodeField('1','float',2),undefined);
+  assert.equal(encodeField('1','unknown',4),undefined);
+  assert.equal(encodeField('1','struct',4),undefined);
+});
+
+test('nested Watch rows keep leaf identity and propagate changes through folded groups', async () => {
+  const {visibleMembers} = await import('../src/engine/inspection');
+  const field = {name:'a.b.x', offset:4, address:0x200004, typeName:'int', valueText:'1', rawValue:1};
+  const fields = [field, {...field,name:'a.b.y',changed:true}, {...field,name:'c.b.x'}];
+  const folded = visibleMembers(fields, () => false);
+  assert.deepEqual(folded.map(r => [r.path,r.changed]), [['a',true],['c',false]]);
+  const rows = visibleMembers(fields, path => path.startsWith('a'));
+  assert.deepEqual(rows.map(r => r.path), ['a','a.b','a.b.x','a.b.y','c']);
+  assert.equal(rows[2]!.field,field);
+  assert.equal(rows[1]!.changed,true);
+});
+
+test('local edits respect DWARF signedness and width even for typedefs', async () => {
+  const {localBytes} = await import('../src/engine/inspection');
+  const {formatTypedScalar} = await import('../src/engine/dwarfInfoParser');
+  const local = {name:'v',locationLabel:'CFA-2',typeName:'Sample',isParameter:false,byteSize:2,
+    ...formatTypedScalar(0xffff, 'Sample', 2, 'int')};
+  assert.equal(local.rawValue,-1);
+  assert.deepEqual(localBytes(local,'-2'),new Uint8Array([254,255]));
+  assert.equal(localBytes(local,'32768'),undefined);
+  assert.equal(localBytes({...local,readOnly:true}, '1'),undefined);
+  assert.deepEqual(localBytes({...local,byteSize:1},'0x80'),new Uint8Array([128]));
+  assert.equal(localBytes({...local,byteSize:1},'-129'),undefined);
+  assert.equal(localBytes({...local,byteSize:8},'1'),undefined);
+});
+
+test('cached Watch expansion uses one captured span and never invents missing child bytes', async () => {
+  const {materializeStructFields} = await import('../src/engine/dwarfInfoParser');
+  const inner = {name:'Inner',kind:'struct' as const,byteSize:4,fields:[
+    {name:'level',offset:0,kind:'uint' as const,typeName:'short',byteSize:2},
+    {name:'guard',offset:2,kind:'uint' as const,typeName:'short',byteSize:2},
+  ]};
+  const outer = {name:'Outer',kind:'struct' as const,byteSize:8,fields:[
+    {name:'config',offset:4,kind:'struct' as const,typeName:'Inner',byteSize:4},
+    {name:'loop',offset:0,kind:'struct' as const,typeName:'Outer',byteSize:8},
+  ]};
+  let reads = 0;
+  const fields = materializeStructFields(outer,0x200000,() => {
+    reads++;
+    return Uint8Array.of(0,0,0,0,91,0,73);
+  }, {Inner:inner,Outer:outer});
+  assert.equal(reads,1);
+  assert.equal(fields[0]!.address,0x200004);
+  assert.equal(fields[0]!.rawValue,91);
+  assert.deepEqual(fields.map(f=>f.name),['config.level','loop.config.level','loop.loop.config.level']);
+});
+
+test('source hover keeps nested member paths and ignores unsupported bases', async () => {
+  const {memberPath} = await import('../src/engine/sourceInspection');
+  assert.equal(memberPath('item',' . ','config'),'item.config');
+  assert.equal(memberPath('item.config','.','value'),'item.config.value');
+  assert.equal(memberPath('p',' -> ','value'),'p->value');
+  assert.equal(memberPath('call','().','value'),undefined);
+  assert.equal(memberPath('index','].','value'),undefined);
+  assert.equal(memberPath(undefined,'.','value'),undefined);
+  assert.equal(memberPath('a',' + ','b'),'b');
+});
+
+test('source hover honors frame scope and never pins a narrow local as a word', async () => {
+  const {localHover} = await import('../src/engine/sourceInspection');
+  const lv = {name:'count',typeName:'Alias',scalarKind:'int',raw:65535,byteSize:2,
+    isParameter:false,locationLabel:'CFA-4',address:0x200100};
+  const frame = {level:0,functionName:'run',address:100,sp:0x200080,locals:[lv]};
+  assert.equal(localHover(frame,'count')?.formatted,'-1');
+  const computed = localHover({...frame,locals:[{...lv,readOnly:true}]}, 'count');
+  assert.equal(computed?.readOnly, true);
+  assert.equal(computed?.pin, undefined);
+  assert.equal(localHover(frame,'count')?.pin?.type,'i16');
+  assert.equal(localHover({...frame,locals:[lv,lv]},'count'),null);
+  const wide = {...frame,locals:[{...lv,byteSize:4}]};
+  assert.equal(localHover(wide,'count')?.pin?.address,lv.address);
+  assert.equal(localHover({...wide,level:1},'count')?.pin,undefined);
+});
+
+test('source hover uses the requested leaf, never the first word for a missing member', async () => {
+  const {watchedHover} = await import('../src/engine/sourceInspection');
+  const w = {id:'1',type:'u32' as const,name:'r',address:0x200000,bits:2,value:2,prevValue:1,plotEnabled:false,color:'',
+    children:[{name:'a.x',kind:'uint',typeName:'short',byteSize:2,offset:4,address:0x200004,
+      bits:91,rawValue:91,valueText:'91'}]};
+  assert.equal(watchedHover(w,'a.x')?.formatted,'91');
+  assert.equal(watchedHover(w,'a.x')?.address,0x200004);
+  assert.equal(watchedHover(w,'b.x'),null);
+});
+
+test('Watch preserves independent aliases, narrow signed values and every double bit', async () => {
+  const { WorkbenchSnapshot } = await import('../src/engine/workbenchSnapshot');
+  const { displayValue, parseWatchInput, encodeField, arrayValues } = await import('../src/engine/inspection');
+  const c = new WorkbenchSnapshot(emptyElf);
+  const base = 0x200000;
+  c.addWatchVariable('a',base,'u32');
+  c.addWatchVariable('a[0]',base,'i8');
+  c.addWatchVariable('a[0]',base,'i8');
+  c.addWatchVariable('n',base+1,'i16');
+  c.addWatchVariable('d',base+4,'f64');
+  const bytes = new Uint8Array(12);
+  bytes.set([0x80,0xff,0xfe,0x7f]);
+  bytes.set(encodeField('1.0000000000000002','float',8)!,4);
+  const items = c.cache(base,bytes).watchVariables;
+  assert.equal(items.length,4);
+  assert.equal(items[1]!.value,-128);
+  assert.equal(items[2]!.value,-257);
+  assert.equal(items[3]!.value,1+Number.EPSILON);
+  assert.equal(displayValue(items[3]!.value,'f64','hex'),'0x3ff0000000000001');
+  assert.deepEqual(arrayValues(bytes.subarray(4),{kind:'float',stride:8,count:1}),[1+Number.EPSILON]);
+  assert.equal(displayValue(-1,'i8','hex'),'0xff');
+  assert.equal(displayValue(-2,'i16','dec'),'-2');
+  assert.equal(parseWatchInput('256','u8'),undefined);
+  assert.equal(parseWatchInput('-32769','i16'),undefined);
+  assert.equal(parseWatchInput('1e90','f64'),1e90);
+  assert.equal(parseWatchInput('1e309','f64'),undefined);
+  const remaining = c.removeWatchVariable(items[0]!.id).watchVariables;
+  assert.equal(remaining[0]!.name,'a[0]');
+  assert.ok(Number.isNaN(c.changeWatchType(items[1]!.id,'f64').watchVariables[0]!.value));
+});
+
+test('Watch paths resolve against new member offsets and array strides', async () => {
+  const {watchPath} = await import('../src/engine/watchTypes');
+  const {relocateWatchVariablesOnElf} = await import('../src/engine/projectWorkspace');
+  const elf: ParsedElfImage = {...emptyElf,dwarfVariables:[
+    {scope:'global',name:'a',address:0x200100,byteSize:16,typeName:'double[2]',array:{kind:'float',stride:8,count:2}},
+    {scope:'global',name:'r',address:0x200200,byteSize:8,typeName:'S'},
+  ],dwarfTypes:{S:{name:'S',kind:'struct',byteSize:8,fields:[
+    {name:'y',offset:6,byteSize:2,typeName:'short',kind:'int'},
+  ]}}};
+  assert.deepEqual(watchPath(elf,'a[1]'),{name:'a[1]',address:0x200108,type:'f64'});
+  assert.equal(watchPath(elf,'a[2]'),undefined);
+  const result = relocateWatchVariablesOnElf(['r.y','r.deleted'].map(name=>({name,address:0x200000,type:'u32',plotEnabled:false})),elf);
+  assert.deepEqual(result.watchVariables,[{name:'r.y',address:0x200206,type:'i16',plotEnabled:false}]);
+});
+
+test('a suspended WebView frame cannot indefinitely hold the last Watch update', async () => {
+  const {panelFrames} = await import('../src/engine/panelFrames');
+  let fallback: (() => void) | undefined;
+  let value = 0, frame = 0;
+  const seen: number[] = [], cancelled: number[] = [];
+  const frames = panelFrames(() => seen.push(value), () => ++frame, id => cancelled.push(id),
+    cb => { fallback = cb; return () => { fallback = undefined; }; });
+  frames.update();
+  assert.ok(!fallback);
+  value = 1;
+  frames.update();
+  value = 2;
+  frames.update();
+  (fallback as (() => void) | undefined)?.();
+  assert.deepEqual(seen,[0,2]);
+  assert.deepEqual(cancelled,[1]);
+  frames.update();
+  frames.reset();
+  assert.equal(fallback,undefined);
+  assert.deepEqual(cancelled,[1,2]);
+});
+
+test('Scope aliases share physical words and preserve logical order and double width', async () => {
+  const { scopeLayout, readScalar } = await import('../src/engine/watchTypes');
+  const channels = [
+    {address: 0x200018, type: 'f64'}, {address: 0x200003, type: 'i8'},
+    {address: 0x200000, type: 'u16'}, {address: 0x200004, type: 'f32'},
+    {address: 0x20001c, type: 'u32'},
+  ] as const;
+  const layout = scopeLayout([...channels]);
+  assert.deepEqual(layout.spans, [
+    {address: 0x200000, length: 8, offset: 0},
+    {address: 0x200018, length: 8, offset: 8},
+  ]);
+  assert.equal(layout.bytes, 16);
+  const dv = new DataView(new ArrayBuffer(layout.bytes));
+  dv.setInt8(3, -7);
+  dv.setUint16(0, 65535, true);
+  dv.setFloat32(4, -2.75, true);
+  dv.setFloat64(8, 1 + Number.EPSILON, true);
+  assert.deepEqual(channels.map((w,i) => readScalar(dv,layout.offsets[i]!,w.type)),
+    [1 + Number.EPSILON, -7, 65535, -2.75, 0x3ff00000]);
+});
+
+test('Watch retains six preceding changes across native and streamed samples, isolated by type', async () => {
+  const { WorkbenchSnapshot } = await import('../src/engine/workbenchSnapshot');
+  const cache = new WorkbenchSnapshot(emptyElf);
+  const address = 0x200000;
+  const watch = () => cache.getSnapshot().watchVariables[0]!;
+  cache.addWatchVariable('count', address, 'u32');
+  for (let i = 0; i <= 8; i++) {
+    cache.applyNative([{ address, type: 'u32', value: i, bits: i }]);
+    cache.cache(address, Uint8Array.of(i,0,0,0));
+  }
+  assert.deepEqual(watch().history?.map(h => h.value), [7,6,5,4,3,2]);
+  cache.changeWatchType(watch().id, 'f64');
+  assert.equal(watch().history, undefined);
+  for (const high of [0x3ff00000,0xbff00000]) {
+    cache.applyNative([{ address, type: 'f64', bits: 1, bitsHigh: high, value: null }]);
+  }
+  assert.equal(watch().history?.[0]!.value, 1 + Number.EPSILON);
+  assert.equal(watch().value, -1 - Number.EPSILON);
+});
+
+test('RISC-V cache policy excludes unknown RAM and same-word aliases from Live and Scope', async () => {
+  const { stoppedWatches } = await import('../src/engine/watchTypes');
+  const { WorkbenchSnapshot } = await import('../src/engine/workbenchSnapshot');
+  const c = new WorkbenchSnapshot(emptyElf);
+  const list = () => c.getSnapshot().watchVariables;
+  c.addWatchVariable('count', 0x200000, 'u32');
+  c.addWatchVariable('sub', 0x200001, 'u8');
+  c.addWatchVariable('fast', 0x200004, 'i32');
+  c.addWatchVariable('shared', 0x11e0040, 'u32');
+  c.addWatchVariable('ahb', 0xf0200000, 'u32');
+  const ids = list().map(w => w.id);
+  const stopped = () => [...stoppedWatches(list(), 'hpm5100evk', emptyElf)];
+  assert.deepEqual(stopped(), [ids[3]]);
+  assert.deepEqual([...stoppedWatches(list(), 'hpm6750', emptyElf)], ids);
+  c.cache(0x200000, Uint8Array.of(0,12,0,0));
+  c.toggleHaltOnly(ids[1]!, true);
+  assert.deepEqual(stopped(), [ids[0],ids[1],ids[3]]);
+  assert.ok(Number.isNaN(list()[1]!.value));
+  c.applyNative([{address: 0x200001, type:'u8', value: 23, bits:23}]);
+  c.applyNative([{address: 0x200004, type:'i32', value: 42, bits:42}], new Set(stopped()));
+  c.cache(0x200000, Uint8Array.of(0,99,0,0), new Set(stopped()));
+  assert.equal(list()[1]!.value, 23);
+  assert.equal(list()[2]!.value, 42);
+  c.applyNative([], new Set(stopped()));
+  assert.equal(list()[1]!.value, 23);
+  assert.ok(Number.isNaN(list()[2]!.value));
+  const restored = new WorkbenchSnapshot(emptyElf);
+  for (const w of list()) restored.restoreWatch(w);
+  assert.deepEqual([...stoppedWatches(restored.getSnapshot().watchVariables, 'hpm5100evk', emptyElf)], stopped());
+});
+
+test('ELF noncacheable ranges must cover a full RAM transfer and never override manual stops', async () => {
+  const { stoppedWatches } = await import('../src/engine/watchTypes');
+  const { WorkbenchSnapshot } = await import('../src/engine/workbenchSnapshot');
+  const c = new WorkbenchSnapshot(emptyElf);
+  c.addWatchVariable('local', 0x3ffe0, 'u32');
+  c.addWatchVariable('alias', 0x0103ffe1, 'u8');
+  c.addWatchVariable('mmio', 0xf4001800, 'u32');
+  const [local, alias, mmio] = c.getSnapshot().watchVariables.map(w => w.id);
+  const blocked = (start: number, end: number) => [...stoppedWatches(c.getSnapshot().watchVariables,
+    'hpm6750', {...emptyElf, noncacheable:[[start,end],[0xf4001800,0xf4001804]]})];
+  assert.deepEqual(blocked(0x0103ffe1,0x0103ffe4), [local,alias,mmio]);
+  assert.deepEqual(blocked(0x0103ffe0,0x0103ffe4), [mmio]);
+  c.toggleHaltOnly(alias!,false);
+  assert.deepEqual(blocked(0x0103ffe0,0x0103ffe4), [local,alias,mmio]);
+  const ax = new WorkbenchSnapshot(emptyElf);
+  ax.addWatchVariable('axi',0x01081000,'f64');
+  assert.equal(stoppedWatches(ax.getSnapshot().watchVariables,'hpm6750',emptyElf).size,1);
+  assert.equal(stoppedWatches(ax.getSnapshot().watchVariables,'hpm6750',
+    {...emptyElf,noncacheable:[[0x01081000,0x01081008]]}).size,0);
+});
+
+test('ELF cache policy accepts HPM allocated sections and ordered linker boundaries only', async () => {
+  const { noncacheableRanges } = await import('../src/engine/elfParser');
+  const section = {name:'.noncacheable.init', flags:3, addr:0x1140000, size:16};
+  const start = {name:'__noncacheable_start__', sectionIndex:0xfff1, bind:'GLOBAL' as const, value:0x1130000};
+  const end = {...start, name:'__noncacheable_end__', value:0x1140000};
+  assert.deepEqual(noncacheableRanges([section, {...section, flags:7}, {...section, flags:1},
+    {...section, name:'.noncacheable_backup'}], [start,end]), [[0x1140000,0x1140010],[0x1130000,0x1140000]]);
+  assert.deepEqual(noncacheableRanges([], [start,{...end,sectionIndex:0}]), []);
+  assert.deepEqual(noncacheableRanges([], [start,{...end,value:start.value-4}]), []);
+});
+
+test('HPM67/64 Live Watch matches aliases only on the selected hart and keeps SLV cache policy', async () => {
+  const { stoppedWatches } = await import('../src/engine/watchTypes');
+  const { ramRange } = await import('../src/engine/inspection');
+  const { WorkbenchSnapshot } = await import('../src/engine/workbenchSnapshot');
+  const c = new WorkbenchSnapshot(emptyElf);
+  for (const address of [4, 0x80004, 0x01040005, 0x01180005, 0xf0300000])
+    c.addWatchVariable(String(address), address, 'u8');
+  const watches = c.getSnapshot().watchVariables;
+  const [ilm,dlm,alias0,alias1] = watches.map(w => w.id);
+  assert.deepEqual([...stoppedWatches(watches,'hpm6450',emptyElf,0)], [dlm, alias0, alias1]);
+  assert.deepEqual([...stoppedWatches(watches,'hpm6750',emptyElf,1)], [ilm, alias0, alias1]);
+  assert.equal(stoppedWatches(watches,'hpm6750',{...emptyElf,
+    noncacheable:[[0x01040004,0x01040008],[0x01180004,0x01180008]]},1).size,0);
+  for (const chip of ['hpm6400','hpm6750']) {
+    assert.ok(ramRange(chip,0,4) && ramRange(chip,0xbfffc,4));
+    assert.ok(!ramRange(chip,0x3fffc,8) && !ramRange(chip,0x01150000,4));
+  }
+});
+
+test('shared target memory validates complete transfers before applying aliases', async () => {
+  const { ramPolicy, sbaAddress } = await import('../src/engine/targetMemory');
+  const catalog = (await import('../src-tauri/src/hpm-catalog.json')).default;
+  for (const [chip, device] of Object.entries(catalog)) {
+    const regions = device.ram;
+    assert.ok(regions.some(r => r.name === 'ILM' && 'uncached' in r && r.uncached), chip);
+    assert.ok(regions.some(r => r.name === 'DLM' && 'uncached' in r && r.uncached), chip);
+    assert.ok(regions.some(r => r.name === 'AHB' && 'uncached' in r && r.uncached), chip);
+    for (const region of regions) {
+      const start = parseInt(region.start, 16), end = parseInt(region.end, 16);
+      assert.ok(start < end);
+      assert.ok(regions.every(r => r === region || parseInt(r.end,16) <= start || parseInt(r.start,16) >= end));
+      assert.equal(ramPolicy(chip, end - 1, 2), undefined);
+      assert.equal(ramPolicy(chip, start, 0), undefined);
+      const buses = 'bus' in region && region.bus ? region.bus : [region.start];
+      for (const [hart, bus] of buses.entries()) {
+        for (const address of [start, end - 4]) {
+          const mapped = sbaAddress(chip, hart, address, 4);
+          assert.equal(mapped, parseInt(bus, 16) + address - start);
+          assert.equal(sbaAddress(chip, hart, mapped, 4), mapped);
+          assert.equal(ramPolicy(chip, address, 4, hart)?.uncached, 'uncached' in region && !!region.uncached);
+        }
+      }
+    }
+  }
+  assert.throws(() => sbaAddress('hpm6750', 0, 0x7ffff, 4));
+  assert.equal(sbaAddress('hpm5100evk', 0, 0, 4), 0);
+  assert.equal(sbaAddress('hpm5100evk', 0, 0x200004, 4), 0x200004);
+  assert.equal(sbaAddress('hpm5300evk', 0, 0x80004, 4), 0x80004);
+  assert.equal(sbaAddress('hpm6750', 0, 0x80004, 4), 0x01040004);
+  assert.equal(sbaAddress('hpm5100evk', 0, 0xf4001800, 4), 0xf4001800);
+});
+
+test('workspace labels preserve whole phrases before resolving dynamic details', async () => {
+  const { workspaceNotice } = await import('../src/i18n');
+  assert.equal(workspaceNotice('en-US', '连接丢失 · 只读'), 'Connection lost · Read only');
+  assert.equal(workspaceNotice('en-US', '等待磁盘文件更新 · dev.elf'), 'Waiting for disk changes · dev.elf');
+  assert.equal(workspaceNotice('zh-CN', '单步完成'), '单步完成');
+});
+
+
+import { chipFamilies, supportedTarget, supportedTargets, vendors, targetChoices, supportsFrame, supportsTransport, supportedImage } from '../src/engine/platform';
+import { parseRiscvIsaString, riscvSubsetPresets } from '../src/engine/riscvIsa';
+import { targetProfile } from '../src/engine/targetProfile';
+import { regionsFor } from '../src/engine/targetRegions';
+
+test('HPMicro product catalog separates part capabilities from board wiring and geometry', () => {
+  assert.deepEqual(vendors,['HPMicro']);
+  assert.deepEqual(chipFamilies('HPMicro'),[
+    'HPM5100','HPM5300','HPM5E00','HPM6200','HPM6300','HPM6700/6400','HPM6800','HPM6E00','HPM6P00',
+  ]);
+  assert.deepEqual(targetChoices('HPMicro','chip','HPM6700/6400').map(c=>c.name),[
+    'HPM6430xANx','HPM6430xVMx','HPM6450xANx','HPM6450xVMx','HPM6454xANx',
+    'HPM6730xANx','HPM6730xVMx','HPM6750xANx','HPM6750xVMx','HPM6754xANx','HPM6754xVMx',
+  ]);
+  assert.deepEqual(targetChoices('HPMicro','chip','HPM5100').map(c=>c.name),[
+    'HPM5151xN5x','HPM5151xN6x','HPM5151xN8x','HPM5151xPEx',
+  ]);
+  assert.equal(targetChoices('HPMicro','chip','HPM5300').length, 12);
+  assert.equal(targetChoices('HPMicro','chip','HPM6200').length, 12);
+  assert.equal(targetChoices('HPMicro','chip','HPM6300').length, 10);
+  assert.equal(targetChoices('HPMicro','chip','HPM6E00').length, 10);
+  assert.equal(targetChoices('HPMicro','chip','HPM6P00').length, 3);
+  assert.equal(targetChoices('HPMicro','chip').length, 69);
+  assert.equal(supportedTarget('hpm6750xvmx')?.package, 'BGA289');
+  assert.equal(supportedTarget('hpm6750xanx')?.package, 'BGA196');
+  assert.equal(targetProfile('hpm6750xanx').xpiBanks?.[0]?.opt1, 0x10e);
+  const boards = targetChoices('HPMicro','board');
+  assert.ok(boards.length >= 12);
+  assert.equal(new Set(supportedTargets.map(c=>c.id)).size,supportedTargets.length);
+  for (const board of boards) {
+    const part = supportedTarget(board.socId)!;
+    assert.equal(part.category,'chip');
+    assert.equal(part.flashSizeKB,0);
+    assert.equal(targetProfile(board.id).memory,targetProfile(part.id).memory);
+    assert.ok(regionsFor(board.id)?.length);
+    assert.equal(supportsTransport(board.id,1),true);
+    for (const kind of [3,4,5,6]) assert.equal(supportsTransport(board.id,kind),false);
+  }
+  assert.equal(supportedTarget('hpm6750evkmini')?.flashSizeKB,8192);
+  assert.equal(supportedTarget('hpm6750evk2')?.flashSizeKB,16384);
+  assert.equal(supportsTransport('hpm5100evk',2),true);
+  assert.equal(supportsTransport('hpm5151',2),true);
+  assert.equal(supportsTransport('hpm6200evk',2),false);
+  assert.equal(supportsTransport('hpm6750evkmini',2),false);
+  assert.equal(supportsTransport('hpm6750evk2',2),false);
+  assert.equal(supportsTransport('hpm6750',2),false);
+  assert.equal(targetProfile('hpm5151').loader,'xpi-v1');
+  assert.equal(targetProfile('hpm5100evk').loader,'xpi-v1');
+  assert.equal(targetProfile('hpm6400').loader,'xpi-v1');
+  assert.equal(targetProfile('hpm6450').loader,'xpi-v1');
+  assert.equal(targetProfile('hpm6499').loader,undefined);
+  assert.equal(targetProfile('hpm5100evk').xpiBanks?.[0]?.controllerBase,0xf00e0000);
+  assert.equal(targetProfile('hpm6750evk2').xpiBanks?.[0]?.controllerBase,0xf3040000);
+  assert.equal(targetProfile('hpm6800evk').xpiBanks?.[0]?.controllerBase,0xf3000000);
+  assert.equal(targetProfile('hpm5e00evk').xpiBanks?.length,2);
+  assert.equal(computeCoreSlots('RISCV_RV32','hpm6750evk2').length,2);
+  assert.equal(computeCoreSlots('RISCV_RV32','hpm6e00evk').length,2);
+  useSessionStore.getState().setXpiFlashOptions('hpm6750', { header: 0xfcf90002, opt0: 5, opt1: 0x100 });
+  assert.deepEqual(useSessionStore.getState().xpiFlashOverrides['hpm6750'], { header: 0xfcf90002, opt0: 5, opt1: 0x100 });
+  useSessionStore.getState().setXpiFlashOptions('hpm6750', null);
+  assert.equal(useSessionStore.getState().xpiFlashOverrides['hpm6750'], undefined);
+});
+
+test('unsupported platforms cannot enter via saved selection, raw transport or an incompatible ELF', () => {
+  const session = useSessionStore.getState();
+  for (const id of ['stm32f407vg','esp32c3','hpm9999','ch32v307vct6']) {
+    session.setSelectedChipId(id);
+    assert.equal(useSessionStore.getState().selectedChipId,session.selectedChipId);
+    assert.equal(supportedTarget(id),undefined);
+  }
+  for (const tunnel of [3,4]) assert.equal(supportsFrame('hpm6750',tunnel,1,new Uint8Array()),false);
+  assert.equal(supportsFrame('hpm6750',0,0x21,Uint8Array.of(3)),false);
+  assert.equal(supportsFrame('hpm6750',0,0x21,Uint8Array.of(1)),true);
+  assert.ok(supportedImage(emptyElf));
+  assert.ok(!supportedImage({header:{...emptyElf.header,elfClass:64}}));
+  assert.ok(!supportedImage({header:{...emptyElf.header,machine:40}}));
+  assert.ok(!supportedImage({header:{...emptyElf.header,endianness:'big'}}));
+});
+
+test('stack entry arguments use signed type widths and omit derived locals', async () => {
+  const {entryArguments, locationText} = await import('../src/engine/sourceInspection');
+  const arg = {name:'delta',typeName:'int8_t',scalarKind:'int',raw:255,byteSize:1,
+    isParameter:true,locationLabel:'entry',readOnly:true};
+  const frame = {level:0,functionName:'f',address:100,sp:0x8000,locals:[
+    arg,{...arg,isParameter:false},{...arg,locationLabel:'x10'}]};
+  assert.equal(entryArguments(frame),'delta=-1');
+  assert.equal(locationText('entry'),'入口值');
+  assert.equal(locationText('x9'),'x9');
+  assert.equal(locationText('computed'),'计算值');
+});
+
+import { detectDesktopHost } from '../src/engine/desktopHost';
+import { xpiReferenceTarget } from '../src/engine/targetProfile';
+import { XPI_BASE } from '../src/engine/hpmXpiLoader';
+
+test('desktop detection requires invoke and prioritizes Tauri over preload bridges', () => {
+  const bridge = { invoke: () => {} };
+  assert.equal(detectDesktopHost(), 'browser');
+  assert.equal(detectDesktopHost({ __TAURI_INTERNALS__: { invoke: true } }), 'browser');
+  assert.equal(detectDesktopHost({ probexNative: bridge }), 'electron');
+  assert.equal(detectDesktopHost({ ozonexNative: bridge }), 'electron');
+  assert.equal(detectDesktopHost({ __TAURI_INTERNALS__: bridge, probexNative: bridge }), 'tauri');
+});
+
+test('disconnected workbench rejects execution and download without changing the snapshot', async () => {
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const { runTarget, haltTarget, controlStep, resetTarget } = await import('../src/controllers/debugExecutionController');
+  const { flashCurrentElf } = await import('../src/controllers/probeSessionController');
+  const ui = useUiStore.getState();
+  const before = useDebugStore.getState();
+  assert.ok(!telemetryBus.probexClient);
+  try {
+    for (const action of [runTarget, haltTarget, () => controlStep('over'), resetTarget, () => flashCurrentElf(true, false)]) {
+      ui.setErrorBanner(null);
+      await action();
+      assert.match(useUiStore.getState().errorBanner ?? '', /连接.*ProbeX/);
+      assert.equal(useDebugStore.getState().snapshot, before.snapshot);
+      assert.equal(useDebugStore.getState().status, before.status);
+      assert.equal(useSessionStore.getState().isFlashing, false);
+    }
+  } finally {
+    ui.setErrorBanner(ui.errorBanner);
+  }
+});
+
+test('same named ELF files route by physical PT_LOAD addresses, ignoring BSS and runtime relocation', () => {
+  const elf = buildRiscvRv32gcbDemoElf();
+  elf.fileName = 'demo.elf';
+  const ph = { ...elf.programHeaders[0]!, type: 1, filesz: 4, memsz: 8 };
+  elf.header.phNum = 3;
+  elf.programHeaders = [
+    { ...ph, paddr: XPI_BASE, vaddr: 0 },
+    { ...ph, paddr: XPI_BASE + 4, vaddr: 0x200000 },
+    { ...ph, paddr: 0x200004, filesz: 0 },
+  ];
+  const plan = () => computeDownloadPlan(elf, xpiReferenceTarget, false, false, null);
+  const flash = plan();
+  assert.equal(flash?.kind, 'flash_xip');
+  assert.equal(flash?.segments?.length, 2);
+  assert.match(flash?.detail ?? '', /0x80000000.*0x80000007.*8 B/);
+  elf.programHeaders[0]!.paddr = 0;
+  elf.programHeaders[1]!.paddr = 4;
+  const ram = plan();
+  assert.equal(ram?.kind, 'ram');
+  assert.equal(ram?.segments?.reduce((n, segment) => n + segment.data.length, 0), 8);
+  elf.programHeaders[1]!.paddr = XPI_BASE;
+  const mixed = plan();
+  assert.equal(mixed?.segments, undefined);
+  assert.match(mixed?.error ?? '', /mixed/);
+});
+
+test('HPMicro family download plans accept RAM images and use unified XPI configs for catalogued targets', () => {
+  const elf = buildRiscvRv32gcbDemoElf();
+  const ph = { ...elf.programHeaders[0]!, type: 1, offset: 0, filesz: 4, memsz: 4, paddr: 0, vaddr: 0 };
+  elf.header.phNum = 1;
+  elf.programHeaders = [ph];
+  elf.symbols = [{ ...elf.symbols[0]!, name: 'main', value: 0, type: 'FUNC', sectionIndex: 1 }];
+  const ram = computeDownloadPlan(elf, 'hpm5300evk', false, false, null);
+  assert.equal(ram?.kind, 'ram');
+  assert.equal(ram?.main, 0);
+  assert.equal(ram?.segments?.length, 1);
+  const flashElf = { ...elf, programHeaders: [{ ...ph, paddr: 0x80000000, vaddr: 0x80000000 }] };
+  for (const target of ['hpm5100evk', 'hpm5151', 'hpm5300evk', 'hpm6450', 'hpm6750', 'hpm6750evk2', 'hpm6800evk']) {
+    const allowed = computeDownloadPlan(flashElf, target, false, false, null);
+    assert.equal(allowed?.kind, 'flash_xip', target);
+  }
+  const rejected = computeDownloadPlan(flashElf, 'hpm6499', false, false, null);
+  assert.equal(rejected?.segments, undefined);
+  assert.match(rejected?.error ?? '', /Flash 下载算法/);
+});
+
+test('MCP checks endpoint permissions and consumes a stopped state only once', async () => {
+  const { cancelTaskRefresh } = await import('../src/controllers/debugExecutionController');
+  const oldCache = telemetryBus.snapshotCache;
+  const epoch = telemetryBus.controlEpoch;
+  telemetryBus.resetSnapshotCache(emptyElf);
+  const { performMcp, useMcp } = await import('../src/controllers/mcpController');
+  const { useDebugStore } = await import('../src/stores');
+  const prev = useDebugStore.getState();
+  const original = telemetryBus.probexClient;
+  const active = () => true;
+  const request = { id: 'one', peer: '127.0.0.1', lan: false, args: { purpose: 'Check PC' } };
+  let revision = 1;
+  let executions = 0;
+  try {
+    telemetryBus.probexClient = {
+      getLinkKind: () => 'tauri-usb',
+      isConnected: () => true,
+      getSession: () => ({ link: 'tauri-usb', activeTransport: { rv: { step: true } } }),
+      engineState: async () => ({ sessionId: 20, hart: 0, revision, target: 'halted' }),
+      supportsCapture: () => true,
+      canPipelineSteps: () => true,
+      getActiveCoreIndex: () => 0,
+      tryObCapture: async (action: string) => {
+        assert.equal(action, 'step');
+        executions++;
+        revision++;
+        const registers = Array(42).fill(0);
+        registers[32] = 0x10104;
+        return { registers, continuable:true, session_id:20, revision };
+      },
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    useDebugStore.setState({
+      status: 'halted', disconnectedSnapshot: null,
+      snapshot: { ...prev.snapshot, registers: [{name:'pc', value:4, prevValue:4, changed:false, group:'core'}] }
+    });
+    const { useFirmwareStore } = await import('../src/stores');
+    const originalFirmware = useFirmwareStore.getState();
+    try {
+      useFirmwareStore.setState({elf:{...emptyElf,nativeImageId:123}, diskElfPending:false, importFailed:false});
+      const session = await performMcp({...request,name:'insight_session'},active);
+      assert.ok('stopId' in session && session.stopId);
+      for (const name of ['insight_rtos','insight_fault','insight_diagnose'] as const) {
+        const args = {...request.args,stopId:session.stopId};
+        const current = await performMcp({...request,name,args,lan:true},active);
+        assert.ok('stopId' in current && current.stopId === session.stopId);
+        await assert.rejects(performMcp({...request,name,args:{...args,stopId:'old'}},active));
+      }
+      const { clearQueryPreview, useQueryPreview } = await import('../src/controllers/mcpQueryController');
+      const args = { ...request.args, stopId: session.stopId, expressions: ['x2', 'bad'] };
+      const client = telemetryBus.probexClient!;
+      client.evaluateBatch = async (_id, _pc, rev, expressions) => {
+        assert.equal(rev, revision);
+        assert.deepEqual(expressions, args.expressions);
+        return [
+          { expression: 'x2', ok:true, formatted:'42', value:42, hex:'0x2a', watchType:'u32', isFloat:false },
+          { expression: 'bad', ok:false, error:'unavailable', value:NaN, formatted:'', hex:'', watchType:'u32', isFloat:false },
+        ];
+      };
+      const watches = useDebugStore.getState().snapshot.watchVariables;
+      const result = await performMcp({...request, name:'insight_evaluate', args},active);
+      assert.ok('items' in result && result.items.length === 2);
+      assert.equal(useQueryPreview.getState().items[0]!.formatted,'42');
+      assert.equal(useDebugStore.getState().snapshot.watchVariables,watches);
+      clearQueryPreview();
+      for (const name of ['insight_evaluate','insight_inspect','insight_source'] as const)
+        await assert.rejects(performMcp({...request,name,args:{...args,stopId:'old'}},active));
+      client.evaluateBatch = async () => {
+        revision++;
+        return [{expression:'x2',ok:true,formatted:'42',value:42,hex:'0x2a',watchType:'u32',isFloat:false}];
+      };
+      await assert.rejects(performMcp({...request,name:'insight_evaluate',args:{...args,expressions:['x2']}},active), /changed/);
+      assert.equal(useQueryPreview.getState().items.length,0);
+      assert.equal(executions, 0);
+    } finally {
+      useFirmwareStore.setState(originalFirmware,true);
+    }
+    const snapshot = await performMcp({...request, name:'insight_session'}, active);
+    assert.ok('stopId' in snapshot && snapshot.stopId);
+    const ram = {...request,name:'insight_download',args:{...request.args,stopId:snapshot.stopId,image:'a'.repeat(64)}} as const;
+    await assert.rejects(performMcp(ram,active), /permission/);
+    useMcp.setState({control:true,ram:true});
+    await assert.rejects(performMcp({...ram,lan:true},active),/permission/);
+    await assert.rejects(performMcp({...ram,args:{...ram.args,stopId:'expired'}},active),/permission/);
+    await assert.rejects(performMcp(ram,active),/approved/);
+    const remote = await performMcp({...request,name:'insight_capabilities',lan:true},active);
+    assert.ok('permissions' in remote && !remote.permissions.ram);
+    useMcp.setState({control:false,ram:false});
+    const step = {...request, name:'insight_step', args: {...request.args, mode:'inst', stopId:snapshot.stopId}} as const;
+    await assert.rejects(performMcp(step, active));
+    useMcp.setState({control:true});
+    await assert.rejects(performMcp({...step, lan:true}, active));
+    revision++;
+    await assert.rejects(performMcp(step, active));
+    assert.equal(executions, 0);
+    const current = await performMcp({...request, name:'insight_session'}, active);
+    assert.ok('stopId' in current && current.stopId);
+    const fresh = {...step, args:{...step.args,stopId:current.stopId}};
+    const result = await performMcp(fresh, active);
+    assert.ok('pc' in result && result.pc === '0x00010104');
+    assert.ok('stepCompleted' in result && result.stepCompleted);
+    assert.ok('registers' in result && result.registers.x10 === '0x00000000');
+    assert.ok('locals' in result && result.locals.length <= 8);
+    const report = await performMcp({...request, name:'insight_report', args:{purpose:'Check',finding:'Matched'}}, active);
+    assert.equal(report.summary, 'Matched');
+    assert.equal(useDebugStore.getState().focusAddress, 0x10104);
+    await assert.rejects(performMcp(fresh, active));
+    assert.equal(executions, 1);
+    await assert.rejects(performMcp({...request,name:'insight_session'}, () => false));
+  } finally {
+    cancelTaskRefresh();
+    telemetryBus.controlEpoch = epoch;
+    telemetryBus.snapshotCache = oldCache;
+    useMcp.setState({control:false});
+    telemetryBus.probexClient = original;
+    useDebugStore.setState(prev,true);
+  }
+});
+
+test('MCP goals require unambiguous source mappings and stable raw local values', async () => {
+  const { goalAddresses, localSample } = await import('../src/engine/mcpGoal');
+  const elf = {
+    dwarfAddressLines: [[4, 'a/main.c', 3], [8, 'a/main.c', 3], [12, 'b/main.c', 4]],
+    symbols: [{type:'FUNC', name:'main', value:4, sectionIndex:1}],
+  } as unknown as import('../src/types/debugger').ParsedElfImage;
+  assert.equal(goalAddresses(elf, 'line', 'main.c:3'), undefined);
+  assert.deepEqual(goalAddresses(elf, 'line', 'a/main.c:3'), new Set([4,8]));
+  assert.equal(goalAddresses(elf, 'line', 'a/main.c:4'), undefined);
+  assert.deepEqual(goalAddresses(elf, 'function', 'main'), new Set([4]));
+  elf.symbols.push({...elf.symbols[0]!, value:12});
+  assert.equal(goalAddresses(elf, 'function', 'main'), undefined);
+  const local = {name:'n', raw:3, bitsHigh:1, byteSize:8, typeName:'uint64_t', isParameter:false, locationLabel:'CFA-8'};
+  const frame = {level:0, functionName:'main', address:4, sp:64, locals:[local]};
+  const sample = localSample(frame,'n');
+  assert.equal(sample?.value,'0x0000000100000003');
+  assert.notEqual(sample?.identity, localSample({...frame,sp:32},'n')?.identity);
+  assert.equal(localSample({...frame,locals:[local,local]},'n'), undefined);
+  assert.equal(localSample({...frame,locals:[{...local,bitsHigh:undefined}]},'n'), undefined);
+});
+
+test('MCP auto uses source locations and direct calls instead of byte distance', async () => {
+  const { selectGoalMethod } = await import('../src/engine/mcpGoal');
+  const elf = {
+    symbols: [],
+    instructions: [{ address: 4, mnemonic: 'li' }, { address: 8, mnemonic: 'jal', branchTarget: 4096 }],
+    dwarfAddressLines: [[6, 'a.c', 1], [8, 'a.c', 1], [10, 'a.c', 2]],
+  } as unknown as import('../src/types/debugger').ParsedElfImage;
+  const choose = (kind: 'function' | 'line', target: number, available = true) =>
+    selectGoalMethod(elf, 4, kind, new Set([target]), undefined, available, undefined, 8);
+  assert.equal(choose('function', 4096), 'step');
+  assert.equal(choose('function', 2048), 'breakpoint');
+  assert.equal(choose('line', 10), 'step');
+  assert.equal(choose('line', 12), 'breakpoint');
+  assert.equal(choose('line', 12, false), 'step');
+  assert.equal(choose('line', 2), 'step');
+  elf.instructions = [];
+  assert.equal(choose('function', 4096), 'step');
+});
+
+test('MCP auto only watches aligned RAM scalars with available triggers', async () => {
+  const { selectGoalMethod } = await import('../src/engine/mcpGoal');
+  const elf = {} as import('../src/types/debugger').ParsedElfImage;
+  const choose = (address: number | undefined, size: number, available = true) =>
+    selectGoalMethod(elf, 4, 'changed', undefined, { address, size, value: '0x00', identity: 'n' },
+      available, [{start: 0x100, end: 0x200}]);
+  for (const width of [1, 2, 4]) assert.equal(choose(0x200 - width, width), 'watchpoint');
+  assert.equal(choose(0x100, 8), 'step');
+  assert.equal(choose(0x101, 2), 'step');
+  assert.equal(choose(0x200, 4), 'step');
+  assert.equal(choose(undefined, 4), 'step');
+  assert.equal(choose(0x100, 4, false), 'step');
+});
+
+test('MCP auto crosses sized function boundaries independent of link order', async () => {
+  const { selectGoalMethod } = await import('../src/engine/mcpGoal');
+  const elf = {
+    symbols: [0x100, 0x120].map(value => ({type:'FUNC', sectionIndex:1, value, size:32})),
+  } as unknown as import('../src/types/debugger').ParsedElfImage;
+  const choose = (pc: number, targets: number[], available = true) =>
+    selectGoalMethod(elf, pc, 'line', new Set(targets), undefined, available, undefined);
+  assert.equal(choose(0x120, [0x11e]), 'breakpoint');
+  assert.equal(choose(0x11e, [0x120]), 'breakpoint');
+  assert.equal(choose(0x120, [0x11e], false), 'step');
+  assert.equal(choose(0x120, [0x11e, 0x122]), 'step');
+  assert.equal(choose(0x124, [0x120]), 'step');
+  assert.equal(choose(0x140, [0x11e]), 'step');
+  elf.symbols[0]!.size = 0;
+  assert.equal(choose(0x120, [0x102]), 'step');
+});
+
+test('MCP write plans require an unambiguous aligned scalar in target RAM', async () => {
+  const { writeTarget } = await import('../src/engine/mcpTrace');
+  const elf: ParsedElfImage = {
+    ...emptyElf,
+    dwarfVariables: [{name:'obj',scope:'global',address:0x200100,typeName:'T',byteSize:8}],
+    dwarfTypes: {T:{name:'T',kind:'struct',byteSize:8,fields:[
+      {name:'count',offset:4,byteSize:2,kind:'uint',typeName:'unsigned short'},
+    ]}},
+  };
+  const resolve = (name:string) => writeTarget(elf, undefined, name, 'hpm5100evk', 0);
+  assert.deepEqual(resolve('obj.count'), {target:'obj.count',address:0x200104,size:2});
+  assert.equal(resolve('0x200105:1')?.size,1);
+  for (const bad of ['obj','obj.missing','0x200105:2','0x200100:8','0xffffffff:1','0x200100:4+1'])
+    assert.equal(resolve(bad),undefined);
+});
+
+test('Trace comparison suppresses missing tasks on incomplete walks and ignores moved locals', async () => {
+  const {compareStops} = await import('../src/engine/mcpTrace');
+  const a = {registers:new Map([['x2','0x100']]),variables:new Map([['a@1',1]]),
+    context:{state:'available' as const,tick:0,thread:'one',tcb:1,stackMarginBytes:32},
+    tasks:new Map(),objects:new Map()};
+  a.tasks.set('1',{id:1});
+  const delta = compareStops(a, {...a,context:{...a.context,state:'inconsistent'},
+    tasks:new Map(),variables:new Map([['a@2',2]]),registers:new Map([['x2','0x080']])});
+  assert.equal(delta.tasks.removed,null);
+  assert.equal(delta.variables.length,0);
+  assert.deepEqual(delta.registers,[{name:'x2',before:'0x100',after:'0x080'}]);
+});
+
+test('MCP source queries page mounted files, distinguish ambiguous basenames and resolve calls', async () => {
+  const { sourceQuery, symbolAddress, codeAround } = await import('../src/engine/mcpQueries');
+  const file: SourceFile = {
+    name: 'worker.c', path: 'a/worker.c', language: 'c',
+    lines: [0, 4, 8].map((address, i) => ({file:'worker.c', line:i+1, text:'line '+i, addresses:[address]})),
+  };
+  const elf: ParsedElfImage = {
+    ...emptyElf, symbols: ['start','callee'].map((name,i)=>({
+      name,index:i,sectionName:'.text',sectionIndex:1,type:'FUNC',value:i*8,size:8,bind:'GLOBAL'
+    })),
+    instructions: [{address:0,bytes:new Uint8Array(4),bytesHex:'ef 00 80 00',size:4,
+      mnemonic:'jal',operands:'ra, 8',branchTarget:8}],
+  };
+  assert.equal(symbolAddress(elf,'start',8),0);
+  const first = sourceQuery(elf,[file],0,{target:'start',limit:1,format:'mixed'});
+  assert.ok('file' in first && first.file==='a/worker.c');
+  assert.equal(first.calls[0]!.name,'callee');
+  assert.equal(first.nextOffset,1);
+  const next = sourceQuery(elf,[file],0,{target:'start',offset:1,limit:1});
+  assert.ok('file' in next && next.items[0]!.line===2 && next.nextOffset===null);
+  assert.throws(()=>sourceQuery(elf,[file,{...file,path:'b/worker.c'}],0,{target:'worker.c:2'}));
+  assert.throws(()=>codeAround(elf,2));
+  assert.throws(()=>symbolAddress(elf,'0x100000000',0));
+});
+
+test('MCP inspected RAM uses the selected hart and never reads cacheable data by SBA alone', async () => {
+  const { ramReadPlan, memoryData, resolveAddress } = await import('../src/engine/mcpQueries');
+  const caps = {sba:true,progbuf:true};
+  const ram = (address:number,length:number,hart=1)=>ramReadPlan(emptyElf,'hpm6750',hart,address,length,caps);
+  assert.equal(ram(0x80003,2).bus,0x11c0000);
+  assert.equal(ram(0x80003,2,0).bus,0x1040000);
+  assert.equal(ram(0x1080000,4).method,'Progbuf');
+  assert.throws(()=>ram(0xbffff,2));
+  assert.throws(()=>ram(0x80000,257));
+  assert.throws(()=>ramReadPlan(emptyElf,'hpm6750',1,0x1080000,4,{sba:true,progbuf:false}));
+  const elf: ParsedElfImage = {...emptyElf, noncacheable:[[0x1080000,0x1080010]],
+    dwarfVariables:[{name:'state',scope:'global',byteSize:8,typeName:'State',address:0x1080000}],
+    dwarfTypes:{State:{kind:'struct',name:'State',byteSize:8,fields:[
+      {name:'count',offset:4,byteSize:4,kind:'uint',typeName:'unsigned'}
+    ]}}};
+  assert.equal(ramReadPlan(elf,'hpm6750',1,0x1080000,4,caps).method,'SBA');
+  assert.equal(resolveAddress(elf,0x1080005).variables[0]!.fields[0]!.name,'count');
+  const values=memoryData(Uint8Array.of(0,0,128,63,65),'f32');
+  assert.deepEqual(values.values,[1]);
+  assert.equal(values.ascii,'...?A');
+  assert.equal(values.remaining,1);
+});
+
+
+test('investigation evidence strips write authorization and bounds historical previews', async () => {
+  const { snapshotDetails } = await import('../src/controllers/mcpEvidence');
+  const details = snapshotDetails({ token:'sensitive', pc:'0x10', evidence:'record' });
+  assert.doesNotMatch(details, /sensitive/);
+  assert.match(details, /record/);
+  assert.equal(snapshotDetails({data:'x'.repeat(6000)}).length,4096);
+});
+
+test('MCP pins an independent RAM image and excludes Flash, pending rebuilds and other targets', async () => {
+  const { approvedImages, clearRamImages, pinRam, useRamImages } = await import('../src/controllers/mcpRam');
+  const { workspaceKey } = await import('../src/engine/workspaceCache');
+  const firmware = useFirmwareStore.getState();
+  const session = useSessionStore.getState();
+  const previous = useRamImages.getState();
+  try {
+    clearRamImages();
+    useSessionStore.setState({ selectedChipId: xpiReferenceTarget });
+    const elf = buildRiscvRv32gcbDemoElf();
+    elf.nativeImageId = 1;
+    elf.workspaceKey = await workspaceKey(elf.fileName, elf.rawBytes);
+    elf.header.phNum = 1;
+    elf.programHeaders = [{ ...elf.programHeaders[0]!, type: 1, paddr: XPI_BASE, filesz: 4, memsz: 4 }];
+    elf.symbols = [{ ...elf.symbols[0]!, name: 'main', type: 'FUNC', value: 0 }];
+    useFirmwareStore.setState({
+      elf, isParsingElf: false, importFailed: false, diskElfPending: false, offlineCrashDump: null,
+    });
+    assert.throws(pinRam, /RAM ELF/);
+    elf.programHeaders[0]!.paddr = 0;
+    useFirmwareStore.setState({ diskElfPending: true });
+    assert.throws(pinRam, /RAM ELF/);
+    useFirmwareStore.setState({ diskElfPending: false });
+    pinRam();
+    pinRam();
+    assert.equal(approvedImages(xpiReferenceTarget).length, 1);
+    assert.equal(approvedImages(xpiReferenceTarget)[0]!.image, elf.workspaceKey.split('.').pop());
+    assert.deepEqual(approvedImages('another-target'), []);
+    const original = elf.rawBytes[0];
+    elf.rawBytes[0]! ^= 1;
+    assert.equal(useRamImages.getState().images[0]!.bytes[0], original);
+    clearRamImages();
+    assert.deepEqual(approvedImages(xpiReferenceTarget), []);
+  } finally {
+    useRamImages.setState(previous, true);
+    useSessionStore.setState(session, true);
+    useFirmwareStore.setState(firmware, true);
+  }
+});
+
+test('MCP investigation retains only the newest 512 entries and clears the saved copy', async () => {
+  const { archive, useEvidence } = await import('../src/controllers/mcpEvidence');
+  const previous = useEvidence.getState();
+  const key = 'probex.investigations.v1';
+  const saved = localStorage.getItem(key);
+  try {
+    const record = {
+      started: 1, purpose: 'Check', action: 'session', result: 'halted', category: 'observation',
+      target: 'target', elf: 'example.elf', elapsed: 1, failed: false,
+    };
+    useEvidence.setState({ rows: Array.from({ length: 512 }, (_, n) => ({ ...record, id: String(n) })) });
+    archive({ ...record, id: 'new' });
+    const { rows, error } = useEvidence.getState();
+    assert.equal(error, false);
+    assert.equal(rows.length, 512);
+    assert.equal(rows[0]!.id, 'new');
+    assert.equal(rows.at(-1)?.id, '510');
+    assert.deepEqual(JSON.parse(localStorage.getItem(key)!), rows);
+    archive();
+    assert.deepEqual(useEvidence.getState().rows, []);
+    assert.equal(localStorage.getItem(key), null);
+  } finally {
+    useEvidence.setState(previous, true);
+    if (saved === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, saved);
+  }
+});
+
+test('call stack clears only a collapsed caret inside changing rows', async () => {
+  const { clearStackCaret } = await import('../src/components/LeftSidebar');
+  const row = {} as Node;
+  const list = { contains: (node: Node) => node === list || node === row } as HTMLElement;
+  let cleared = 0;
+  const caret = (anchorNode: Node, isCollapsed = true) =>
+    ({ anchorNode, isCollapsed, removeAllRanges: () => cleared++ }) as unknown as Selection;
+  clearStackCaret(list, null);
+  clearStackCaret(list, caret({} as Node));
+  clearStackCaret(list, caret(row, false));
+  assert.equal(cleared, 0);
+  clearStackCaret(list, caret(row));
+  clearStackCaret(list, caret(list));
+  assert.equal(cleared, 2);
+});
+
+test('study matches relocated symbols and unique task names without equating addresses', async () => {
+  const { remember, compareEvidence, clearStudy, stackUsage } = await import('../src/controllers/mcpStudy');
+  const stacks = stackUsage({
+    kernel: { currentTcb: 1, tasks: [
+      { name: 'active', tcb: 1, sp: 90, stack: { base: 100, endExclusive: 200 } },
+      { name: 'worker', tcb: 2, sp: 320, stack: { base: 300, endExclusive: 400 } },
+      { name: 'unknown', tcb: 3, sp: null, stack: null },
+    ] },
+    diagnosis: { stackMarginBytes: -10 },
+  } as unknown as Parameters<typeof stackUsage>[0]);
+  assert.equal(stacks[0]!.margin, -10);
+  assert.equal(stacks[0]!.sampledBytes, 110);
+  assert.equal(stacks[1]!.sampledBytes, 80);
+  assert.equal(stacks[1]!.method, 'saved');
+  assert.equal(stacks[2]!.sampledBytes, null);
+  assert.equal(stacks[2]!.fillEstimate, null);
+  const field = { target: 'obj.member', size: 4, before: '0', after: '1', address: 32 };
+  const a = { target:'board', hart:0, pc:'0x4', elf:'same.elf', image:'first', stopId:'s',
+    evidenceId:'a', observation:field, summary:'sample', stacks };
+  try {
+    remember(a);
+    const moved = { ...field, address: 128 };
+    remember({ ...a, image:'second', evidenceId:'b', observation:moved,
+      stacks:[{ ...stacks[0]!, tcb:11, size:200 },stacks[1]!,stacks[1]!] });
+    const delta = compareEvidence('a','b','board',0);
+    assert.equal(delta.sameField,true);
+    assert.deepEqual(delta.tasks.map(t=>[t.name,t.before,t.after]),[['active',100,200]]);
+    assert.throws(()=>compareEvidence('a','b','board',1));
+    assert.throws(()=>compareEvidence('a','b','other',0));
+    remember({ ...a, evidenceId:'raw', observation:{...field,target:'0x20:4'} });
+    assert.equal(compareEvidence('raw','raw','board',0).sameField,false);
+    for (let i=0; i<128; i++) remember({...a,evidenceId:String(i)});
+    assert.throws(()=>compareEvidence('a','127','board',0));
+  } finally { clearStudy(); }
+  assert.throws(()=>compareEvidence('127','127','board',0));
+});
+
+test('source substitution uses the first matching directory and preserves the remaining path', async () => {
+  const { sourceResolver } = await import('../src/engine/sourcePaths');
+  const resolve = sourceResolver([
+    { id: 'board', fromPrefix: '/ci/fw/board/', toPrefix: '/local/board' },
+    { id: 'project', fromPrefix: '/ci/fw', toPrefix: '/local/fw' },
+    { id: 'windows', fromPrefix: 'C:/src', toPrefix: '/dev/src' },
+  ]);
+  assert.equal(resolve('/ci/fw/board/bsp/main.c'), '/local/board/bsp/main.c');
+  assert.equal(resolve('/ci/fw/app/main.c'), '/local/fw/app/main.c');
+  assert.equal(resolve('/ci/fw2/main.c'), '/ci/fw2/main.c');
+  assert.equal(resolve('C:\\src\\lib\\..\\demo.c'), '/dev/src/demo.c');
+  assert.equal(resolve('ci/fw/main.c'), 'ci/fw/main.c');
+});
+
+test('DWARF-loaded files never acquire another directory’s same-name source lines', () => {
+  const elf: ParsedElfImage = { ...emptyElf, dwarfAddressLines: [[12, '/ci/lib/main.c', 1]] };
+  const local: SourceFile = { fromDwarf: true, name: 'main.c', path: '/local/app/main.c', language: 'c',
+    lines: [{ line: 1, file: 'main.c', text: 'main', addresses: [] }] };
+  assert.deepEqual(computeActiveSourceFiles(elf, [local], [])[0]!.lines[0]!.addresses, []);
+  const rule = { id: 'lib', fromPrefix: '/ci/lib', toPrefix: '/local/app' };
+  assert.deepEqual(computeActiveSourceFiles(elf, [local], [rule])[0]!.lines[0]!.addresses, [12]);
+});
+
+test('source index groups instructions by file and line and leaves unopened files lazy', async () => {
+  const { sourceCatalog, sourceIndex } = await import('../src/engine/sourceIndex');
+  const elf: ParsedElfImage = { ...emptyElf, dwarfAddressLines: [
+    [0, '/ci/a/main.c', 14], [2, '/ci/a/main.c', 14], [4, '/ci/b/main.c', 14],
+  ] };
+  const rules = [{ id: 'root', fromPrefix: '/ci', toPrefix: '/local' }];
+  const index = sourceIndex(elf, rules);
+  assert.equal(index, sourceIndex(elf, rules));
+  assert.deepEqual(index.entries.get('/local/a/main.c')?.lines.get(14), [0, 2]);
+  assert.deepEqual(sourceCatalog(elf, rules, []).map(f => [f.path, f.indexedAddress, f.lines.length]),
+    [['/local/a/main.c', 0, 0], ['/local/b/main.c', 4, 0]]);
+  assert.equal(index.originalAt.get(3), undefined);
+});
+
+test('source version checks exact bytes before size or timestamp hints', async () => {
+  const { sourceVersion } = await import('../src/engine/sourceIndex');
+  const { sourceText } = await import('../src/engine/sourceText');
+  const file = await sourceText(new File(['abc'], 'a.c', { lastModified: 5000 }));
+  const elf = { ...emptyElf, modified: 1000, sourceVersions: {
+    a: { md5: '900150983cd24fb0d6963f7d28e17f72', size: 3, timestamp: 2 },
+    b: { size: 4, timestamp: 0 }, c: { size: 3, timestamp: 3 },
+  } };
+  assert.equal(sourceVersion(file, elf, 'a'), 'verified');
+  assert.equal(sourceVersion({ ...file, digest: 'different' }, elf, 'a'), 'mismatch');
+  assert.equal(sourceVersion(file, elf, 'b'), 'mismatch');
+  assert.equal(sourceVersion(file, elf, 'c'), 'changed');
+  assert.equal(sourceVersion(file, elf, 'missing'), 'newer');
+});
+
+test('search roots keep order, avoid ambiguous basenames and never override explicit mapping', async () => {
+  const { sourceCandidates } = await import('../src/engine/sourcePaths');
+  const roots = ['/sdk', '/project'].map(toPrefix => ({ id: toPrefix, fromPrefix: '', toPrefix, search: true }));
+  const path = '/ci/lib/main.c';
+  assert.deepEqual(sourceCandidates(path, path, roots, true),
+    [path, '/sdk/ci/lib/main.c', '/sdk/main.c', '/project/ci/lib/main.c', '/project/main.c']);
+  assert.deepEqual(sourceCandidates(path, path, roots, false),
+    [path, '/sdk/ci/lib/main.c', '/project/ci/lib/main.c']);
+  assert.deepEqual(sourceCandidates(path, '/chosen/main.c', roots, true), ['/chosen/main.c']);
+});
+
+test('DWARF relocation preserves logical paths and respects explicit mappings and permission errors', async () => {
+  const { readDwarfSource } = await import('../src/engine/workspaceFiles');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
+  const logical = 'D:/build/src/main.c';
+  const local = '/project/src/main.c';
+  const calls: boolean[] = [];
+  let failure = '源码文件不存在';
+  const host = { async invoke(cmd: string, args: { relocate: boolean }) {
+    if (cmd === 'workspace_read') return new TextEncoder().encode('int main() {}').buffer;
+    assert.equal(cmd, 'probex_source_file');
+    calls.push(args.relocate);
+    if (!args.relocate) throw Error(failure);
+    return { id: 2, path: local, stamp: '13-1000000' };
+  }};
+  Object.defineProperty(globalThis, '__TAURI_INTERNALS__', { configurable: true, value: host });
+  try {
+    const file = await readDwarfSource(1, 42, [logical], 0, true);
+    assert.equal(file.disk.path, logical);
+    assert.equal(file.disk.resolvedPath, local);
+    assert.deepEqual(calls, [false, true]);
+    calls.length = 0;
+    await assert.rejects(readDwarfSource(1, 42, ['/chosen/main.c'], 0), /不存在/);
+    failure = '没有源码读取权限';
+    await assert.rejects(readDwarfSource(1, 42, [logical], 0, true), /权限/);
+    assert.deepEqual(calls, [false, false]);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', previous);
+    else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
+  }
+});
+
+test('reset waits for the cancelled native step to release its comparator', async () => {
+  const q = new StepQueue();
+  const events: string[] = [];
+  let release!: () => void;
+  const lease = new Promise<void>(resolve => { release = resolve; });
+  const pending = q.submit('out', async () => {
+    events.push('armed');
+    await lease;
+    events.push('removed');
+    throw Error('Temporary run cancelled');
+  });
+  await Promise.resolve();
+  q.cancel();
+  const reset = q.settled().then(() => events.push('reset'));
+  await Promise.resolve();
+  assert.deepEqual(events, ['armed']);
+  release();
+  await assert.rejects(pending, /cancelled/);
+  await reset;
+  assert.deepEqual(events, ['armed', 'removed', 'reset']);
+  assert.equal(q.busy, false);
+});

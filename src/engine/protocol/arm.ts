@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { PeriodicSampleRecord } from './frame';
+
+// ============================================================================
+// Arm CoreSight Tunnel (0x03 v1.1) Payloads & Decoders (§7)
+// ============================================================================
+
+export function buildArmProbeSwdPayload(clockHz: number): Uint8Array {
+  const buf = new Uint8Array(4);
+  new DataView(buf.buffer).setUint32(0, clockHz >>> 0, true);
+  return buf;
+}
+
+export function parseArmProbeSwdResponse(payload: Uint8Array): { ack: number; dpidr: number } {
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  return { ack: dv.getUint8(0), dpidr: dv.getUint32(4, true) };
+}
+
+export function buildArmAttachJtagPayload(clockHz: number, bypassIrBits = 0, flags = 0): Uint8Array {
+  const buf = new Uint8Array(8);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, clockHz >>> 0, true);
+  dv.setUint8(4, bypassIrBits);
+  dv.setUint8(5, flags);
+  return buf;
+}
+
+export function parseArmAttachJtagResponse(payload: Uint8Array): { idcode: number } {
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  return { idcode: dv.getUint32(0, true) };
+}
+
+export function buildArmMemReadPayload(clockHz: number, addr: number, words: number, ap = 0): Uint8Array {
+  const clampedWords = Math.max(1, Math.min(2042, words));
+  const buf = new Uint8Array(12);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, clockHz >>> 0, true);
+  dv.setUint32(4, addr >>> 0, true);
+  dv.setUint16(8, clampedWords, true);
+  dv.setUint8(10, ap);
+  dv.setUint8(11, 0);
+  return buf;
+}
+
+export function buildArmMemWritePayload(clockHz: number, addr: number, data: Uint8Array, ap = 0): Uint8Array {
+  const words = Math.ceil(data.byteLength / 4);
+  const alignedLen = words * 4;
+  const buf = new Uint8Array(12 + alignedLen);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, clockHz >>> 0, true);
+  dv.setUint32(4, addr >>> 0, true);
+  dv.setUint16(8, words, true);
+  dv.setUint8(10, ap);
+  dv.setUint8(11, 0);
+  buf.set(data, 12);
+  return buf;
+}
+
+export interface ArmCoreRegBatchItem {
+  kind: 0 | 1; // 0 = READ, 1 = WRITE
+  selector: number; // 0x00..0x12, 0x14, 0x21, 0x40..0x5F
+  value?: number;
+}
+
+export function buildArmCoreRegBatchPayload(
+  clockHz: number,
+  items: ArmCoreRegBatchItem[],
+  ap = 0
+): Uint8Array {
+  const count = Math.min(16, items.length);
+  const buf = new Uint8Array(6 + count * 6);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, clockHz >>> 0, true);
+  dv.setUint8(4, ap);
+  dv.setUint8(5, count);
+  for (let i = 0; i < count; i++) {
+    const off = 6 + i * 6;
+    dv.setUint8(off, items[i]!.kind);
+    dv.setUint8(off + 1, items[i]!.selector & 0xff);
+    dv.setUint32(off + 2, (items[i]!.value ?? 0) >>> 0, true);
+  }
+  return buf;
+}
+
+export function parseArmCoreRegBatchResponse(
+  payload: Uint8Array
+): Array<{ status: number; value: number }> {
+  if (payload.byteLength < 1) return [];
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const count = dv.getUint8(0);
+  const results: Array<{ status: number; value: number }> = [];
+  for (let i = 0; i < count; i++) {
+    const off = 1 + i * 5;
+    if (off + 5 > payload.byteLength) break;
+    results.push({
+      status: dv.getUint8(off),
+      value: dv.getUint32(off + 1, true),
+    });
+  }
+  return results;
+}
+
+export interface ArmNativeDebugReceipt {
+  action: number;
+  primary: number;
+  cleanup: number;
+  flags: number;
+  token: number;
+  cpuid: number;
+  stopId: number;
+  dhcsr: number;
+  dfsr: number;
+  pc: number;
+  detail: number;
+}
+
+export function buildArmNativeDebugPayload(params: {
+  action: number; // 1=HALT, 2=RESUME, 3=STEP, 4=RESET_HALT, 5=RESET_RUN, 6=STATUS, 7=INSTALL_BP, 8=REMOVE_BP, 9=CLEAR_ALL
+  clockHz: number;
+  ap?: number;
+  option?: number;
+  token?: number;
+  argument?: number;
+  extraArg?: number;
+}): Uint8Array {
+  const hasExtra = params.extraArg !== undefined;
+  const buf = new Uint8Array(hasExtra ? 20 : 16);
+  const dv = new DataView(buf.buffer);
+  dv.setUint8(0, params.action);
+  dv.setUint8(1, params.ap ?? 0);
+  dv.setUint16(2, params.option ?? 0, true);
+  dv.setUint32(4, params.clockHz >>> 0, true);
+  dv.setUint32(8, (params.token ?? 0) >>> 0, true);
+  dv.setUint32(12, (params.argument ?? 0) >>> 0, true);
+  if (hasExtra) {
+    dv.setUint32(16, (params.extraArg ?? 0) >>> 0, true);
+  }
+  return buf;
+}
+
+export function parseArmNativeDebugResponse(payload: Uint8Array): ArmNativeDebugReceipt {
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  return {
+    action: dv.getUint8(0),
+    primary: dv.getUint8(1),
+    cleanup: dv.getUint8(2),
+    flags: dv.getUint8(3),
+    token: dv.getUint32(4, true),
+    cpuid: dv.getUint32(8, true),
+    stopId: dv.getUint32(12, true),
+    dhcsr: dv.getUint32(16, true),
+    dfsr: dv.getUint32(20, true),
+    pc: dv.getUint32(24, true),
+    detail: dv.getUint32(28, true),
+  };
+}
+
+export interface ArmStrictDumpRegion {
+  addr: number;
+  bytes: number;
+}
+
+export function buildArmStrictDumpPayload(params: {
+  clockHz: number;
+  ap?: number;
+  samples: number; // 0 = continuous
+  periodUs: number;
+  samplesPerFrame: number;
+  regions: ArmStrictDumpRegion[];
+}): Uint8Array {
+  const regions = params.regions.slice(0, 16);
+  const buf = new Uint8Array(13 + regions.length * 6);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, params.clockHz >>> 0, true);
+  dv.setUint8(4, params.ap ?? 0);
+  dv.setUint16(5, params.samples & 0xffff, true);
+  dv.setUint32(7, params.periodUs >>> 0, true);
+  dv.setUint16(11, params.samplesPerFrame & 0xffff, true);
+  for (let i = 0; i < regions.length; i++) {
+    const off = 13 + i * 6;
+    dv.setUint32(off, regions[i]!.addr >>> 0, true);
+    dv.setUint16(off + 4, regions[i]!.bytes & 0xffff, true);
+  }
+  return buf;
+}
+
+export interface DecodedArmStrictDumpFrame {
+  timerHz: number;
+  sampleBytes: number;
+  firstIndex: number;
+  count: number;
+  deadlineOrigin: bigint;
+  records: PeriodicSampleRecord[];
+}
+
+export function parseArmStrictDumpStream(payload: Uint8Array): DecodedArmStrictDumpFrame | null {
+  if (payload.byteLength < 20) return null;
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const timerHz = dv.getUint32(0, true);
+  const sampleBytes = dv.getUint16(4, true);
+  const firstIndex = dv.getUint16(6, true);
+  const count = dv.getUint16(8, true);
+  const deadlineOrigin = dv.getBigUint64(12, true);
+  const records: PeriodicSampleRecord[] = [];
+  const stride = 8 + sampleBytes;
+  for (let i = 0; i < count; i++) {
+    const off = 20 + i * stride;
+    if (off + stride > payload.byteLength) break;
+    const timestampTicks = dv.getBigUint64(off, true);
+    const data = payload.slice(off + 8, off + stride);
+    records.push({ timestampTicks, data });
+  }
+  return { timerHz, sampleBytes, firstIndex, count, deadlineOrigin, records };
+}
+
+export function buildArmRttPayload(params: {
+  ctrlAddr: number;
+  clockHz: number;
+  limit: number;
+  ap?: number;
+  channel?: number;
+  isDown?: boolean;
+  downData?: Uint8Array;
+}): Uint8Array {
+  const downLen = params.isDown && params.downData ? params.downData.byteLength : 0;
+  const buf = new Uint8Array(12 + downLen);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, params.ctrlAddr >>> 0, true);
+  dv.setUint32(4, params.clockHz >>> 0, true);
+  dv.setUint16(8, params.limit & 0xffff, true);
+  dv.setUint8(10, params.ap ?? 0);
+  const flags = ((params.isDown ? 0x80 : 0x00) | ((params.channel ?? 0) & 0x0f)) & 0xff;
+  dv.setUint8(11, flags);
+  if (downLen > 0 && params.downData) {
+    buf.set(params.downData, 12);
+  }
+  return buf;
+}
+
+export function parseArmRttResponse(payload: Uint8Array): {
+  confirmed: number;
+  peerOff: number;
+  nextOff: number;
+  data: Uint8Array;
+} {
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  return {
+    confirmed: dv.getUint16(0, true),
+    peerOff: dv.getUint32(4, true),
+    nextOff: dv.getUint32(8, true),
+    data: payload.slice(12),
+  };
+}

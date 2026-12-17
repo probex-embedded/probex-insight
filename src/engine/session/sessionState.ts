@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { memoryProfile } from '../targetRegions';
+import { targetProfile } from '../targetProfile';
+import { rvCapabilities } from '../rvCapabilities';
+import {
+  buildHelloPayload,
+  parseDebugTransportsResponse,
+  parseElectricalCapsResponse,
+  parseElectricalStatusResponse,
+  parseEnumTunnelsResponse,
+  parseFirmwareInfoResponse,
+  parseHelloResponse,
+  parseLimitsResponse,
+  parseNativeDebugCapsResponse,
+  PROBEX_PROTOCOL_MAJOR,
+  ProbeXControlOp,
+  ProbeXElectricalCaps,
+  ProbeXElectricalStatus,
+  ProbeXNativeDebugCaps,
+  ProbeXTunnel,
+} from '../probexProtocol';
+import type { EvalResult } from '../expressionEvaluator';
+import {
+  type RtosTaskInfo,
+  type Breakpoint,
+  type Watchpoint,
+  type WatchVariable,
+} from '../../types/debugger';
+import type {
+  ProbeXDiscoveredSession,
+  CaptureAction,
+  SessionView,
+  WatchSample,
+  EngineState,
+} from '../probeTypes';
+import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
+import { RequestQueue } from './requestQueue';
+
+export abstract class SessionState extends RequestQueue {
+  abstract releaseTransport(): Promise<void>;
+  abstract supportsCapture(action: CaptureAction): boolean;
+  protected abstract supportsPast(): boolean;
+
+  protected activeCoreIndex = 0;
+  // Compatibility operations, native workbench and GDB use disjoint ranges.
+  // The latter two reserve their tokens inside the USB critical section.
+  protected operationId = 0;
+  protected haltGeneration = 0;
+
+  protected requireReconnect(error: unknown): Error {
+    if (this.session && !this.session.reconnectRequired) {
+      this.session = { ...this.session, reconnectRequired: true };
+      this.callbacks.onSessionUpdate(this.session);
+    }
+    return Error('Temporary breakpoint cleanup unconfirmed. Disconnect and reconnect. ' + String(error));
+  }
+
+  protected configPending?: Promise<void>;
+  protected configKey = '';
+  nativeSession?: SessionView;
+
+  async configureSession(points: (Breakpoint | Watchpoint)[], watches: WatchVariable[], resetHits = false, live = false) {
+    const transport = this.transport;
+    const session = this.session;
+    if (!session || !(transport instanceof ProbeXTauriUsbTransport)) return false;
+    // The managed comparator bank is session-wide. Switchable targets use
+    // per-hart point ownership until the bank can migrate between harts.
+    if (!this.nativeSession && ((targetProfile(this.targetId).cores?.length ?? 1) > 1 ||
+        !this.supportsCapture('resume') || !this.supportsPast() || !this.features.triggers)) return false;
+    const config = { memory: memoryProfile(this.targetId), points, live: live && this.features.sba, watches: watches.map(({ id, address, type, typeName, haltOnly }) => ({ id, address, type, typeName, haltOnly })),
+      payload: Math.min(session.hello.probePayloadMax, session.limits.respMax), resetHits };
+    const key = JSON.stringify(config, (k,v) => k === 'hitCount' || k === 'resetHits' ? undefined : v);
+    if (key === this.configKey && !resetHits) return true;
+    this.configKey = key;
+    const apply = async () => {
+      const view = await transport.sessionCommand<SessionView>('probex_session_update', { config });
+      this.nativeSession = view;
+    };
+    const pending = this.configPending ? this.configPending.then(apply, apply) : apply();
+    this.configPending = pending;
+    try { await pending; }
+    catch (error) {
+      if (this.configPending === pending) this.configKey = '';
+      throw error;
+    } finally {
+      if (this.configPending === pending) this.configPending = undefined;
+    }
+    return true;
+  }
+
+  async takeLiveWatch() {
+    if (!(this.transport instanceof ProbeXTauriUsbTransport) || !this.nativeSession || this.configPending) return;
+    const generation = this.nativeSession.generation;
+    const batch = await this.transport.sessionCommand<{
+      sequence: number; failures: number; frames: WatchSample[][];
+    } | null>('probex_live_watch', { generation });
+    if (!this.configPending && this.nativeSession?.generation === generation) return batch;
+  }
+
+  async readySession() {
+    while (this.configPending) await this.configPending;
+    return this.nativeSession;
+  }
+
+  async evaluateBatch(imageId: number, pc: number, revision: number, expressions: string[]) {
+    if (!(this.transport instanceof ProbeXTauriUsbTransport)) throw Error('No desktop session');
+    await this.readySession();
+    return this.transport.sessionCommand<(EvalResult & { expression: string })[]>('probex_evaluate', {
+      imageId, pc, expr: '', batch: [revision, expressions],
+    });
+  }
+
+  async evaluate(imageId: number, pc: number, expr: string) {
+    if (!(this.transport instanceof ProbeXTauriUsbTransport)) throw Error('No desktop session');
+    await this.readySession();
+    return this.transport.sessionCommand<EvalResult>('probex_evaluate', { imageId, pc, expr });
+  }
+  get features() { return rvCapabilities(this.rvCaps, this.session?.nativeCaps?.rv32Actions); }
+
+  protected rvCaps = { caps0: 0, caps1: 0 };
+  protected rvTriggers = new Map<string, { address: number; kind: number; size: number; remove: Uint8Array }>();
+
+  async engineState() {
+    if (this.transport instanceof ProbeXTauriUsbTransport) return this.transport.engineState();
+  }
+
+  async publishTasks(stop: EngineState, tasks: RtosTaskInfo[]) {
+    if (this.transport instanceof ProbeXTauriUsbTransport) return this.transport.publishTasks(stop, tasks);
+  }
+
+  async programming(active: boolean) {
+    if (active) await this.readySession();
+    if (this.transport instanceof ProbeXTauriUsbTransport) await this.transport.programming(active);
+  }
+
+  public async connectAndDiscover(): Promise<ProbeXDiscoveredSession> {
+    await this.transport.open(
+      (raw) => this.handleIncomingBytes(raw),
+      (reason) => {
+        this.rejectAllPending(new Error(reason || 'Transport disconnected'));
+        this.session = null;
+        this.callbacks.onSessionUpdate(null);
+        this.callbacks.onDisconnected(reason);
+      }
+    );
+
+    this.callbacks.onWireLog({
+      direction: 'SYS',
+      raw: `OPEN ${this.transport.label}`,
+      summary: `ProbeX USB V2.0 link ready (${this.transport.linkKind})`,
+    });
+
+    // §4 Mandatory V2.0 startup sequence: HELLO -> ENUM_TUNNELS -> GET_LIMITS -> GET_FIRMWARE_INFO -> ENUM_DEBUG_TRANSPORTS -> ELECTRICAL -> NATIVE_CAPS
+    const helloFrame = await this.request(
+      ProbeXTunnel.Control,
+      ProbeXControlOp.HELLO,
+      buildHelloPayload()
+    );
+    const hello = parseHelloResponse(helloFrame.payload);
+    if (hello.major !== PROBEX_PROTOCOL_MAJOR) throw new Error(`Unsupported ProbeX v${hello.major}`);
+
+    const tunnelsFrame = await this.request(ProbeXTunnel.Control, ProbeXControlOp.ENUM_TUNNELS);
+    const tunnels = parseEnumTunnelsResponse(tunnelsFrame.payload);
+
+    const limitsFrame = await this.request(ProbeXTunnel.Control, ProbeXControlOp.GET_LIMITS);
+    const limits = parseLimitsResponse(limitsFrame.payload);
+
+    const fwFrame = await this.request(ProbeXTunnel.Control, ProbeXControlOp.GET_FIRMWARE_INFO);
+    const firmware = parseFirmwareInfoResponse(fwFrame.payload);
+
+    const transportsFrame = await this.request(
+      ProbeXTunnel.Control,
+      ProbeXControlOp.ENUM_DEBUG_TRANSPORTS
+    );
+    const transports = parseDebugTransportsResponse(transportsFrame.payload);
+
+    let electricalCaps: ProbeXElectricalCaps | null = null;
+    let electricalStatus: ProbeXElectricalStatus | null = null;
+    try {
+      const capsRes = await this.request(
+        ProbeXTunnel.Control,
+        ProbeXControlOp.ELECTRICAL,
+        new Uint8Array([0x00])
+      );
+      electricalCaps = parseElectricalCapsResponse(capsRes.payload);
+      if (electricalCaps.flags & 4) {
+        const stRes = await this.request(ProbeXTunnel.Control, ProbeXControlOp.ELECTRICAL, new Uint8Array([1]));
+        electricalStatus = parseElectricalStatusResponse(stRes.payload);
+      }
+    } catch {
+      // Optional on probes without electrical control
+    }
+
+    let nativeCaps: ProbeXNativeDebugCaps | null = null;
+    try {
+      const ncRes = await this.request(
+        ProbeXTunnel.Control,
+        ProbeXControlOp.GET_NATIVE_DEBUG_CAPS
+      );
+      nativeCaps = parseNativeDebugCapsResponse(ncRes.payload);
+    } catch {
+      // Optional
+    }
+
+    this.session = {
+      link: this.transport.linkKind,
+      deviceLabel: this.transport.label,
+      hello,
+      firmware,
+      tunnels,
+      limits,
+      transports,
+      electricalCaps,
+      electricalStatus,
+      nativeCaps,
+      activeTransport: null,
+      streaming: false,
+      streamSamplesRx: 0,
+    };
+    this.callbacks.onSessionUpdate({ ...this.session });
+    return this.session;
+  }
+
+  public async close(): Promise<void> {
+    this.haltGeneration++;
+    try {
+      if (this.session?.activeTransport && !this.session.reconnectRequired) await this.releaseTransport();
+    } finally {
+      this.rejectAllPending(new Error('Client closed'));
+      this.session = null;
+      this.rvTriggers.clear();
+      await this.transport.close();
+      this.callbacks.onSessionUpdate(null);
+    }
+  }
+
+}

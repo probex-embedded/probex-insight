@@ -1,0 +1,944 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import type { NativeRule } from '../nativeBreakpoint';
+import { memoryProfile } from '../targetRegions';
+import { ramPolicy, sbaAddress } from '../targetMemory';
+import { targetProfile } from '../targetProfile';
+import {
+  buildArmCoreRegBatchPayload,
+  buildTaskWalk,
+  parseTaskWalk,
+  buildRvReadv,
+  parseRvExact,
+  parseRvWait,
+  parseRvStopSnapshot,
+  type RvStop,
+  buildArmMemReadPayload,
+  buildArmMemWritePayload,
+  buildArmNativeDebugPayload,
+  buildRiscvCsrBatchPayload,
+  buildRiscvNativePayload,
+  buildRiscvReadMemoryPayload,
+  buildRiscvReadRegBatchPayload,
+  buildRiscvWriteMemoryPayload,
+  buildRv32WriteRegBatch,
+  rv32TriggerArgs,
+  rv32RemovalArgs,
+  rv32StepPastArgs,
+  parseRv32StepPast,
+  formatHexPreview,
+  parseArmCoreRegBatchResponse,
+  parseArmNativeDebugResponse,
+  parseRiscvCsrBatchResponse,
+  parseRiscvHartStatusResponse,
+  parseRiscvReadRegBatchResponse,
+  ProbeXArmOp,
+  ProbeXRiscvOp,
+  ProbeXStatus,
+  ProbeXTunnel,
+  statusName,
+} from '../probexProtocol';
+import type { CaptureAction, StepPlan, TemporaryPoint, ObStepCapture } from '../probeTypes';
+import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
+import { SessionState } from './sessionState';
+import { ProbeXResponseError, ProbeXTimeout } from './requestQueue';
+
+export abstract class RiscvDebug extends SessionState {
+  public async removeTemporaryBreakpoint(id: number) {
+    const session = this.session;
+    try {
+      await this.removeBreakpoint(id);
+    } catch (error) {
+      if (session !== this.session) throw error;
+      throw this.requireReconnect(error);
+    }
+  }
+  public async halt(readPc = true): Promise<{ pc?: number }> {
+    this.haltGeneration++;
+    const active = this.session?.activeTransport;
+    if (!active) throw new Error('请先 Attach 一个调试通道（SWD / JTAG / cJTAG / WCH）。');
+    if (active.arch === 'ARM_CORTEX_M') {
+      const res = await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.NATIVE_DEBUG,
+        buildArmNativeDebugPayload({ action: 1, clockHz: active.clockHz })
+      );
+      const receipt = parseArmNativeDebugResponse(res.payload);
+      return { pc: receipt.pc };
+    }
+    return this.rvHaltCommand(ProbeXRiscvOp.HALT, undefined, readPc);
+  }
+
+  private async rvHaltCommand(op: ProbeXRiscvOp, flags?: number, readPc = true): Promise<{ pc?: number }> {
+    const response = await this.request(ProbeXTunnel.RiscvDebug, op,
+      flags === undefined ? undefined : new Uint8Array([flags]));
+    if (!parseRiscvHartStatusResponse(response.payload).halted) {
+      throw new Error('RISC-V hart did not halt');
+    }
+    return readPc ? { pc: await this.readDpc() } : {};
+  }
+
+  private async readDpc(): Promise<number> {
+    const result = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.CSR_BATCH,
+      buildRiscvCsrBatchPayload([{ kind: 0, csr: 0x7b1 }]));
+    return parseRiscvCsrBatchResponse(result.payload, 1).items[0]!.value;
+  }
+
+  // A single IPC starts execution and waits for the next stop. Its ACK only
+  // releases the toolbar. The stop may arrive before that notification.
+  private pendingStop?: Promise<ObStepCapture | null | undefined>;
+
+  takeStop() {
+    const pending = this.pendingStop;
+    this.pendingStop = undefined;
+    return pending;
+  }
+
+  async resumeMonitored(current: () => boolean, conditions: () => NativeRule[], cursor = false) {
+    if (!current()) return;
+    if (!this.supportsCapture('resume')) return this.resume(current);
+    if (this.rvTriggers.size && !this.supportsPast()) return this.resume(current);
+    const past = this.nativeSession ? undefined : this.pastPlan();
+    const plan = this.nativeSession ? undefined : this.monitorPlan(conditions());
+    await new Promise<void>((resolve, reject) => {
+      const pending = this.tryObCapture('resume', undefined, { ...plan, past, cursor, onRunning: resolve });
+      this.pendingStop = pending;
+      pending.then(result => {
+        if (result == null && this.pendingStop === pending) {
+          this.pendingStop = undefined;
+          reject(Error('Native resume cancelled or unavailable'));
+        } else resolve();
+      }, error => {
+        if (this.pendingStop === pending) this.pendingStop = undefined;
+        reject(error);
+      });
+    });
+  }
+
+  public async resume(current: () => boolean = () => true): Promise<void> {
+    if (!current()) return;
+    const active = this.session?.activeTransport;
+    if (!active) throw new Error('请先 Attach 一个调试通道。');
+    if (active.arch === 'ARM_CORTEX_M') {
+      await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.NATIVE_DEBUG,
+        buildArmNativeDebugPayload({ action: 2, clockHz: active.clockHz })
+      );
+      return;
+    }
+    await this.stepPastRvBreakpoint(undefined, current);
+    if (!current()) return;
+    await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.RESUME);
+  }
+
+  public async step(stop?: RvStop, readPc = true): Promise<{ pc?: number }> {
+    const active = this.session?.activeTransport;
+    if (!active) throw new Error('请先 Attach 一个调试通道。');
+    if (active.arch === 'ARM_CORTEX_M') {
+      const res = await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.NATIVE_DEBUG,
+        buildArmNativeDebugPayload({ action: 3, clockHz: active.clockHz })
+      );
+      return { pc: parseArmNativeDebugResponse(res.payload).pc };
+    }
+    const generation = this.haltGeneration;
+    const current = () => generation === this.haltGeneration;
+    const pc = await this.stepPastRvBreakpoint(stop, current);
+    if (!current()) throw Error('Step cancelled by HALT');
+    return pc === undefined ? this.rvHaltCommand(ProbeXRiscvOp.STEP, 1, readPc) : { pc };
+  }
+
+  private async stepPastRvBreakpoint(stop?: RvStop, current: () => boolean = () => true): Promise<number | undefined> {
+    if (!this.rvTriggers.size || !this.features.past) return;
+    const { pc, cause } = stop ?? await this.pollTargetHalted();
+    if (pc === undefined) return;
+    const point = [...this.rvTriggers.values()].find(p => p.kind === 4 && p.address === pc);
+    if (!point) return;
+    const reason = cause ?? (((await this.readRv32Registers([0x7b0]))[0]! >>> 6) & 7);
+    if (reason !== 2 || !current()) return;
+    const receipt = await this.rvTriggerTransaction(6, rv32StepPastArgs(pc, point.remove));
+    return parseRv32StepPast(receipt, point.remove[0]!);
+  }
+
+  public async resetHalt(): Promise<{ pc?: number }> {
+    const active = this.session?.activeTransport;
+    if (!active) throw new Error('请先 Attach 一个调试通道。');
+    if (active.arch === 'ARM_CORTEX_M') {
+      const res = await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.NATIVE_DEBUG,
+        buildArmNativeDebugPayload({ action: 4, clockHz: active.clockHz })
+      );
+      return { pc: parseArmNativeDebugResponse(res.payload).pc };
+    }
+    if (targetProfile(this.targetId).reset === 'ndm') {
+      if (!this.features.resetTransaction) throw Error('固件不支持目标所需的系统复位事务');
+      await this.resetRv32System(true);
+      return { pc: await this.readDpc() };
+    }
+    return this.rvHaltCommand(ProbeXRiscvOp.RESET_HART, 1);
+  }
+
+  // Some targets require a real NDM pulse. Completion and cleanup are
+  // reported in the transaction body independently of the USB frame status.
+  public async resetRv32System(halt: boolean): Promise<void> {
+    if (this.session?.activeTransport?.arch !== 'RISCV_RV32') throw new Error('未连接 RISC-V 目标');
+    const previous = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.RESET_TRANSACTION,
+      new Uint8Array([1, 0, 0, 0, 0]));
+    const data = previous.payload;
+    if (data.length !== 18 || ![0, 6].includes(data[4]!)) throw new Error('ProbeX reset still active or requires recovery');
+    const id = new DataView(data.buffer, data.byteOffset).getUint32(0, true) + 1;
+    if (id > 0xffffffff) throw new Error('ProbeX reset token exhausted');
+    const start = new Uint8Array(17);
+    const view = new DataView(start.buffer);
+    view.setUint32(1, id, true);
+    start[6] = Number(halt);
+    view.setUint16(7, 1, true);     // assert_ms
+    view.setUint16(11, 50, true);   // settle_ms
+    view.setUint16(13, 5000, true); // maximum_ms
+    view.setUint16(15, 2000, true); // timeout_ms
+    const poll = start.slice(0, 5);
+    poll[0] = 1;
+    const deadline = performance.now() + 4000;
+    let request = start;
+    do {
+      const { payload } = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.RESET_TRANSACTION, request);
+      if (payload.length !== 18 || new DataView(payload.buffer, payload.byteOffset).getUint32(0, true) !== id ||
+          payload[7] !== 0 || payload[4]! > 6 || payload[5] || payload[6]) {
+        throw new Error(`NDM reset failed: ${formatHexPreview(payload)}`);
+      }
+      if (payload[4] === 6) {
+        if (halt && !(payload[8]! & 1)) throw new Error('NDM reset did not halt hart');
+        return;
+      }
+      request = poll;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    } while (performance.now() < deadline);
+    throw new Error('NDM reset timed out');
+  }
+
+  public async readRv32Registers(regnos: number[]): Promise<number[]> {
+    const res = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.READ_REGISTERS_BATCH,
+      buildRiscvReadRegBatchPayload(regnos));
+    return parseRiscvReadRegBatchResponse(res.payload, regnos.length);
+  }
+
+  public async writeRv32Registers(items: [number, number][]): Promise<void> {
+    const { payload } = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.WRITE_REGISTERS_BATCH,
+      buildRv32WriteRegBatch(items));
+    if (payload.length !== items.length + 2 || (payload[0]! | (payload[1]! << 8)) !== items.length) {
+      throw new Error('Invalid RV32 register write reply');
+    }
+    payload.subarray(2).forEach((status, i) => {
+      if (status !== ProbeXStatus.OK) throw new Error(`RV32 register 0x${items[i]![0].toString(16)}: ${statusName(status)}`);
+    });
+  }
+
+  public async fenceI(): Promise<void> {
+    const { payload } = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.FENCE_I, new Uint8Array([4]));
+    if (payload.length !== 4 || payload[0] || payload[1]) throw new Error('RISC-V FENCE.I failed');
+  }
+
+  public async readCoreRegisters(): Promise<Record<string, number>> {
+    const active = this.session?.activeTransport;
+    if (!active) throw new Error('请先 Attach 一个调试通道。');
+    const out: Record<string, number> = {};
+    if (active.arch === 'ARM_CORTEX_M') {
+      const batch1Names = [
+        'R0', 'R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7',
+        'R8', 'R9', 'R10', 'R11', 'R12', 'SP', 'LR', 'PC',
+      ];
+      const res1 = await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.CORE_REGISTER_BATCH,
+        buildArmCoreRegBatchPayload(
+          active.clockHz,
+          batch1Names.map((_, sel) => ({ kind: 0 as const, selector: sel }))
+        )
+      );
+      const vals1 = parseArmCoreRegBatchResponse(res1.payload);
+      batch1Names.forEach((n, i) => {
+        if (vals1[i]) out[n] = vals1[i].value >>> 0;
+      });
+      const res2 = await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.CORE_REGISTER_BATCH,
+        buildArmCoreRegBatchPayload(active.clockHz, [
+          { kind: 0, selector: 0x10 }, // xPSR
+          { kind: 0, selector: 0x11 }, // MSP
+          { kind: 0, selector: 0x14 }, // SPECIAL/PRIMASK
+        ])
+      );
+      const vals2 = parseArmCoreRegBatchResponse(res2.payload);
+      if (vals2[0]) out.xPSR = vals2[0].value >>> 0;
+      if (vals2[1]) out.MSP = vals2[1].value >>> 0;
+      if (vals2[2]) out.PRIMASK = vals2[2].value >>> 0;
+      return out;
+    }
+
+    // RISC-V: batch read x0..x31 + dpc (0x07b1)
+    const regnos = [...Array.from({ length: 32 }, (_, i) => 0x1000 + i), 0x07b1];
+    const vals = await this.readRv32Registers(regnos);
+    for (let i = 0; i < 32; i++) {
+      if (vals[i] !== undefined) out[`x${i}`] = vals[i]! >>> 0;
+    }
+    if (vals[32] !== undefined) out.pc = vals[32] >>> 0;
+    return out;
+  }
+
+  public async writeCoreRegister(regName: string, value: number): Promise<void> {
+    const active = this.session?.activeTransport;
+    if (!active) return;
+    const cleanVal = value >>> 0;
+
+    if (active.arch === 'ARM_CORTEX_M') {
+      const armSelMap: Record<string, number> = {
+        R0: 0, R1: 1, R2: 2, R3: 3, R4: 4, R5: 5, R6: 6, R7: 7,
+        R8: 8, R9: 9, R10: 10, R11: 11, R12: 12, SP: 13, LR: 14,
+        PC: 15, xPSR: 16, MSP: 17, PSP: 18, PRIMASK: 0x14,
+      };
+      const sel = armSelMap[regName];
+      if (sel === undefined) return;
+      await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.CORE_REGISTER_BATCH,
+        buildArmCoreRegBatchPayload(active.clockHz, [
+          { kind: 1, selector: sel, value: cleanVal },
+        ])
+      );
+      return;
+    }
+
+    // RISC-V GPR x0..x31 or CSR / pc
+    const csrMap: Record<string, number> = {
+      pc: 0x7b1,
+      dpc: 0x7b1,
+      mstatus: 0x300,
+      misa: 0x301,
+      mie: 0x304,
+      mtvec: 0x305,
+      mepc: 0x341,
+      mcause: 0x342,
+      mtval: 0x343,
+      mip: 0x344,
+    };
+    const csrNum = csrMap[regName];
+    if (csrNum !== undefined) {
+      const res = await this.request(
+        ProbeXTunnel.RiscvDebug,
+        ProbeXRiscvOp.CSR_BATCH,
+        buildRiscvCsrBatchPayload([{ kind: 1, csr: csrNum, value: BigInt(cleanVal) }])
+      );
+      parseRiscvCsrBatchResponse(res.payload, 1);
+      return;
+    }
+
+    const gprMatch = /^x(\d+)$/.exec(regName);
+    if (gprMatch) {
+      const idx = Number.parseInt(gprMatch[1]!, 10);
+      if (idx >= 1 && idx <= 31) {
+        const payload = new Uint8Array(7);
+        const dv = new DataView(payload.buffer);
+        dv.setUint8(0, 4);
+        dv.setUint16(1, 0x1000 + idx, true);
+        dv.setUint32(3, cleanVal, true);
+        await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.WRITE_REGISTER, payload);
+      }
+    }
+  }
+
+  public async pollTargetHalted(limit = 1): Promise<RvStop & { dfsr?: number }> {
+    const active = this.session?.activeTransport;
+    if (!active) return { halted: false };
+
+    if (active.arch === 'ARM_CORTEX_M') {
+      const res = await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.NATIVE_DEBUG,
+        buildArmNativeDebugPayload({ action: 6, clockHz: active.clockHz }),
+        0,
+        1500
+      );
+      const receipt = parseArmNativeDebugResponse(res.payload);
+      const halted = (receipt.dhcsr & (1 << 17)) !== 0; // DHCSR.S_HALT
+      return { halted, pc: receipt.pc, dfsr: receipt.dfsr };
+    }
+
+    if (this.features.wait) {
+      if (!Number.isInteger(limit) || limit < 1 || limit > 64) throw Error('Invalid poll limit');
+      const hart = this.activeCoreIndex;
+      const res = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.WAIT_HART_STOP,
+        Uint8Array.of(4, limit, 0, 0, 0), 0, 1500);
+      return parseRvWait(res.payload, hart);
+    }
+    const res = await this.request(
+      ProbeXTunnel.RiscvDebug,
+      ProbeXRiscvOp.GET_HART_STATUS,
+      new Uint8Array(0),
+      0,
+      1500
+    );
+    const st = parseRiscvHartStatusResponse(res.payload);
+    if (!st.halted) return { halted: false };
+    return { halted: true, pc: await this.readDpc() };
+  }
+
+  public cancelMonitor() {
+    if (this.transport instanceof ProbeXTauriUsbTransport) this.transport.cancelMonitor();
+  }
+
+  monitorPlan(conditions: NativeRule[]): StepPlan | undefined {
+    if (!this.features.past) return;
+    // A watchpoint can also report cause 2. Never auto-continue an
+    // ambiguous stop in a session with data triggers.
+    if ([...this.rvTriggers.values()].some(t => t.kind !== 4)) return;
+    const rules = conditions.flatMap(rule => {
+      const point = [...this.rvTriggers.values()].find(t => t.kind === 4 && t.address === rule.address);
+      return point ? [{ ...rule, slot: point.remove[0]!, fingerprint: Array.from(point.remove.slice(14)) }] : [];
+    });
+    if (!rules.length || this.operationId >= 0x3fffffff - 65) return;
+    const first_id = this.operationId + 1;
+    this.operationId += 64;
+    return { rules, first_id };
+  }
+
+  protected supportsPast() {
+    return this.features.past &&
+      [...this.rvTriggers.values()].every(t => t.kind === 4);
+  }
+
+  private pastPlan(): StepPlan['past'] {
+    if (!this.rvTriggers.size) return;
+    if (this.operationId >= 0x3fffffff) throw Error('Trigger token exhausted');
+    return {
+      id: ++this.operationId,
+      points: [...this.rvTriggers.values()].map(t => [t.address, t.remove[0]!, Array.from(t.remove.slice(14))]),
+    };
+  }
+
+  canBatchStopRegisters() {
+    const s = this.session;
+    return !!s && s.activeTransport?.arch === 'RISCV_RV32' && this.features.registers &&
+      Math.min(s.hello.probePayloadMax, s.limits.reqMax) >= 128 &&
+      Math.min(s.hello.probePayloadMax, s.limits.respMax) >= 254;
+  }
+
+  // No board identity is needed for STEP, WAIT or a full RV32 register batch.
+  // Comparator ownership and source plans still require their own execution path.
+  canPipelineSteps() {
+    const s = this.session;
+    if (!s || !(this.transport instanceof ProbeXTauriUsbTransport) || !this.transport.usbSessionId ||
+        s.streaming || !this.canBatchStopRegisters() || !this.features.step ||
+        !this.features.wait) return false;
+    // A managed workbench owns the comparator bank and its RAM sampling plan.
+    if (this.nativeSession) return this.activeCoreIndex === 0 && this.features.readv &&
+      Math.min(s.hello.probePayloadMax, s.limits.respMax) >= 256;
+    return !this.wireLoggingEnabled && (!this.rvTriggers.size || this.supportsPast());
+  }
+
+  supportsCapture(action: CaptureAction): boolean {
+    const s = this.session;
+    if (action === 'reset' && (targetProfile(this.targetId).reset !== 'ndm' || !this.features.resetTransaction)) return false;
+    if (!this.features.step) return false;
+    if ((action === 'step' || action === 'runTo') && this.rvTriggers.size && !this.supportsPast()) return false;
+    return this.transport instanceof ProbeXTauriUsbTransport && !!this.transport.usbSessionId &&
+      (action === 'runTo' || !this.wireLoggingEnabled || !!this.nativeSession) && !!s?.activeTransport && !s.streaming &&
+      (this.activeCoreIndex === 0 || (action === 'runTo' && !this.nativeSession)) &&
+      !!memoryProfile(this.targetId) &&
+      s.activeTransport.arch === 'RISCV_RV32' && this.features.wait &&
+      this.features.registers && this.features.readv &&
+      Math.min(s.limits.respMax, s.hello.probePayloadMax) >= 256 && s.limits.reqMax >= 128;
+  }
+
+  // Never fall back after dispatch: the target may have already stepped.
+  public async tryObCapture(action: CaptureAction, address?: number, plan?: StepPlan): Promise<ObStepCapture | null | undefined> {
+    const s = this.session;
+    if (!s || !(this.transport instanceof ProbeXTauriUsbTransport)) return;
+    if (action === 'halt') this.haltGeneration++;
+    else if (s.reconnectRequired) throw Error('Disconnect and reconnect before continuing');
+    const generation = this.haltGeneration;
+    if (action !== 'halt' && this.configPending) await this.readySession();
+    if (generation !== this.haltGeneration) throw Error('Cancelled by HALT');
+    const instruction = action === 'step' && plan?.repeat !== undefined;
+    if (instruction ? !this.canPipelineSteps() : !this.supportsCapture(action)) return;
+    const managed = !!this.nativeSession;
+    if (plan?.step_out && (!this.features.waitSnapshot || this.activeCoreIndex !== 0)) return;
+    if (action === 'runTo' && this.activeCoreIndex !== 0) plan = { ...plan, run_hart: this.activeCoreIndex };
+    if (!managed && (action === 'step' || action === 'runTo') && this.rvTriggers.size)
+      plan = { ...plan, past: this.pastPlan() };
+    let point: TemporaryPoint | undefined;
+    if (action === 'runTo' || plan?.source) {
+      if ((!plan?.source && address === undefined) || !this.features.triggers) return;
+      if (!managed && this.operationId > 0x3fffffff - 2) throw Error('Trigger token exhausted');
+      // Reserve consecutive mutation IDs before handing the entire pair to Rust.
+      const token = managed ? 1 : this.operationId + 1;
+      if (plan?.source) plan.source[2] = token;
+      else point = { address: address!, id: token };
+      if (!managed) this.operationId += 2;
+    }
+    if (this.session !== s) throw Error('Debug session changed');
+    if (instruction && !managed) {
+      const hart = this.activeCoreIndex;
+      const chip = this.targetId;
+      const memory = this.features.readv ? memoryProfile(chip) : undefined;
+      const stack = !!memory && Math.min(s.hello.probePayloadMax, s.limits.respMax) >= 256;
+      const watches = memory ? plan?.watches?.filter(([addr, size]) => ramPolicy(chip, addr, size, hart)) : [];
+      plan = { ...plan, instruction: { hart, memory, stack }, watches };
+    }
+    if ((!instruction || managed) && ['step', 'monitor', 'resume', 'runTo'].includes(action))
+      plan = { ...plan, memory: memoryProfile(this.targetId) };
+    if (plan?.watches) {
+      const max = Math.min(s.hello.probePayloadMax, s.limits.respMax);
+      let used = plan.instruction?.stack === false ? 0 : 256;
+      const watches = plan.watches.filter(([, size]) => {
+        if (used + size > max) return false;
+        used += size;
+        return true;
+      });
+      plan = { ...plan, watches };
+    }
+    let capture: ObStepCapture | null;
+    try {
+      capture = await this.transport.capture(action, point, plan);
+    } catch (error) {
+      if (this.session === s && String(error).includes('TEMPORARY_CLEANUP_REQUIRED'))
+        throw this.requireReconnect(error);
+      throw error;
+    }
+    if ((action === 'runTo' || plan?.source) && (generation !== this.haltGeneration || !capture))
+      throw Error('Temporary run cancelled');
+    const monitoring = action === 'monitor' || action === 'resume';
+    if (capture === null && monitoring) return null;
+    if (!capture) throw Error('Missing native stop capture');
+    if (capture.session?.hits.length && this.nativeSession?.generation === capture.session.generation) {
+      const hits = new Map(capture.session.hits);
+      this.nativeSession = { ...this.nativeSession, points: this.nativeSession.points.map(p =>
+        'hitCount' in p && hits.has(p.id) ? { ...p, hitCount: hits.get(p.id)! } : p) };
+    }
+    if (monitoring && !capture.registers.length && capture.skipped.length) return capture;
+    if (capture.registers.length !== 42 || (capture.stack && capture.stack.length !== 256))
+      throw Error('Invalid native step capture');
+    const spans = (capture.session ? capture.watches : plan?.watches) ?? [];
+    if (capture.watches && (capture.watches.length !== spans.length ||
+      capture.watches.some(([addr, size], i) => addr !== spans[i]![0] || size !== spans[i]![1])))
+      throw Error('Mismatched native watch ranges');
+    capture.watches ??= spans;
+    if (capture.watch_data.length !== (capture.watches ?? []).reduce((n, [, size]) => n + size, 0))
+      throw Error('Invalid watch data');
+    // Rust folds repeated wait exchanges into one timing, but preserves
+    // individual pre-step checks. Count USB exchanges, not firmware reads.
+    const extraPolls = capture.polls > 1
+      ? Math.max(0, capture.polls - capture.timings.filter(([op]) => op === 0x0c).length) : 0;
+    const count = capture.timings.length + extraPolls;
+    const payloadSizes = new Map([[0x3e, 45], [0x2c, 18], [0x0c, 30], [0x0a, 9], [0x08, 9], [0x09, 9], [0x1c, 254], [0x3b, (capture.stack?.length ?? 0) + capture.watch_data.length], [0x3a, 24]]);
+    this.callbacks.onMetricsDelta({
+      rpcRx: count, rpcTx: count, framesRx: count, bytesRx: capture.timings.reduce((n, [op]) => n + 8 + (payloadSizes.get(op) ?? 0), extraPolls * 38 - capture.skipped.length * 4),
+      latencyMs: capture.timings.reduce((sum, [, us]) => sum + us, 0) / (1000 * count),
+    });
+    return capture;
+  }
+
+  public async stepContext(needReturn: boolean): Promise<RvStop> {
+    const rv = this.session?.activeTransport?.arch === 'RISCV_RV32';
+    const hart = this.activeCoreIndex;
+    if (rv && needReturn && this.features.waitSnapshot) {
+      const res = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.WAIT_STOP_SNAPSHOT,
+        Uint8Array.of(1, 0, 0));
+      return parseRvStopSnapshot(res.payload, hart, true);
+    }
+    const stop = await this.pollTargetHalted();
+    if (!stop.halted || !needReturn) return stop;
+    if (rv && this.features.stopSnapshot) {
+      const res = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.STOP_SNAPSHOT,
+        Uint8Array.of(0, 0));
+      return parseRvStopSnapshot(res.payload, hart, false);
+    }
+    const regs = await this.readCoreRegisters();
+    return { ...stop, ra: regs.x1 ?? regs.LR };
+  }
+
+  // Caller must restrict spans to repeatable RAM in the selected CPU map.
+  public async readHaltedRam(spans: { address: number; length: number }[]) {
+    if (this.session?.activeTransport?.arch !== 'RISCV_RV32' || !this.features.readv) return;
+    const body = buildRvReadv(spans);
+    const total = spans.reduce((n, s) => n + s.length, 0);
+    if (total > this.rvMemoryLimit(0, total, false) || body.length > this.session.limits.reqMax) return;
+    const { payload } = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.DM_READV, body);
+    if (payload.length !== total) throw Error('Invalid DM_READV response length');
+    let offset = 0;
+    return spans.map(({ length }) => {
+      const start = offset;
+      offset += length;
+      return payload.subarray(start, offset);
+    });
+  }
+
+  public async readCurrentTask(roots: number[], size: number) {
+    const s = this.session;
+    if (s?.activeTransport?.arch !== 'RISCV_RV32' || !this.features.walk || !roots.length)
+      return;
+    const region = ramPolicy(this.targetId, roots[0]!, 4, this.activeCoreIndex);
+    if (!region || region.end - region.start > 4 * 65536 ||
+        roots.some(a => (a & 3) || a < region.start || a > region.end - 4)) return;
+    if (!this.features.progbuf) return;
+    const body = buildTaskWalk(roots, size, region);
+    if (Math.min(s.hello.probePayloadMax, s.limits.reqMax) < body.length ||
+        s.limits.respMax < roots.length * 4 + 1 + size * 2.5) return;
+    const reply = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.DM_WALK, body);
+    const result = parseTaskWalk(reply.payload, roots.length, size, region);
+    if (result.task && result.task.length < size) {
+      const first = result.task;
+      const suffix = await this.readProgbuf(result.roots[0]! + first.length, size - first.length);
+      const task = new Uint8Array(size);
+      task.set(first);
+      task.set(suffix, first.length);
+      return { roots: result.roots, task };
+    }
+    return result;
+  }
+
+  private async exactPeripheral(address: number, words: number, write?: Uint8Array) {
+    if ((address & 3) || address + words * 4 > 0x100000000) throw Error('Invalid peripheral span');
+    const body = write ? buildRiscvWriteMemoryPayload(address, write) : buildRiscvReadMemoryPayload(address, words);
+    body[0]! |= 0x80;
+    const op = write ? ProbeXRiscvOp.WRITE_MEMORY : ProbeXRiscvOp.READ_MEMORY;
+    try {
+      const reply = await this.request(ProbeXTunnel.RiscvDebug, op, body);
+      return parseRvExact(reply.payload, words, !!write);
+    } catch (error) {
+      if (error instanceof ProbeXResponseError && error.frame.payload.length >= 6)
+        parseRvExact(error.frame.payload, words, !!write);
+      throw error;
+    }
+  }
+
+  private useExactPeripheral(address: number) {
+    // SVD-backed test RAM and local CPU memory must retain CPU addressing.
+    return this.session?.activeTransport?.arch === 'RISCV_RV32' &&
+      address >= 0x40000000 && this.features.exact;
+  }
+
+  public async writePeripheralRegister(address: number, value: Uint8Array): Promise<void> {
+    if (value.length !== 4) throw Error('Expected 32-bit peripheral register');
+    if (this.useExactPeripheral(address)) await this.exactPeripheral(address, 1, value);
+    else await this.writeMemory(address, value);
+  }
+
+  public async readPeripheralRegisters(
+    registers: Array<{ name: string; address: number }>
+  ): Promise<Array<{ name: string; address: number; value: number }>> {
+    const active = this.session?.activeTransport;
+    if (!active || registers.length === 0) return [];
+
+    // Sort & coalesce contiguous 32-bit registers (up to 64B per burst) to minimize USB round-trips
+    const sorted = [...registers].sort((a, b) => (a.address >>> 0) - (b.address >>> 0));
+    const results = new Map<string, number>();
+
+    let i = 0;
+    while (i < sorted.length) {
+      const startAddr = sorted[i]!.address >>> 0;
+      let j = i;
+      while (
+        j + 1 < sorted.length &&
+        (sorted[j + 1]!.address >>> 0) === sorted[j]!.address + 4 &&
+        (sorted[j + 1]!.address >>> 0) - startAddr <= 60 &&
+        ((sorted[j + 1]!.address >>> 0) - startAddr) % 4 === 0
+      ) {
+        j++;
+      }
+      const endAddr = sorted[j]!.address >>> 0;
+      const spanBytes = endAddr - startAddr + 4;
+      const bytes = this.useExactPeripheral(startAddr)
+        ? await this.exactPeripheral(startAddr, spanBytes / 4)
+        : await this.readMemory(startAddr, spanBytes);
+      if (bytes.length !== spanBytes) throw Error('外设寄存器回读长度不符');
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let k = i; k <= j; k++) {
+        const off = (sorted[k]!.address >>> 0) - startAddr;
+        if (off + 4 <= bytes.byteLength) {
+          results.set(sorted[k]!.name, dv.getUint32(off, true) >>> 0);
+        }
+      }
+      i = j + 1;
+    }
+
+    return registers.map((r) => ({
+      name: r.name,
+      address: r.address,
+      value: results.get(r.name) ?? 0,
+    }));
+  }
+
+  public async readMemory(addr: number, byteLen: number): Promise<Uint8Array> {
+    const active = this.session?.activeTransport;
+    if (!active) throw new Error('请先 Attach 一个调试通道。');
+    if (active.arch === 'ARM_CORTEX_M') {
+      const words = Math.max(1, Math.ceil(byteLen / 4));
+      const res = await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.MEM_READ,
+        buildArmMemReadPayload(active.clockHz, addr, words)
+      );
+      return res.payload.subarray(0, byteLen);
+    }
+    return this.readRvMemory(addr, byteLen, ProbeXRiscvOp.READ_MEMORY);
+  }
+
+  // Translate the complete transfer before splitting it into USB requests.
+  protected sbaAddress(addr: number, length: number) {
+    return sbaAddress(this.targetId, this.activeCoreIndex, addr, length);
+  }
+
+  public async readSba(addr: number, byteLen: number): Promise<Uint8Array> {
+    return this.readRvMemory(this.sbaAddress(addr, byteLen), byteLen, ProbeXRiscvOp.READ_MEMORY_SBA);
+  }
+
+  // Caller has confirmed a halted RV hart. Never fall back to SBA on failure.
+  public readProgbuf(address: number, length: number) {
+    return this.readRvMemory(address, length, ProbeXRiscvOp.READ_MEMORY_PROGBUF);
+  }
+
+  public writeProgbuf(address: number, data: Uint8Array) {
+    return this.writeRvMemory(address, data, ProbeXRiscvOp.WRITE_MEMORY_PROGBUF);
+  }
+
+  private rvMemoryLimit(addr: number, len: number, write: boolean): number {
+    if (!Number.isSafeInteger(addr) || !Number.isSafeInteger(len) || addr < 0 || len < 0 ||
+        addr + len > 0x100000000) throw new Error('Invalid RV32 memory range');
+    if (this.session?.activeTransport?.arch !== 'RISCV_RV32') throw new Error('未连接 RISC-V 目标');
+    const { limits, hello } = this.session;
+    const max = Math.min(hello.probePayloadMax, write ? limits.reqMax : limits.respMax) - (write ? 12 : 0);
+    if (max < 4) throw new Error('ProbeX memory window too small');
+    return Math.min(8168, max) & ~3;
+  }
+
+  private async readRvMemory(addr: number, byteLen: number, op: ProbeXRiscvOp): Promise<Uint8Array> {
+    const limit = this.rvMemoryLimit(addr, byteLen, false);
+    const out = new Uint8Array(byteLen);
+    for (let off = 0; off < byteLen; off += limit) {
+      const size = Math.min(limit, byteLen - off);
+      const width = ((addr + off) | size) & 3 ? 1 : 4;
+      const { payload } = await this.request(ProbeXTunnel.RiscvDebug, op,
+        buildRiscvReadMemoryPayload(addr + off, size / width, width));
+      if (payload.length !== size) throw new Error(`Short RV32 read: ${payload.length}/${size}`);
+      out.set(payload, off);
+    }
+    return out;
+  }
+
+  private async writeRvMemory(addr: number, data: Uint8Array, op: ProbeXRiscvOp): Promise<void> {
+    const limit = this.rvMemoryLimit(addr, data.length, true);
+    for (let off = 0; off < data.length; off += limit) {
+      const chunk = data.subarray(off, off + limit);
+      const width = ((addr + off) | chunk.length) & 3 ? 1 : 4;
+      await this.request(ProbeXTunnel.RiscvDebug, op,
+        buildRiscvWriteMemoryPayload(addr + off, chunk, width));
+    }
+  }
+
+  public async writeMemory(addr: number, data: Uint8Array): Promise<void> {
+    const active = this.session?.activeTransport;
+    if (!active) throw new Error('请先 Attach 一个调试通道。');
+    if (active.arch === 'ARM_CORTEX_M') {
+      await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.MEM_WRITE,
+        buildArmMemWritePayload(active.clockHz, addr, data)
+      );
+      return;
+    }
+    await this.writeRvMemory(addr, data, ProbeXRiscvOp.WRITE_MEMORY);
+  }
+
+  public async readFaultRegisters(): Promise<
+    | { arch: 'ARM_CORTEX_M'; shcsr: number; cfsr: number; hfsr: number; dfsr: number; mmfar: number; bfar: number; afsr: number }
+    | { arch: 'RISCV_RV32'; mcause: number; mepc: number; mtval: number; mstatus: number; mtvec: number; mie: number; mip: number }
+  > {
+    const active = this.session?.activeTransport;
+    if (!active) throw new Error('请先 Attach 一个调试通道。');
+    if (active.arch === 'ARM_CORTEX_M') {
+      const bytes = await this.readMemory(0xe000ed24, 28);
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      return {
+        arch: 'ARM_CORTEX_M',
+        shcsr: dv.getUint32(0, true),
+        cfsr: dv.getUint32(4, true),
+        hfsr: dv.getUint32(8, true),
+        dfsr: dv.getUint32(12, true),
+        mmfar: dv.getUint32(16, true),
+        bfar: dv.getUint32(20, true),
+        afsr: dv.getUint32(24, true),
+      };
+    }
+    const res = await this.request(
+      ProbeXTunnel.RiscvDebug,
+      ProbeXRiscvOp.CSR_BATCH,
+      buildRiscvCsrBatchPayload([
+        { kind: 0, csr: 0x342 }, // mcause
+        { kind: 0, csr: 0x341 }, // mepc
+        { kind: 0, csr: 0x343 }, // mtval
+        { kind: 0, csr: 0x300 }, // mstatus
+        { kind: 0, csr: 0x305 }, // mtvec
+        { kind: 0, csr: 0x304 }, // mie
+        { kind: 0, csr: 0x344 }, // mip
+      ])
+    );
+    const parsed = parseRiscvCsrBatchResponse(res.payload, 7);
+    return {
+      arch: 'RISCV_RV32',
+      mcause: parsed.items[0]?.value ?? 0,
+      mepc: parsed.items[1]?.value ?? 0,
+      mtval: parsed.items[2]?.value ?? 0,
+      mstatus: parsed.items[3]?.value ?? 0,
+      mtvec: parsed.items[4]?.value ?? 0,
+      mie: parsed.items[5]?.value ?? 0,
+      mip: parsed.items[6]?.value ?? 0,
+    };
+  }
+
+  public async installBreakpoint(addr: number, id = 1): Promise<void> {
+    const active = this.session?.activeTransport;
+    if (!active) return;
+    if (active.arch === 'ARM_CORTEX_M') {
+      await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.NATIVE_DEBUG,
+        buildArmNativeDebugPayload({
+          action: 7,
+          clockHz: active.clockHz,
+          token: id,
+          argument: addr >>> 0,
+          extraArg: 0,
+        })
+      );
+      return;
+    }
+    await this.installRvTrigger('bp:' + id, addr, 4, 0);
+  }
+
+  public hasRvTriggers(): boolean {
+    return this.rvTriggers.size !== 0 || !!this.nativeSession?.armed.length || !!this.configPending;
+  }
+
+  private async installRvTrigger(key: string, address: number, kind: 1 | 2 | 3 | 4, size: 0 | 1 | 2 | 4) {
+    const current = this.rvTriggers.get(key);
+    if (current?.address === address && current.kind === kind && current.size === size) return;
+    const args = rv32TriggerArgs(address, kind, size);
+    if (current) await this.removeRvTrigger(key);
+    const receipt = await this.rvTriggerTransaction(1, args);
+    this.rvTriggers.set(key, { address, kind, size, remove: rv32RemovalArgs(receipt) });
+  }
+
+  private async rvTriggerTransaction(action: 1 | 2 | 6, args: Uint8Array): Promise<Uint8Array> {
+    if (this.operationId >= 0x3fffffff) throw Error('Trigger token exhausted');
+    const id = ++this.operationId;
+    const send = (op: number, body?: Uint8Array) =>
+      this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.RV32_NATIVE,
+        buildRiscvNativePayload(op, id, this.activeCoreIndex, body));
+    let response;
+    try {
+      response = await send(action, args);
+    } catch (err) {
+      // Never replay a mutation. Query its cached receipt if the response was lost.
+      if (!(err instanceof ProbeXTimeout)) throw err;
+      response = await send(3);
+    }
+    const p = response.payload;
+    if (p.length < 12 || p[0] || p[1]) {
+      throw new Error(`RV32 trigger: ${statusName(p[0]!)}, cleanup: ${statusName(p[1]!)}`);
+    }
+    return p;
+  }
+
+  public async removeBreakpoint(id = 1): Promise<void> {
+    const active = this.session?.activeTransport;
+    if (!active) return;
+    if (active.arch === 'ARM_CORTEX_M') {
+      await this.request(
+        ProbeXTunnel.ArmCoreSight,
+        ProbeXArmOp.NATIVE_DEBUG,
+        buildArmNativeDebugPayload({ action: 8, clockHz: active.clockHz, token: id })
+      );
+      return;
+    }
+    await this.removeRvTrigger('bp:' + id);
+  }
+
+  protected async removeRvTrigger(key: string): Promise<void> {
+    const trigger = this.rvTriggers.get(key);
+    if (!trigger) return;
+    await this.rvTriggerTransaction(2, trigger.remove);
+    this.rvTriggers.delete(key);
+  }
+
+  /**
+   * Installs a hardware data watchpoint:
+   *  - ARM Cortex-M: CoreSight DWT Comparator (DEMCR.TRCENA + DWT_COMPn / DWT_MASKn / DWT_FUNCTIONn)
+   *  - RISC-V: Trigger Module CSRs (tselect=0x7a0, tdata2=0x7a2, tdata1=0x7a1 mcontrol)
+   */
+  public async installWatchpoint(
+    addr: number,
+    size: 1 | 2 | 4,
+    access: 'write' | 'read' | 'rw',
+    slot = 0
+  ): Promise<void> {
+    const active = this.session?.activeTransport;
+    if (!active) return;
+    const cleanSlot = Math.max(0, Math.min(3, slot));
+    const cleanAddr = addr >>> 0;
+
+    if (active.arch === 'ARM_CORTEX_M') {
+      // Enable DEMCR.TRCENA (0xE000EDFC bit 24)
+      const demcrBuf = await this.readMemory(0xe000edfc, 4);
+      const curDemcr =
+        demcrBuf.byteLength >= 4
+          ? new DataView(demcrBuf.buffer, demcrBuf.byteOffset, 4).getUint32(0, true)
+          : 0;
+      const nextDemcr = (curDemcr | (1 << 24)) >>> 0;
+      const writeU32 = async (targetAddr: number, val: number) => {
+        const b = new Uint8Array(4);
+        new DataView(b.buffer).setUint32(0, val >>> 0, true);
+        await this.writeMemory(targetAddr, b);
+      };
+      await writeU32(0xe000edfc, nextDemcr);
+
+      const compBase = (0xe0001020 + cleanSlot * 16) >>> 0;
+      const maskBits = size === 1 ? 0 : size === 2 ? 1 : 2;
+      // CoreSight DWT_FUNCTION: 0x5 = read, 0x6 = write, 0x7 = read/write (DATAVSIZE encoded in bits 11:10)
+      const fnCode = access === 'read' ? 0x5 : access === 'write' ? 0x6 : 0x7;
+      const datavSize = size === 1 ? 0 : size === 2 ? 1 : 2;
+      const dwtFunc = ((datavSize << 10) | fnCode) >>> 0;
+
+      await writeU32(compBase + 8, 0); // disable before updating
+      await writeU32(compBase + 0, cleanAddr);
+      await writeU32(compBase + 4, maskBits);
+      await writeU32(compBase + 8, dwtFunc);
+      return;
+    }
+
+    // Breakpoints and watchpoints use the same physical trigger bank.
+    const kind = access === 'read' ? 1 : access === 'write' ? 2 : 3;
+    await this.installRvTrigger('wp:' + slot, addr, kind, size);
+  }
+
+  public async removeWatchpoint(slot = 0): Promise<void> {
+    const active = this.session?.activeTransport;
+    if (!active) return;
+    const cleanSlot = Math.max(0, Math.min(3, slot));
+
+    if (active.arch === 'ARM_CORTEX_M') {
+      const compBase = (0xe0001020 + cleanSlot * 16) >>> 0;
+      const zero = new Uint8Array(4);
+      await this.writeMemory(compBase + 8, zero);
+      return;
+    }
+
+    await this.removeRvTrigger('wp:' + slot);
+  }
+
+  public async readMemoryPage(baseAddr: number, size = 256): Promise<Uint8Array> {
+    return this.readMemory(baseAddr >>> 0, size);
+  }
+
+}

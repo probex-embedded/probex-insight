@@ -1,0 +1,13 @@
+{
+  "pc": 66164, "file": "checkpoint.c", "line": 16,
+  "sp": 572928, "fp": 572944, "savedFp": 572976, "ra": 65972, "callerSp": 572944,
+  "locations": [
+    [[90], {"registerIndex": 10}],
+    [[144, 11], {"registerIndex": 11}],
+    [[145, 112], {"frameOffset": -16}],
+    [[120, 252, 126], {"baseRegIndex": 8, "baseRegOffset": -132}],
+    [[3, 0, 128, 0, 0], {"address": 32768}],
+    [[90, 147, 4], {}],
+    [[145, 128], {}]
+  ]
+}

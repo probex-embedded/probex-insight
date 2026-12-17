@@ -1,0 +1,3925 @@
+{
+  "hpm5151xn5x": {
+    "part": "HPM5151xN5x",
+    "basePart": "HPM5151",
+    "package": "QFN32",
+    "family": "HPM5100",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4027449344,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5151xn6x": {
+    "part": "HPM5151xN6x",
+    "basePart": "HPM5151",
+    "package": "QFN48",
+    "family": "HPM5100",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4027449344,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5151xn8x": {
+    "part": "HPM5151xN8x",
+    "basePart": "HPM5151",
+    "package": "QFN68",
+    "family": "HPM5100",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4027449344,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5151xpex": {
+    "part": "HPM5151xPEx",
+    "basePart": "HPM5151",
+    "package": "LQFP100",
+    "family": "HPM5100",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4027449344,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": [
+      {
+        "id": "hpm5100evk",
+        "partNumber": "HPM5151xPEx",
+        "cjtag": true,
+        "flashBase": 2147483648,
+        "flashSizeKB": 1024,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 33554432,
+            "controllerBase": 4027449344,
+            "header": 4244176898,
+            "opt0": 5,
+            "opt1": 4096
+          }
+        ]
+      }
+    ]
+  },
+  "hpm5301xcbx": {
+    "part": "HPM5301xCBx",
+    "basePart": "HPM5301",
+    "package": "LQFP100",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 6,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5301xcfx": {
+    "part": "HPM5301xCFx",
+    "basePart": "HPM5301",
+    "package": "LQFP64",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 6,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5301xegx": {
+    "part": "HPM5301xEGx",
+    "basePart": "HPM5301",
+    "package": "QFN48",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": [
+      {
+        "id": "hpm5301evklite",
+        "partNumber": "HPM5301xEGx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 1024,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 33554432,
+            "controllerBase": 4076863488,
+            "header": 4244176898,
+            "opt0": 5,
+            "opt1": 4096
+          }
+        ]
+      }
+    ]
+  },
+  "hpm5321xcbx": {
+    "part": "HPM5321xCBx",
+    "basePart": "HPM5321",
+    "package": "LQFP100",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 6,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5321xcfx": {
+    "part": "HPM5321xCFx",
+    "basePart": "HPM5321",
+    "package": "LQFP64",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 6,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5321xegx": {
+    "part": "HPM5321xEGx",
+    "basePart": "HPM5321",
+    "package": "QFN48",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 6,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5331xcbx": {
+    "part": "HPM5331xCBx",
+    "basePart": "HPM5331",
+    "package": "LQFP100",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 6,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5331xcfx": {
+    "part": "HPM5331xCFx",
+    "basePart": "HPM5331",
+    "package": "LQFP64",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 6,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5331xegx": {
+    "part": "HPM5331xEGx",
+    "basePart": "HPM5331",
+    "package": "QFN48",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 6,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5361xcbx": {
+    "part": "HPM5361xCBx",
+    "basePart": "HPM5361",
+    "package": "LQFP100",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": [
+      {
+        "id": "hpm5300evk",
+        "partNumber": "HPM5361xCBx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 1024,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 33554432,
+            "controllerBase": 4076863488,
+            "header": 4244176898,
+            "opt0": 5,
+            "opt1": 4096
+          }
+        ]
+      }
+    ]
+  },
+  "hpm5361xcfx": {
+    "part": "HPM5361xCFx",
+    "basePart": "HPM5361",
+    "package": "LQFP64",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 6,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5361xegx": {
+    "part": "HPM5361xEGx",
+    "basePart": "HPM5361",
+    "package": "QFN48",
+    "family": "HPM5300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 6,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5e11xgnx": {
+    "part": "HPM5E11xGNx",
+    "basePart": "HPM5E11",
+    "package": "BGA196",
+    "family": "HPM5E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "01240000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      },
+      {
+        "name": "xpi0_hybrid",
+        "flashBase": 2952790016,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5e11xpbx": {
+    "part": "HPM5E11xPBx",
+    "basePart": "HPM5E11",
+    "package": "ELQFP100",
+    "family": "HPM5E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "01240000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      },
+      {
+        "name": "xpi0_hybrid",
+        "flashBase": 2952790016,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm5e31xgnx": {
+    "part": "HPM5E31xGNx",
+    "basePart": "HPM5E31",
+    "package": "BGA196",
+    "family": "HPM5E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "01240000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      },
+      {
+        "name": "xpi0_hybrid",
+        "flashBase": 2952790016,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": [
+      {
+        "id": "hpm5e00evk",
+        "partNumber": "HPM5E31xGNx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 1024,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 33554432,
+            "controllerBase": 4076863488,
+            "header": 4244176898,
+            "opt0": 5,
+            "opt1": 4096
+          },
+          {
+            "name": "xpi0_hybrid",
+            "flashBase": 2952790016,
+            "length": 33554432,
+            "controllerBase": 4076863488,
+            "header": 4244176898,
+            "opt0": 5,
+            "opt1": 4096
+          }
+        ]
+      }
+    ]
+  },
+  "hpm5e31xpbx": {
+    "part": "HPM5E31xPBx",
+    "basePart": "HPM5E31",
+    "package": "ELQFP100",
+    "family": "HPM5E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "01240000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      },
+      {
+        "name": "xpi0_hybrid",
+        "flashBase": 2952790016,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm6220xepx": {
+    "part": "HPM6220xEPx",
+    "basePart": "HPM6220",
+    "package": "BGA116",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6220xpax": {
+    "part": "HPM6220xPAx",
+    "basePart": "HPM6220",
+    "package": "ELQFP144",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6240xepx": {
+    "part": "HPM6240xEPx",
+    "basePart": "HPM6240",
+    "package": "BGA116",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6240xpax": {
+    "part": "HPM6240xPAx",
+    "basePart": "HPM6240",
+    "package": "ELQFP144",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6260xepx": {
+    "part": "HPM6260xEPx",
+    "basePart": "HPM6260",
+    "package": "BGA116",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6260xpax": {
+    "part": "HPM6260xPAx",
+    "basePart": "HPM6260",
+    "package": "ELQFP144",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6264xepx": {
+    "part": "HPM6264xEPx",
+    "basePart": "HPM6264",
+    "package": "BGA116",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6264xpax": {
+    "part": "HPM6264xPAx",
+    "basePart": "HPM6264",
+    "package": "ELQFP144",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6280xepx": {
+    "part": "HPM6280xEPx",
+    "basePart": "HPM6280",
+    "package": "BGA116",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6280xpax": {
+    "part": "HPM6280xPAx",
+    "basePart": "HPM6280",
+    "package": "ELQFP144",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": [
+      {
+        "id": "hpm6200evk",
+        "partNumber": "HPM6280xPAx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 16384,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 16777216,
+            "controllerBase": 4077125632,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
+          }
+        ]
+      }
+    ]
+  },
+  "hpm6284xepx": {
+    "part": "HPM6284xEPx",
+    "basePart": "HPM6284",
+    "package": "BGA116",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm6284xpax": {
+    "part": "HPM6284xPAx",
+    "basePart": "HPM6284",
+    "package": "ELQFP144",
+    "family": "HPM6200",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "010bc000"
+      },
+      {
+        "name": "Shared",
+        "start": "010bc000",
+        "end": "010c0000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm6320xepx": {
+    "part": "HPM6320xEPx",
+    "basePart": "HPM6320",
+    "package": "BGA116",
+    "family": "HPM6300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01100000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6320xpax": {
+    "part": "HPM6320xPAx",
+    "basePart": "HPM6320",
+    "package": "ELQFP144",
+    "family": "HPM6300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01100000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6340xepx": {
+    "part": "HPM6340xEPx",
+    "basePart": "HPM6340",
+    "package": "BGA116",
+    "family": "HPM6300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01100000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6340xpax": {
+    "part": "HPM6340xPAx",
+    "basePart": "HPM6340",
+    "package": "ELQFP144",
+    "family": "HPM6300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01100000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6350xepx": {
+    "part": "HPM6350xEPx",
+    "basePart": "HPM6350",
+    "package": "BGA116",
+    "family": "HPM6300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01100000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6350xpax": {
+    "part": "HPM6350xPAx",
+    "basePart": "HPM6350",
+    "package": "ELQFP144",
+    "family": "HPM6300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01100000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6360xepx": {
+    "part": "HPM6360xEPx",
+    "basePart": "HPM6360",
+    "package": "BGA116",
+    "family": "HPM6300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01100000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6360xpax": {
+    "part": "HPM6360xPAx",
+    "basePart": "HPM6360",
+    "package": "ELQFP144",
+    "family": "HPM6300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01100000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": [
+      {
+        "id": "hpm6300evk",
+        "partNumber": "HPM6360xPAx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 16384,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 16777216,
+            "controllerBase": 4077125632,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
+          }
+        ]
+      }
+    ]
+  },
+  "hpm6364xepx": {
+    "part": "HPM6364xEPx",
+    "basePart": "HPM6364",
+    "package": "BGA116",
+    "family": "HPM6300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01100000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm6364xpax": {
+    "part": "HPM6364xPAx",
+    "basePart": "HPM6364",
+    "package": "ELQFP144",
+    "family": "HPM6300",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000a0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01100000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm6430xanx": {
+    "part": "HPM6430xANx",
+    "basePart": "HPM6430",
+    "package": "BGA196",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 270
+      }
+    ],
+    "boards": []
+  },
+  "hpm6430xvmx": {
+    "part": "HPM6430xVMx",
+    "basePart": "HPM6430",
+    "package": "BGA289",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 14
+      }
+    ],
+    "boards": []
+  },
+  "hpm6450xanx": {
+    "part": "HPM6450xANx",
+    "basePart": "HPM6450",
+    "package": "BGA196",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 270
+      }
+    ],
+    "boards": []
+  },
+  "hpm6450xvmx": {
+    "part": "HPM6450xVMx",
+    "basePart": "HPM6450",
+    "package": "BGA289",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 14
+      }
+    ],
+    "boards": []
+  },
+  "hpm6454xanx": {
+    "part": "HPM6454xANx",
+    "basePart": "HPM6454",
+    "package": "BGA196",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 4110
+      }
+    ],
+    "boards": []
+  },
+  "hpm6730xanx": {
+    "part": "HPM6730xANx",
+    "basePart": "HPM6730",
+    "package": "BGA196",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 270
+      }
+    ],
+    "boards": []
+  },
+  "hpm6730xvmx": {
+    "part": "HPM6730xVMx",
+    "basePart": "HPM6730",
+    "package": "BGA289",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 14
+      }
+    ],
+    "boards": []
+  },
+  "hpm6750xanx": {
+    "part": "HPM6750xANx",
+    "basePart": "HPM6750",
+    "package": "BGA196",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 270
+      }
+    ],
+    "boards": []
+  },
+  "hpm6750xvmx": {
+    "part": "HPM6750xVMx",
+    "basePart": "HPM6750",
+    "package": "BGA289",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": [
+      {
+        "id": "hpm6750evk",
+        "partNumber": "HPM6750xVMx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 16384,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 33554432,
+            "controllerBase": 4077125632,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
+          }
+        ]
+      },
+      {
+        "id": "hpm6750evk2",
+        "partNumber": "HPM6750xVMx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 16384,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 33554432,
+            "controllerBase": 4077125632,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
+          }
+        ]
+      },
+      {
+        "id": "hpm6750evkmini",
+        "partNumber": "HPM6750xVMx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 8192,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 16777216,
+            "controllerBase": 4077125632,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
+          }
+        ]
+      }
+    ]
+  },
+  "hpm6754xanx": {
+    "part": "HPM6754xANx",
+    "basePart": "HPM6754",
+    "package": "BGA196",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 4110
+      }
+    ],
+    "boards": []
+  },
+  "hpm6754xvmx": {
+    "part": "HPM6754xVMx",
+    "basePart": "HPM6754",
+    "package": "BGA289",
+    "family": "HPM6700",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "bus": [
+          "01000000",
+          "01180000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "bus": [
+          "01040000",
+          "011c0000"
+        ],
+        "uncached": true
+      },
+      {
+        "name": "ILM SLV0",
+        "start": "01000000",
+        "end": "01040000"
+      },
+      {
+        "name": "DLM SLV0",
+        "start": "01040000",
+        "end": "01080000"
+      },
+      {
+        "name": "AXI",
+        "start": "01080000",
+        "end": "01140000"
+      },
+      {
+        "name": "Shared",
+        "start": "0117c000",
+        "end": "01180000"
+      },
+      {
+        "name": "ILM SLV1",
+        "start": "01180000",
+        "end": "011c0000"
+      },
+      {
+        "name": "DLM SLV1",
+        "start": "011c0000",
+        "end": "01200000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0300000",
+        "end": "f0308000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f40f0000",
+        "end": "f40f2000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4077125632,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 4110
+      }
+    ],
+    "boards": []
+  },
+  "hpm6830xbdx": {
+    "part": "HPM6830xBDx",
+    "basePart": "HPM6830",
+    "package": "BGA417",
+    "family": "HPM6800",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "01280000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f4130000",
+        "end": "f4132000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6850xbdx": {
+    "part": "HPM6850xBDx",
+    "basePart": "HPM6850",
+    "package": "BGA417",
+    "family": "HPM6800",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "01280000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f4130000",
+        "end": "f4132000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6880xbdx": {
+    "part": "HPM6880xBDx",
+    "basePart": "HPM6880",
+    "package": "BGA417",
+    "family": "HPM6800",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00080000",
+        "end": "000c0000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "01280000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0400000",
+        "end": "f0408000",
+        "uncached": true
+      },
+      {
+        "name": "APB",
+        "start": "f4130000",
+        "end": "f4132000"
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": [
+      {
+        "id": "hpm6800evk",
+        "partNumber": "HPM6880xBDx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 16384,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 33554432,
+            "controllerBase": 4076863488,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
+          }
+        ]
+      }
+    ]
+  },
+  "hpm6e50xgnx": {
+    "part": "HPM6E50xGNx",
+    "basePart": "HPM6E50",
+    "package": "BGA196",
+    "family": "HPM6E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00240000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "012c0000"
+      },
+      {
+        "name": "Shared",
+        "start": "012fc000",
+        "end": "01300000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4076863488,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6e60xgnx": {
+    "part": "HPM6E60xGNx",
+    "basePart": "HPM6E60",
+    "package": "BGA196",
+    "family": "HPM6E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00240000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "012c0000"
+      },
+      {
+        "name": "Shared",
+        "start": "012fc000",
+        "end": "01300000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4076863488,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6e60xvmx": {
+    "part": "HPM6E60xVMx",
+    "basePart": "HPM6E60",
+    "package": "BGA289",
+    "family": "HPM6E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00240000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "012c0000"
+      },
+      {
+        "name": "Shared",
+        "start": "012fc000",
+        "end": "01300000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4076863488,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6e70xgnx": {
+    "part": "HPM6E70xGNx",
+    "basePart": "HPM6E70",
+    "package": "BGA196",
+    "family": "HPM6E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00240000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "012c0000"
+      },
+      {
+        "name": "Shared",
+        "start": "012fc000",
+        "end": "01300000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4076863488,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6e70xvmx": {
+    "part": "HPM6E70xVMx",
+    "basePart": "HPM6E70",
+    "package": "BGA289",
+    "family": "HPM6E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00240000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "012c0000"
+      },
+      {
+        "name": "Shared",
+        "start": "012fc000",
+        "end": "01300000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4076863488,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6e80xgnx": {
+    "part": "HPM6E80xGNx",
+    "basePart": "HPM6E80",
+    "package": "BGA196",
+    "family": "HPM6E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00240000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "012c0000"
+      },
+      {
+        "name": "Shared",
+        "start": "012fc000",
+        "end": "01300000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4076863488,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": []
+  },
+  "hpm6e80xvmx": {
+    "part": "HPM6E80xVMx",
+    "basePart": "HPM6E80",
+    "package": "BGA289",
+    "family": "HPM6E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00240000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "012c0000"
+      },
+      {
+        "name": "Shared",
+        "start": "012fc000",
+        "end": "01300000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4076863488,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      }
+    ],
+    "boards": [
+      {
+        "id": "hpm6e00evk",
+        "partNumber": "HPM6E80xVMx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 16384,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 16777216,
+            "controllerBase": 4076863488,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
+          }
+        ]
+      }
+    ]
+  },
+  "hpm6e84xvmx": {
+    "part": "HPM6E84xVMx",
+    "basePart": "HPM6E84",
+    "package": "BGA289",
+    "family": "HPM6E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00240000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "012c0000"
+      },
+      {
+        "name": "Shared",
+        "start": "012fc000",
+        "end": "01300000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm6e8yxgnx": {
+    "part": "HPM6E8YxGNx",
+    "basePart": "HPM6E8Y",
+    "package": "BGA196",
+    "family": "HPM6E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00240000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "012c0000"
+      },
+      {
+        "name": "Shared",
+        "start": "012fc000",
+        "end": "01300000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm6e8yxvmx": {
+    "part": "HPM6E8YxVMx",
+    "basePart": "HPM6E8Y",
+    "package": "BGA289",
+    "family": "HPM6E00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00040000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00240000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "012c0000"
+      },
+      {
+        "name": "Shared",
+        "start": "012fc000",
+        "end": "01300000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 16777216,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 7,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm6p31xpfx": {
+    "part": "HPM6P31xPFx",
+    "basePart": "HPM6P31",
+    "package": "ELQFP64",
+    "family": "HPM6P00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "0123c000"
+      },
+      {
+        "name": "Shared",
+        "start": "0123c000",
+        "end": "01240000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm6p41xpbx": {
+    "part": "HPM6P41xPBx",
+    "basePart": "HPM6P41",
+    "package": "ELQFP100",
+    "family": "HPM6P00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 1,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "0123c000"
+      },
+      {
+        "name": "Shared",
+        "start": "0123c000",
+        "end": "01240000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": []
+  },
+  "hpm6p81xrtx": {
+    "part": "HPM6P81xRTx",
+    "basePart": "HPM6P81",
+    "package": "ELQFP176",
+    "family": "HPM6P00",
+    "coreArch": "RV32IMAFDC_Xandesdsp_Xandesperf_Xcodense_Zba_Zbb_Zbc_Zbs",
+    "idcode": "0x1000563D",
+    "cores": 2,
+    "ram": [
+      {
+        "name": "ILM",
+        "start": "00000000",
+        "end": "00020000",
+        "uncached": true
+      },
+      {
+        "name": "DLM",
+        "start": "00200000",
+        "end": "00220000",
+        "uncached": true
+      },
+      {
+        "name": "AXI",
+        "start": "01200000",
+        "end": "0123c000"
+      },
+      {
+        "name": "Shared",
+        "start": "0123c000",
+        "end": "01240000"
+      },
+      {
+        "name": "AHB",
+        "start": "f0200000",
+        "end": "f0208000",
+        "uncached": true
+      }
+    ],
+    "xpiBanks": [
+      {
+        "name": "xpi0",
+        "flashBase": 2147483648,
+        "length": 33554432,
+        "controllerBase": 4076863488,
+        "header": 4244176898,
+        "opt0": 5,
+        "opt1": 4096
+      }
+    ],
+    "boards": [
+      {
+        "id": "hpm6p00evk",
+        "partNumber": "HPM6P81xRTx",
+        "cjtag": false,
+        "flashBase": 2147483648,
+        "flashSizeKB": 1024,
+        "xpiBanks": [
+          {
+            "name": "xpi0",
+            "flashBase": 2147483648,
+            "length": 33554432,
+            "controllerBase": 4076863488,
+            "header": 4244176898,
+            "opt0": 5,
+            "opt1": 4096
+          }
+        ]
+      }
+    ]
+  }
+}

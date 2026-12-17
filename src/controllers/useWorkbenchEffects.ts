@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { asyncCallback } from '../engine/asyncCallback';
+import { createRttPoll } from '../engine/rttPoll';
+import { deviceCapabilities } from '../engine/deviceCapabilities';
+import { executePopoutRpcCommand } from './popoutController';
+import { stoppedWatches } from '../engine/watchTypes';
+import { sourceRow } from '../engine/sourceLineIndex';
+import { useEffect, useLayoutEffect } from 'react';
+import { getThemeById } from '../theme/themes';
+import { SourceFile } from '../types/debugger';
+import { telemetryBus } from '../services/telemetryBus';
+import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
+import {
+  watchedSpans,
+  appendRttInfo,
+  controlStep,
+  haltTarget,
+  runTarget,
+} from './debugExecutionController';
+import { dockController } from '../workbench/dockController';
+import { flashCurrentElf, scanProbes } from './probeSessionController';
+import { monitorWorkspace, saveWorkspace } from './workspaceIoController';
+import { startMainWindowSyncHost } from '../services/windowSync';
+
+/**
+ * Mounts all root-level hardware polling loops, DOM theme sync, profile persistence,
+ * and global debugger keyboard shortcuts (Ctrl+K, F5, Ctrl+F5, F6, F10, F11, Shift+F11).
+ */
+export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
+  const themeId = useUiStore((s) => s.themeId);
+  const panelLayout = useUiStore((s) => s.panelLayout);
+  const terminalChannel = useUiStore((s) => s.terminalChannel);
+  const terminalPeriod = useUiStore((s) => s.terminalPeriod);
+
+  const elf = useFirmwareStore((s) => s.elf);
+  const codeViewMode = useFirmwareStore((s) => s.codeViewMode);
+  const customSvd = useFirmwareStore((s) => s.customSvd);
+  const loadedFlm = useFirmwareStore((s) => s.loadedFlm);
+  const pathRules = useFirmwareStore((s) => s.pathRules);
+  const offlineCrashDump = useFirmwareStore((s) => s.offlineCrashDump);
+
+  const hostEnvironment = useSessionStore(s => s.probe.hostEnvironment);
+  const probexWsUrl = useSessionStore(s => s.probe.probexWsUrl);
+  const probexSession = useSessionStore((s) => s.probexSession);
+  const selectedChipId = useSessionStore((s) => s.selectedChipId);
+  const isFlashing = useSessionStore((s) => s.isFlashing);
+  const rttCtrlAddr = useSessionStore((s) => s.rttCtrlAddr);
+  const rttAutoPoll = useSessionStore((s) => s.rttAutoPoll);
+  const gdbServerRunning = useSessionStore((s) => s.gdbServerStatus.running);
+
+  const status = useDebugStore((s) => s.status);
+  const followSource = codeViewMode === 'source' || codeViewMode === 'split';
+  const breakpoints = useDebugStore((s) => s.breakpoints);
+  const watchpoints = useDebugStore((s) => s.watchpoints);
+  const liveRunningWatch = useDebugStore((s) => s.liveRunningWatch);
+
+  // 1. Sync visual theme to DOM root
+  useEffect(() => {
+    const activeTheme = getThemeById(themeId);
+    document.documentElement.dataset.theme = activeTheme.id;
+    document.documentElement.style.colorScheme = activeTheme.isDark ? 'dark' : 'light';
+    if (activeTheme.isDark) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [themeId]);
+
+  // 2. Sync window title
+  useEffect(() => {
+    const edition = hostEnvironment === 'tauri' ? 'Desktop' : 'WebUI';
+    document.title = `ProbeX Insight ${edition} — 嵌入式 ELF 调试工作台`;
+  }, [hostEnvironment]);
+
+  // 3. Initial USB probe discovery + bidirectional multi-window sync host + unmount cleanup
+  useEffect(() => {
+    scanProbes();
+    const discovery = window.setInterval(scanProbes, 2500);
+    const stopSync = startMainWindowSyncHost((cmd) => {
+      executePopoutRpcCommand(cmd);
+      if (cmd.op === 'jumpToAddress') {
+        dockController.openOrFocusPanel(cmd.isData ? 'memory-hex' : 'code-disasm');
+      }
+    });
+    return () => {
+      window.clearInterval(discovery);
+      stopSync();
+      if (telemetryBus.reconnectTimer !== null) {
+        window.clearTimeout(telemetryBus.reconnectTimer);
+      }
+      void telemetryBus.probexClient?.close();
+    };
+  }, []);
+
+  // 4. Clear stale Flash XIP confirmation when target selection changes
+  useEffect(() => {
+    useUiStore.getState().setConfirmDownload(null);
+  }, [elf, selectedChipId, probexSession?.deviceLabel]);
+
+  // Select the source before React commits the new PC. Entering this mode
+  // or choosing another tab manually must not snap back to a stationary PC.
+  useLayoutEffect(() => {
+    if (!followSource || offlineCrashDump) return;
+    return useDebugStore.subscribe((state, prev) => {
+      const pc = state.focusAddress ?? state.snapshot.pc;
+      if (pc === (prev.focusAddress ?? prev.snapshot.pc) && state.followPc === prev.followPc &&
+          state.selectedFrame === prev.selectedFrame) return;
+      const owner = activeSourceFiles.find(file => sourceRow(file, pc) >= 0);
+      if (!owner) return;
+      const key = owner.path || owner.name;
+      const fw = useFirmwareStore.getState();
+      if (fw.selectedSourcePath !== key) fw.setSelectedSourcePath(key);
+    });
+  }, [followSource, activeSourceFiles, offlineCrashDump]);
+
+  // 7. Only consume Rust samples on Desktop. Legacy links read RAM directly.
+  const hardwareAttachedNow = Boolean(
+    probexSession?.activeTransport && telemetryBus.probexClient?.isConnected()
+  );
+  const {liveWatch: canLiveWatch, rttRead} = deviceCapabilities(selectedChipId, probexSession);
+  useEffect(() => {
+    if (!canLiveWatch || isFlashing || offlineCrashDump || status !== 'running' || !liveRunningWatch || !hardwareAttachedNow) return;
+    const client = telemetryBus.probexClient;
+    if (!client || !client.isConnected()) return;
+
+    let active = true;
+    let busy = false;
+    const timer = window.setInterval(() => {
+      if (busy || !useDebugStore.getState().snapshot.watchVariables.length || telemetryBus.backgroundPaused || client.getSession()?.streaming || !client.isConnected()) return;
+      busy = true;
+      void (async () => {
+        try {
+          const epoch = telemetryBus.controlEpoch;
+          const hart = client.getActiveCoreIndex();
+          const current = () => active && hart === client.getActiveCoreIndex() && epoch === telemetryBus.controlEpoch && !telemetryBus.backgroundPaused &&
+            useDebugStore.getState().liveRunningWatch && !client.getSession()?.streaming &&
+            client === telemetryBus.probexClient && useDebugStore.getState().status === 'running' &&
+            !useSessionStore.getState().isFlashing;
+          const retain = stoppedWatches(useDebugStore.getState().snapshot.watchVariables, selectedChipId, elf, hart);
+          if (client.nativeSession && !gdbServerRunning) {
+            const batch = await client.takeLiveWatch();
+            if (!current() || !batch) return;
+            const cache = telemetryBus.snapshotCache;
+            for (const values of batch.frames) cache.applyNative(values, retain);
+            if (batch.frames.length) {
+              telemetryBus.liveSequence = batch.sequence;
+              useDebugStore.getState().setSnapshot(cache.getSnapshot());
+            } else if (batch.failures) {
+              useDebugStore.getState().setSnapshot(cache.applyNative([], retain));
+            }
+            return;
+          }
+          const ranges = watchedSpans(true);
+          for (const {address,length} of ranges) {
+            if (!current()) return;
+            const bytes =
+              elf.header.architecture === 'ARM_CORTEX_M'
+                ? await client.readMemory(address,length)
+                : elf.header.architecture === 'RISCV_RV32'
+                ? await client.readSba(address, length)
+                : undefined;
+            if (!bytes) continue;
+            if (!current()) return;
+            telemetryBus.snapshotCache.cache(address, bytes, retain);
+          }
+          if (ranges.length > 0) {
+            useDebugStore.getState().setSnapshot(telemetryBus.snapshotCache.getSnapshot());
+          }
+        } catch {
+          // ignore transient AHB bus busy
+        } finally {
+          busy = false;
+        }
+      })();
+    }, 50);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [elf, selectedChipId, hardwareAttachedNow, canLiveWatch, liveRunningWatch, status, isFlashing, offlineCrashDump, gdbServerRunning]);
+
+  // 8. RTT Auto-Poll loop (paused during paced sampling)
+  useEffect(() => {
+    if (!rttRead || !rttAutoPoll || isFlashing || status !== 'running' || offlineCrashDump) return;
+    const client = telemetryBus.probexClient;
+    if (!client || !client.isConnected() || !probexSession?.activeTransport) return;
+
+    const transport = probexSession.activeTransport;
+    const poll = createRttPoll(client, rttCtrlAddr, terminalChannel, () =>
+      client === telemetryBus.probexClient && client.isConnected() &&
+      client.getSession()?.activeTransport === transport && !client.getSession()?.streaming &&
+      !telemetryBus.backgroundPaused && useDebugStore.getState().status === 'running' &&
+      !useSessionStore.getState().isFlashing && !useFirmwareStore.getState().offlineCrashDump,
+      text => appendRttInfo(text.replace(/\r?\n$/, ''), 'INFO', terminalChannel ? 'RTT1' : 'RTT0'),
+    );
+    const timer = window.setInterval(asyncCallback(poll.tick), terminalPeriod);
+    return () => {
+      poll.stop();
+      window.clearInterval(timer);
+    };
+  }, [
+    probexSession?.activeTransport,
+    rttRead,
+    rttAutoPoll,
+    rttCtrlAddr,
+    isFlashing,
+    terminalChannel,
+    terminalPeriod,
+    status,
+    offlineCrashDump,
+  ]);
+
+  const sources = useFirmwareStore(s => s.localSourceFiles);
+  useEffect(() => monitorWorkspace(elf, sources), [elf, sources]);
+  const selected = useFirmwareStore(s => s.selectedSourcePath);
+  const tabs = useFirmwareStore(s => s.openSourcePaths);
+  const loading = useFirmwareStore(s => s.isParsingElf);
+  const memory = useDebugStore(s => s.memoryFocusAddr);
+  const serial = useSessionStore(s => s.selectedProbeSerial);
+  const attach = useSessionStore(s => s.savedAttach);
+  useEffect(() => {
+    if (loading || !elf.workspaceKey || offlineCrashDump) return;
+    const persist = () => void saveWorkspace().catch(e =>
+      useUiStore.getState().setErrorBanner('工作区保存失败 · ' + String(e)));
+    let timer = window.setTimeout(persist, 250);
+    // Ignore sampled values without serializing every snapshot in a React selector.
+    const unsubscribe = useDebugStore.subscribe((state, previous) => {
+      const next = state.snapshot.watchVariables, prev = previous.snapshot.watchVariables;
+      if (next === prev || (next.length === prev.length && next.every((w, i) =>
+        w.name === prev[i]!.name && w.address === prev[i]!.address && w.type === prev[i]!.type &&
+        w.plotEnabled === prev[i]!.plotEnabled && w.haltOnly === prev[i]!.haltOnly && w.typeName === prev[i]!.typeName))) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(persist, 250);
+    });
+    const flush = () => { dockController.saveActiveLayout(); persist(); };
+    window.addEventListener('pagehide', flush);
+    return () => { unsubscribe(); window.clearTimeout(timer); window.removeEventListener('pagehide', flush); };
+  }, [
+    elf.workspaceKey, loading, offlineCrashDump, sources, tabs, selected, codeViewMode, memory, serial, attach,
+    breakpoints,
+    watchpoints,
+    rttCtrlAddr,
+    elf.fileName,
+    elf.header.architecture,
+    selectedChipId,
+    customSvd?.deviceName,
+    loadedFlm?.fileName,
+    pathRules,
+    probexWsUrl,
+    panelLayout,
+  ]);
+
+  // 11. Global Debugger Keyboard Shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Suppress browser reload even during programming and on key repeat.
+      const palette = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k';
+      if (!palette && !['F5', 'F6', 'F10', 'F11'].includes(e.key)) return;
+      e.preventDefault();
+      if (useSessionStore.getState().isFlashing || e.repeat) return;
+      if (palette) {
+        useUiStore.getState().setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+      if (e.key === 'F5') {
+        if (e.ctrlKey) flashCurrentElf(true, true);
+        else runTarget();
+      } else if (e.key === 'F6') {
+        haltTarget();
+      } else if (e.key === 'F10') {
+        void controlStep('over');
+      } else if (e.key === 'F11') {
+        void controlStep(e.shiftKey ? 'out' : 'into');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+}

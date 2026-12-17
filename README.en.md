@@ -1,0 +1,171 @@
+<p align="center">
+  <img src="public/icon.png" alt="ProbeX Insight Logo" width="92" height="92" />
+</p>
+
+<h1 align="center">ProbeX Insight</h1>
+
+<p align="center">
+  <strong>Modern Open-Source Embedded ELF Debugger Workbench</strong><br />
+  Native ProbeX USB V2.0, multi-monitor docking, and built-in AI debugging (MCP)
+</p>
+
+<p align="center">
+  <a href="README.md">简体中文</a> ·
+  <a href="docs/README.md">Documentation Hub</a> ·
+  <a href="docs/user-guide.md">User Guide (中文)</a> ·
+  <a href="docs/desktop-mcp.md">AI Debugging (MCP)</a> ·
+  <a href="docs/targets.md">Supported Targets</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Tauri-v2-24C8D8?logo=tauri&logoColor=white" alt="Tauri v2" />
+  <img src="https://img.shields.io/badge/Rust-Native%20USB%20%26%20DWARF-000000?logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/React-19%20%2B%20TypeScript-3178C6?logo=typescript&logoColor=white" alt="React 19 + TypeScript" />
+  <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-4B5563" alt="Platforms" />
+  <img src="https://img.shields.io/badge/License-BSD--3--Clause-2EA043" alt="BSD-3-Clause" />
+</p>
+
+---
+
+**ProbeX Insight** is a cross-platform (Windows, macOS, Linux) open-source embedded firmware debugger and analysis workbench powered by **Tauri v2**, **Rust**, and **React 19**. Designed around a native **ProbeX USB V2.0** engine, it combines a dockable multi-monitor instrument UI, low-latency native stepping, DWARF4/5 optimized-code reconstruction, 20 Hz Live Watch, 5 kHz SignalWave waveforms, RTOS & SystemView tracing, a thread-aware built-in GDB RSP server, and a security-hardened **MCP server for AI-assisted hardware debugging**. The current release supports the full **HPMicro RISC-V (RV32)** series (9 families, 10 chips and 12 boards in the catalog, plus an HPM6400 compatibility profile); the protocol, parsing and UI layers remain extensible to other architectures. See [Supported Targets](docs/targets.md).
+
+---
+
+## Key Features
+
+### 1. Dockable Instrument Workbench & Multi-Monitor Pop-Out
+- **Flexible Perspectives**: Powered by Dockview with four built-in perspectives (**Debug**, **Trace & Scope**, **Hardware & Flash**, **Diagnostics**) and multi-instance **Memory Viewers**.
+- **Native Multi-Window Pop-Out**: Detach any panel into an independent OS window with full real-time state sync and bidirectional RPC back to the live USB session.
+- **Ergonomic Craft**: Five synchronized workbench/oscilloscope themes, Standard & Compact densities, Chinese/English UI toggle, and a global `Ctrl+K` Command & Symbol Palette.
+
+### 2. Source, Mixed Disassembly & Optimized DWARF4/5 Debugging
+- **Synchronized Code Modes**: **Source**, **Mixed**, **Split**, and **Disassembly** with line/conditional/hit-count breakpoints, logpoints, Run to Cursor, live instruction coverage heatmap, and 256-entry PC trace backtrack.
+- **Lazy Local DWARF Source Loading**: Automatically resolves and loads local source files on demand from DWARF line tables with directory prefix mapping, MD5 byte-level verification, and automatic reload on disk rebuilds.
+- **Optimized-Code Reconstruction (`-Os` / `-O2` / `-O3`)**: Rust `gimli` engine evaluates DWARF4 and zlib-compressed DWARF5 expressions (`DW_OP_entry_value`, `DW_OP_piece`, inlined frames, lexical ranges), alongside 160 ms hover inspection and expandable local structs/arrays in **Locals**.
+
+### 3. Live Watch, SignalWave Waveforms & RISC-V Cache Safety
+- **20 Hz Live Watch & Deep Data Inspection**: Typed scalar capture (`i8`–`f64` with 6-entry bit-change history), inline typed RAM edits, 3-level nested DWARF struct expansion, paginated scalar arrays, and 6-level recursive `*p` pointer dereferencing.
+- **RISC-V D-Cache Coherency Guard**: Automatically inspects target memory maps and ELF `.noncacheable*` sections so background SBA reads never return stale cached RAM; every Watch item supports one-click `SBA` / `On halt` override.
+- **SignalWave 5 kHz Oscilloscope**: Up to 8 channels, 65,536-sample ring buffer, edge & single-shot triggers, A/B delta-time cursors, and **CSV / VCD** export.
+
+### 4. RTOS Awareness, SystemView, CMSIS-SVD & Terminals
+- **RTOS Awareness (No RTT Required)**: Reads target RAM on halt to inspect **FreeRTOS**, **ThreadX**, **µC/OS-III**, and **RT-Thread** tasks, stack watermarks, sync objects, and saved call stacks.
+- **SEGGER SystemView Trace**: Auto-discovers `SysView` RTT channels while running to render task/ISR scheduling timelines and event logs.
+- **CMSIS-SVD Peripherals**: Load vendor `.svd` files with read/write access guards, bitfield/enum decoding, and register snapshot diffing.
+- **SEGGER RTT & Native UART**: Built-in multi-channel RTT console and native Rust `serialport` UART terminal (WebSerial in browser mode).
+
+### 5. Native Hardware Link, Dual-Core & Built-In GDB RSP Server
+- **One-Stop Connection Bar**: Select probe, SoC/board, JTAG/cJTAG interface, and clock directly in the top toolbar; automatically distinguishes RAM vs. Flash XIP downloads from ELF `PT_LOAD` physical addresses.
+- **Dual-Core HPM6750**: Clean Hart 0 / Hart 1 switching with ROM-verified CPU1 wake and non-destructive park restore on disconnect.
+- **Built-In Thread-Aware GDB RSP Server**: Shares the live USB session and RV32 hardware trigger pool with the workbench, exposes RTOS threads to GNU GDB (`info threads` / `thread N`), and generates VS Code `launch.json` with one click.
+
+### 6. Human-in-the-Loop AI Debugging (MCP)
+- Built-in **loopback-only Streamable HTTP** MCP server lets external AI coding/debugging agents inspect and step through real hardware inside the visible Desktop workbench without competing for USB ownership.
+- **Fail-Closed Permission Model**: Read-only by default; stepping, hardware watchpoint runs, and SHA-256-approved RAM image reloads require explicit user opt-in. Arbitrary memory writes and Flash programming are never exposed to MCP.
+- **Full Visibility**: Live activity strip, expandable 24-step debug timeline, instant kill-switch, and a persistent **AI Investigation** dialog with cross-image stack/evidence comparisons. See [docs/desktop-mcp.md](docs/desktop-mcp.md).
+
+---
+
+## Supported Hardware & Targets
+
+| Category | Scope |
+| --- | --- |
+| **Debug Probes** | ProbeX USB V2.0 family (**ProbeX OB**, **ProbeX Lite**, **ProbeX Plus**) via native `nusb` (Desktop) or WebUSB (WebUI) |
+| **Supported SoCs & Boards** | **Full HPMicro RISC-V series**: HPM5100, HPM5300, HPM5E00, HPM6200, HPM6300, HPM6700/6400, HPM6800, HPM6E00, and HPM6P00 series with their official EVK boards. All targets share the unified debug pipeline, RAM download, and unified HPM XPI Flash loader (passing per-target XPI config arguments to auto-probe NOR Flash capacity and sector info); dual-core **HPM6700/6400** and **HPM6E00** parts support Hart 0/1 switching |
+
+See [docs/targets.md](docs/targets.md) for the supported SoC list, capability matrix, and porting guide.
+
+---
+
+### Browser WebUSB and Desktop capabilities
+
+| Feature | Browser WebUSB | Desktop |
+| --- | --- | --- |
+| Connection and debugging | Requires WebUSB, a secure context and device permission. Run control, registers and memory depend on the target | Native USB discovery, session management and native step capture |
+| ELF and source | Supply files manually. The TypeScript reader may leave DWARF 5 `strx` and `addrx` references or complex locations unresolved | object and gimli, on-demand source lookup in authorized directories and optimized variable evaluation |
+| Call stacks | Basic CFI unwinding. Optimized frames and locals may be incomplete | Native unwinding, task contexts and broader location expression support |
+| Capture and integrations | RTT depends on probe capabilities. No native SystemView capture, built-in GDB server or local MCP | SystemView on supported targets, GDB server and loopback MCP. LAN is disabled |
+
+Select the target manually in both environments. Features depend on the target profile, firmware and probe.
+
+## Quick Start
+
+### Option 1: Prebuilt Installers
+
+Download installers from **GitHub Releases** or trigger **Actions → Release ProbeX Insight Desktop**:
+- **Windows**: `.exe` (NSIS) / `.msi`
+- **macOS**: Universal `.dmg` (Apple Silicon & Intel)
+- **Linux**: `.deb` / `.AppImage`
+
+> **Linux USB Permissions (first-time setup)**:
+> ```bash
+> sudo cp src-tauri/resources/99-probex-usb.rules /etc/udev/rules.d/
+> sudo udevadm control --reload-rules && sudo udevadm trigger
+> ```
+> Replug your ProbeX probe to allow non-root access.
+
+### Option 2: Build from Source
+
+#### Prerequisites
+- **Common**: [Node.js 22.18+ (22.x) or 24.11+](https://nodejs.org/), [Rust 1.98.1 (rustup)](https://rustup.rs/)
+- **Windows**: [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (Desktop C++) & WebView2
+- **macOS**: `xcode-select --install`
+- **Ubuntu / Debian**:
+  ```bash
+  sudo apt-get update && sudo apt-get install -y \
+    libwebkit2gtk-4.1-dev build-essential curl wget file \
+    libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf libudev-dev
+  ```
+
+#### Commands
+
+```bash
+# Install frontend dependencies
+npm ci
+
+# Run Desktop in development mode
+npm run tauri:dev
+
+# Build production Desktop installers (output in src-tauri/target/release/bundle/)
+npm run tauri:build
+
+# Or run / build the WebUI (http://localhost:3000)
+npm run dev
+npm run build
+```
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+K` / `Cmd+K` | Global Command, Symbol, Source File & Peripheral Palette |
+| `Ctrl+F5` | Download current ELF & Start Debugging |
+| `F5` | Run / Resume |
+| `F6` | Halt |
+| `F10` | Step Over |
+| `F11` | Step Into |
+| `Shift+F11` | Step Out |
+
+---
+
+## Documentation
+
+- [Documentation Hub](docs/README.md)
+- [User Guide (Chinese)](docs/user-guide.md)
+- [AI Debugging with MCP](docs/desktop-mcp.md)
+- [Supported Targets & Porting Guide](docs/targets.md)
+- [System Architecture Overview](docs/architecture.md)
+- [Desktop Debug Command & State Machine Spec](docs/debug-command-order.md)
+- [Contributing Guide](CONTRIBUTING.md)
+
+---
+
+## License & Notices
+
+- ProbeX Insight source code is licensed under the [BSD 3-Clause License](LICENSE). Bundled resources have separate notices.
+  - [ProbeX Catalog Data Notice](docs/PROBEX-SOLUTION-NOTICE.txt)
+  - [Bundled XPI Flash Loader License](public/loaders/LICENSE.txt)
+- Issues, target ports, and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
