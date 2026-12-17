@@ -15,6 +15,16 @@ export interface CortexCatalogDevice {
   core: string;
   processor: string | null;
   jtagDebug: boolean | null;
+  coreProfile: {
+    name: string;
+    architecture: string;
+    trustZone: 'no' | 'optional' | 'yes' | 'unknown';
+    fpu: 'no' | 'optional' | 'yes' | 'unknown';
+    dsp: 'no' | 'optional' | 'yes' | 'unknown';
+    helium: 'no' | 'optional' | 'yes' | 'unknown';
+    cache: 'no' | 'optional' | 'yes' | 'unknown';
+    dataWatchpoints: 'none' | 'limited' | 'full' | 'unknown';
+  };
   banks: CortexCatalogBank[];
   hasScript: boolean;
   hasDfpFlash: boolean;

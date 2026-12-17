@@ -153,13 +153,15 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-mono text-xs">{device.name}</span>
                   <div className="flex shrink-0 items-center gap-1">
+                    {device.coreProfile.trustZone === 'optional' && <Badge tone="neutral">TZ?</Badge>}
+                    {device.coreProfile.trustZone === 'unknown' && <Badge tone="neutral">TZ?</Badge>}
                     {device.hasScript && <Badge tone="neutral">script</Badge>}
                     {device.hasDfpFlash && <Badge tone="neutral">DFP</Badge>}
                     {device.banks.length > 0 && <Badge tone="neutral">FLM</Badge>}
                   </div>
                 </div>
                 <div className="truncate text-[10px] text-oz-muted">
-                  {device.vendor} · {device.core}
+                  {device.vendor} · {device.core} · {device.coreProfile.architecture}
                   {device.processor ? ` · ${device.processor}` : ''}
                 </div>
               </button>

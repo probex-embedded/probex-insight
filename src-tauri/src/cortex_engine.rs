@@ -4,6 +4,7 @@
 use crate::cortex_bridge::{
     exchange_channel, ChannelExchange, CortexWireBridge, ExchangeReply, FrameRequest,
 };
+use crate::cortex_core::{core_profile, CortexCoreProfile};
 use crate::probex_usb::ProbeXUsbState;
 use probex_cortex::catalog::Catalog;
 use probex_cortex::profile::Profile;
@@ -504,6 +505,7 @@ pub struct CortexCatalogDevice {
     banks: Vec<CortexCatalogBank>,
     has_script: bool,
     has_dfp_flash: bool,
+    core_profile: CortexCoreProfile,
     #[serde(skip_serializing_if = "Option::is_none")]
     pack_id: Option<String>,
 }
@@ -597,6 +599,7 @@ pub async fn cortex_catalog_search(
                     .collect(),
                 has_script: device.script.is_some(),
                 has_dfp_flash: !device.dfp_flash.is_empty(),
+                core_profile: core_profile(&device.core),
                 pack_id: pack_id.clone(),
             })
             .collect())
