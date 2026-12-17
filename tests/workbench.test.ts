@@ -1540,6 +1540,11 @@ test('MCP auto uses source locations and direct calls instead of byte distance',
     selectGoalMethod(elf, 4, kind, new Set([target]), undefined, available, undefined, 8);
   assert.equal(choose('function', 4096), 'step');
   assert.equal(choose('function', 2048), 'breakpoint');
+  // A missing call site in the source plan stays conservative and uses source stepping.
+  assert.equal(
+    selectGoalMethod(elf, 4, 'function', new Set([4096]), undefined, true, undefined, undefined),
+    'step',
+  );
   assert.equal(choose('line', 10), 'step');
   assert.equal(choose('line', 12), 'breakpoint');
   assert.equal(choose('line', 12, false), 'step');
@@ -1663,6 +1668,90 @@ test('investigation evidence strips write authorization and bounds historical pr
   assert.doesNotMatch(details, /sensitive/);
   assert.match(details, /record/);
   assert.equal(snapshotDetails({data:'x'.repeat(6000)}).length,4096);
+});
+
+test('persisted investigation evidence rejects malformed and tampered rows on load', async () => {
+  const { parseEvidenceRows } = await import('../src/controllers/mcpEvidence');
+  const valid = {
+    id: 'ok', started: 1, purpose: 'Check', action: 'session', result: 'halted',
+    category: 'observation', target: 'hpm5100evk', elf: 'app.elf', elapsed: 2, failed: false,
+    image: 'sha', evidence: 'ev', details: '{}',
+  };
+  const withComparison = {
+    ...valid, id: 'cmp', comparison: { images: 'a → b', tasks: [{ name: 'worker', before: 1, after: 2 }] },
+  };
+  const rows = parseEvidenceRows([
+    valid,
+    withComparison,
+    null,
+    'text',
+    { ...valid, id: 7 },
+    { ...valid, started: Number.NaN },
+    { ...valid, failed: 'no' },
+    { ...valid, image: 5 },
+    { ...valid, id: 'bad-cmp', comparison: { images: 'a', tasks: 'oops' } },
+    { ...valid, id: 'bad-task', comparison: { images: 'a', tasks: [null] } },
+  ]);
+  assert.deepEqual(rows.map((r) => r.id), ['ok', 'cmp']);
+  assert.equal(rows[1]!.comparison?.tasks[0]!.name, 'worker');
+  assert.deepEqual(parseEvidenceRows('not-an-array'), []);
+});
+
+test('controlStep freshness guard discards queued work if the stop changed', async () => {
+  const { controlStep } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore } = await import('../src/stores');
+  const oldCache = telemetryBus.snapshotCache;
+  const oldEpoch = telemetryBus.controlEpoch;
+  const original = telemetryBus.probexClient;
+  const dbg = useDebugStore.getState();
+  let calls = 0;
+  try {
+    telemetryBus.resetSnapshotCache(emptyElf);
+    useDebugStore.setState({ status: 'halted', disconnectedSnapshot: null });
+    telemetryBus.probexClient = {
+      isConnected: () => true,
+      getSession: () => ({ link: 'tauri-usb', activeTransport: { rv: { step: true } } }),
+      getActiveCoreIndex: () => 0,
+      supportsCapture: () => true,
+      canPipelineSteps: () => true,
+      stepContext: async () => { calls++; return { halted: true, pc: 4 }; },
+      step: async () => { calls++; return {}; },
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    const ran = await controlStep('inst', 'mcp', undefined, () => false);
+    assert.equal(ran, false);
+    assert.equal(calls, 0);
+  } finally {
+    telemetryBus.probexClient = original;
+    telemetryBus.snapshotCache = oldCache;
+    telemetryBus.controlEpoch = oldEpoch;
+    telemetryBus.executingStep = false;
+    useDebugStore.setState(dbg, true);
+  }
+});
+
+test('StepQueue drops a guarded queued job when its precondition fails', async () => {
+  const { StepQueue } = await import('../src/engine/stepQueue');
+  const q = new StepQueue<{ continuable: boolean }>();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const ran: string[] = [];
+  const first = q.submit('over', async () => {
+    ran.push('first');
+    await gate;
+    return 1;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  let fresh = true;
+  const second = q.submit('inst', async () => {
+    if (!fresh) return 0;
+    ran.push('second');
+    return 1;
+  }, undefined, true);
+  fresh = false;
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(ran, ['first']);
+  assert.equal(q.busy, false);
 });
 
 test('MCP pins an independent RAM image and excludes Flash, pending rebuilds and other targets', async () => {

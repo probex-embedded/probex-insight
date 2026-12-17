@@ -82,11 +82,10 @@ export function selectGoalMethod(
   const target = Math.min(...destination);
   if (kind === 'function') {
     // A direct call can span megabytes and still take just one source step.
-    if (callPc !== undefined) {
-      const call = elf.instructions[instructionIndexAt(elf.instructions, callPc)];
-      if (call?.branchTarget === undefined || call.branchTarget === target) return 'step';
-    }
-    return 'breakpoint';
+    // If this line has no resolvable call site, stay conservative and source-step.
+    if (callPc === undefined) return 'step';
+    const call = elf.instructions[instructionIndexAt(elf.instructions, callPc)];
+    return call?.branchTarget === undefined || call.branchTarget === target ? 'step' : 'breakpoint';
   }
   // Source-over skips a callee even when the linker placed it before the caller.
   // Only infer a boundary from sized definitions, never from symbol order.

@@ -19,11 +19,28 @@ use tokio::{net::TcpListener, sync::oneshot};
 use uuid::Uuid;
 
 const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+// Localhost-only endpoint limits. A claimed workbench command keeps its pending
+// slot until mcp_finish arrives, so timing out never allows overlapping runs.
+const MAX_CLIENTS: usize = 32;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
 type Reply = Full<Bytes>;
 struct Pending {
     id: String,
     answer: oneshot::Sender<Value>,
     claimed: bool,
+}
+struct PendingGuard<'a> {
+    endpoint: &'a Endpoint,
+    id: String,
+}
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        // A dropped or timed-out request only frees an unclaimed slot. Once the
+        // workbench claimed it, mcp_finish owns cleanup of the pending entry.
+        self.endpoint.abandon_operation(&self.id);
+    }
 }
 struct Endpoint {
     authority: String,
@@ -40,8 +57,34 @@ struct Stats {
     requests: u64,
     denied: u64,
     peer: Option<IpAddr>,
+    // Keyed by presented credential, never by peer: every localhost process
+    // shares 127.0.0.1, so peer-scoped backoff lets one process lock out a
+    // legitimate client that sent no bad requests. Distinct guesses at a
+    // 122-bit bearer token are infeasible to spray.
     #[serde(skip)]
-    failures: HashMap<IpAddr, (u8, Instant)>,
+    failures: HashMap<u64, (u8, Instant)>,
+}
+
+fn credential_key(req: &Request<impl Sized>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for value in req.headers().get_all("authorization").iter() {
+        for &byte in value.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn serialize_response(id: &Value, response: Value, limit: usize) -> String {
+    let body = response.to_string();
+    if body.len() <= limit {
+        return body;
+    }
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Response exceeds size limit"}})
+        .to_string()
 }
 struct Running {
     endpoint: Arc<Endpoint>,
@@ -471,24 +514,89 @@ fn goal_stop(reply: &Value, previous: &Value, first: bool, last: bool) -> Option
 }
 
 impl Endpoint {
+    fn reserve_operation(&self, id: &str, answer: oneshot::Sender<Value>) -> bool {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.is_some() {
+            return false;
+        }
+        *pending = Some(Pending {
+            id: id.to_owned(),
+            answer,
+            claimed: false,
+        });
+        true
+    }
+
+    fn claim_operation(&self, id: &str) -> bool {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(job) = pending.as_mut() else {
+            return false;
+        };
+        if job.claimed || job.id != id || job.answer.is_closed() {
+            return false;
+        }
+        job.claimed = true;
+        true
+    }
+
+    fn finish_operation(&self, id: &str, reply: Value) {
+        let job = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.as_ref().is_some_and(|job| job.id == id) {
+                pending.take()
+            } else {
+                None
+            }
+        };
+        if let Some(job) = job {
+            let _ = job.answer.send(reply);
+        }
+    }
+
+    fn abandon_operation(&self, id: &str) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending
+            .as_ref()
+            .is_some_and(|job| job.id == id && !job.claimed)
+        {
+            pending.take();
+        }
+    }
+
     async fn call(&self, command: Value) -> Value {
         // One reservation spans all stops, including gaps between IPC replies.
         let Ok(_lease) = self.gate.try_lock() else {
             return json!({"error":"Desktop busy"});
         };
-        if command["name"] == "insight_until" {
-            return self.until_goal(command).await;
+        match command["name"].as_str() {
+            Some("insight_until") => return self.until_goal(command).await,
+            Some("insight_plan") => {}
+            _ => return self.operation(command).await,
         }
-        if command["name"] != "insight_plan" {
-            return self.operation(command).await;
-        }
-        let args = &command["args"];
-        let steps = args["steps"].as_array().unwrap();
+        let args = command["args"].clone();
+        let Some(steps) = args["steps"].as_array() else {
+            return json!({"error":"Invalid plan"});
+        };
         let mut stop = args["stopId"].clone();
         let mut stops = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         for (index, step) in steps.iter().enumerate() {
-            let expected = step["expectedPc"].as_str().unwrap().to_ascii_lowercase();
+            let Some(expected) = step["expectedPc"].as_str() else {
+                return json!({"error":"Invalid plan step","stops":stops});
+            };
+            let expected = expected.to_ascii_lowercase();
             let request = json!({"name":"insight_step","peer":command["peer"],"lan":self.lan,
                 "plan":{"purpose":args["purpose"],"index":index+1,"total":steps.len(),"expectedPc":expected},
                 "args":{"purpose":step["purpose"],"mode":step["mode"],"stopId":stop}});
@@ -512,7 +620,12 @@ impl Endpoint {
     }
 
     async fn until_goal(&self, mut command: Value) -> Value {
-        let limit = command["args"]["maxSteps"].as_u64().unwrap();
+        let Some(limit) = command["args"]["maxSteps"].as_u64() else {
+            return json!({"error":"Invalid goal limit"});
+        };
+        if !(1..=16).contains(&limit) {
+            return json!({"error":"Invalid goal limit"});
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut stops = Vec::new();
         for index in 1..=limit {
@@ -544,33 +657,28 @@ impl Endpoint {
                     "stopId":reply["stopId"],"current":reply,"stops":stops});
             }
         }
-        unreachable!("validated step limit")
+        json!({"error":"Goal did not complete","stops":stops})
     }
 
     async fn operation(&self, mut command: Value) -> Value {
         let (answer, rx) = oneshot::channel();
         let id = Uuid::new_v4().to_string();
-        {
-            let mut pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if pending.as_ref().is_some_and(|p| !p.answer.is_closed()) {
-                return json!({"error":"Desktop busy"});
-            }
-            *pending = Some(Pending {
-                id: id.clone(),
-                answer,
-                claimed: false,
-            });
+        if !self.reserve_operation(&id, answer) {
+            return json!({"error":"Desktop busy"});
         }
+        // Dropping this future (client disconnect, connection timeout or goal
+        // deadline) never releases a slot the workbench has already claimed.
+        let _guard = PendingGuard {
+            endpoint: self,
+            id: id.clone(),
+        };
         command["id"] = json!(id);
         let timeout = match command["name"].as_str() {
             Some("insight_health_monitor") => 110,
             Some("insight_monitor" | "insight_download" | "insight_restart") => 50,
             _ => 20,
         };
-        let result = if self.events.send(command).is_err() {
+        if self.events.send(command).is_err() {
             json!({"error":"Workbench unavailable"})
         } else {
             match tokio::time::timeout(Duration::from_secs(timeout), rx).await {
@@ -579,15 +687,7 @@ impl Endpoint {
                     json!({"error":"Outcome unknown. Check Desktop before continuing. Do not retry."})
                 }
             }
-        };
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pending.as_ref().is_some_and(|p| p.id == id) {
-            pending.take();
         }
-        result
     }
     fn authorize(&self, req: &Request<impl Sized>) -> Result<(), StatusCode> {
         let h = req.headers();
@@ -635,6 +735,7 @@ impl Endpoint {
         peer: IpAddr,
         now: Instant,
     ) -> Result<(), StatusCode> {
+        let key = credential_key(req);
         let mut stats = self
             .stats
             .lock()
@@ -642,7 +743,7 @@ impl Endpoint {
         stats
             .failures
             .retain(|_, (_, last)| now.duration_since(*last) < Duration::from_secs(300));
-        if let Some(&(count, last)) = stats.failures.get(&peer) {
+        if let Some(&(count, last)) = stats.failures.get(&key) {
             if count >= 3 && now.duration_since(last) < Duration::from_secs(1 << (count - 3)) {
                 stats.denied += 1;
                 return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -651,17 +752,17 @@ impl Endpoint {
         if let Err(code) = self.authorize(req) {
             stats.denied += 1;
             if code == StatusCode::UNAUTHORIZED {
-                if stats.failures.len() >= 256 && !stats.failures.contains_key(&peer) {
+                if stats.failures.len() >= 256 && !stats.failures.contains_key(&key) {
                     if let Some((&oldest, _)) = stats.failures.iter().min_by_key(|(_, (_, t))| *t) {
                         stats.failures.remove(&oldest);
                     }
                 }
-                let entry = stats.failures.entry(peer).or_insert((0, now));
+                let entry = stats.failures.entry(key).or_insert((0, now));
                 *entry = ((entry.0 + 1).min(8), now);
             }
             return Err(code);
         }
-        stats.failures.remove(&peer);
+        stats.failures.remove(&key);
         stats.requests += 1;
         stats.peer = Some(peer);
         Ok(())
@@ -678,14 +779,16 @@ impl Endpoint {
             .await
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
             .to_bytes();
-        let request = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let request: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let id = request["id"].clone();
         let Some(response) = dispatch(request, self, peer).await else {
             return Err(StatusCode::ACCEPTED);
         };
+        let payload = serialize_response(&id, response, MAX_RESPONSE_BYTES);
         Ok(Response::builder()
             .header("content-type", "application/json")
             .header("cache-control", "no-store")
-            .body(Full::new(Bytes::from(response.to_string())))
+            .body(Full::new(Bytes::from(payload)))
             .unwrap())
     }
 }
@@ -704,8 +807,12 @@ async fn http(
         });
         Ok::<_, Infallible>(response)
     });
-    let _ = hyper::server::conn::http1::Builder::new()
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
         .keep_alive(false)
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT);
+    let _ = builder
         .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
         .await;
 }
@@ -715,12 +822,19 @@ async fn serve(listener: TcpListener, endpoint: Arc<Endpoint>) {
     loop {
         tokio::select! {
             Some(_) = clients.join_next(), if !clients.is_empty()=>{},
-            result=listener.accept(), if clients.len()<8=>{
-                let Ok((stream,peer))=result else {break};
-                let endpoint=endpoint.clone();
-                clients.spawn(tokio::time::timeout(Duration::from_secs(120),async move {
-                    http(stream,endpoint,peer.ip()).await;
-                }));
+            result=listener.accept(), if clients.len()<MAX_CLIENTS => match result {
+                Ok((stream, peer)) => {
+                    let endpoint=endpoint.clone();
+                    clients.spawn(tokio::time::timeout(CONNECTION_TIMEOUT, async move {
+                        http(stream,endpoint,peer.ip()).await;
+                    }));
+                }
+                Err(error) => {
+                    // Keep the listener alive instead of silently leaving an
+                    // endpoint advertised while no client can connect.
+                    eprintln!("MCP listener accept failed: {error}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             }
         }
     }
@@ -826,16 +940,7 @@ pub fn mcp_finish(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .first()
     {
-        let mut pending = running
-            .endpoint
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pending.as_ref().is_some_and(|p| p.id == id) {
-            if let Some(job) = pending.take() {
-                let _ = job.answer.send(reply);
-            }
-        }
+        running.endpoint.finish_operation(&id, reply);
     }
 }
 
@@ -855,19 +960,7 @@ pub fn mcp_claim(
     let Some(server) = running.first() else {
         return false;
     };
-    let mut pending = server
-        .endpoint
-        .pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(p) = pending.as_mut() else {
-        return false;
-    };
-    if p.claimed || p.id != id || p.answer.is_closed() {
-        return false;
-    }
-    p.claimed = true;
-    true
+    server.endpoint.claim_operation(&id)
 }
 
 #[cfg(test)]
@@ -1192,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn auth_backoff_is_peer_scoped_bounded_and_resets() {
+    fn auth_backoff_is_credential_scoped_bounded_and_resets() {
         let ep = test_endpoint();
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let now = Instant::now();
@@ -1205,35 +1298,93 @@ mod tests {
                 .unwrap()
         };
         let good = request(&ep.bearer);
+        let other = request("Bearer example2");
         let mut bad = request("Bearer examplX");
         for _ in 0..3 {
             assert_eq!(ep.admit(&bad, ip, now), Err(StatusCode::UNAUTHORIZED));
         }
-        assert_eq!(ep.admit(&good, ip, now), Err(StatusCode::TOO_MANY_REQUESTS));
-        assert!(ep
-            .admit(&good, Ipv4Addr::new(127, 0, 0, 2).into(), now)
-            .is_ok());
+        // Backoff applies to the credential that failed, never to every
+        // localhost peer. A valid client is not locked out by bad guesses.
+        assert_eq!(ep.admit(&bad, ip, now), Err(StatusCode::TOO_MANY_REQUESTS));
+        assert!(ep.admit(&good, ip, now).is_ok());
+        assert_eq!(ep.admit(&other, ip, now), Err(StatusCode::UNAUTHORIZED));
         let later = now + Duration::from_secs(1);
         assert_eq!(ep.admit(&bad, ip, later), Err(StatusCode::UNAUTHORIZED));
-        assert_eq!(
-            ep.admit(&good, ip, later + Duration::from_secs(1)),
-            Err(StatusCode::TOO_MANY_REQUESTS)
-        );
-        let end = later + Duration::from_secs(2);
-        assert!(ep.admit(&good, ip, end).is_ok());
+        assert!(ep.admit(&good, ip, later + Duration::from_secs(1)).is_ok());
         bad.headers_mut()
             .append("authorization", ep.bearer.parse().unwrap());
-        assert_eq!(ep.admit(&bad, ip, end), Err(StatusCode::UNAUTHORIZED));
-        assert!(ep.admit(&good, ip, end).is_ok());
+        assert_eq!(ep.admit(&bad, ip, later), Err(StatusCode::UNAUTHORIZED));
+        assert!(ep.admit(&good, ip, later).is_ok());
         for i in 1..300u32 {
-            assert_eq!(
-                ep.admit(&bad, Ipv4Addr::from(i).into(), end),
-                Err(StatusCode::UNAUTHORIZED)
-            );
+            let attempt = request(&format!("Bearer bad-{i}"));
+            assert_eq!(ep.admit(&attempt, ip, later), Err(StatusCode::UNAUTHORIZED));
         }
         assert_eq!(ep.stats.lock().unwrap().failures.len(), 256);
-        assert!(ep.admit(&good, ip, end + Duration::from_secs(300)).is_ok());
+        assert!(ep
+            .admit(&good, ip, later + Duration::from_secs(300))
+            .is_ok());
         assert!(ep.stats.lock().unwrap().failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn claimed_work_keeps_the_slot_until_mcp_finish() {
+        let ep = test_endpoint();
+        let (answer, rx) = oneshot::channel();
+        assert!(ep.reserve_operation("first", answer));
+        let (second, _second_rx) = oneshot::channel();
+        assert!(!ep.reserve_operation("second", second));
+        assert!(ep.claim_operation("first"));
+        assert!(!ep.claim_operation("first"));
+        // Timeout or disconnection after the workbench claimed the command must
+        // not free the slot while the GUI operation is still running.
+        ep.abandon_operation("first");
+        assert!(ep.pending.lock().unwrap().is_some());
+        let (while_running, _while_rx) = oneshot::channel();
+        assert!(!ep.reserve_operation("while-running", while_running));
+        ep.finish_operation("first", json!({"ok":true}));
+        assert_eq!(rx.await.unwrap()["ok"], true);
+        assert!(ep.pending.lock().unwrap().is_none());
+        // An unclaimed request whose client vanished is released immediately.
+        let (unclaimed, unclaimed_rx) = oneshot::channel::<Value>();
+        assert!(ep.reserve_operation("unclaimed", unclaimed));
+        drop(unclaimed_rx);
+        assert!(!ep.claim_operation("unclaimed"));
+        ep.abandon_operation("unclaimed");
+        assert!(ep.pending.lock().unwrap().is_none());
+        let (next, _next_rx) = oneshot::channel();
+        assert!(ep.reserve_operation("next", next));
+        ep.abandon_operation("next");
+    }
+
+    #[tokio::test]
+    async fn malformed_nested_arguments_return_errors_without_panicking() {
+        let ep = test_endpoint();
+        for bad in [
+            json!({"name":"insight_plan","peer":"127.0.0.1","args":{"purpose":"x","steps":"bad"}}),
+            json!({"name":"insight_plan","peer":"127.0.0.1","args":{"purpose":"x","steps":[{}]}}),
+            json!({"name":"insight_until","peer":"127.0.0.1","args":{"purpose":"x","maxSteps":"bad"}}),
+            json!({"name":"insight_until","peer":"127.0.0.1","args":{"purpose":"x","maxSteps":0}}),
+            json!({"name":"insight_until","peer":"127.0.0.1","args":{"purpose":"x","maxSteps":17}}),
+        ] {
+            let reply = ep.call(bad).await;
+            assert!(reply.get("error").is_some(), "{reply}");
+        }
+        assert!(ep.pending.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn oversized_responses_become_jsonrpc_errors() {
+        let id = json!(7);
+        let small = serialize_response(&id, json!({"jsonrpc":"2.0","id":7,"result":{}}), 1024);
+        assert!(small.contains("\"result\""));
+        let large = serialize_response(
+            &id,
+            json!({"jsonrpc":"2.0","id":7,"result":{"text":"x".repeat(200)}}),
+            64,
+        );
+        let parsed: Value = serde_json::from_str(&large).unwrap();
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["error"]["code"], -32000);
     }
 
     #[tokio::test]
