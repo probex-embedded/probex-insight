@@ -28,15 +28,11 @@ import {
   RefreshCw,
   HardDrive,
   FileUp,
-  X,
   FileDown,
-  Package,
   Server,
   Sliders,
-  Trash2,
-  Unlock,
 } from 'lucide-react';
-import { CmsisPackSummary, GpioPinState, ProbeConnectionState, TargetCoreSlot } from '../types/debugger';
+import { GpioPinState, ProbeConnectionState, TargetCoreSlot } from '../types/debugger';
 import {
   LOCAL_GDB_BRIDGE_SCRIPT,
   PROBEX_LINUX_UDEV_RULES,
@@ -53,7 +49,7 @@ import {
   ProbeXVoltagePreset,
 } from '../engine/probexProtocol';
 import { ProbeXDiscoveredSession } from '../engine/probexClient';
-import { FlashProgress, ParsedFlmAlgorithm } from '../engine/flashProgrammer';
+import { FlashProgress } from '../engine/flashProgrammer';
 
 export type ProbeXQuickAction =
   'halt' | 'resume' | 'step' | 'reset' | 'read-regs' | 'read-mem' | 'read-fault' | 'poll-rtt';
@@ -75,21 +71,16 @@ interface ProbeBridgeViewProps {
   onSendRawFrame: (tunnelId: number, opcode: number, aux: number, payloadHex: string) => void;
   onClearPackets: () => void;
   flashProgress: FlashProgress | null;
-  loadedFlm: ParsedFlmAlgorithm | null;
   isFlashing: boolean;
   firmwareName: string;
   downloadReady: boolean;
   downloadSummary: string;
   onFlashCurrentElf: (verify: boolean, resetAfter: boolean) => void;
   onFlashExternalFile: (file: File, baseAddr: number, verify: boolean, resetAfter: boolean) => void;
-  onLoadFlmFile: (file: File) => void;
-  onClearFlm: () => void;
   selectedChipId: string;
   onSelectChip: (chipId: string) => void;
   onConnectUnderReset: (kind: ProbeXDebugTransportKind, clockHz: number) => void;
   onExportDiagnostics: () => void;
-  loadedPack: CmsisPackSummary | null;
-  onLoadCmsisPack: (file: File) => void;
   coreSlots: TargetCoreSlot[];
   activeCoreIndex: number;
   onSelectCore: (apOrHart: number) => void;
@@ -106,9 +97,6 @@ interface ProbeBridgeViewProps {
   onRunInitScript: (script: string) => Promise<InitScriptLineResult[]>;
   gpioPins: GpioPinState[];
   onToggleGpioPin: (pin: number) => void;
-  builtinFlashDriverName: string | null;
-  onMassEraseChip: () => void;
-  onUnlockChipRdp: () => void;
 }
 
 type TemplateTab =
@@ -157,21 +145,16 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   onSendRawFrame,
   onClearPackets,
   flashProgress,
-  loadedFlm,
   isFlashing,
   firmwareName,
   downloadReady,
   downloadSummary,
   onFlashCurrentElf,
   onFlashExternalFile,
-  onLoadFlmFile,
-  onClearFlm,
   selectedChipId,
   onSelectChip,
   onConnectUnderReset,
   onExportDiagnostics,
-  loadedPack,
-  onLoadCmsisPack,
   coreSlots,
   activeCoreIndex,
   onSelectCore,
@@ -182,16 +165,12 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   onRunInitScript,
   gpioPins,
   onToggleGpioPin,
-  builtinFlashDriverName,
-  onMassEraseChip,
-  onUnlockChipRdp,
 }) => {
   const tr = useWorkspaceText();
   const selectedChip = useMemo(() => supportedTarget(selectedChipId), [selectedChipId]);
   const caps = deviceCapabilities(selectedChipId, probexSession, activeCoreIndex);
   const halted = useDebugStore(s => s.status === 'halted');
   const managedDownload = !!selectedChip && (!!caps.loader || !!targetProfile(selectedChipId).memory);
-  const armFlash = probexSession?.activeTransport?.arch === 'ARM_CORTEX_M';
   const [streamPeriodUs, setStreamPeriodUs] = useState<number>(1000);
   const [templateTab, setTemplateTab] = useState<TemplateTab>('spec');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -204,8 +183,6 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
     () => '0x' + (selectedChip?.flashBase ?? 0x08000000).toString(16).padStart(8, '0'),
   );
   const flashFileInputRef = useRef<HTMLInputElement | null>(null);
-  const flmFileInputRef = useRef<HTMLInputElement | null>(null);
-  const packFileInputRef = useRef<HTMLInputElement | null>(null);
   const [gdbPortDraft, setGdbPortDraft] = useState<string>(String(gdbServerStatus.port || 3333));
   const arch = probexSession?.activeTransport?.arch;
   const presets = useMemo(() => initPresets(selectedChipId,arch), [selectedChipId, arch]);
@@ -450,7 +427,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
             <span>{probe.errorMessage}</span>
           </div>
         )}
-        {(managedDownload || armFlash) && <div className="bg-oz-panel border border-oz-border rounded px-4 py-3 space-y-3">
+        {managedDownload && <div className="bg-oz-panel border border-oz-border rounded px-4 py-3 space-y-3">
           <input
             ref={flashFileInputRef}
             type="file"
@@ -470,18 +447,6 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               e.target.value = '';
             }}
           />
-          {armFlash && <input
-            ref={flmFileInputRef}
-            type="file"
-            accept=".flm,.FLM,.elf"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) onLoadFlmFile(f);
-              e.target.value = '';
-            }}
-          />}
-
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-oz-divider pb-2">
             <div className="flex items-center gap-2">
               <HardDrive className="w-4 h-4 text-oz-muted" />
@@ -716,12 +681,12 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               </>
             )}
           </HardwareTools>
-          {(managedDownload || armFlash) && <HardwareTools title={tr("其他烧录选项 · HEX、BIN")}>
+          {managedDownload && <HardwareTools title={tr("其他烧录选项 · HEX、BIN")}>
             {() => (
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={!(caps.canDownload || armFlash) || isFlashing}
+                  disabled={!caps.canDownload || isFlashing}
                   onClick={() => flashFileInputRef.current?.click()}
                   className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-oz-text bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong rounded cursor-pointer disabled:opacity-45 whitespace-nowrap"
                 >
@@ -738,98 +703,6 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                     className="w-24 h-7 px-1.5 bg-oz-canvas text-oz-text border border-oz-border rounded"
                   />
                 </div>
-                {armFlash && <>
-                <input
-                  ref={packFileInputRef}
-                  type="file"
-                  accept=".pack,.zip"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) onLoadCmsisPack(f);
-                    e.target.value = '';
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => packFileInputRef.current?.click()}
-                  title={tr("一键导入 ARM CMSIS-Pack (.pack / .zip)，自动提取 .pdsc、.svd 外设定义与 .flm Flash 算法")}
-                  className={`h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-mono border rounded cursor-pointer whitespace-nowrap ${
-                    loadedPack
-                      ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border'
-                      : 'text-oz-secondary hover:text-oz-text bg-oz-surface hover:bg-oz-elevated border-oz-border'
-                  }`}
-                >
-                  <Package className="w-3.5 h-3.5" />
-                  {loadedPack
-                    ? `${loadedPack.packName} v${loadedPack.version} (${loadedPack.svdPeripheralsCount} SVD${loadedPack.flmFileName ? ' · FLM' : ''})`
-                    : tr("导入 CMSIS .pack")}
-                </button>
-                {!managedDownload && (
-                  <>
-                    {loadedFlm ? (
-                      <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-oz-accent-soft border border-oz-accent-border rounded text-[11px] font-mono text-oz-accent-text">
-                        <span>
-                          FLM: {loadedFlm.deviceName} · Page {loadedFlm.szPage}B ·{' '}
-                          {loadedFlm.codeBlob.byteLength}B
-                        </span>
-                        <button
-                          type="button"
-                          onClick={onClearFlm}
-                          title={tr("卸载 .FLM 算法")}
-                          className="hover:text-oz-danger-text cursor-pointer"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        {builtinFlashDriverName && (
-                          <span
-                            title={tr("未加载外部 .FLM 时自动使用内置芯片 Flash 寄存器序列解锁并烧录")}
-                            className="h-7 px-2 inline-flex items-center text-[11px] font-mono text-oz-success-text bg-oz-success-soft border border-oz-success-border rounded whitespace-nowrap"
-                          >
-                            {tr("内置驱动:")} {builtinFlashDriverName}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => flmFileInputRef.current?.click()}
-                          className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs text-oz-secondary hover:text-oz-text bg-oz-surface border border-oz-border rounded cursor-pointer whitespace-nowrap"
-                        >
-                          <FileUp className="w-3.5 h-3.5" />
-                          {tr("加载 CMSIS .FLM 算法")}
-                        </button>
-                      </>
-                    )}
-                  </>
-                )}
-                {armFlash && builtinFlashDriverName && (
-                  <>
-                    <button
-                      type="button"
-                      disabled={!isAttached || isFlashing || !armFlash || !builtinFlashDriverName}
-                      onClick={onMassEraseChip}
-                      title={tr("调用芯片原生 Flash 控制器执行全片擦除 (MER / ERASEALL)")}
-                      className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-oz-warning-text bg-oz-warning-soft hover:opacity-90 border border-oz-warning-border rounded cursor-pointer disabled:opacity-45 whitespace-nowrap"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      {tr("整片擦除")}
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={!isAttached || isFlashing || !armFlash || !builtinFlashDriverName}
-                      onClick={onUnlockChipRdp}
-                      title={tr("修改 Option Bytes 解除芯片读保护 (RDP Level 1 → Level 0，将触发自动全片擦除)")}
-                      className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-oz-danger-text bg-oz-danger-soft hover:opacity-90 border border-oz-danger-border rounded cursor-pointer disabled:opacity-45 whitespace-nowrap"
-                    >
-                      <Unlock className="w-3.5 h-3.5" />
-                      {tr("解除读保护 (RDP)")}
-                    </button>
-                  </>
-                )}
-                </>}
               </div>
             )}
           </HardwareTools>}
