@@ -2,6 +2,10 @@
 
 const SHF_COMPRESSED = 0x800;
 const ELFCOMPRESS_ZLIB = 1;
+// A single debug section may not expand beyond this many uncompressed bytes.
+// The header's declared size is enforced as the per-section streaming cap, so
+// a zlib payload that lies about its size cannot grow memory without bound.
+export const MAX_DEBUG_SECTION_BYTES = 64 * 1024 * 1024;
 
 function readCString(bytes: Uint8Array, offset: number): string {
   if (offset < 0 || offset >= bytes.length) return '';
@@ -12,7 +16,7 @@ function readCString(bytes: Uint8Array, offset: number): string {
   return out;
 }
 
-async function inflateZlib(compressed: Uint8Array): Promise<Uint8Array | null> {
+async function inflateZlib(compressed: Uint8Array, limit: number): Promise<Uint8Array | null> {
   if (typeof DecompressionStream === 'undefined') return null;
   try {
     const stream = new DecompressionStream('deflate');
@@ -20,6 +24,8 @@ async function inflateZlib(compressed: Uint8Array): Promise<Uint8Array | null> {
     const copy = new Uint8Array(compressed.byteLength);
     copy.set(compressed);
     const writePromise = writer.write(copy).then(() => writer.close());
+    // Cancel/limit paths may reject the write side; never leave it unhandled.
+    writePromise.catch(() => undefined);
     const reader = stream.readable.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
@@ -27,8 +33,12 @@ async function inflateZlib(compressed: Uint8Array): Promise<Uint8Array | null> {
       const { value, done } = await reader.read();
       if (done) break;
       if (value) {
-        chunks.push(value);
         total += value.byteLength;
+        if (total > limit) {
+          await reader.cancel().catch(() => undefined);
+          return null;
+        }
+        chunks.push(value);
       }
     }
     await writePromise;
@@ -113,9 +123,16 @@ export async function decompressElfDebugSections(
       const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
       const chType = dv.getUint32(0, littleEndian);
       if (chType !== ELFCOMPRESS_ZLIB) continue;
+      const declared =
+        elfClass === 32
+          ? dv.getUint32(4, littleEndian)
+          : dv.getBigUint64(8, littleEndian) > BigInt(MAX_DEBUG_SECTION_BYTES)
+            ? -1
+            : Number(dv.getBigUint64(8, littleEndian));
+      if (declared <= 0 || declared > MAX_DEBUG_SECTION_BYTES) continue;
       const payload = data.subarray(chdrSize);
       jobs.push(
-        inflateZlib(payload).then((inflated) => {
+        inflateZlib(payload, declared).then((inflated) => {
           if (inflated) result[name] = inflated;
         }),
       );
@@ -130,10 +147,14 @@ export async function decompressElfDebugSections(
       ) {
         continue;
       }
+      const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      const declaredRaw = dv.getBigUint64(4, false);
+      if (declaredRaw === 0n || declaredRaw > BigInt(MAX_DEBUG_SECTION_BYTES)) continue;
+      const declared = Number(declaredRaw);
       const targetName = '.debug_' + name.slice('.zdebug_'.length);
       const payload = data.subarray(12);
       jobs.push(
-        inflateZlib(payload).then((inflated) => {
+        inflateZlib(payload, declared).then((inflated) => {
           if (inflated) result[targetName] = inflated;
         }),
       );

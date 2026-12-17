@@ -1936,6 +1936,45 @@ test('periodic capture rolls back the stream tag and session after a failed send
   }
 });
 
+test('periodic stop cancels the RISC-V stream and restores transport read depth', async () => {
+  const transport = new ProbeXVirtualTransport(() => new McuSimulator(buildRiscvRv32gcbDemoElf()));
+  const streamingDepth: boolean[] = [];
+  Object.assign(transport, { setStreaming: (on: boolean) => { streamingDepth.push(on); } });
+  const send = transport.sendFrame.bind(transport);
+  const open = transport.open.bind(transport);
+  let receive!: (data: Uint8Array) => void;
+  transport.open = async rx => { receive = rx; await open(rx); };
+  const client = new VirtualSession(transport, callbacks);
+  await client.connectAndDiscover();
+  await client.attachTransport(ProbeXDebugTransportKind.RiscvJtag, 10_000_000);
+  const sent: NonNullable<ReturnType<typeof decodeProbeXFrame>>[] = [];
+  transport.sendFrame = async raw => {
+    const frame = decodeProbeXFrame(raw)!;
+    sent.push(frame);
+    if (frame.tunnelId === ProbeXTunnel.RiscvDebug && frame.opcode === ProbeXRiscvOp.CANCEL_MEMORY_STREAM) {
+      receive(encodeProbeXFrame({ ...frame, flags: ProbeXFlags.RESP, payload: new Uint8Array(0) }));
+      return;
+    }
+    return send(raw);
+  };
+  try {
+    await client.startPeriodicSampling([{ addr: 0x80000, bytes: 4 }]);
+    assert.equal(client.getSession()?.streaming, true);
+    assert.equal(streamingDepth.at(-1), true);
+    sent.length = 0;
+    await client.stopPeriodicSampling();
+    assert.deepEqual(
+      sent.map(frame => [frame.tunnelId, frame.opcode]),
+      [[ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.CANCEL_MEMORY_STREAM]],
+    );
+    assert.equal(client.getSession()?.streaming, false);
+    assert.equal(client.getActiveStreamTag(), null);
+    assert.equal(streamingDepth.at(-1), false);
+  } finally {
+    await client.close();
+  }
+});
+
 test('HPM6E00 and catalogued HPM53/5E/62/63/68/6E/6P families use NDM reset and RESET_HART UNAVAILABLE falls back cleanly', async () => {
   const { ProbeXResponseError } = await import('../src/engine/session/requestQueue');
   for (const id of ['hpm5100evk', 'hpm5300evk', 'hpm5e00evk', 'hpm6200evk', 'hpm6300evk', 'hpm6800evk', 'hpm6e00evk', 'hpm6p00evk']) {
