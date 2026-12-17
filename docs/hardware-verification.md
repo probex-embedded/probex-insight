@@ -124,25 +124,25 @@ ELF：<来源与 sha256>；是否带 DWARF：是/否
 
 以下均在 ProbeX OB `PXOB-8B645F04` + HPM5100EVK 上执行并通过：
 
-- **Headless 协议/外设回归 19/19**：
+- **Headless 协议/外设回归 20/20**（`scripts/probex-ob.ts` 使用持续转发非请求帧的 stdio 适配器，支持流式采样与 SystemView）：
   - RAM HIL 6/6；Firmware 时钟发现、JTAG 10/25 MHz、RAM 下载、main 断点/单步、DLM ZLP 边界读写与 x5 恢复、复位（见 5.1 与 `hil:ob`）。
   - **cJTAG**：25 MHz 附着、IDCODE `0x1000563d`、33 个寄存器读取，切回 JTAG 25 MHz 成功。
   - **RTT**：`rtt.elf` 运行后收到 SEGGER banner，下行发送随机 token 经 RTT0 回显。
   - **硬件写观察点**：对 `scope_count` (`0x00200810`) 写入触发停机，DCSR `0x40000683`（trigger cause），清理观察点成功。
-  - **SignalWave/J-Scope**：1 kHz 周期采样 40 帧/160 样本，方块通道 `±123`、计数递增、无断序，停止流后 `streaming=false`。
+  - **SignalWave/J-Scope**：1 kHz 周期采样 40 帧/160 样本，方块通道 `±123`、计数递增、无断序，停止流后 `streaming=false`；**5 kHz** 采样 1,008 样本、实测 5,000 Hz、`gaps=0`、方块 `±123`、计数 `5→25`。
   - **Flash XPI + UART（8/8）**：1 MiB 两次读一致并落盘备份（`flash-before.bin`，SHA-256 `36b44a79…2b1`）；增量擦写 17 个 4 KiB 扇区并整片 1 MiB 比对；FLASH_XIP 入口 `0x80003000`、main `0x80005aec` 断点/单步通过；UART0 115200 8N1 `hello world` banner 与随机回显；NDM 复位后独立启动再次输出 banner；最后恢复受影响扇区并整片比对与原备份一致，复位回原启动。未保留任何 Flash 修改。
 - **可见 Desktop 回归 11/11**：
   - 可见 Tauri 窗口（1480×920，`DISPLAY=:0`）、Tauri nusb 连接 OB（保存偏好 JTAG 25 MHz，固件支持列表校验）。
   - `demo.elf` RAM 下载停 main `0x2c44`（42 寄存器），Rust `probex_evaluate` 与前端 `evaluateExpression('$sp')` 返回 `0x00208830`。
   - 源码/DWARF：挂载 `hello_world.c` 与 `board.c`，源码视图/混合/反汇编切换；F10 源码步过 `0x2c44→0x2c48`，F11 步入 `0x2c48→0x3694 (board_init)`，Shift+F11 步出 `0x3694→0x2c4c`。
   - SVD：导入 `HPM5151_svd.xml`（63 外设 / 7264 寄存器），刷新 `SYSCTL.CLOCK_CPU[clk_top_cpu0]` 与直接 SBA 读取一致（`0x03010101`）。
-  - 崩溃快照：导出 `.probex-dump`（11,410 B，42 寄存器）并离线回放，退出复盘后目标不受影响。
+  - 崩溃快照：导出 `.probex-dump`（约 11.8 KB，42 寄存器）并离线回放，退出复盘后目标不受影响。
   - RTT 界面终端：自动发现 `_SEGGER_RTT` (`0x0020083c`)，收到 banner，发送随机 token 收到回显。
-  - SignalWave/Live Watch：加载动态固件后 1 kHz 采样 112 样本、`gaps=0`、`late=0`、`rate=1000`，`scope_square=±123`；Live Watch 独立刷新（`liveSequence=8`、`scope_count=47`）。
-  - RTOS Awareness + SystemView：FreeRTOS（5 任务，271 事件）、ThreadX（9 任务，1912 事件）、µC/OS-III（6 任务，197 事件）、RT-Thread（7 任务，121 事件），全部 `lost=0`、`channel=1`，任务 PC/SP/保存现场完整。
-  - GDB RSP：本地 `127.0.0.1:3333` 启动/停止，经 TCP 验证 `qSupported`、`?`、`qC`、`g`、`m`、`Z1/z1`、`s`、`D`，`vFlashDone` 与非法 `M` 写返回 `E01`（共处理 11 个包）。
+  - SignalWave/Live Watch：加载动态固件后 1 kHz 采样 96 样本、`gaps=0`、`late=0`、`rate=1000`，`scope_square=±123`；Live Watch 独立刷新（`liveSequence=9`、`scope_count=50`）。
+  - RTOS Awareness + SystemView：FreeRTOS（5 任务，267 事件）、ThreadX（9 任务，2269 事件）、µC/OS-III（6 任务，150 事件）、RT-Thread（7 任务，116 事件），全部 `lost=0`、`channel=1`，任务 PC/SP/保存现场完整。
+  - GDB RSP：本地 `127.0.0.1:3333` 启动/停止，经原始 TCP RSP 验证 `qSupported`、`?`、`qC`、`g`、`m`、`Z1/z1`、`s`、`D`，`vFlashDone` 与非法 `M` 写返回 `E01`；另以真实 GNU GDB（`riscv-none-elf-gdb`）连接，`info registers pc sp`、`info threads`、`stepi`（`PC 0x2c46→0x2c48`）、`detach` 全部成功（服务共处理 65 个包）。
   - MCP：本机服务启动/停止；只读权限（15 个工具）不暴露 `insight_step/until/plan/monitor/download`；`insight_session`、`insight_capabilities`、`insight_snapshot(registers)`、`insight_evaluate('$sp')`、`insight_symbol('main')`、`insight_inspect(memory)` 均成功；控制权限（18 个工具）下 `insight_step` 改变 stopId，重复使用旧 stopId 被拒绝。
-- **未覆盖/限制**：按本次范围不测试 HPM6750 双核；GDB 使用协议级 TCP 客户端验证而非 GNU GDB 进程；Flash XPI 通过 headless 引擎验证而非可见 UI 确认弹窗；MCP 硬件运行/监测/写观察点/重新下载与 scope 触发器/CSV-VCD 导出未在真板复跑（由自动化单测覆盖）。
+- **未覆盖/限制**：按本次范围不测试 HPM6750 双核；GDB 未在本次验证 RTOS 线程视图（`info threads` 仅返回 hart）与 `vFlash`（按设计不支持）；Flash XPI 通过 headless 引擎验证而非可见 UI 确认弹窗；MCP 硬件运行/监测/写观察点/重新下载与 scope 触发器/CSV-VCD 导出未在真板复跑（由自动化单测覆盖）。
 
 ## 6. 已知限制
 
