@@ -7,6 +7,7 @@ import { targetProfile } from '../engine/targetProfile';
 import type { HpmXpiFlashOptions } from '../engine/hpmXpiLoader';
 import { formatXpiSummary } from '../engine/hpmXpiOptions';
 import { HpmXpiFlashConfig, parseHexU32, type XpiFlashDraft } from './HpmXpiFlashConfig';
+import { CortexPackPicker } from './CortexPackPicker';
 import { useSessionStore } from '../stores/useSessionStore';
 import { Badge, Button, Dialog, Input, SegmentedControl } from '../ui';
 import { useI18n, useWorkspaceText } from '../i18n';
@@ -62,6 +63,7 @@ export function TargetSelectorDialog({
     current?.category === 'chip' ? initialFlashDraft(current.id, xpiFlashOverrides) : null,
   );
   const [flashError, setFlashError] = useState<string | null>(null);
+  const [showPacks, setShowPacks] = useState(() => value.startsWith('pack:'));
 
   const q = query.trim().toLowerCase();
 
@@ -143,6 +145,33 @@ export function TargetSelectorDialog({
     setFlashError(null);
   };
 
+  if (showPacks) {
+    return (
+      <Dialog title={en ? 'Select a device from DFP pack' : '选择 DFP 包内器件'} onDismiss={onDismiss} className="w-[780px]" data-target-dialog>
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              className="text-xs text-oz-accent-text hover:underline"
+              onClick={() => setShowPacks(false)}
+            >
+              ← {en ? 'Back to bundled catalog' : '返回内置器件目录'}
+            </button>
+            <span className="text-[11px] text-oz-muted">
+              {en ? 'The Rust engine parses pack devices; scripts and Flash algorithms stay with the pack.' : '包内器件由 Rust 引擎解析，脚本和 Flash 算法随包保存'}
+            </span>
+          </div>
+          <CortexPackPicker
+            onSelect={(id) => {
+              onSelect(id);
+              onDismiss();
+            }}
+          />
+        </div>
+      </Dialog>
+    );
+  }
+
   return (
     <Dialog
       title={tr('选择目标设备')}
@@ -165,6 +194,9 @@ export function TargetSelectorDialog({
               { id: 'board', label: tr('开发板') },
             ]}
           />
+          <Button variant="secondary" className="h-8 shrink-0" onClick={() => setShowPacks(true)}>
+            {en ? 'DFP packs…' : 'DFP 包…'}
+          </Button>
           <div className="relative flex-1 min-w-[200px]">
             <Search className="w-3.5 h-3.5 text-oz-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input

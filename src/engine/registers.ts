@@ -62,6 +62,36 @@ const csr = {
 
 // The combined RV32 batch needs 128 request bytes and 254 response bytes.
 export async function readStopRegisters(client: ProbeXSessionClient, previous: RegisterInfo[], captured?: number[]) {
+  if (client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M') {
+    const core = await client.readCoreRegisters();
+    const last = new Map(previous.map((row) => [row.name, row]));
+    const rows: RegisterInfo[] = [];
+    const add = (name: string, group: RegisterInfo['group'], alias?: string) => {
+      const value = core[name];
+      if (value === undefined) return;
+      const prior = last.get(name);
+      rows.push({
+        name,
+        value,
+        prevValue: prior?.value ?? value,
+        changed: prior ? prior.value !== value : false,
+        group,
+        alias,
+      });
+    };
+    for (let i = 0; i < 13; i++) add(`R${i}`, 'core');
+    add('SP', 'core', 'R13');
+    add('LR', 'core', 'R14');
+    add('PC', 'core', 'R15');
+    add('xPSR', 'special');
+    add('MSP', 'special');
+    add('PSP', 'special');
+    add('PRIMASK', 'special');
+    return {
+      core: { ...core, pc: (core.PC ?? 0) & ~1 },
+      view: { rows },
+    };
+  }
   const ids = Object.values(csr);
   if (captured || client.canBatchStopRegisters()) {
     const values = captured ?? await client.readRv32Registers([

@@ -15,12 +15,14 @@ import { createGdbLog } from '../engine/probeBridge';
 import { findChipById, mapChipDefaultTransport } from '../engine/chipDatabase';
 import { InitScriptLineResult, runTargetInitScript } from '../engine/initScriptRunner';
 import {
+  extractElfFlashSegments,
   massEraseTargetChip,
   parseBinImage,
   parseIntelHex,
   programAndVerifyTarget,
   unlockChipReadProtection,
 } from '../engine/flashProgrammer';
+import { programWithCortexEngine } from '../engine/cortexEngine';
 import {
   listProbeXUsbDevices,
   requestProbeXUsbDevice,
@@ -721,14 +723,71 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     ui.setErrorBanner('请先连接 ProbeX 并 Attach 调试接口后再执行烧录。');
     return;
   }
-  if (!targetProfile(sess.selectedChipId).memory && client.getSession()?.activeTransport?.arch === 'RISCV_RV32' && client.getLinkKind() !== 'virtual-v2') {
-    ui.setErrorBanner('当前目标未配置 RISC-V 下载算法');
+  const activeProfile = targetProfile(sess.selectedChipId);
+  if (!activeProfile.memory && !activeProfile.cortexM && client.getLinkKind() !== 'virtual-v2') {
+    ui.setErrorBanner('当前目标未配置下载算法');
     return;
   }
 
   if (fw.diskElfPending) {
     ui.setErrorBanner('ELF 已更新，请先断开调试器以重载新版本。');
     return;
+  }
+
+  const engine = targetProfile(sess.selectedChipId).cortexEngine;
+  if (engine && fw.elf && !fw.importFailed && !fw.isParsingElf) {
+    let segments;
+    try {
+      segments = extractElfFlashSegments(fw.elf, sess.selectedChipId);
+    } catch (error) {
+      ui.setErrorBanner(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    if (!segments.length) {
+      ui.setErrorBanner('镜像中没有可烧录的段');
+      return;
+    }
+    const total = segments.reduce((sum, segment) => sum + segment.data.byteLength, 0);
+    if (ramOnly) {
+      ui.setErrorBanner('Cortex DFP 引擎当前不支持仅 RAM 重新下载');
+      return;
+    }
+    if (!confirmed || ui.confirmDownload?.client !== client || ui.confirmDownload.elf !== fw.elf) {
+      ui.setConfirmDownload({ elf: fw.elf, client });
+      return;
+    }
+    ui.setConfirmDownload(null);
+    return withProgrammingLease(client, async () => {
+      const active = client.getSession()?.activeTransport;
+      const sessionId = client.getDesktopSessionId();
+      if (sessionId === undefined) throw Error('Cortex 引擎需要桌面端 USB 会话');
+      const link = active?.kind === ProbeXDebugTransportKind.ArmJtag ? 'jtag' : 'swd';
+      const clockHz = active?.clockHz ?? 1_000_000;
+      useSessionStore.getState().setFlashProgress({
+        stage: 'halt', percent: 0, bytesDone: 0, bytesTotal: total,
+        speedKBps: 0, crc32: 0, message: 'Cortex 引擎正在接管目标…',
+      });
+      if (active) await client.releaseTransport();
+      await programWithCortexEngine({
+        sessionId,
+        deviceName: engine.deviceName,
+        vendor: engine.vendor,
+        core: engine.core,
+        processor: engine.processor,
+        clockHz,
+        link,
+        packId: engine.packId,
+        segments: segments.map((segment) => ({
+          address: segment.address,
+          data: Array.from(segment.data),
+        })),
+      });
+      useSessionStore.getState().setFlashProgress({
+        stage: 'done', percent: 100, bytesDone: total, bytesTotal: total,
+        speedKBps: 0, crc32: 0, message: '引擎已完成烧录并释放调试接口',
+      });
+      appendRttInfo(`Cortex engine: ${fw.elf.fileName} (${total} B) programmed by DFP ${engine.packId.slice(0, 12)}`);
+    }, true);
   }
   const downloadPlan = computeDownloadPlan(
     fw.elf,
@@ -762,7 +821,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   const flm = fw.loadedFlm;
   const { segments, main } = downloadPlan;
 
-  const managedDownload = !!targetProfile(chipId).memory;
+  const managedDownload = !!targetProfile(chipId).memory || !!targetProfile(chipId).cortexM;
   const effectiveReset = managedDownload || resetAfter;
   return withProgrammingLease(client, async () => {
     const effectiveVerify = managedDownload || verify;
@@ -797,7 +856,8 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       throw Error('下载期间目标或 ELF 已切换，已取消运行到 main');
     if (managedDownload && main !== undefined && res.verified) {
       const st = await client.runToTemporaryBreakpoint(main, 97);
-      if (st.pc !== main) throw Error('未停在 main，请检查目标 PC');
+      const expected = targetElf.header.architecture === 'ARM_CORTEX_M' ? main & ~1 : main;
+      if (st.pc === undefined || (st.pc & ~1) !== expected) throw Error('未停在 main，请检查目标 PC');
     }
 
     appendRttInfo(

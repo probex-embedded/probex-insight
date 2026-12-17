@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import catalog from '../../src-tauri/src/hpm-catalog.json';
 import { findChipById, LEGACY_CHIP_ALIASES } from './chipDatabase';
+import { importedCortexTarget } from './cortexPackRegistry';
 
 export const xpiReferenceTarget = 'hpm5100evk';
 export type XpiBankConfig = {
@@ -12,7 +13,28 @@ export type XpiBankConfig = {
   readonly opt0: number;
   readonly opt1: number;
 };
+export type CortexMProfile = {
+  core: 'armv7-m';
+  flash: { base: number; size: number; pageSize: number };
+  ram: { base: number; size: number };
+  loader: 'stm32f1-512k-v1';
+  identity: {
+    dbgmcuIdcode: number;
+    deviceId: number;
+    flashSizeRegister: number;
+  };
+};
+export type CortexEngineProfile = {
+  packId: string;
+  deviceName: string;
+  vendor: string;
+  core: string;
+  processor?: string | null;
+  jtag: boolean;
+};
 export type TargetProfile = {
+  cortexM?: CortexMProfile;
+  cortexEngine?: CortexEngineProfile;
   swo?: boolean;
   builtinFlash?: 'stm32h7' | 'stm32f4' | 'stm32g4' | 'stm32f1_ch32' | 'nrf52';
   memory?: string;
@@ -34,6 +56,21 @@ const profiles: Record<string, TargetProfile> = {
     loader: 'xpi-v1',
     xpiBanks: catalog.hpm6750xvmx.xpiBanks,
     rtosAbi: 'andes-rv32',
+  },
+  // Qualified from probex-host-tools' STM32F103ZE board record: device ID
+  // 0x414, 512 KiB Flash, 2 KiB erase pages and 64 KiB SRAM.
+  stm32f103zet6: {
+    cortexM: {
+      core: 'armv7-m',
+      flash: { base: 0x0800_0000, size: 512 * 1024, pageSize: 2048 },
+      ram: { base: 0x2000_0000, size: 64 * 1024 },
+      loader: 'stm32f1-512k-v1',
+      identity: {
+        dbgmcuIdcode: 0xe004_2000,
+        deviceId: 0x414,
+        flashSizeRegister: 0x1fff_f7e0,
+      },
+    },
   },
   stm32f407vg: { swo: true, builtinFlash: 'stm32f4' },
   stm32h743vi: { swo: true, builtinFlash: 'stm32h7' },
@@ -104,6 +141,20 @@ for (const [id, part] of Object.entries(catalog)) {
 const familyMemory: TargetProfile = { memory: 'hpm6750xvmx' };
 const generic: TargetProfile = {};
 export function targetProfile(chip = ''): TargetProfile {
+  const imported = importedCortexTarget(chip);
+  if (imported) {
+    const { device, packId } = imported;
+    return {
+      cortexEngine: {
+        packId,
+        deviceName: device.name,
+        vendor: device.vendor,
+        core: device.core,
+        processor: device.processor,
+        jtag: device.jtagDebug === true,
+      },
+    };
+  }
   const id = chip.toLowerCase();
   if (Object.hasOwn(profiles, id)) return profiles[id]!;
   return /^hpm(?:67|64)[a-z0-9]{2}$/.test(id) ? familyMemory : generic;

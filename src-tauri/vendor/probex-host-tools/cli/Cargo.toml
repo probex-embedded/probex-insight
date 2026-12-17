@@ -1,0 +1,31 @@
+[package]
+name = "probex-cli"
+version = "0.2.1"
+description = "Command-line utility for ProbeX direct-USB target debugging and flashing"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["gui"]
+gui = ["probex-device-picker/gui"]
+cortex-m = ["dep:probex-cortex", "probex-cortex/bundled-catalog"]
+
+[dependencies]
+probex-core = { path = "../crates/probex-core" }
+probex-device-picker = { path = "../crates/probex-device-picker", default-features = false }
+probex-cortex = { path = "../crates/probex-cortex", optional = true }
+probex-proto = { path = "../crates/probex-proto" }
+probex-symbols = { path = "../crates/probex-symbols" }
+probex-runtime = { path = "../crates/probex-runtime" }
+probex-targets = { path = "../crates/probex-targets" }
+clap = { version = "4.0", features = ["derive"] }
+ctrlc = "3.5"
+object = { version = "0.40", default-features = false, features = ["read_core", "elf"] }
+
+serde = "1.0"
+serde_json = "1.0"
+
+[lints]
+workspace = true

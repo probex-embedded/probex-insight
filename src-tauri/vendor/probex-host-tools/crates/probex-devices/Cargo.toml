@@ -1,0 +1,26 @@
+[package]
+name = "probex-devices"
+version = "0.1.0"
+description = "Portable SPI NOR and FPGA programming engines for ProbeX"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+bundled-assets = []
+
+[dependencies]
+probex-core = { path = "../probex-core" }
+probex-runtime = { path = "../probex-runtime" }
+crc32fast = "1"
+ihex = "3"
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+urlencoding = "2"
+
+[lints]
+workspace = true

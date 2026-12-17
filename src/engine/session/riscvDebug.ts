@@ -270,8 +270,10 @@ export abstract class RiscvDebug extends SessionState {
         )
       );
       const vals1 = parseArmCoreRegBatchResponse(res1.payload);
+      if (vals1.length !== batch1Names.length) throw new Error('Incomplete Cortex-M core register reply');
       batch1Names.forEach((n, i) => {
-        if (vals1[i]) out[n] = vals1[i].value >>> 0;
+        if (vals1[i]!.status !== ProbeXStatus.OK) throw new Error(`Cortex-M register ${n} read failed`);
+        out[n] = vals1[i]!.value >>> 0;
       });
       const res2 = await this.request(
         ProbeXTunnel.ArmCoreSight,
@@ -279,13 +281,17 @@ export abstract class RiscvDebug extends SessionState {
         buildArmCoreRegBatchPayload(active.clockHz, [
           { kind: 0, selector: 0x10 }, // xPSR
           { kind: 0, selector: 0x11 }, // MSP
+          { kind: 0, selector: 0x12 }, // PSP
           { kind: 0, selector: 0x14 }, // SPECIAL/PRIMASK
         ])
       );
       const vals2 = parseArmCoreRegBatchResponse(res2.payload);
-      if (vals2[0]) out.xPSR = vals2[0].value >>> 0;
-      if (vals2[1]) out.MSP = vals2[1].value >>> 0;
-      if (vals2[2]) out.PRIMASK = vals2[2].value >>> 0;
+      const special = ['xPSR', 'MSP', 'PSP', 'PRIMASK'];
+      if (vals2.length !== special.length) throw new Error('Incomplete Cortex-M special register reply');
+      special.forEach((name, i) => {
+        if (vals2[i]!.status !== ProbeXStatus.OK) throw new Error(`Cortex-M register ${name} read failed`);
+        out[name] = vals2[i]!.value >>> 0;
+      });
       return out;
     }
 
@@ -820,7 +826,7 @@ export abstract class RiscvDebug extends SessionState {
           action: 7,
           clockHz: active.clockHz,
           token: id,
-          argument: addr >>> 0,
+          argument: (addr & ~1) >>> 0,
           extraArg: 0,
         })
       );

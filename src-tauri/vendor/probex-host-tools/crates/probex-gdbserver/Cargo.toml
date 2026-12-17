@@ -1,0 +1,37 @@
+[package]
+name = "probex-gdbserver"
+version = "0.2.1"
+description = "GDB Remote Serial Protocol server for ProbeX direct-USB targets"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["gui"]
+gui = ["probex-device-picker/gui"]
+cortex-m = [
+    "dep:probex-cortex",
+    "probex-cortex/bundled-catalog",
+    "dep:probex-core",
+]
+
+[dependencies]
+probex-core = { path = "../probex-core", optional = true }
+probex-cortex = { path = "../probex-cortex", optional = true }
+probex-device-picker = { path = "../probex-device-picker", default-features = false }
+rsp = { path = "../rsp" }
+probex-proto = { path = "../probex-proto" }
+probex-runtime = { path = "../probex-runtime" }
+probex-script = { path = "../probex-script" }
+probex-targets = { path = "../probex-targets" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.0", features = ["derive"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+roxmltree = "0.20"
+sha2 = "0.10"

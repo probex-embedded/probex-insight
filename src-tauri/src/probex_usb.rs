@@ -412,6 +412,39 @@ impl ProbeXUsbState {
         result
     }
 
+    /// One raw frame for the Rust-side Cortex engine. The caller must hold the
+    /// programming lease; the server keeps the same USB handle and command
+    /// ordering as the workbench, so no second transport can open the probe.
+    pub async fn cortex_exchange(
+        &self,
+        session: u32,
+        tunnel_id: u8,
+        opcode: u8,
+        body: &[u8],
+        timeout_ms: u64,
+    ) -> Result<(u8, Vec<u8>), String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if !handle.engine.programming {
+            return Err("Cortex engine requires the programming lease".into());
+        }
+        let result = self
+            .exchange_packet(handle, tunnel_id, opcode, 0, body, timeout_ms)
+            .await;
+        handle.snapshot = None;
+        handle.engine.interrupt();
+        let packet = result?;
+        let status = if packet[7] != 0 {
+            packet[7]
+        } else if packet[1] & 4 != 0 {
+            0x0f
+        } else {
+            0
+        };
+        Ok((status, packet[8..].to_vec()))
+    }
+
     async fn exchange(
         &self,
         handle: &mut ActiveUsbHandle,
