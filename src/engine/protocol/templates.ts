@@ -74,13 +74,17 @@ wss.on('connection', (ws) => {
 });
 `;
 
-export const PROBEX_TAURI_USB_RUST_TEMPLATE = `// src-tauri/src/probex_v2_usb.rs — ProbeX Insight Desktop (Tauri v2 + nusb)
+export const PROBEX_TAURI_USB_RUST_TEMPLATE = `// src-tauri/src/probex_v2_usb.rs — Minimal standalone reference (NOT the production IPC)
 // Cargo.toml: nusb = "0.1", tauri = "2", futures-lite = "2"
 //
-// Exposes 3 zero-copy IPC commands consumed directly by ProbeXTauriUsbTransport:
-//   - invoke("probex_v2_open", { vid, pid, onFrame: Channel<Vec<u8>> })
-//   - invoke("probex_v2_send", { frame: Vec<u8> })
-//   - invoke("probex_v2_close")
+// This sample shows the nusb Bulk IN/OUT shape only. The production application
+// already ships its own full engine (src-tauri/src/probex_usb.rs). Current
+// production command signatures differ and include sessions, receipts and
+// streaming queues:
+//   - probex_v2_open(vid, pid, serialNumber, onFrame, onStep, packedSteps, onExternal) -> [product, sessionId]
+//   - probex_v2_send(sessionId, serial, frame, startup) -> Option<Vec<u8>>
+//   - probex_v2_close(sessionId)
+// Do not copy the sample below into src-tauri/src alongside the built-in engine.
 
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use tauri::{ipc::Channel, State};

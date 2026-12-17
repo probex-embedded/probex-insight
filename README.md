@@ -28,7 +28,7 @@
 
 ---
 
-**ProbeX Insight** 是一款跨平台（Windows / macOS / Linux）开源嵌入式固件调试与分析工作台，基于 **Tauri v2 + Rust + React 19** 构建。它围绕原生 **ProbeX USB V2.0** 协议引擎打造，提供可自由停靠的多屏仪器界面、低延迟原生单步执行、优化代码 DWARF4/5 调试还原、20 Hz Live Watch、5 kHz SignalWave 波形、RTOS 感知与 SystemView 追踪、内置线程感知 GDB 服务，以及安全可控的 **MCP AI 协同调试能力**。当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（覆盖目录中的 9 个系列、10 款芯片与 12 款开发板，并保留 HPM6400 系列兼容配置），协议、解析与界面层保留对其他架构的扩展能力，详见 [支持的 SoC 与能力矩阵](docs/targets.md)。
+**ProbeX Insight** 是一款跨平台（Windows / macOS / Linux）开源嵌入式固件调试与分析工作台，基于 **Tauri v2 + Rust + React 19** 构建。它围绕原生 **ProbeX USB V2.0** 协议引擎打造，提供可自由停靠的多屏仪器界面、低延迟原生单步执行、优化代码 DWARF4/5 调试还原、20 Hz Live Watch、5 kHz SignalWave 波形、RTOS 感知与 SystemView 追踪、内置线程感知 GDB 服务，以及安全可控的 **MCP AI 协同调试能力**。当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（覆盖目录中的 9 个系列、69 个封装型号 / 36 个基础型号与 12 款开发板，并保留 HPM6400 系列兼容配置），协议、解析与界面层保留对其他架构的扩展能力，详见 [支持的 SoC 与能力矩阵](docs/targets.md)。
 
 ---
 

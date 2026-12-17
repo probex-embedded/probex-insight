@@ -28,7 +28,7 @@
 
 ---
 
-**ProbeX Insight** is a cross-platform (Windows, macOS, Linux) open-source embedded firmware debugger and analysis workbench powered by **Tauri v2**, **Rust**, and **React 19**. Designed around a native **ProbeX USB V2.0** engine, it combines a dockable multi-monitor instrument UI, low-latency native stepping, DWARF4/5 optimized-code reconstruction, 20 Hz Live Watch, 5 kHz SignalWave waveforms, RTOS & SystemView tracing, a thread-aware built-in GDB RSP server, and a security-hardened **MCP server for AI-assisted hardware debugging**. The current release supports the full **HPMicro RISC-V (RV32)** series (9 families, 10 chips and 12 boards in the catalog, plus an HPM6400 compatibility profile); the protocol, parsing and UI layers remain extensible to other architectures. See [Supported Targets](docs/targets.md).
+**ProbeX Insight** is a cross-platform (Windows, macOS, Linux) open-source embedded firmware debugger and analysis workbench powered by **Tauri v2**, **Rust**, and **React 19**. Designed around a native **ProbeX USB V2.0** engine, it combines a dockable multi-monitor instrument UI, low-latency native stepping, DWARF4/5 optimized-code reconstruction, 20 Hz Live Watch, 5 kHz SignalWave waveforms, RTOS & SystemView tracing, a thread-aware built-in GDB RSP server, and a security-hardened **MCP server for AI-assisted hardware debugging**. The current release supports the full **HPMicro RISC-V (RV32)** series (9 families, 69 package-qualified parts across 36 base parts, and 12 boards in the catalog, plus an HPM6400 compatibility profile); the protocol, parsing and UI layers remain extensible to other architectures. See [Supported Targets](docs/targets.md).
 
 ---
 

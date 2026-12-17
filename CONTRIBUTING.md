@@ -51,8 +51,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib gdb_server::repla
   - 新增与主窗口联动的调试状态或交互操作时，请同步检查 [`src/services/windowSync.ts`](src/services/windowSync.ts) 与 [`src/controllers/popoutController.ts`](src/controllers/popoutController.ts)，保持多屏 Pop-out 窗口体验一致。
 - **Rust 控制权与安全契约**：
   - 所有修改目标执行状态、触发器或控制权的新命令必须先遵循 [桌面调试命令的执行规则](docs/debug-command-order.md)，明确所属会话、允许状态、取消边界、成功证据与失败恢复策略；
-  - 严禁由前端向 Rust 传递任意文件系统路径，原生文件访问必须经由 [`src-tauri/src/workspace_files.rs`](src-tauri/src/workspace_files.rs) 的能力句柄模型；
-  - 芯片 RAM 区间、SBA 偏移与缓存策略统一维护在 [`src-tauri/src/target-memory.json`](src-tauri/src/target-memory.json)，禁止在前端与 Rust 侧分别硬编码地址表。
+  - 原生文件访问必须经由 [`src-tauri/src/workspace_files.rs`](src-tauri/src/workspace_files.rs) 的校验路径：手动选择使用不透明句柄，DWARF 自动读取校验源文件名、扩展名、隐藏路径段与 512 KiB 上限；
+  - 芯片 RAM 区间、SBA 偏移与缓存策略统一维护在 [`src-tauri/src/hpm-catalog.json`](src-tauri/src/hpm-catalog.json)，由 [`src/engine/targetRegions.ts`](src/engine/targetRegions.ts) 与 `src-tauri/src/debug_session.rs` 共同读取，禁止在前端与 Rust 侧分别硬编码地址表。
 
 ---
 

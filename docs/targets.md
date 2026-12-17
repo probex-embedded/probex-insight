@@ -11,14 +11,15 @@ ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **
 | **HPM5100 系列** | 1 | RV32IMAFC + Zba/Zbb/Zbc/Zbs + XAndes（D25，单精度 FPU） | `hpm5100evk`（支持 cJTAG OScan1） | `hpm5151` | RAM 下载 + 统一 XPI Flash（`0xF00E0000`，`0xFCF90002 / 0x5 / 0x1000`）；复位策略 `ndm` |
 | **HPM5300 系列** | 1 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D25） | `hpm5301evklite`、`hpm5300evk` | `hpm5301` / `hpm5361` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90002 / 0x5 / 0x1000`） |
 | **HPM5E00 系列** | 1 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm5e00evk` | `hpm5e31` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，支持 `0x80000000` 与混合 Bank `0xB0000000`） |
-| **HPM6200 系列** | 1 | RV32IMAFDC + XAndes（D45） | `hpm6200evk` | `hpm6280` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`） |
+| **HPM6200 系列** | 1–2 | RV32IMAFDC + XAndes（D45） | `hpm6200evk` | `hpm6280` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`） |
 | **HPM6300 系列** | 1 | RV32IMAFDC + XAndes（D45） | `hpm6300evk` | `hpm6360` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`） |
-| **HPM6700/6400 系列** | 1–2 | RV32IMAFDC + XAndes（D45） | `hpm6750evk`、`hpm6750evk2`、`hpm6750evkmini` | `hpm6750` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`）；双核型号支持 CPU1 停驻释放 `rom-park-v1` |
+| **HPM6700/6400 系列** | 1–2 | RV32IMAFDC + XAndes（D45） | `hpm6750evk`、`hpm6750evk2`、`hpm6750evkmini` | `hpm6750` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`）；HPM6750 系列双核型号支持 CPU1 停驻释放 `rom-park-v1`（其他双核型号可切换 Hart，停驻释放待实板验证） |
 | **HPM6800 系列** | 1 | RV32IMAFDC + XAndes（D45） | `hpm6800evk` | `hpm6880` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90001 / 0x7 / 0x0`） |
 | **HPM6E00 系列** | 2 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm6e00evk` | `hpm6e80` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90001 / 0x7 / 0x0`） |
-| **HPM6P00 系列** | 1 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm6p00evk` | `hpm6p81` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90002 / 0x5 / 0x1000`） |
+| **HPM6P00 系列** | 1–2 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm6p00evk` | `hpm6p81` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90002 / 0x5 / 0x1000`） |
 
 > **说明**
+> - **实板验证状态**：当前公开提交记录中包含实板回归结果的平台为 **HPM5100EVK**（ProbeX OB，25 MHz JTAG，含 5 kHz 波形采样）与 **HPM6E00EVK**（ProbeX Lite，20 MHz JTAG，含时钟回退与波形采样）。其余目录目标已通过目录参数、内存/缓存策略、XPI 配置与脚本化测试校验，但未逐一列入公开实板回归记录；在实板上使用前请按第 5 节流程验证。
 > - **统一 XPI Flash 加载器与自动探测**：HPMicro 全系列目录目标共用同一个位置无关的 RV32 统一加载器镜像 [`public/loaders/hpm_xpi_flash.bin`](../public/loaders/hpm_xpi_flash.bin)（SHA-256 校验固定）。运行时由 [`src/engine/hpmXpiLoader.ts`](../src/engine/hpmXpiLoader.ts) 传入目标显式声明的 `flash_init(flash_base, header, opt0, opt1, controller_base)` 配置参数，经目标 BootROM API 自动探测板载 NOR Flash 的容量、页大小与扇区大小（`flash_get_info`），再执行增量擦除、编程与回读校验，并在加载器占用 Core 0 ILM 时优先使用 Program Buffer 访问 CPU 本地内存。
 > - **调试接口**：HPMicro 全系列支持 4 线 JTAG；仅 **HPM5100 系列**支持 2 线 cJTAG（OScan1），其余系列（含 HPM6200、HPM6700/6400 等）均不支持 cJTAG。
 > - **芯片模式与开发板模式的区别**：开发板模式额外声明板载 NOR Flash 标称容量，下载前即可按板卡容量静态预检；芯片模式适用于自定义板卡，静态放行控制器地址窗口并在连接后以 `flash_get_info` 实测容量为准校验镜像范围。

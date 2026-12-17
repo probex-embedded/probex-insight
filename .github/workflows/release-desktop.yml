@@ -73,7 +73,7 @@ jobs:
           releaseBody: |
             ## ProbeX Insight Desktop Release
             - Native USB WinUSB/nusb ProbeX V2.0 (`34b7:8003`) engine
-            - Built-in GDB RSP TCP Server (`127.0.0.1:3333`) with `vFlash*`, DWT watchpoints & RTOS threads
+            - Built-in loopback-only, thread-aware GDB RSP server (`127.0.0.1:3333`); `vFlash` is not supported — flash with the workbench instead
             - Linux users: install `99-probex-usb.rules` to `/etc/udev/rules.d/` and run `sudo udevadm control --reload-rules && sudo udevadm trigger`
           releaseDraft: true
           prerelease: false
