@@ -25,6 +25,7 @@ export interface CortexCatalogDevice {
     helium: 'no' | 'optional' | 'yes' | 'unknown';
     cache: 'no' | 'optional' | 'yes' | 'unknown';
     dataWatchpoints: 'none' | 'limited' | 'full' | 'unknown';
+    cpuidPart: number | null;
   };
   banks: CortexCatalogBank[];
   hasScript: boolean;

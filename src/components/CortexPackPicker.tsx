@@ -176,6 +176,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
                   <div className="flex shrink-0 items-center gap-1">
                     {device.coreProfile.trustZone === 'optional' && <Badge tone="neutral">TZ?</Badge>}
                     {device.coreProfile.trustZone === 'unknown' && <Badge tone="neutral">TZ?</Badge>}
+                    {device.coreProfile.cpuidPart === null && <Badge tone="neutral">ID?</Badge>}
                     {device.hasScript && <Badge tone="neutral">script</Badge>}
                     {device.hasDfpFlash && <Badge tone="neutral">DFP</Badge>}
                     {device.banks.length > 0 && <Badge tone="neutral">FLM</Badge>}

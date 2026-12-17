@@ -1083,6 +1083,7 @@ impl<'a> Arm<'a> {
             ("M35P", 0xd31),
             ("M55", 0xd22),
             ("M85", 0xd23),
+            ("M52", 0xd24),
         ];
         let family = name
             .strip_prefix("CORTEX-")
@@ -1094,6 +1095,10 @@ impl<'a> Arm<'a> {
                     "Cortex core mismatch: {name}, CPUID part {part:#05x}"
                 ));
             }
+        } else if name.starts_with("CORTEX-M") || name.starts_with("STAR-MC") {
+            return Err(format!(
+                "Core identity for {name} is not verified by this engine (CPUID part {part:#05x}); refusing to program"
+            ));
         }
         Ok(())
     }

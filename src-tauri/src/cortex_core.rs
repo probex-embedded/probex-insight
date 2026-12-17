@@ -45,6 +45,8 @@ pub struct CortexCoreProfile {
     pub helium: FeatureSupport,
     pub cache: FeatureSupport,
     pub data_watchpoints: WatchpointSupport,
+    /// ARM CPUID part number verified by the engine, when it is documented.
+    pub cpuid_part: Option<u16>,
 }
 
 fn profile(
@@ -66,13 +68,31 @@ fn profile(
         helium,
         cache,
         data_watchpoints,
+        cpuid_part: None,
+    }
+}
+
+pub fn cpuid_part(core: &str) -> Option<u16> {
+    match core.trim().to_ascii_uppercase().as_str() {
+        "CORTEX-M0" => Some(0xc20),
+        "CORTEX-M0+" | "CORTEX-M0PLUS" => Some(0xc60),
+        "CORTEX-M3" => Some(0xc23),
+        "CORTEX-M4" => Some(0xc24),
+        "CORTEX-M7" => Some(0xc27),
+        "CORTEX-M23" => Some(0xd20),
+        "CORTEX-M33" => Some(0xd21),
+        "CORTEX-M35P" => Some(0xd31),
+        "CORTEX-M55" => Some(0xd22),
+        "CORTEX-M85" => Some(0xd23),
+        "CORTEX-M52" => Some(0xd24),
+        _ => None,
     }
 }
 
 /// Resolve only documented Arm core names. Vendor cores with similar names are
 /// deliberately unknown until their own architecture statement is supplied.
 pub fn core_profile(core: &str) -> CortexCoreProfile {
-    match core.trim().to_ascii_uppercase().as_str() {
+    let mut result = match core.trim().to_ascii_uppercase().as_str() {
         "CORTEX-M0" => profile(
             "Cortex-M0",
             CortexArchitecture::ArmV6M,
@@ -193,7 +213,9 @@ pub fn core_profile(core: &str) -> CortexCoreProfile {
             FeatureSupport::Unknown,
             WatchpointSupport::Unknown,
         ),
-    }
+    };
+    result.cpuid_part = cpuid_part(core);
+    result
 }
 
 #[cfg(test)]
@@ -218,6 +240,14 @@ mod tests {
         }
         assert_eq!(core_profile("Cortex-M3").trust_zone, FeatureSupport::No);
         assert_eq!(core_profile("Cortex-M0+").trust_zone, FeatureSupport::No);
+    }
+
+    #[test]
+    fn known_cores_have_documented_cpuid_parts_and_vendor_cores_do_not() {
+        assert_eq!(core_profile("Cortex-M52").cpuid_part, Some(0xd24));
+        assert_eq!(core_profile("Cortex-M85").cpuid_part, Some(0xd23));
+        assert_eq!(core_profile("Cortex-M42").cpuid_part, None);
+        assert_eq!(core_profile("STAR-MC1").cpuid_part, None);
     }
 
     #[test]
