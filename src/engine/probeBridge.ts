@@ -55,12 +55,13 @@ export function createGdbLog(
   };
 }
 
-export const PROBEX_LINUX_UDEV_RULES = `# ProbeX Insight — Linux udev Rules for Non-Root USB Access
+export const PROBEX_LINUX_UDEV_RULES = `# SPDX-License-Identifier: BSD-3-Clause
+# ProbeX Insight — Linux udev Rules for Non-Root USB Access
 # Install:
 #   sudo cp 99-probex-usb.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 
-# ProbeX PLUS / ProbeX OB / HSLink Pro (VID 0x34B7, PID 0x8003, WinUSB Bulk)
+# ProbeX PLUS / ProbeX OB / HSLink Pro (VID 0x34B7, PID 0x8003, WinUSB Bulk Interface)
 SUBSYSTEM=="usb", ATTR{idVendor}=="34b7", ATTR{idProduct}=="8003", MODE="0666", GROUP="plugdev", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTR{idVendor}=="34b7", MODE="0666", GROUP="plugdev", TAG+="uaccess"
 

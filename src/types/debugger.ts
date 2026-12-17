@@ -267,8 +267,6 @@ export interface ParsedElfImage {
   id: string;
   fileName: string;
   fileSize: number;
-  isBuiltIn: boolean;
-  builtInProfile?: 'cortex-m4-pid' | 'rv32gcb-foc';
   header: ElfHeader;
   programHeaders: ElfProgramHeader[];
   sections: ElfSectionHeader[];

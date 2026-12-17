@@ -25,9 +25,6 @@ import {
   flashExternalFile,
   importSvdFile,
   jumpToAddress,
-  loadCmsisPack,
-  loadFlmFile,
-  massEraseChip,
   mountLocalFolder,
   openWorkspaceFiles,
   refreshPeripheralFromHardware,
@@ -51,11 +48,9 @@ import {
   togglePeriodicStream,
   toggleWatchpoint,
   toggleWireCapture,
-  unlockChipRdp,
   writeRegister,
 } from '../controllers';
 import { callerRegisters } from '../engine/codeNavigation';
-import { resolveBuiltinFlashDriver } from '../engine/flashProgrammer';
 import { telemetryBus } from '../services/telemetryBus';
 import {
   computeActiveSourceFiles,
@@ -416,9 +411,6 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
   const importFailed = useFirmwareStore((s) => s.importFailed);
   const isParsingElf = useFirmwareStore((s) => s.isParsingElf);
   const offlineCrashDump = useFirmwareStore((s) => s.offlineCrashDump);
-  const loadedFlm = useFirmwareStore((s) => s.loadedFlm);
-  const loadedPack = useFirmwareStore((s) => s.loadedPack);
-  const setLoadedFlm = useFirmwareStore((s) => s.setLoadedFlm);
 
   const probe = useSessionStore((s) => s.probe);
   const probexSession = useSessionStore((s) => s.probexSession);
@@ -454,7 +446,6 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
         ? '地址无效'
         : downloadPlan?.label;
   const destinationHint = downloadPlan?.error ?? downloadPlan?.detail;
-  const builtinFlashDriver = useMemo(() => resolveBuiltinFlashDriver(selectedChipId), [selectedChipId]);
 
   return (
     <Suspense fallback={<PanelLoadingFallback />}>
@@ -475,21 +466,16 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
         onSendRawFrame={sendRawProbeXFrame}
         onClearPackets={clearPackets}
         flashProgress={flashProgress}
-        loadedFlm={loadedFlm}
         isFlashing={isFlashing}
         downloadReady={canDownload}
         downloadSummary={[destination, destinationHint].filter(Boolean).join(' · ')}
         onFlashCurrentElf={flashCurrentElf}
         onFlashExternalFile={flashExternalFile}
         firmwareName={elf.fileSize ? elf.fileName : ''}
-        onLoadFlmFile={(file) => void loadFlmFile(file)}
-        onClearFlm={() => setLoadedFlm(null)}
         selectedChipId={selectedChipId}
         onSelectChip={setSelectedChipId}
         onConnectUnderReset={connectUnderReset}
         onExportDiagnostics={exportDiagnostics}
-        loadedPack={loadedPack}
-        onLoadCmsisPack={(file) => void loadCmsisPack(file)}
         coreSlots={coreSlots}
         activeCoreIndex={activeCoreIndex}
         onSelectCore={asyncCallback(selectCore)}
@@ -500,9 +486,6 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
         onRunInitScript={runInitScript}
         gpioPins={gpioPins}
         onToggleGpioPin={toggleGpioPin}
-        builtinFlashDriverName={builtinFlashDriver?.familyName ?? null}
-        onMassEraseChip={massEraseChip}
-        onUnlockChipRdp={unlockChipRdp}
       />
     </Suspense>
   );

@@ -12,9 +12,11 @@
     "clean": "rm -rf dist",
     "lint": "node node_modules/typescript-native/bin/tsc --noEmit && eslint . --max-warnings 0",
     "test": "tsx --test tests/engine.test.ts tests/probex-ob.test.ts tests/workbench.test.ts tests/hpmXpiOptions.test.ts tests/browserDwarfSource.test.ts tests/svdParser.test.ts",
+    "hil:preflight": "node scripts/hil-preflight.mjs",
     "icons": "node scripts/generate-icons.mjs",
     "tauri:dev": "node scripts/tauri-cli.mjs dev",
-    "tauri:build": "node scripts/tauri-cli.mjs build"
+    "tauri:build": "node scripts/tauri-cli.mjs build",
+    "hil:ob": "tsx scripts/hil-hpm5100evk.ts"
   },
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.3.1",
@@ -31,6 +33,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@tauri-apps/cli": "2.13.1",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -41,8 +44,8 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "~6.0.0",
-    "typescript-native": "npm:typescript@7.0.2",
-    "typescript-eslint": "8.76.0"
+    "typescript-eslint": "8.76.0",
+    "typescript-native": "npm:typescript@7.0.2"
   },
   "engines": {
     "node": "^22.18.0 || >=24.11.0"

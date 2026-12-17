@@ -370,7 +370,22 @@ export async function performMcp(command: Command, enabled: () => boolean) {
         throw Error('Hardware watch requires an aligned 1, 2 or 4 byte RAM local');
       published(await runHardwareGoal(address, Number(before.stopId.split('/')[2]), initial?.size));
     } else {
-      await controlStep(mode, 'mcp', published);
+      // Re-check the exact stop this MCP command was validated against when the
+      // queued job actually starts, not only when it was enqueued.
+      const fresh = () =>
+        client === telemetryBus.probexClient &&
+        useDebugStore.getState().snapshot === prev &&
+        useFirmwareStore.getState().elf === fw.elf &&
+        useSessionStore.getState().selectedChipId === before.target &&
+        (before.hart === undefined || client?.getActiveCoreIndex() === before.hart);
+      const executed = await controlStep(mode, 'mcp', published, fresh);
+      if (!executed)
+        throw Error(
+          text(
+            '排队的单步因停机现场已变化而取消',
+            'Queued step discarded: the stop changed before execution',
+          ),
+        );
     }
     const after = await session();
     if (

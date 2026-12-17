@@ -141,8 +141,6 @@ export function parseElfBinary(
     debug?: import('./nativeDebug').NativeMetadata;
     decompressedSections?: Record<string, Uint8Array>;
     id?: string;
-    isBuiltIn?: boolean;
-    builtInProfile?: 'cortex-m4-pid' | 'rv32gcb-foc';
     sourceFiles?: SourceFile[];
   }
 ): ParsedElfImage {
@@ -684,67 +682,10 @@ export function parseElfBinary(
     }
   }
 
-  // Built-in demo firmwares: provide rich struct type metadata matching live SRAM layout
-  if (!dwarfTypes && options?.builtInProfile === 'cortex-m4-pid') {
-    dwarfTypes = {
-      PidController_t: {
-        name: 'PidController_t',
-        byteSize: 32,
-        kind: 'struct',
-        fields: [
-          { name: 'setpoint_rpm', offset: 0, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'motor_rpm', offset: 4, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'pwm_duty_pct', offset: 8, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'phase_current_a', offset: 12, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'kp', offset: 16, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'ki', offset: 20, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'kd', offset: 24, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'mosfet_temp_c', offset: 28, typeName: 'float', byteSize: 4, kind: 'float' },
-        ],
-      },
-    };
-    dwarfVariables = [
-      {
-        name: 'g_pid_ctx',
-        address: 0x20000000,
-        typeName: 'PidController_t',
-        byteSize: 32,
-        scope: 'global',
-      },
-    ];
-  } else if (!dwarfTypes && options?.builtInProfile === 'rv32gcb-foc') {
-    dwarfTypes = {
-      FocEstimator_t: {
-        name: 'FocEstimator_t',
-        byteSize: 36,
-        kind: 'struct',
-        fields: [
-          { name: 'pitch_deg', offset: 0, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'gyro_dps', offset: 4, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'iq_amp', offset: 8, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'svpwm_duty', offset: 12, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'kalman_q', offset: 24, typeName: 'float', byteSize: 4, kind: 'float' },
-          { name: 'atomic_ticks', offset: 32, typeName: 'uint32_t', byteSize: 4, kind: 'uint' },
-        ],
-      },
-    };
-    dwarfVariables = [
-      {
-        name: 'g_foc_ctx',
-        address: 0x80000000,
-        typeName: 'FocEstimator_t',
-        byteSize: 36,
-        scope: 'global',
-      },
-    ];
-  }
-
   return {
     id: options?.id ?? `elf-${Date.now()}`,
     fileName,
     fileSize: rawBytes.byteLength,
-    isBuiltIn: options?.isBuiltIn ?? false,
-    builtInProfile: options?.builtInProfile,
     header,
     programHeaders,
     sections,

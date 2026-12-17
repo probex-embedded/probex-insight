@@ -13,7 +13,9 @@ import {
   type BrowserFileHandleLike,
 } from '../src/engine/browserSourceFs';
 import { parseDwarfLineSection } from '../src/engine/dwarfLineParser';
+import { deflateSync } from 'node:zlib';
 import { parseElfAsync } from '../src/engine/elfAsyncLoader';
+import { decompressElfDebugSections, MAX_DEBUG_SECTION_BYTES } from '../src/engine/elfDecompress';
 import { sourceCandidates } from '../src/engine/sourcePaths';
 
 function makeMockDir(name: string, tree: Record<string, unknown>): BrowserDirectoryHandleLike {
@@ -186,16 +188,68 @@ test('parseDwarfLineSection joins DWARF v4 comp_dir and normalizes relative path
   assert.equal(parsed.addressToLine.get(0x80000000)?.path, '/home/dev/project/inc/foo.h');
 });
 
-test('parseElfAsync decompresses SHF_COMPRESSED DWARF5 debug sections in browser mode', async (t) => {
-  const fixture = path.resolve('build/phase1/npm/src-tauri/tests/fixtures/freertos6750/O2-dwarf5.elf');
-  if (!fs.existsSync(fixture)) {
-    t.skip('compressed DWARF5 fixture not present in this checkout');
-    return;
-  }
+test('parseElfAsync decompresses SHF_COMPRESSED DWARF5 debug sections in browser mode', async () => {
+  const fixture = path.resolve('src-tauri/tests/fixtures/freertos6750/O2-dwarf5.elf');
+  assert.ok(fs.existsSync(fixture), 'tracked compressed DWARF5 fixture is required');
   const bytes = new Uint8Array(fs.readFileSync(fixture));
   const elf = await parseElfAsync(bytes, 'O2-dwarf5.elf');
   assert.ok(elf.dwarfStats, 'expected SHF_COMPRESSED .debug_line to be decompressed and parsed');
   assert.ok(elf.dwarfStats.unitCount >= 9);
   assert.ok(elf.dwarfStats.mappedAddresses > 1000);
   assert.ok(elf.dwarfStats.files.some((f) => f.endsWith('main.c')));
+});
+
+function compressedDebugElf(declared: number, payload: Uint8Array): Uint8Array {
+  const names = Buffer.from('\0.shstrtab\0.debug_line\0');
+  const shstrOffset = 52;
+  const sectionOffset = shstrOffset + names.length;
+  const header = Buffer.alloc(12);
+  header.writeUInt32LE(1, 0); // ELFCOMPRESS_ZLIB
+  header.writeUInt32LE(declared >>> 0, 4);
+  header.writeUInt32LE(1, 8);
+  const sectionData = Buffer.concat([header, payload]);
+  const shoff = sectionOffset + sectionData.length;
+  const out = Buffer.alloc(shoff + 3 * 40);
+  out.write('\x7fELF', 0, 'latin1');
+  out[4] = 1; // ELFCLASS32
+  out[5] = 1; // little-endian
+  out[6] = 1;
+  out.writeUInt16LE(1, 16); // ET_REL
+  out.writeUInt16LE(243, 18); // EM_RISCV
+  out.writeUInt32LE(1, 20);
+  out.writeUInt32LE(shoff, 32);
+  out.writeUInt16LE(52, 40);
+  out.writeUInt16LE(40, 46); // e_shentsize
+  out.writeUInt16LE(3, 48);
+  out.writeUInt16LE(1, 50);
+  names.copy(out, shstrOffset);
+  sectionData.copy(out, sectionOffset);
+  out.writeUInt32LE(1, shoff + 40); // .shstrtab
+  out.writeUInt32LE(3, shoff + 40 + 4); // SHT_STRTAB
+  out.writeUInt32LE(shstrOffset, shoff + 40 + 16);
+  out.writeUInt32LE(names.length, shoff + 40 + 20);
+  out.writeUInt32LE(11, shoff + 80); // .debug_line
+  out.writeUInt32LE(1, shoff + 80 + 4);
+  out.writeUInt32LE(0x800, shoff + 80 + 8); // SHF_COMPRESSED
+  out.writeUInt32LE(sectionOffset, shoff + 80 + 16);
+  out.writeUInt32LE(sectionData.length, shoff + 80 + 20);
+  return out;
+}
+
+test('browser ELF decompression enforces declared and global section size limits', async () => {
+  const content = Buffer.from('hello debug section');
+  const valid = await decompressElfDebugSections(
+    compressedDebugElf(content.length, deflateSync(content)),
+  );
+  assert.deepEqual(Buffer.from(valid['.debug_line']!), content);
+  // Header declares a section larger than the global cap: skipped before inflating.
+  const oversized = await decompressElfDebugSections(
+    compressedDebugElf(MAX_DEBUG_SECTION_BYTES + 1, deflateSync(content)),
+  );
+  assert.deepEqual(Object.keys(oversized), []);
+  // Header lies about the inflated size: streamed output is cut off at the declared bound.
+  const bomb = await decompressElfDebugSections(
+    compressedDebugElf(4, deflateSync(Buffer.alloc(4096))),
+  );
+  assert.deepEqual(Object.keys(bomb), []);
 });

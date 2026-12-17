@@ -419,6 +419,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
     }
   }, [rearmNonce, trigger?.mode, trigger?.channelId, trigger?.edge, trigger?.level]);
 
+  const syncCanvasSizeRef = useRef<() => void>(() => {});
   // ResizeObserver: allocate canvas backing store ONLY when container size or DPR changes
   useEffect(() => {
     const container = containerRef.current;
@@ -438,10 +439,16 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       }
     };
 
+    syncCanvasSizeRef.current = syncSize;
     syncSize();
     const ro = new ResizeObserver(syncSize);
     ro.observe(container);
-    return () => ro.disconnect();
+    window.addEventListener('resize', syncSize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', syncSize);
+      syncCanvasSizeRef.current = () => {};
+    };
   }, []);
 
   // Helper to materialize a single sample at window-relative index
@@ -584,6 +591,10 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
 
       const canvas = canvasRef.current;
       if (!canvas) return;
+      // Panels can mount hidden (inactive dock tab / just-opened perspective)
+      // and a missed resize callback must not leave the scope blank until the
+      // next layout change; re-measure on the next frame while unsized.
+      if (sizeRef.current.width <= 0 || sizeRef.current.height <= 0) syncCanvasSizeRef.current();
       const { width, height, dpr, version: sizeVer } = sizeRef.current;
       if (width <= 0 || height <= 0) return;
 

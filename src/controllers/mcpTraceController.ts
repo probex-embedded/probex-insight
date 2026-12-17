@@ -215,6 +215,7 @@ export async function performTrace(
   }
   if (new Set(points.map((p) => p.address)).size !== points.length) throw Error('Duplicate trigger address');
   const counter = health ? writeTarget(elf, undefined, args.counter!, chip, hart) : undefined;
+  if (health && !client.features.progbuf) throw Error('Program Buffer required');
   if (health && !counter) throw Error('Expected a global RAM counter');
   history.plan = undefined;
   const initial = await record(stopId, watch ?? counter);

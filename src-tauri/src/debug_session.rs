@@ -193,12 +193,12 @@ pub(crate) fn known_map(id: &str) -> bool {
     ram_regions(id).is_some()
 }
 
-pub(super) fn expression_base(map: &str, addr: u32) -> Option<u32> {
+pub(super) fn expression_base(map: &str, hart: u32, addr: u32) -> Option<u32> {
     let region = ram_regions(map)?
         .iter()
         .find(|r| addr >= r.start && addr < r.end)?;
     let base = (addr & !3).min(region.end.checked_sub(8)?);
-    cpu_span(map, 0, base, 8).then_some(base)
+    cpu_span(map, hart, base, 8).then_some(base)
 }
 
 // DM_READV uses halted CPU addresses, never SBA aliases.
@@ -813,10 +813,13 @@ mod tests {
         assert_eq!(live_bus("hpm5361", 0xf0400000, 4), Some(0xf0400000));
         assert_eq!(live_bus("hpm6880", 0xf0400000, 4), Some(0xf0400000));
         assert_eq!(live_bus("hpm6e80", 0x200000, 4), Some(0x200000));
-        assert_eq!(expression_base("hpm6750", 0xbffff), Some(0xbfff8));
-        assert_eq!(expression_base("hpm6750", 0xc0000), None);
-        assert_eq!(expression_base("hpm6750", 0x200000), None);
-        assert_eq!(expression_base("unknown", 0x200000), None);
+        assert_eq!(expression_base("hpm6750", 0, 0xbffff), Some(0xbfff8));
+        assert_eq!(expression_base("hpm6750", 1, 0xbffff), Some(0xbfff8));
+        assert_eq!(expression_base("hpm6750", 0, 0xc0000), None);
+        assert_eq!(expression_base("hpm6750", 0, 0x200000), None);
+        // A hart without a declared bus alias cannot fall back to another hart's map.
+        assert_eq!(expression_base("hpm6750", 2, 0xbffff), None);
+        assert_eq!(expression_base("unknown", 0, 0x200000), None);
         assert_eq!(live_bus("", 0x200000, 4), None);
     }
 

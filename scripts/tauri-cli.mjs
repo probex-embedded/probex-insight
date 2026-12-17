@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: BSD-3-Clause
-// Wrapper around `@tauri-apps/cli` that keeps `sudo npm run tauri:build` working.
+// Wrapper around the pinned local `@tauri-apps/cli` devDependency that keeps
+// `sudo npm run tauri:build` working without downloading an unpinned CLI.
 //
 // Running the Tauri CLI via sudo is a common workaround when the desktop session
 // has exhausted the per-user inotify instance limit. However, sudo resets HOME
@@ -83,10 +84,18 @@ if ((sudoUser || process.getuid?.() === 0) && !env.RUSTUP_HOME) {
 }
 
 const useCustomCli = Boolean(env.TAURI_CLI);
-const command = useCustomCli ? env.TAURI_CLI : 'npx';
-const commandArgs = useCustomCli
-  ? args
-  : ['--yes', '@tauri-apps/cli@2', ...args];
+const localCli = path.join(
+  rootDir,
+  'node_modules',
+  '.bin',
+  process.platform === 'win32' ? 'tauri.cmd' : 'tauri',
+);
+if (!useCustomCli && !existsSync(localCli)) {
+  console.error('Missing local @tauri-apps/cli. Run npm ci/install first.');
+  process.exit(1);
+}
+const command = useCustomCli ? env.TAURI_CLI : localCli;
+const commandArgs = args;
 
 const result = spawnSync(command, commandArgs, {
   cwd: rootDir,

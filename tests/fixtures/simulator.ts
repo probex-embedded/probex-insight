@@ -20,6 +20,8 @@ import {
   WaveformSample,
 } from '../../src/types/debugger';
 import { RtosTraceEngine } from './rtosEngine';
+
+type SimElf = ParsedElfImage & { builtInProfile?: 'cortex-m4-pid' | 'rv32gcb-foc' };
 import {
   buildNominalFaultReport,
   decodeArmFault,
@@ -61,7 +63,7 @@ function decodeXpsr(val: number): RegisterBitField[] {
 }
 
 export class McuSimulator {
-  private elf: ParsedElfImage;
+  private elf: SimElf;
   private memoryRegions: MemoryRegionSlice[] = [];
   private registers: RegisterInfo[] = [];
   private peripherals: PeripheralDef[] = [];
@@ -91,7 +93,7 @@ export class McuSimulator {
   private rtosEngine: RtosTraceEngine;
   private faultReport!: FaultDiagnosticReport;
 
-  constructor(elf: ParsedElfImage) {
+  constructor(elf: SimElf) {
     this.elf = elf;
     this.rtosEngine = new RtosTraceEngine(elf, 'freertos');
     this.reset();

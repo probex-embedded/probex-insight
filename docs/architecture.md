@@ -16,8 +16,7 @@ flowchart TB
   end
 
   subgraph Shared["单一真相源配置（Rust 与 TypeScript 直接共享）"]
-    TargetMem["src-tauri/src/hpm-catalog.json\n（全系列 RAM 区间 / 缓存属性 / XPI 参数）"]
-    Catalog["src-tauri/src/hpm-catalog.json\n（HPMicro 全系列 SoC 与板级目录）"]
+    Catalog["src-tauri/src/hpm-catalog.json\n（HPMicro 全系列 SoC/开发板目录、RAM 区间 / 缓存属性 / XPI 参数）"]
   end
 
   subgraph Rust["Tauri v2 Rust 原生引擎（src-tauri/src）"]
@@ -26,7 +25,7 @@ flowchart TB
     Image["DebugImage（object + gimli）\nDWARF4/5 行号 · CFI 栈回溯 · entry_value / piece 还原"]
     GDB["内置 GDB RSP Server（rsp.rs + gdb_threads.rs + rv32.rs）\n共享硬件触发器池 · RTOS 线程感知"]
     MCP["内置 MCP Server（mcp.rs）\n本机 Streamable HTTP · Bearer 鉴权"]
-    Files["WorkspaceFiles（rfd 能力句柄）\n无 JS 路径注入 · 稳定读写校验 · 自动 DWARF 源码读取"]
+    Files["WorkspaceFiles（不透明句柄 + DWARF 源码校验）\n文件名/扩展名/大小校验 · 稳定读写校验"]
     UART["原生串口（serialport）"]
   end
 
@@ -58,7 +57,7 @@ flowchart TB
 
 - **桌面内容安全策略**（[tauri.conf.json](../src-tauri/tauri.conf.json)）限制脚本来源，禁用嵌入框架、插件和表单提交。保留 Tauri IPC、ELF Worker、界面动态样式和用户配置的 WebSocket 调试桥连接。WebSocket 目标未限定主机。本机 MCP 仍只绑定回环地址。
 
-- **无路径遍历的原生文件句柄**（`src-tauri/src/workspace_files.rs`）：JavaScript 从不向 Rust 传递任意绝对路径；用户通过原生对话框选中的文件与 DWARF 校验通过的本地源文件均以不透明数字句柄管理，且读前后双检文件大小与修改时间戳（`stable_read`），防止编译中途读入半成品 ELF。
+- **原生文件访问边界**（`src-tauri/src/workspace_files.rs`）：用户通过原生对话框选中的文件以不透明数字句柄管理；DWARF 自动加载的源文件由前端传入路径，但 Rust 校验它与行表源文件名一致、拒绝隐藏路径段、仅允许 `.c/.cc/.cpp/.h/.hpp/.s/.rs` 等源码扩展名且单文件不超过 512 KiB；选中文件与源码均读前后双检文件大小与修改时间戳（`stable_read`），防止编译中途读入半成品。ELF 仅接受二进制 IPC 与原生选择器，不接受任意路径。
 - **RISC-V 缓存一致性与 Fail-Closed**：未在 `hpm-catalog.json` 中标记为非缓存（`uncached`）且未由 ELF `.noncacheable*` 显式声明的 RAM 区域默认禁止后台 SBA 读取，停机统一经 Program Buffer 获取 CPU 视角真实值。
 - **AI 调试权限分级隔离**（`src-tauri/src/mcp.rs`）：默认只读；单步、硬件运行、RAM 镜像重新下载（按完整 SHA-256 审批，永不允许 Flash 擦写或任意地址写入）均需用户在桌面端显式勾选；每次启动生成独立 Bearer Token，仅绑定 127.0.0.1，拒绝局域网启动参数和浏览器 `Origin` 请求。
 

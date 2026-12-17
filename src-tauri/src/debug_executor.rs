@@ -663,11 +663,12 @@ async fn evaluate<T>(
     state: &ProbeXUsbState,
     h: &mut ActiveUsbHandle,
     sample: &Sample,
-    spans: &[(u32, u8)],
+    plan: &StepPlan,
     hits: u32,
     timings: &mut Vec<(u8, u64)>,
     run: impl Fn(&crate::debug_eval::Context) -> Result<T, String>,
 ) -> Result<T, String> {
+    let hart = h.engine.selected_hart();
     let image = state.images.current();
     let (regs, stack, watch) = sample;
     let stop = image.as_ref().map(|img| {
@@ -685,7 +686,7 @@ async fn evaluate<T>(
                 memory.push((regs[2], data.as_slice()))
             }
             let mut bytes = watch.as_slice();
-            for &(address, size) in spans {
+            for &(address, size) in &plan.watches {
                 if bytes.len() < size as usize {
                     return Err("Missing watch bytes".into());
                 }
@@ -708,7 +709,7 @@ async fn evaluate<T>(
         if extra.len() >= 8 {
             return result;
         }
-        let Some(base) = session::expression_base(&h.workbench.memory, addr) else {
+        let Some(base) = session::expression_base(&plan.memory, hart, addr) else {
             return result;
         };
         if extra.iter().any(|(a, _)| *a == base) {
@@ -732,13 +733,13 @@ pub async fn probex_evaluate(
     pc: u32,
     expr: String,
     batch: Option<(u64, Vec<String>)>,
+    memory: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let mut guard = state.active.lock().await;
     state.order()?.verify(session_id)?;
     state.images.get(image_id)?;
     let h = guard.as_mut().ok_or("USB closed")?;
-    if !h.workbench.enabled
-        || !h.engine.hart_zero_halted()
+    if !h.engine.halted()
         || h.engine.temporary
         || h.engine.programming
         || h.engine.gdb_active()
@@ -746,15 +747,32 @@ pub async fn probex_evaluate(
     {
         return Err("Expected idle halted session".into());
     }
-    let (sample, spans) = match h.current_snapshot() {
+    let hart = h.engine.selected_hart();
+    // An explicit, known memory map lets evaluation work outside a managed
+    // hart-0 workbench session (e.g. selected secondary hart on dual-core SoCs).
+    let memory_map = match memory.filter(|map| session::known_map(map)) {
+        Some(map) => map,
+        None if h.workbench.enabled => h.workbench.memory.clone(),
+        None => return Err("Missing target memory map".into()),
+    };
+    let (sample, plan) = match h.current_snapshot() {
         Some(s) => (
             (s.registers.clone(), s.stack.clone(), s.watch_data.clone()),
-            s.watches.clone(),
+            StepPlan {
+                memory: memory_map.clone(),
+                run_hart: Some(hart),
+                watches: s.watches.clone(),
+                ..StepPlan::default()
+            },
         ),
-        None => (
-            sample_stop(&state, h, &StepPlan::default(), &mut vec![]).await?,
-            vec![],
-        ),
+        None => {
+            let plan = StepPlan {
+                memory: memory_map.clone(),
+                run_hart: Some(hart),
+                ..StepPlan::default()
+            };
+            (sample_stop(&state, h, &plan, &mut vec![]).await?, plan)
+        }
     };
     if sample.0.get(32) != Some(&pc) {
         return Err("Stop changed".into());
@@ -767,9 +785,8 @@ pub async fn probex_evaluate(
             return Err("Stale or invalid expression batch".into());
         }
     }
-    let memory_map = h.workbench.memory.clone();
-    let snapshot_blocks = spans.len() + usize::from(sample.1.is_some());
-    let value = evaluate(&state, h, &sample, &spans, 0, &mut vec![], |ctx| {
+    let snapshot_blocks = plan.watches.len() + usize::from(sample.1.is_some());
+    let value = evaluate(&state, h, &sample, &plan, 0, &mut vec![], |ctx| {
         let Some((_, expressions)) = &batch else {
             return ctx.eval(&expr);
         };
@@ -791,7 +808,7 @@ pub async fn probex_evaluate(
                 })
                 .unwrap_or_else(|error| serde_json::json!({"ok":false,"error":error}));
             if let Some(addr) = ctx.missing.take() {
-                if session::expression_base(&memory_map, addr).is_some() {
+                if session::expression_base(&memory_map, hart, addr).is_some() {
                     missing = Some(addr);
                 }
             }
@@ -1555,7 +1572,7 @@ pub(super) async fn execute(
                                     state,
                                     h,
                                     &sample,
-                                    &plan.watches,
+                                    &plan,
                                     point.hit_count,
                                     &mut timings,
                                     |ctx| point.decide(ctx),

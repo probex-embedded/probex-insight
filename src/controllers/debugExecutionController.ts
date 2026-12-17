@@ -652,17 +652,24 @@ export async function controlStep(
   mode: StepMode,
   origin: 'ui' | 'mcp' = 'ui',
   onPublished?: (capture: ObStepCapture) => void,
-): Promise<void> {
+  fresh?: () => boolean,
+): Promise<boolean> {
   const c = telemetryBus.probexClient;
-  if (!c || !isHardwareProbeAttached()) return requireHardware();
-  if (!c.getSession()?.activeTransport?.rv?.step) return;
+  if (!c || !isHardwareProbeAttached()) {
+    requireHardware();
+    return false;
+  }
+  if (!c.getSession()?.activeTransport?.rv?.step) return false;
   const { elf } = useFirmwareStore.getState();
   const cache = telemetryBus.snapshotCache;
   const current = () => c === telemetryBus.probexClient && cache === telemetryBus.snapshotCache &&
     c.isConnected() && elf === useFirmwareStore.getState().elf && !useFirmwareStore.getState().offlineCrashDump &&
     !['running', 'uncertain'].includes(useDebugStore.getState().status) && !useSessionStore.getState().isFlashing &&
     !telemetryBus.controlPending;
-  if (!current()) return;
+  if (!current()) return false;
+  // A freshness-guarded command (MCP) must never merge into or queue behind an
+  // in-flight step: its expected stop would already be obsolete.
+  if (fresh && steps.busy) return false;
   if (!telemetryBus.executingStep) telemetryBus.controlEpoch++;
   const epoch = telemetryBus.controlEpoch;
   telemetryBus.executingStep = true;
@@ -681,12 +688,18 @@ export async function controlStep(
     if (valid()) for (const message of snapshot.messages ?? []) appendRttInfo(message, 'INFO');
     if (valid()) onPublished?.(snapshot);
   };
+  let ran = false;
   const execute = async (mode: StepMode, count: number, input: number) => {
     if (!valid()) return 0;
+    // A caller such as MCP can require the stop it observed at submission time.
+    // If a queued UI step moved the target first, drop this job without executing.
+    if (fresh && !fresh()) return 0;
     cancelTaskRefresh();
     const status = useDebugStore.getState().status;
     if (c.getSession()?.streaming) await c.stopPeriodicSampling();
     if (!valid()) return 0;
+    if (fresh && !fresh()) return 0;
+    ran = true;
     const native = nativeAllowed() && c.supportsCapture('step');
     const watches = nativeWatches();
     // Stopping periodic sampling may have just enabled native execution.
@@ -771,16 +784,21 @@ export async function controlStep(
     if (valid() && steps.busy) useDebugStore.setState({waitingForStep:true});
   }, 150) : undefined;
   try {
-    await steps.submit(mode, execute, nativeAllowed() && c.canPipelineSteps() ? {
-      async send(count, chain, input) {
-        if (!valid() || !nativeAllowed()) throw Error('Step session changed');
-        cancelTaskRefresh();
-        const captured = await c.tryObCapture('step', undefined, { watches: nativeWatches(), repeat: count, chain, input });
-        if (!captured) throw Error('Native step unavailable');
-        return captured;
-      },
-      publish,
-    } : undefined);
+    await steps.submit(
+      mode,
+      execute,
+      !fresh && nativeAllowed() && c.canPipelineSteps() ? {
+        async send(count, chain, input) {
+          if (!valid() || !nativeAllowed()) throw Error('Step session changed');
+          cancelTaskRefresh();
+          const captured = await c.tryObCapture('step', undefined, { watches: nativeWatches(), repeat: count, chain, input });
+          if (!captured) throw Error('Native step unavailable');
+          return captured;
+        },
+        publish,
+      } : undefined,
+      !!fresh,
+    );
   } catch (err) {
     if (epoch === telemetryBus.controlEpoch) {
       useUiStore.getState().setErrorBanner(String(err));
@@ -794,6 +812,7 @@ export async function controlStep(
       if (useDebugStore.getState().waitingForStep) useDebugStore.setState({waitingForStep:false});
     }
   }
+  return ran;
 }
 
 export async function writeRegister(name: string, value: number, valid?: () => boolean): Promise<void> {

@@ -231,16 +231,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   dbg.setSnapshot(nextSnap);
   dbg.setRttLogs(nextLogs);
 
-  if (nextElf.isBuiltIn) {
-    fw.setLocalSourceFiles([]);
-    const first = nextElf.sourceFiles[0];
-    if (first) {
-      const key = first.path || first.name;
-      fw.setSelectedSourcePath(key);
-      fw.setOpenSourcePaths([key]);
-      fw.setCodeViewMode((prev) => (prev === 'disassembly' ? 'mixed' : prev));
-    }
-  } else if (saved) {
+  if (saved) {
     const state = useFirmwareStore.getState();
     const files = computeActiveSourceFiles(nextElf, state.localSourceFiles, state.pathRules);
     const paths = files.map(f => f.path || f.name);

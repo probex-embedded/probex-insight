@@ -107,14 +107,16 @@ export abstract class SessionState extends RequestQueue {
     if (!(this.transport instanceof ProbeXTauriUsbTransport)) throw Error('No desktop session');
     await this.readySession();
     return this.transport.sessionCommand<(EvalResult & { expression: string })[]>('probex_evaluate', {
-      imageId, pc, expr: '', batch: [revision, expressions],
+      imageId, pc, expr: '', batch: [revision, expressions], memory: memoryProfile(this.targetId),
     });
   }
 
   async evaluate(imageId: number, pc: number, expr: string) {
     if (!(this.transport instanceof ProbeXTauriUsbTransport)) throw Error('No desktop session');
     await this.readySession();
-    return this.transport.sessionCommand<EvalResult>('probex_evaluate', { imageId, pc, expr });
+    return this.transport.sessionCommand<EvalResult>('probex_evaluate', {
+      imageId, pc, expr, memory: memoryProfile(this.targetId),
+    });
   }
   get features() { return rvCapabilities(this.rvCaps, this.session?.nativeCaps?.rv32Actions); }
 

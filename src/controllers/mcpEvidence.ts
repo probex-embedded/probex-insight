@@ -20,10 +20,78 @@ export type RecordEntry = {
   comparison?: { images: string; tasks: ReturnType<typeof import('./mcpStudy').compareEvidence>['tasks'] };
 };
 const key = 'probex.investigations.v1';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validComparison(value: unknown): boolean {
+  if (!isRecord(value) || typeof value.images !== 'string' || !Array.isArray(value.tasks)) return false;
+  return value.tasks.every(
+    (task) =>
+      isRecord(task) &&
+      typeof task.name === 'string' &&
+      [task.before, task.after, task.marginBefore, task.marginAfter].every(
+        (v) => v === undefined || v === null || typeof v === 'number',
+      ),
+  );
+}
+
+// Persisted evidence is plain localStorage JSON. Drop malformed or tampered
+// entries at load time so the investigation view never renders broken rows.
+export function parseEvidenceRows(raw: unknown): RecordEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const rows: RecordEntry[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    if (
+      typeof item.id !== 'string' ||
+      typeof item.started !== 'number' ||
+      !Number.isFinite(item.started) ||
+      typeof item.purpose !== 'string' ||
+      typeof item.action !== 'string' ||
+      typeof item.result !== 'string' ||
+      typeof item.category !== 'string' ||
+      typeof item.target !== 'string' ||
+      typeof item.elf !== 'string' ||
+      typeof item.elapsed !== 'number' ||
+      !Number.isFinite(item.elapsed) ||
+      typeof item.failed !== 'boolean' ||
+      !['image', 'stopId', 'pc', 'evidence', 'details'].every(
+        (field) => item[field] === undefined || typeof item[field] === 'string',
+      )
+    )
+      continue;
+    if (item.comparison !== undefined && !validComparison(item.comparison)) continue;
+    const entry: RecordEntry = {
+      id: item.id,
+      started: item.started,
+      purpose: item.purpose,
+      action: item.action,
+      result: item.result,
+      category: item.category,
+      target: item.target,
+      elf: item.elf,
+      elapsed: item.elapsed,
+      failed: item.failed,
+    };
+    if (typeof item.image === 'string') entry.image = item.image;
+    if (typeof item.stopId === 'string') entry.stopId = item.stopId;
+    if (typeof item.pc === 'string') entry.pc = item.pc;
+    if (typeof item.evidence === 'string') entry.evidence = item.evidence;
+    if (typeof item.details === 'string') entry.details = item.details;
+    if (item.comparison !== undefined)
+      entry.comparison = item.comparison as unknown as RecordEntry['comparison'];
+    rows.push(entry);
+    if (rows.length >= 512) break;
+  }
+  return rows;
+}
+
 function load(): RecordEntry[] {
   try {
-    const rows = JSON.parse(localStorage.getItem(key) ?? '[]');
-    return Array.isArray(rows) ? rows : [];
+    const rows: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
+    return parseEvidenceRows(rows);
   } catch {
     return [];
   }

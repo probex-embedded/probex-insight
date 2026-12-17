@@ -84,6 +84,10 @@ impl DebugEngine {
         self.hart
     }
 
+    pub fn halted(&self) -> bool {
+        self.target == Target::Halted
+    }
+
     pub fn hart_zero_halted(&self) -> bool {
         self.hart == 0 && self.target == Target::Halted
     }
@@ -272,6 +276,7 @@ mod tests {
         receipt[8] = 1;
         engine.commit(select, &[0; 4], &receipt).unwrap();
         assert!(engine.hart_zero_halted());
+        assert!(engine.halted());
         let one = 1u32.to_le_bytes();
         engine.begin(select).unwrap();
         assert!(engine.commit(select, &one, &receipt).is_err());
@@ -287,6 +292,7 @@ mod tests {
         receipt[8] = 1;
         engine.commit(Control::Halt, &[], &receipt).unwrap();
         assert!(!engine.hart_zero_halted());
+        assert!(engine.halted());
         engine.begin(Control::Step).unwrap();
         receipt[0] = 0;
         assert!(engine.commit(Control::Step, &[], &receipt).is_err());

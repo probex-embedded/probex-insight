@@ -6,7 +6,6 @@ import {
   PanelBottomOpen,
   RotateCcw,
   Rows2,
-  SlidersHorizontal,
   SplitSquareVertical,
   Zap,
 } from 'lucide-react';
@@ -16,7 +15,6 @@ import {
   SignalWaveTriggerConfig,
   SignalWaveTriggerEdge,
   SignalWaveTriggerMode,
-  ParsedElfImage,
   WatchVariable,
   WaveformSample,
 } from '../types/debugger';
@@ -25,7 +23,6 @@ import { WaveformRingBuffer } from '../engine/waveformRingBuffer';
 import { CursorMeasurement, OscilloscopeCanvas } from './OscilloscopeCanvas';
 
 interface LiveGraphViewProps {
-  elf: ParsedElfImage;
   activeTheme: ThemeDefinition;
   watchVariables: WatchVariable[];
   samples: WaveformSample[];
@@ -37,11 +34,9 @@ interface LiveGraphViewProps {
   onSplitDockPanels?: () => void;
   onToggleWatchPlot: (id: string) => void;
   onClearSamples: () => void;
-  onSendStimulusCommand: (cmd: string) => void;
 }
 
 export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
-  elf,
   activeTheme,
   watchVariables,
   samples,
@@ -53,7 +48,6 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   onSplitDockPanels,
   onToggleWatchPlot,
   onClearSamples,
-  onSendStimulusCommand,
 }) => {
   const tr = useWorkspaceText();
   const scopeTrackMode = useUiStore((s) => s.scopeTrackMode);
@@ -88,7 +82,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
       setTrigger((prev) => ({ ...prev, channelId: first.id, level: lvl }));
       setTrigLevelDraft(String(lvl));
     }
-  }, [elf.id, watchVariables, trigger.channelId]);
+  }, [watchVariables, trigger.channelId]);
 
   const channelStats = useMemo(() => {
     const stats: Record<string, { min: number; max: number; avg: number }> = {};
@@ -296,64 +290,6 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
           )}
         </div>
 
-        {/* Right: Quick Step Stimulus Buttons */}
-        {elf.isBuiltIn && (
-          <div className="flex items-center gap-1.5 text-[11px]">
-            <span className="inline-flex items-center gap-1 text-oz-muted whitespace-nowrap">
-              <SlidersHorizontal className="w-3 h-3" />
-              {tr('阶跃激励')}
-            </span>
-            {elf.builtInProfile === 'cortex-m4-pid' ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onSendStimulusCommand('set setpoint 2400')}
-                  className="h-6 px-2 font-mono text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border-strong rounded cursor-pointer whitespace-nowrap"
-                >
-                  SP → 2400
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSendStimulusCommand('set setpoint 1200')}
-                  className="h-6 px-2 font-mono text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border-strong rounded cursor-pointer whitespace-nowrap"
-                >
-                  SP → 1200
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSendStimulusCommand('set kp 2.2')}
-                  className="h-6 px-2 font-mono text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border-strong rounded cursor-pointer whitespace-nowrap"
-                >
-                  Kp = 2.2
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onSendStimulusCommand('set target 30')}
-                  className="h-6 px-2 font-mono text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border-strong rounded cursor-pointer whitespace-nowrap"
-                >
-                  Pitch → 30°
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSendStimulusCommand('set target -15')}
-                  className="h-6 px-2 font-mono text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border-strong rounded cursor-pointer whitespace-nowrap"
-                >
-                  Pitch → -15°
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSendStimulusCommand('reset_ctrl')}
-                  className="h-6 px-2 font-mono text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border-strong rounded cursor-pointer whitespace-nowrap"
-                >
-                  {tr('恢复默认')}
-                </button>
-              </>
-            )}
-          </div>
-        )}
       </div>
 
       {/* Main Expanded SignalWave Oscilloscope */}

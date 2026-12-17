@@ -15,8 +15,18 @@ interface Pipeline<T> {
 
 // The UI queue caps outstanding inputs, including already submitted batches.
 // Native successors depend on a Rust stop receipt, never a JS acknowledgement.
+type StepJob<T> = {
+  mode: StepMode;
+  input: number;
+  execute: (mode: StepMode, count: number, input: number) => Promise<number>;
+  // Guarded jobs (MCP freshness checks) carry their own execute closure and must
+  // never be merged into another job's native pipeline or run another closure.
+  guarded: boolean;
+  native?: Pipeline<T>;
+};
+
 export class StepQueue<T extends { continuable: boolean } = never> {
-  private pending: { mode: StepMode; input: number }[] = [];
+  private pending: StepJob<T>[] = [];
   private draining?: Promise<void>;
   private generation = 0;
   private pump?: () => void;
@@ -36,7 +46,13 @@ export class StepQueue<T extends { continuable: boolean } = never> {
 
   private batch(offset: number) {
     let count = 1;
-    while (this.pending[offset]!.mode === 'inst' && count < 8 && this.pending[offset + count]?.mode === 'inst') count++;
+    while (
+      this.pending[offset]!.mode === 'inst' &&
+      count < 8 &&
+      this.pending[offset + count]?.mode === 'inst' &&
+      !this.pending[offset + count]?.guarded
+    )
+      count++;
     return count;
   }
 
@@ -48,7 +64,7 @@ export class StepQueue<T extends { continuable: boolean } = never> {
       while (this.pump === pump && generation === this.generation) {
         const next = this.pending[submitted]!;
         const mode = next?.mode;
-        if (mode !== 'inst' && mode !== 'into') break;
+        if (!next || next.guarded || (mode !== 'inst' && mode !== 'into')) break;
         const count = this.batch(submitted);
         submitted += count;
         // Observe errors immediately even if the predecessor is still pending.
@@ -74,19 +90,24 @@ export class StepQueue<T extends { continuable: boolean } = never> {
     return latest.continuable ? submitted : 0;
   }
 
-  submit(mode: StepMode, execute: (mode: StepMode, count: number, input: number) => Promise<number>, native?: Pipeline<T>) {
+  submit(
+    mode: StepMode,
+    execute: (mode: StepMode, count: number, input: number) => Promise<number>,
+    native?: Pipeline<T>,
+    guarded = false,
+  ) {
     if (this.pending.length >= 16) throw Error('单步队列已满，请等待当前操作完成');
-    this.pending.push({ mode, input: performance.now() });
+    this.pending.push({ mode, input: performance.now(), execute, guarded, native });
     if (this.pump) queueMicrotask(this.pump);
     if (!this.draining) {
       const generation = this.generation;
       this.draining = Promise.resolve().then(async () => {
         try {
           while (this.pending.length && generation === this.generation) {
-            const { mode: next, input } = this.pending[0]!;
-            const consumed = native && (next === 'inst' || next === 'into')
-              ? await this.pipeline(native, generation)
-              : await execute(next, this.batch(0), input);
+            const head = this.pending[0]!;
+            const consumed = head.native && !head.guarded && (head.mode === 'inst' || head.mode === 'into')
+              ? await this.pipeline(head.native, generation)
+              : await head.execute(head.mode, head.guarded ? 1 : this.batch(0), head.input);
             if (!consumed || generation !== this.generation) break;
             this.pending.splice(0, consumed);
           }

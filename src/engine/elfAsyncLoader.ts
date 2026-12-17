@@ -28,7 +28,7 @@ async function parseOnMainThread(
   debug?: NativeMetadata,
 ): Promise<ParsedElfImage> {
   const decompressedSections = debug ? undefined : await decompressElfDebugSections(rawBytes);
-  return parseElfBinary(rawBytes, fileName, { isBuiltIn: false, debug, decompressedSections });
+  return parseElfBinary(rawBytes, fileName, { debug, decompressedSections });
 }
 
 function parseDisplay(rawBytes: Uint8Array, fileName: string, debug?: NativeMetadata): Promise<ParsedElfImage> {

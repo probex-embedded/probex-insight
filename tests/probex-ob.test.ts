@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { buildRiscvRv32gcbDemoElf } from '../src/engine/demoFirmwareBuilder';
+import { buildRiscvRv32gcbDemoElf } from './fixtures/demoFirmwareBuilder';
 import { ProbeXVirtualTransport, VirtualSession } from './fixtures/virtualProbe';
 import { McuSimulator } from './fixtures/simulator';
 import { ProbeXSessionClient, ProbeXTauriUsbTransport, ProbeXWebUsbTransport } from '../src/engine/probexClient';
@@ -1932,6 +1932,45 @@ test('periodic capture rolls back the stream tag and session after a failed send
     assert.deepEqual(errors, ['Error: capture failed']);
   } finally {
     transport.sendFrame = send;
+    await client.close();
+  }
+});
+
+test('periodic stop cancels the RISC-V stream and restores transport read depth', async () => {
+  const transport = new ProbeXVirtualTransport(() => new McuSimulator(buildRiscvRv32gcbDemoElf()));
+  const streamingDepth: boolean[] = [];
+  Object.assign(transport, { setStreaming: (on: boolean) => { streamingDepth.push(on); } });
+  const send = transport.sendFrame.bind(transport);
+  const open = transport.open.bind(transport);
+  let receive!: (data: Uint8Array) => void;
+  transport.open = async rx => { receive = rx; await open(rx); };
+  const client = new VirtualSession(transport, callbacks);
+  await client.connectAndDiscover();
+  await client.attachTransport(ProbeXDebugTransportKind.RiscvJtag, 10_000_000);
+  const sent: NonNullable<ReturnType<typeof decodeProbeXFrame>>[] = [];
+  transport.sendFrame = async raw => {
+    const frame = decodeProbeXFrame(raw)!;
+    sent.push(frame);
+    if (frame.tunnelId === ProbeXTunnel.RiscvDebug && frame.opcode === ProbeXRiscvOp.CANCEL_MEMORY_STREAM) {
+      receive(encodeProbeXFrame({ ...frame, flags: ProbeXFlags.RESP, payload: new Uint8Array(0) }));
+      return;
+    }
+    return send(raw);
+  };
+  try {
+    await client.startPeriodicSampling([{ addr: 0x80000, bytes: 4 }]);
+    assert.equal(client.getSession()?.streaming, true);
+    assert.equal(streamingDepth.at(-1), true);
+    sent.length = 0;
+    await client.stopPeriodicSampling();
+    assert.deepEqual(
+      sent.map(frame => [frame.tunnelId, frame.opcode]),
+      [[ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.CANCEL_MEMORY_STREAM]],
+    );
+    assert.equal(client.getSession()?.streaming, false);
+    assert.equal(client.getActiveStreamTag(), null);
+    assert.equal(streamingDepth.at(-1), false);
+  } finally {
     await client.close();
   }
 });
