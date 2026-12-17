@@ -18,7 +18,6 @@ export const emptyElf: ParsedElfImage = {
   id: '',
   fileName: '打开 ELF',
   fileSize: 0,
-  isBuiltIn: false,
   header: {
     elfClass: 32,
     endianness: 'little',

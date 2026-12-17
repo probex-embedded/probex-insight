@@ -3,7 +3,7 @@ import { deviceCapabilities } from '../engine/deviceCapabilities';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { ExternalLink, LayoutGrid, Play, Plus, Square, X } from 'lucide-react';
 import React, { Suspense, useMemo } from 'react';
-import { clearSamples, sendTerminal, togglePeriodicStream, toggleWatchPlot } from '../controllers';
+import { clearSamples, togglePeriodicStream, toggleWatchPlot } from '../controllers';
 import { scopeChannelRejection, stoppedWatches } from '../engine/watchTypes';
 import { useWorkspaceText } from '../i18n';
 import { telemetryBus } from '../services/telemetryBus';
@@ -259,7 +259,6 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
       ) : (
         <Suspense fallback={<PanelLoadingFallback />}>
           <LazyLiveGraphView
-            elf={elf}
             activeTheme={activeTheme}
             watchVariables={displayedWatches}
             samples={samples}
@@ -293,7 +292,6 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             }
             onToggleWatchPlot={toggleWatchPlot}
             onClearSamples={clearSamples}
-            onSendStimulusCommand={sendTerminal}
           />
         </Suspense>
       )}

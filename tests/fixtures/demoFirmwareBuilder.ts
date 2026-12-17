@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { ParsedElfImage, SourceFile } from '../types/debugger';
-import { parseElfBinary } from './elfParser';
+import { ParsedElfImage, SourceFile } from '../../src/types/debugger';
+import { parseElfBinary } from '../../src/engine/elfParser';
+
+export type DemoElfImage = ParsedElfImage & {
+  builtInProfile: 'cortex-m4-pid' | 'rv32gcb-foc';
+};
 
 interface ElfSectionSpec {
   name: string;
@@ -275,7 +279,7 @@ function encodeThumbBL(addr: number, target: number): [number, number] {
 /**
  * Built-in Demo 1: ARM Cortex-M4F Motor PID Controller ELF32
  */
-export function buildCortexM4DemoElf(): ParsedElfImage {
+export function buildCortexM4DemoElf(): DemoElfImage {
   const textBase = 0x08000200;
   // Function offsets inside .text
   const offReset = 0x00;
@@ -578,12 +582,40 @@ export function buildCortexM4DemoElf(): ParsedElfImage {
     },
   ];
 
-  return parseElfBinary(elfBytes, 'motor_pid_cortex_m4.elf', {
+  const elf = parseElfBinary(elfBytes, 'motor_pid_cortex_m4.elf', {
     id: 'builtin-cortex-m4',
-    isBuiltIn: true,
-    builtInProfile: 'cortex-m4-pid',
     sourceFiles,
   });
+  // Demo-only metadata lives with the fixture so production parsers stay clean.
+  if (!elf.dwarfTypes) {
+    elf.dwarfTypes = {
+      PidController_t: {
+        name: 'PidController_t',
+        byteSize: 32,
+        kind: 'struct',
+        fields: [
+          { name: 'setpoint_rpm', offset: 0, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'motor_rpm', offset: 4, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'pwm_duty_pct', offset: 8, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'phase_current_a', offset: 12, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'kp', offset: 16, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'ki', offset: 20, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'kd', offset: 24, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'mosfet_temp_c', offset: 28, typeName: 'float', byteSize: 4, kind: 'float' },
+        ],
+      },
+    };
+    elf.dwarfVariables = [
+      {
+        name: 'g_pid_ctx',
+        address: 0x20000000,
+        typeName: 'PidController_t',
+        byteSize: 32,
+        scope: 'global',
+      },
+    ];
+  }
+  return Object.assign(elf, { builtInProfile: 'cortex-m4-pid' as const });
 }
 
 /**
@@ -640,7 +672,7 @@ const rv = {
  * Built-in Demo 2: RISC-V RV32GCB FOC + Kalman Filter Node ELF32
  * Exercises I, M, A, F, D, C, Zicsr, Zifencei, Zba, Zbb, Zbc, Zbs!
  */
-export function buildRiscvRv32gcbDemoElf(): ParsedElfImage {
+export function buildRiscvRv32gcbDemoElf(): DemoElfImage {
   const textBase = 0x20000000;
   const codeChunks: Uint8Array[] = [];
   let cursor = textBase;
@@ -920,10 +952,35 @@ export function buildRiscvRv32gcbDemoElf(): ParsedElfImage {
     },
   ];
 
-  return parseElfBinary(elfBytes, 'sensor_foc_rv32gcb.elf', {
+  const elf = parseElfBinary(elfBytes, 'sensor_foc_rv32gcb.elf', {
     id: 'builtin-rv32gcb',
-    isBuiltIn: true,
-    builtInProfile: 'rv32gcb-foc',
     sourceFiles,
   });
+  if (!elf.dwarfTypes) {
+    elf.dwarfTypes = {
+      FocEstimator_t: {
+        name: 'FocEstimator_t',
+        byteSize: 36,
+        kind: 'struct',
+        fields: [
+          { name: 'pitch_deg', offset: 0, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'gyro_dps', offset: 4, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'iq_amp', offset: 8, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'svpwm_duty', offset: 12, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'kalman_q', offset: 24, typeName: 'float', byteSize: 4, kind: 'float' },
+          { name: 'atomic_ticks', offset: 32, typeName: 'uint32_t', byteSize: 4, kind: 'uint' },
+        ],
+      },
+    };
+    elf.dwarfVariables = [
+      {
+        name: 'g_foc_ctx',
+        address: 0x80000000,
+        typeName: 'FocEstimator_t',
+        byteSize: 36,
+        scope: 'global',
+      },
+    ];
+  }
+  return Object.assign(elf, { builtInProfile: 'rv32gcb-foc' as const });
 }

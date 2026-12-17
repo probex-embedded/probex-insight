@@ -549,7 +549,7 @@ test('cancellation discards submitted results and a failed chain is never replay
 });
 
 import { parseElfAsync } from '../src/engine/elfAsyncLoader';
-import { buildRiscvRv32gcbDemoElf } from '../src/engine/demoFirmwareBuilder';
+import { buildRiscvRv32gcbDemoElf } from './fixtures/demoFirmwareBuilder';
 import { finishElf, hardwareFrameBatch, hardwareFrames } from '../src/engine/nativeDebug';
 
 test('desktop uses native line ranges and reuses frames only for the matching image and PC', async () => {

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { buildRiscvRv32gcbDemoElf } from '../src/engine/demoFirmwareBuilder';
+import { buildRiscvRv32gcbDemoElf } from './fixtures/demoFirmwareBuilder';
 import { ProbeXVirtualTransport, VirtualSession } from './fixtures/virtualProbe';
 import { McuSimulator } from './fixtures/simulator';
 import { ProbeXSessionClient, ProbeXTauriUsbTransport, ProbeXWebUsbTransport } from '../src/engine/probexClient';

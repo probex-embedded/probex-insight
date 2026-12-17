@@ -20,10 +20,10 @@ import { decodeSwoItmStream, encodeSwoItmText } from '../src/engine/swoItmDecode
 import { runTargetInitScript } from '../src/engine/initScriptRunner';
 import { buildCrashDumpBundle, parseCrashDumpJson } from '../src/engine/crashDump';
 import { extractZipEntry, listZipEntries } from '../src/engine/cmsisPackLoader';
-import { buildCortexM4DemoElf } from '../src/engine/demoFirmwareBuilder';
+import { buildCortexM4DemoElf } from './fixtures/demoFirmwareBuilder';
 import { ProbeXVirtualTransport, VirtualSession } from './fixtures/virtualProbe';
 import { McuSimulator } from './fixtures/simulator';
-import { evaluateCurrentFrameLocals } from '../src/engine/dwarfInfoParser';
+import { evaluateDemoLocals } from './fixtures/demoLocals';
 import {
   buildFlmRamWorkspace,
   massEraseTargetChip,
@@ -203,7 +203,7 @@ test('DWARF frame locals evaluator exposes ABI parameters and locals for built-i
   const elf = buildCortexM4DemoElf();
   const sim = new McuSimulator(elf);
   const snap = sim.getSnapshot();
-  const res = evaluateCurrentFrameLocals(elf, snap.pc, snap.registers, (a) => sim.readByte(a));
+  const res = evaluateDemoLocals(elf, snap.pc, snap.registers, (a) => sim.readByte(a));
   assert.ok(res.locals.length >= 4);
   assert.ok(res.locals.some((l) => l.isParameter));
 });

@@ -23,7 +23,6 @@ self.onmessage = async (event: MessageEvent<ElfWorkerRequest>) => {
   try {
     const decompressedSections = debug ? undefined : await decompressElfDebugSections(rawBytes);
     const elf = parseElfBinary(rawBytes, fileName, {
-      isBuiltIn: false,
       debug,
       decompressedSections,
     });
