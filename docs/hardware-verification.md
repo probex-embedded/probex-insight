@@ -101,7 +101,7 @@ ELF：<来源与 sha256>；是否带 DWARF：是/否
 
 ## 5. 已记录运行（2026-12-17）
 
-- 分支/基线：`fix/review-defects-2026-12-17` @ `b0178bf`，另加本次新增的 `scripts/hil-hpm5100evk.ts` / `src-tauri/examples/probex_ob.rs`。
+- 分支/基线：`fix/review-defects-2026-12-17`（`b0178bf` 起，含本分支的 HIL/修复提交）。
 - 探针：ProbeX OB `PXOB-8B645F04`，固件 `2.0.0`（git `e3073da3080ba3e91e58f99f76f2ed7359959628`）。
 - 目标：HPM5100EVK / HPM5151xPEx，JTAG IDCODE `0x1000563d`，接口 JTAG @ 10 MHz。
 - ELF：`build/hpm5100evk/ram/output/demo.elf`，SHA-256 `17e165b1f389aea4fe70fa5bbc6b274520f0cbb13c9ce19ca7d99c371fed45e6`。
@@ -131,7 +131,7 @@ ELF：<来源与 sha256>；是否带 DWARF：是/否
   - **硬件写观察点**：对 `scope_count` (`0x00200810`) 写入触发停机，DCSR `0x40000683`（trigger cause），清理观察点成功。
   - **SignalWave/J-Scope**：1 kHz 周期采样 40 帧/160 样本，方块通道 `±123`、计数递增、无断序，停止流后 `streaming=false`；**5 kHz** 采样 1,008 样本、实测 5,000 Hz、`gaps=0`、方块 `±123`、计数 `5→25`。
   - **Flash XPI + UART（8/8）**：1 MiB 两次读一致并落盘备份（`flash-before.bin`，SHA-256 `36b44a79…2b1`）；增量擦写 17 个 4 KiB 扇区并整片 1 MiB 比对；FLASH_XIP 入口 `0x80003000`、main `0x80005aec` 断点/单步通过；UART0 115200 8N1 `hello world` banner 与随机回显；NDM 复位后独立启动再次输出 banner；最后恢复受影响扇区并整片比对与原备份一致，复位回原启动。未保留任何 Flash 修改。
-- **可见 Desktop 回归 11/11**：
+- **可见 Desktop 回归 21/21**：
   - 可见 Tauri 窗口（1480×920，`DISPLAY=:0`）、Tauri nusb 连接 OB（保存偏好 JTAG 25 MHz，固件支持列表校验）。
   - `demo.elf` RAM 下载停 main `0x2c44`（42 寄存器），Rust `probex_evaluate` 与前端 `evaluateExpression('$sp')` 返回 `0x00208830`。
   - 源码/DWARF：挂载 `hello_world.c` 与 `board.c`，源码视图/混合/反汇编切换；F10 源码步过 `0x2c44→0x2c48`，F11 步入 `0x2c48→0x3694 (board_init)`，Shift+F11 步出 `0x3694→0x2c4c`。
@@ -141,8 +141,19 @@ ELF：<来源与 sha256>；是否带 DWARF：是/否
   - SignalWave/Live Watch：加载动态固件后 1 kHz 采样 96 样本、`gaps=0`、`late=0`、`rate=1000`，`scope_square=±123`；Live Watch 独立刷新（`liveSequence=9`、`scope_count=50`）。
   - RTOS Awareness + SystemView：FreeRTOS（5 任务，267 事件）、ThreadX（9 任务，2269 事件）、µC/OS-III（6 任务，150 事件）、RT-Thread（7 任务，116 事件），全部 `lost=0`、`channel=1`，任务 PC/SP/保存现场完整。
   - GDB RSP：本地 `127.0.0.1:3333` 启动/停止，经原始 TCP RSP 验证 `qSupported`、`?`、`qC`、`g`、`m`、`Z1/z1`、`s`、`D`，`vFlashDone` 与非法 `M` 写返回 `E01`；另以真实 GNU GDB（`riscv-none-elf-gdb`）连接，`info registers pc sp`、`info threads`、`stepi`（`PC 0x2c46→0x2c48`）、`detach` 全部成功（服务共处理 65 个包）。
-  - MCP：本机服务启动/停止；只读权限（15 个工具）不暴露 `insight_step/until/plan/monitor/download`；`insight_session`、`insight_capabilities`、`insight_snapshot(registers)`、`insight_evaluate('$sp')`、`insight_symbol('main')`、`insight_inspect(memory)` 均成功；控制权限（18 个工具）下 `insight_step` 改变 stopId，重复使用旧 stopId 被拒绝。
-- **未覆盖/限制**：按本次范围不测试 HPM6750 双核；GDB 未在本次验证 RTOS 线程视图（`info threads` 仅返回 hart）与 `vFlash`（按设计不支持）；Flash XPI 通过 headless 引擎验证而非可见 UI 确认弹窗；MCP 硬件运行/监测/写观察点/重新下载与 scope 触发器/CSV-VCD 导出未在真板复跑（由自动化单测覆盖）。
+  - MCP（基础）：本机服务启动/停止；只读权限（15 个工具）不暴露 `insight_step/until/plan/monitor/download`；`insight_session`、`insight_capabilities`、`insight_snapshot(registers)`、`insight_evaluate('$sp')`、`insight_symbol('main')`、`insight_inspect(memory)` 均成功；控制权限（18 个工具）下 `insight_step` 改变 stopId，重复使用旧 stopId 被拒绝。
+  - Watch 编辑 / 硬件执行断点：`scope_count` (`0x00200810`) `0x00000000 → 0x00001234 → 0x00000000`，Watch 显示与直接内存回读一致；通过控制器安装的硬件执行断点在 RV trigger 池中生效并在移除后释放。
+  - Memory 视图：跳转 `0x00200810`，将字节改为 `ab`/`cd` 并直接回读一致；捕获 Diff 基准后编辑显示变更标记；导出 `.bin`（256 B）包含 `ab cd`；恢复原字节。
+  - SignalWave UI：加载 `signal.elf` 并绘制 `scope_square`/`scope_count`；`normal` + 上升沿/下降沿 + `scope_square` 电平 `0` 触发显示 `Triggered`，`single` 单次触发、垂直分轨/叠加切换；导出 CSV（含 `timestamp_ms,cycle,irq_event,scope_square,scope_count`，148 行数据）与 IEEE 1364 VCD（574 B，`$timescale 1us`，含通道声明）。
+  - Live Scope 首帧延迟观测与加固：在真实可见 WebView 中用独立诊断脚本以 Canvas 像素变化检测首次波形轨迹，`Scope & Trace` 视角、`Watch` 波形图标（`openWatchWaveform`）与 Live Scope「添加通道」三条入口在 1 kHz/5 kHz 下均为 **7–189 ms** 内出现可见波形（未复现“半天才显示”）。同时加固 `OscilloscopeCanvas`：容器初始尺寸为 0（例如面板在隐藏标签中挂载）时在下一帧 rAF 内主动重新测量，并监听窗口 `resize`，避免 ResizeObserver 未触发时画布一直空白；硬件回归再次确认触发/分轨/导出通过。
+  - GDB RTOS 线程视图：加载 `fr.elf` 运行/暂停后发布 5 个 FreeRTOS 任务；真实 GNU GDB `info threads` 返回 5 个线程（`IDLE [Running]`、`task1/task2/Tmr Svc/task3 [Blocked]` 及 TCB 地址），`thread 2` 后 `info registers pc sp` 成功（`pc=0x00006038`、`sp=0x00201a00`），`detach` 成功。
+  - MCP（扩展）：
+    - 只读/控制：`insight_source(main)`、`insight_show(watch-locals)`、`insight_snapshot(stack/locals, stopId)`、`insight_plan`（源码步过至 `expectedPc=0x00002c48`，`completed=true`）、`insight_until(function board_init)`（`reached`）、`insight_compare` 基线与步进后 delta。
+    - 硬件权限：`insight_watchpoint(scope_count)` 后 `insight_run_until(watchpoint)` 返回 `write_confirmed`；`insight_monitor(write scope_count, condition count, maxEvents=1)` 返回 1 个事件（`event_limit`）；`insight_health_monitor(exception_handler, counter=scope_count)` 在 1.2 s 超时后返回 `timeout` 与计数器结果。
+    - RTOS/诊断：`fr.elf`（5 任务）上 `insight_rtos`（5 tasks）、`insight_fault`、`insight_diagnose`、`insight_stack_usage`（5 stacks）、`insight_batch` 全部成功。
+    - RAM 重新下载审批：`pinRam()` 固定镜像 SHA-256 指纹后 `insight_capabilities` 列出 approved image；`insight_download` 与 `insight_restart`（control+ram 权限）均成功回到 `main 0x00002c44`。
+  - Native UART 终端：在可见 Desktop 的 RTT/终端面板选择 `SERIAL`、`/dev/ttyACM4 · ProbeX OB` @115200，使用 `打开原生串口` 连接；运行 RAM `hello_world` 收到 `hello world`，发送随机 token 获得回显，断开后恢复按钮状态。
+- **未覆盖/限制**：按本次范围不测试 HPM6750 双核（Hart 切换/CPU1 停驻释放）；`vFlash` 按设计不支持；Flash XPI 通过 headless 引擎与 UART 真机验证，未在可见 Desktop 中执行 UI 确认弹窗与烧录；保存帧求值仍只读取 RAM 快照；Pop-out 多窗口、工程配置导入导出与条件/日志断点 UI 流程本次未在真板复跑（由自动化单测覆盖）。
 
 ## 6. 已知限制
 
