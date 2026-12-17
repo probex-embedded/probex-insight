@@ -4,7 +4,7 @@
 mod usb_bulk;
 
 use std::io::{self, BufRead, Write};
-use std::time::Duration;
+use tokio::sync::mpsc;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), String> {
@@ -18,23 +18,40 @@ async fn main() -> Result<(), String> {
     }
     println!("{}", serde_json::json!({ "label": bulk.label }));
     io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut queue = bulk.open_in_queue(8);
-    for line in io::stdin().lock().lines() {
-        let frame: Vec<u8> =
-            serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let reply = tokio::time::timeout(Duration::from_secs(5), async {
-            bulk.send(frame).await?;
-            loop {
-                let data = queue.next().await?;
-                if !data.is_empty() {
-                    return Ok::<_, String>(data);
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let frame: Vec<u8> = match serde_json::from_str(&line) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    eprintln!("bad frame: {error}");
+                    break;
                 }
+            };
+            if tx.send(frame).is_err() {
+                break;
             }
-        })
-        .await
-        .map_err(|_| "ProbeX OB USB timeout")??;
-        println!("{}", serde_json::json!(reply));
-        io::stdout().flush().map_err(|e| e.to_string())?;
+        }
+    });
+
+    let mut queue = bulk.open_in_queue(8);
+    loop {
+        tokio::select! {
+            frame = rx.recv() => {
+                let Some(frame) = frame else { break };
+                bulk.send(frame).await?;
+            }
+            data = queue.next() => {
+                let data = data?;
+                if data.is_empty() {
+                    continue;
+                }
+                println!("{}", serde_json::json!(data));
+                io::stdout().flush().map_err(|e| e.to_string())?;
+            }
+        }
     }
     Ok(())
 }
