@@ -11,6 +11,7 @@
 | [使用指南](user-guide.md) | 从连接调试器、加载 ELF 与 DWARF 源码、RAM/Flash 下载，到 Live Watch、SignalWave 波形、RTOS/SystemView、SVD 外设、RTT 终端、内置 GDB 服务与多屏弹窗的完整说明 |
 | [AI 协同调试（MCP）指南](desktop-mcp.md) | 如何在 Desktop 中启用本机 Streamable HTTP MCP 服务、配置权限与审批镜像、使用活动时间线和 AI 调试调查记录，以及完整工具参考 |
 | [支持的 SoC 与能力矩阵](targets.md) | HPMicro RISC-V 全系列 SoC（HPM5100 / HPM5300 / HPM5E00 / HPM6200 / HPM6300 / HPM6700/6400 / HPM6800 / HPM6E00 / HPM6P00 系列）与开发板、内存映射、连接后动态能力表，以及新增 SoC/开发板的移植步骤 |
+| [实板验证指南与记录](hardware-verification.md) | 无硬件 CI 检查范围、只读预检查脚本、手动实板回归清单与结果记录模板 |
 
 ### 面向贡献者与架构师（原理与扩展）
 

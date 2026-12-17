@@ -41,6 +41,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib gdb_server::replay::live_gnu_gdb -- --ignored --exact
 ```
 
+如需进行实板回归，先运行 `npm run hil:preflight`（只读环境预检），再按 [实板验证指南](docs/hardware-verification.md) 执行并记录结果。
+
 ---
 
 ## 3. 代码与架构约定

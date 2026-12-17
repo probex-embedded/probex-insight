@@ -181,6 +181,7 @@ npm run build
 | [docs/user-guide.md](docs/user-guide.md) | 完整产品使用手册（源码、Watch、SignalWave、RTOS/SystemView、SVD、RTT、GDB、多屏弹窗） |
 | [docs/desktop-mcp.md](docs/desktop-mcp.md) | AI 协同调试（MCP）配置指南与工具参考 |
 | [docs/targets.md](docs/targets.md) | 支持芯片/开发板列表、动态能力矩阵与目标移植指南 |
+| [docs/hardware-verification.md](docs/hardware-verification.md) | 无硬件 CI 范围、实板预检脚本、手动回归清单与记录模板 |
 | [docs/architecture.md](docs/architecture.md) | 前端 Dockview 与 Rust 引擎分层架构总览 |
 | [docs/debug-command-order.md](docs/debug-command-order.md) | 桌面调试状态机、流水线与控制权工程规范 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 开源贡献、代码规范与 PR 指南 |

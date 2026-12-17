@@ -157,6 +157,7 @@ npm run build
 - [User Guide (Chinese)](docs/user-guide.md)
 - [AI Debugging with MCP](docs/desktop-mcp.md)
 - [Supported Targets & Porting Guide](docs/targets.md)
+- [Hardware Verification Guide](docs/hardware-verification.md)
 - [System Architecture Overview](docs/architecture.md)
 - [Desktop Debug Command & State Machine Spec](docs/debug-command-order.md)
 - [Contributing Guide](CONTRIBUTING.md)
