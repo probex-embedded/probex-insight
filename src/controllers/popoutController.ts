@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { selectCore } from './probeSessionController';
-import { openWatchWaveform } from './watchWaveform';
+import { selectCore, togglePeriodicStream } from './probeSessionController';
+import { openSignalDockPanel, openWatchWaveform } from './watchWaveform';
 import type { PopoutRpcCommand } from '../services/windowSync';
 import { useDebugStore, useFirmwareStore, useSessionStore } from '../stores';
 import {
@@ -99,6 +99,10 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
       return toggleHaltOnly(cmd.id);
     case 'openWatchWaveform':
       return openWatchWaveform(cmd.id);
+    case 'openSignalDockPanel':
+      return openSignalDockPanel(cmd.id);
+    case 'togglePeriodicStream':
+      return togglePeriodicStream(cmd.enable, cmd.periodUs);
     case 'toggleWatchPlot':
       toggleWatchPlot(cmd.id);
       break;

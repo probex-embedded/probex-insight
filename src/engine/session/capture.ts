@@ -40,6 +40,7 @@ export class PeriodicCapture {
 
   samplingFailed(message: string) {
     this.activeStreamTag = null;
+    this.transport.setStreaming?.(false);
     if (this.session) this.session = { ...this.session, streaming: false };
     this.callbacks.onSamplingError?.(message);
     this.callbacks.onSessionUpdate(this.session);
@@ -54,6 +55,7 @@ export class PeriodicCapture {
     const isError = (frame.flags & ProbeXFlags.ERROR) !== 0;
 
     if (isError) {
+      this.transport.setStreaming?.(false);
       this.callbacks.onWireLog({
         direction: 'RX',
         raw: formatHexPreview(raw, 24),
@@ -70,6 +72,7 @@ export class PeriodicCapture {
       frame.tunnelId === ProbeXTunnel.ArmCoreSight &&
       frame.opcode === ProbeXArmOp.STRICT_DUMP
     ) {
+      if (isFinal) this.transport.setStreaming?.(false);
       const decoded = parseArmStrictDumpStream(frame.payload);
       if (decoded && decoded.records.length > 0) {
         const hz = Math.max(1, decoded.timerHz);
@@ -96,7 +99,10 @@ export class PeriodicCapture {
       frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP
     ) {
       const decoded = parseRiscvPeriodicDumpStream(frame.payload);
-      if (isFinal) this.activeStreamTag = null;
+      if (isFinal) {
+        this.activeStreamTag = null;
+        this.transport.setStreaming?.(false);
+      }
       if (decoded) {
         const hz = Math.max(1, decoded.timerHz);
         this.callbacks.onPeriodicBatch({
@@ -183,6 +189,7 @@ export class PeriodicCapture {
     }
     this.client.cancelMonitor();
     this.activeStreamTag = tag;
+    this.transport.setStreaming?.(true);
     try {
       await this.transport.sendFrame(encoded);
     } catch (error) {
@@ -193,22 +200,29 @@ export class PeriodicCapture {
 
   public async stopPeriodicSampling(): Promise<void> {
     const active = this.session?.activeTransport;
-    if (!active) return;
-    if (active.arch === 'ARM_CORTEX_M') {
-      // §7.3 Arm 0x0F empty body stops continuous STRICT_DUMP
-      await this.client.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.STRICT_DUMP, new Uint8Array(0));
-    } else {
-      // §6.4 RISC-V 0x16 CANCEL_MEMORY_STREAM
-      await this.client.request(
-        ProbeXTunnel.RiscvDebug,
-        ProbeXRiscvOp.CANCEL_MEMORY_STREAM,
-        new Uint8Array(0)
-      );
+    if (!active) {
+      this.transport.setStreaming?.(false);
+      return;
     }
-    this.activeStreamTag = null;
-    if (this.session) {
-      this.session = { ...this.session, streaming: false };
-      this.callbacks.onSessionUpdate(this.session);
+    try {
+      if (active.arch === 'ARM_CORTEX_M') {
+        // §7.3 Arm 0x0F empty body stops continuous STRICT_DUMP
+        await this.client.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.STRICT_DUMP, new Uint8Array(0));
+      } else {
+        // §6.4 RISC-V 0x16 CANCEL_MEMORY_STREAM
+        await this.client.request(
+          ProbeXTunnel.RiscvDebug,
+          ProbeXRiscvOp.CANCEL_MEMORY_STREAM,
+          new Uint8Array(0)
+        );
+      }
+      this.activeStreamTag = null;
+      if (this.session) {
+        this.session = { ...this.session, streaming: false };
+        this.callbacks.onSessionUpdate(this.session);
+      }
+    } finally {
+      this.transport.setStreaming?.(false);
     }
   }
 

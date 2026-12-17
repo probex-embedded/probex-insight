@@ -69,6 +69,7 @@ export interface IProbeXFrameTransport {
     onClosed: (reason?: string) => void
   ): Promise<void>;
   sendFrame(bytes: Uint8Array, prepareSecondary?: boolean): Promise<void>;
+  setStreaming?(streaming: boolean): void;
   close(): Promise<void>;
   isOpen(): boolean;
 }

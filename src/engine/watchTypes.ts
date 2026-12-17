@@ -115,8 +115,15 @@ export function scopeLayout(channels: { address: number; type: WatchValueType }[
 
 // SBA is not a coherent view of a RISC-V hart's data cache. A more restrictive
 // user choice covers the aligned transfer, including same-word aliases.
+type LiveElfView = {
+  header: Pick<ParsedElfImage['header'], 'architecture'>;
+  dwarfTypes?: ParsedElfImage['dwarfTypes'];
+  dwarfVariables?: ParsedElfImage['dwarfVariables'];
+  noncacheable?: ParsedElfImage['noncacheable'];
+};
+
 export function stoppedWatches(watches: import('../types/debugger').WatchVariable[], chip: string,
-  elf: Pick<ParsedElfImage, 'header' | 'dwarfTypes' | 'noncacheable'>, hart = 0) {
+  elf: LiveElfView, hart = 0) {
   const blocked = new Set<string>();
   if (elf.header.architecture !== 'RISCV_RV32') return blocked;
   const ranges = watches.map(w => {
@@ -138,4 +145,53 @@ export function stoppedWatches(watches: import('../types/debugger').WatchVariabl
     if (restricted.some(r => address < r.end && r.address < end)) blocked.add(w.id);
   }
   return blocked;
+}
+
+export function isLiveScalarSymbol(
+  elf: Pick<ParsedElfImage, 'dwarfTypes' | 'dwarfVariables'>,
+  name: string,
+  address: number,
+  typeName?: string,
+): boolean {
+  if (typeName && elf.dwarfTypes?.[typeName]?.fields?.length) return false;
+  if (elf.dwarfVariables?.some((v) => v.name === name && v.address === address && v.array)) return false;
+  return true;
+}
+
+export function scopeChannelRejection(
+  chip: string,
+  elf: LiveElfView,
+  hart: number,
+  name: string,
+  address: number,
+  type: WatchValueType,
+  typeName?: string,
+): string | null {
+  if (!Number.isFinite(address) || address < 0 || address % Math.min(4, widthOf(type)) !== 0) {
+    return '请填写有效变量名或与采样类型对齐的地址';
+  }
+  if (!chip) return '请先选择目标设备';
+  if (!isLiveScalarSymbol(elf, name, address, typeName)) {
+    return '请选择标量变量或对齐地址参与波形采样';
+  }
+  const { address: spanAddr, length } = watchSpan(address, widthOf(type));
+  if (!ramPolicy(chip, spanAddr, length, hart)) {
+    return '波形通道必须位于目标 RAM';
+  }
+  const probe = {
+    id: '__scope_probe',
+    name,
+    address,
+    value: 0,
+    prevValue: 0,
+    type,
+    typeName,
+    color: '',
+    plotEnabled: true,
+    haltOnly: false,
+  };
+  if (stoppedWatches([probe], chip, elf, hart).has(probe.id)) {
+    return '波形通道必须位于非缓存 RAM（如 DLM 或 .noncacheable 段）';
+  }
+  return null;
 }

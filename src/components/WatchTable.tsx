@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { Activity, ChevronDown, ChevronRight, CornerDownRight, History, Trash2 } from 'lucide-react';
+import { Activity, ChevronDown, ChevronRight, CornerDownRight, History, PanelBottomOpen, Trash2 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import {
   bitsOf,
@@ -30,6 +30,7 @@ export interface WatchTableProps {
   stopped?: Set<string>;
   onToggleHaltOnly?: (id: string) => void;
   onOpenWaveform?: (id: string) => void;
+  onDockWaveform?: (id: string) => void;
   onToggleWatchPlot: (id: string) => void;
   onChangeWatchType: (id: string, type: WatchValueType, layout?: string) => void;
   onEditWatchValue: (id: string, val: number) => void;
@@ -64,6 +65,7 @@ export function WatchTable({
   onJumpToMemory,
   onToggleHaltOnly,
   onOpenWaveform,
+  onDockWaveform,
   onToggleWatchPlot,
   onChangeWatchType,
   onEditWatchValue,
@@ -118,7 +120,7 @@ export function WatchTable({
     >
       <thead className="bg-oz-surface-alt text-[10px] text-oz-faint sticky top-0">
         <tr>
-          <th className={`${isCompact ? 'py-0.5 px-1.5' : 'py-1 px-2'} text-left font-medium w-10`}>
+          <th className={`${isCompact ? 'py-0.5 px-1.5' : 'py-1 px-2'} text-left font-medium w-14`}>
             {tr('图')}
           </th>
           <th className={`${isCompact ? 'py-0.5 px-1.5' : 'py-1 px-2'} text-left font-medium`}>
@@ -174,6 +176,18 @@ export function WatchTable({
                           onClick={() => onOpenWaveform(w.id)}
                         >
                           <Activity className="size-3.5" />
+                        </TextButton>
+                      )}
+                      {onDockWaveform && (
+                        <TextButton
+                          type="button"
+                          data-watch-dock={w.name}
+                          title={tr('在当前布局中通过 Dockview 弹出独立信号面板')}
+                          aria-label={w.name + ' Dock'}
+                          className="block text-oz-muted hover:text-oz-accent-text cursor-pointer"
+                          onClick={() => onDockWaveform(w.id)}
+                        >
+                          <PanelBottomOpen className="size-3.5" />
                         </TextButton>
                       )}
                     </div>

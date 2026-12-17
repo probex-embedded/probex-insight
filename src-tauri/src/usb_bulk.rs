@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Native USB binding shared by the desktop and native transport entry points.
-use nusb::transfer::RequestBuffer;
+use nusb::transfer::{Queue, RequestBuffer};
 
 const PROBEX_INTERFACE: u8 = 0;
 const PROBEX_EP_OUT: u8 = 0x02;
@@ -109,11 +109,30 @@ impl UsbBulk {
         Ok(())
     }
 
-    pub async fn receive(&self) -> Result<Vec<u8>, String> {
-        self.interface
-            .bulk_in(PROBEX_EP_IN, RequestBuffer::new(PROBEX_IN_BUF_LEN))
+    pub fn open_in_queue(&self, depth: usize) -> BulkInQueue {
+        let mut queue = self.interface.bulk_in_queue(PROBEX_EP_IN);
+        for _ in 0..depth.max(1) {
+            queue.submit(RequestBuffer::new(PROBEX_IN_BUF_LEN));
+        }
+        BulkInQueue { queue }
+    }
+}
+
+pub struct BulkInQueue {
+    queue: Queue<RequestBuffer>,
+}
+
+impl BulkInQueue {
+    pub async fn next(&mut self) -> Result<Vec<u8>, String> {
+        let res = self
+            .queue
+            .next_complete()
             .await
             .into_result()
-            .map_err(|e| format!("Bulk IN 0x81 读取失败: {e}"))
+            .map_err(|e| format!("Bulk IN 0x81 读取失败: {e}"));
+        if res.is_ok() {
+            self.queue.submit(RequestBuffer::new(PROBEX_IN_BUF_LEN));
+        }
+        res
     }
 }

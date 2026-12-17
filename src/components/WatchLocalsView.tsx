@@ -6,7 +6,7 @@ import { formatTypedScalar } from '../engine/dwarfInfoParser';
 import { displayValue, localBytes, ramRange, type DisplayFormat } from '../engine/inspection';
 import { sizedType } from '../engine/watchTypes';
 import { useWorkspaceText } from '../i18n';
-import { useSessionStore } from '../stores';
+import { useSessionStore, useUiStore } from '../stores';
 import { DwarfVariableDef, ElfSymbol, LiveLocalVariable, StackFrame, WatchValueType, WaveformSample } from '../types/debugger';
 import { InlineEdit, Input, MiniSelect, TextButton } from '../ui';
 import { LocalObjectRow } from './LocalObjectRow';
@@ -57,6 +57,7 @@ export const WatchLocalsView: React.FC<Props> = ({
   stopped,
   onToggleHaltOnly,
   onOpenWaveform,
+  onDockWaveform,
   onToggleWatchPlot,
   onChangeWatchType,
   onEditWatchValue,
@@ -80,6 +81,15 @@ export const WatchLocalsView: React.FC<Props> = ({
   const watchSubMode = showLocals ? 'locals' : 'watch';
   const [format, setFormat] = useState<DisplayFormat>('auto');
   const chip = useSessionStore((s) => s.selectedChipId);
+  const scopeTrackMode = useUiStore((s) => s.scopeTrackMode);
+  const toggleScopeTrackMode = useUiStore((s) => s.toggleScopeTrackMode);
+  const colorIndices = useMemo(() => {
+    const map: Record<string, number> = {};
+    watchVariables.forEach((w, idx) => {
+      map[w.id] = idx;
+    });
+    return map;
+  }, [watchVariables]);
   const pointer = (address?: number) =>
     inspectRam && address && !(address & 3) && ramRange(chip, address, 4) ? (
       <PointerPreview
@@ -518,6 +528,7 @@ export const WatchLocalsView: React.FC<Props> = ({
                 onJumpToMemory={onJumpToMemory}
                 onToggleHaltOnly={onToggleHaltOnly}
                 onOpenWaveform={onOpenWaveform}
+                onDockWaveform={onDockWaveform}
                 onToggleWatchPlot={onToggleWatchPlot}
                 onChangeWatchType={onChangeWatchType}
                 onEditWatchValue={onEditWatchValue}
@@ -541,6 +552,10 @@ export const WatchLocalsView: React.FC<Props> = ({
             ringBuffer={ringBuffer}
             watchVariables={stopped?.size ? watchVariables.filter((w) => !stopped.has(w.id)) : watchVariables}
             activeTheme={activeTheme}
+            splitChannels={scopeTrackMode === 'split'}
+            showSplitToggle
+            onToggleSplitChannels={toggleScopeTrackMode}
+            colorIndices={colorIndices}
             onClearSamples={onClearSamples}
           />
         </div>

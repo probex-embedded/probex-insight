@@ -14,6 +14,7 @@ import {
   parseNativeDebugCapsResponse,
   PROBEX_PROTOCOL_MAJOR,
   ProbeXControlOp,
+  ProbeXDebugTransportRecord,
   ProbeXElectricalCaps,
   ProbeXElectricalStatus,
   ProbeXNativeDebugCaps,
@@ -131,6 +132,31 @@ export abstract class SessionState extends RequestQueue {
   async programming(active: boolean) {
     if (active) await this.readySession();
     if (this.transport instanceof ProbeXTauriUsbTransport) await this.transport.programming(active);
+  }
+
+  public async discoverTransportsOnly(): Promise<ProbeXDebugTransportRecord[]> {
+    await this.transport.open(
+      (raw) => this.handleIncomingBytes(raw),
+      (reason) => {
+        this.rejectAllPending(new Error(reason || 'Transport disconnected'));
+      }
+    );
+    try {
+      const helloFrame = await this.request(
+        ProbeXTunnel.Control,
+        ProbeXControlOp.HELLO,
+        buildHelloPayload()
+      );
+      const hello = parseHelloResponse(helloFrame.payload);
+      if (hello.major !== PROBEX_PROTOCOL_MAJOR) throw new Error(`Unsupported ProbeX v${hello.major}`);
+      const transportsFrame = await this.request(
+        ProbeXTunnel.Control,
+        ProbeXControlOp.ENUM_DEBUG_TRANSPORTS
+      );
+      return parseDebugTransportsResponse(transportsFrame.payload);
+    } finally {
+      await this.close().catch(() => undefined);
+    }
   }
 
   public async connectAndDiscover(): Promise<ProbeXDiscoveredSession> {

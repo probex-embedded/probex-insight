@@ -121,6 +121,7 @@ export const WORKBENCH_PANELS: WorkbenchPanelDefinition[] = [
     category: 'Trace',
     icon: Activity,
     component: LiveScopePanel,
+    allowMultiple: true,
     keywords: 'live scope signalwave oscilloscope waveform trigger',
   },
   {

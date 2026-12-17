@@ -16,7 +16,7 @@ import {
   removeWatch,
   toggleWatchPlot,
 } from '../controllers';
-import { openWatchWaveform } from '../controllers/watchWaveform';
+import { openSignalDockPanel, openWatchWaveform } from '../controllers/watchWaveform';
 import { evaluateCurrentFrameLocals, formatTypedScalar } from '../engine/dwarfInfoParser';
 import { stoppedWatches } from '../engine/watchTypes';
 import { telemetryBus } from '../services/telemetryBus';
@@ -170,6 +170,7 @@ export const WatchLocalsPanel: React.FC<IDockviewPanelProps> = () => {
       stopped={stopped}
       onToggleHaltOnly={offlineCrashDump || !probexSession?.activeTransport ? undefined : toggleHaltOnly}
       onOpenWaveform={caps.periodic && !offlineCrashDump ? openWatchWaveform : undefined}
+      onDockWaveform={caps.periodic && !offlineCrashDump ? openSignalDockPanel : undefined}
       onChangeWatchType={changeWatchType}
       onEditWatchValue={editWatchValue}
       onRemoveWatch={removeWatch}

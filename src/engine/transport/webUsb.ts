@@ -156,20 +156,26 @@ interface WebUsbConnection {
   device: WebUsbDevice;
   maxPacketOut: number;
   onClosed: (reason?: string) => void;
+  pump?: () => void;
 }
+
+const WEBUSB_STREAM_READ_DEPTH = 64;
 
 export class ProbeXWebUsbTransport implements IProbeXFrameTransport {
   public readonly linkKind: ProbeXConnectionLink = 'webusb';
   public label = 'ProbeX WebUSB (34B7:8003)';
   private connection?: WebUsbConnection;
+  private desiredReadDepth = 1;
   get serialNumber() {
     return this.connection && webUsbKey(this.connection.device);
   }
   private closing?: Promise<void>;
   private preferredSerialNumber?: string;
+  private promptIfNotFound: boolean;
 
-  constructor(preferredSerialNumber?: string) {
+  constructor(preferredSerialNumber?: string, promptIfNotFound = true) {
     this.preferredSerialNumber = preferredSerialNumber;
+    this.promptIfNotFound = promptIfNotFound;
   }
 
   public async open(
@@ -188,6 +194,9 @@ export class ProbeXWebUsbTransport implements IProbeXFrameTransport {
       dev = granted.filter(isProbeX).find(d => webUsbKey(d) === this.preferredSerialNumber);
     }
     if (!dev) {
+      if (!this.promptIfNotFound) {
+        throw new Error('WebUSB device not yet authorized');
+      }
       dev = await usb.requestDevice({
         filters: [{ vendorId: PROBEX_USB_VID, productId: PROBEX_USB_PID }],
       });
@@ -205,12 +214,18 @@ export class ProbeXWebUsbTransport implements IProbeXFrameTransport {
     const outEp = iface?.alternate.endpoints.find(
       (ep) => ep.direction === 'out' && ep.endpointNumber === PROBEX_EP_OUT_NUM
     );
-    const connection = { device: dev, maxPacketOut: outEp?.packetSize || 512, onClosed };
+    const connection: WebUsbConnection = { device: dev, maxPacketOut: outEp?.packetSize || 512, onClosed };
+    this.desiredReadDepth = 1;
     this.connection = connection;
     this.label = dev.productName
       ? `${dev.productName} (WebUSB 34B7:8003)`
       : 'ProbeX USB V2.0 (WebUSB 34B7:8003)';
     void this.readLoop(connection, onRxFrame);
+  }
+
+  public setStreaming(streaming: boolean): void {
+    this.desiredReadDepth = streaming ? WEBUSB_STREAM_READ_DEPTH : 1;
+    if (streaming) this.connection?.pump?.();
   }
 
   private fail(connection: WebUsbConnection, error: unknown) {
@@ -222,15 +237,30 @@ export class ProbeXWebUsbTransport implements IProbeXFrameTransport {
   }
 
   private async readLoop(connection: WebUsbConnection, onRxFrame: (bytes: Uint8Array) => void) {
+    const inFlight: Array<Promise<WebUsbTransferInResult>> = [];
+    const pump = () => {
+      // Keep multiple Bulk IN URBs queued during high-rate waveform streaming so UI layout/GC does not starve the probe.
+      while (this.connection === connection && inFlight.length < this.desiredReadDepth) {
+        const next = connection.device.transferIn(PROBEX_EP_IN_NUM, 8192);
+        next.catch(() => undefined);
+        inFlight.push(next);
+      }
+    };
+    connection.pump = pump;
     try {
       while (this.connection === connection) {
-        const {status, data} = await connection.device.transferIn(PROBEX_EP_IN_NUM, 8192);
+        pump();
+        const {status, data} = await inFlight[0]!;
+        void inFlight.shift();
         if (this.connection !== connection) return;
         if (status !== 'ok') throw Error('WebUSB Bulk IN: ' + status);
+        pump();
         if (data?.byteLength) onRxFrame(new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)));
       }
     } catch (error) {
       this.fail(connection, error);
+    } finally {
+      connection.pump = undefined;
     }
   }
 
@@ -259,7 +289,19 @@ export class ProbeXWebUsbTransport implements IProbeXFrameTransport {
     this.connection = undefined;
     const {device} = connection;
     this.closing = (async () => {
-      try { await device.releaseInterface(PROBEX_USB_INTERFACE); } catch { /* already detached */ }
+      // Bound releaseInterface so a pending Bulk IN transfer in Chromium/Edge
+      // cannot stall close() indefinitely; device.close() aborts any remaining transfers.
+      let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+      try {
+        await Promise.race([
+          device.releaseInterface(PROBEX_USB_INTERFACE).catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = globalThis.setTimeout(resolve, 250);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) globalThis.clearTimeout(timer);
+      }
       try { await device.close(); } catch { /* already detached */ }
     })();
     await this.closing;

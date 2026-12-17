@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import React, { useEffect, useMemo, useState } from 'react';
-import { SlidersHorizontal, Zap, RotateCcw } from 'lucide-react';
+import {
+  ExternalLink,
+  Layers,
+  PanelBottomOpen,
+  RotateCcw,
+  Rows2,
+  SlidersHorizontal,
+  SplitSquareVertical,
+  Zap,
+} from 'lucide-react';
 import { useWorkspaceText } from '../i18n';
+import { useUiStore } from '../stores';
 import {
   SignalWaveTriggerConfig,
   SignalWaveTriggerEdge,
@@ -20,6 +30,11 @@ interface LiveGraphViewProps {
   watchVariables: WatchVariable[];
   samples: WaveformSample[];
   ringBuffer?: WaveformRingBuffer;
+  singleChannel?: boolean;
+  colorIndices?: Record<string, number>;
+  onDockChannelScope?: (watch: WatchVariable) => void;
+  onPopoutChannelScope?: (watch: WatchVariable) => void;
+  onSplitDockPanels?: () => void;
   onToggleWatchPlot: (id: string) => void;
   onClearSamples: () => void;
   onSendStimulusCommand: (cmd: string) => void;
@@ -31,11 +46,20 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   watchVariables,
   samples,
   ringBuffer,
+  singleChannel = false,
+  colorIndices,
+  onDockChannelScope,
+  onPopoutChannelScope,
+  onSplitDockPanels,
   onToggleWatchPlot,
   onClearSamples,
   onSendStimulusCommand,
 }) => {
   const tr = useWorkspaceText();
+  const scopeTrackMode = useUiStore((s) => s.scopeTrackMode);
+  const toggleScopeTrackMode = useUiStore((s) => s.toggleScopeTrackMode);
+  const splitMode = !singleChannel && scopeTrackMode === 'split';
+  const plottedCount = watchVariables.filter((w) => w.plotEnabled).length;
   const defaultTrigChannel = watchVariables[0]?.id ?? '';
   const defaultTrigLevel = Number.isFinite(watchVariables[0]?.value) ? Math.round(watchVariables[0]!.value * 10) / 10 : 0;
 
@@ -226,17 +250,50 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
 
           <div className="w-px h-4 bg-oz-border mx-0.5" />
 
+          {!singleChannel && (
+            <button
+              type="button"
+              data-testid="scope-track-mode"
+              onClick={toggleScopeTrackMode}
+              title={tr('切换垂直分轨 / 叠加波形')}
+              className={`h-6 px-2 inline-flex items-center gap-1 text-[10px] border rounded cursor-pointer whitespace-nowrap ${
+                splitMode
+                  ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border'
+                  : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text'
+              }`}
+            >
+              {splitMode ? <Rows2 className="w-3 h-3" /> : <Layers className="w-3 h-3" />}
+              Tracks: {splitMode ? tr('垂直分轨') : tr('叠加显示')}
+            </button>
+          )}
+
           <button
             type="button"
+            disabled={splitMode}
             onClick={() => setSharedScale((s) => !s)}
-            className={`h-6 px-2 text-[10px] border rounded cursor-pointer whitespace-nowrap ${
-              sharedScale
-                ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border'
-                : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text'
+            className={`h-6 px-2 text-[10px] border rounded whitespace-nowrap ${
+              splitMode
+                ? 'opacity-40 bg-oz-canvas text-oz-faint border-oz-border cursor-not-allowed'
+                : sharedScale
+                ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border cursor-pointer'
+                : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text cursor-pointer'
             }`}
           >
             Y-Axis: {sharedScale ? 'Shared' : 'Auto'}
           </button>
+
+          {!singleChannel && plottedCount > 1 && onSplitDockPanels && (
+            <button
+              type="button"
+              data-testid="scope-dock-split"
+              onClick={onSplitDockPanels}
+              title={tr('将当前通道拆分为垂直 Dockview 面板')}
+              className="h-6 px-2 inline-flex items-center gap-1 text-[10px] bg-oz-canvas text-oz-muted hover:text-oz-accent-text border border-oz-border hover:border-oz-accent-border rounded cursor-pointer whitespace-nowrap"
+            >
+              <SplitSquareVertical className="w-3 h-3" />
+              {tr('拆分分窗')}
+            </button>
+          )}
         </div>
 
         {/* Right: Quick Step Stimulus Buttons */}
@@ -309,7 +366,10 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
           expanded
           trigger={trigger}
           rearmNonce={rearmNonce}
-          sharedScale={sharedScale}
+          sharedScale={!splitMode && sharedScale}
+          splitChannels={splitMode}
+          showYAxisLabels={singleChannel || sharedScale || splitMode}
+          colorIndices={colorIndices}
           onTriggerStatusChange={setTrigStatus}
           onCursorsChange={setCursors}
           onClearSamples={onClearSamples}
@@ -317,74 +377,142 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
       </div>
 
       {/* Bottom Channel Statistics + Dual-Cursor Δy Measurement Table */}
-      <div className="bg-oz-panel border-t border-oz-border px-4 py-2 shrink-0 overflow-x-auto">
-        <table className="w-full text-[11px] font-mono tabular-nums">
-          <thead className="text-[10px] text-oz-faint border-b border-oz-border">
-            <tr>
-              <th className="py-1 text-left font-medium w-8">{tr('图')}</th>
-              <th className="py-1 text-left font-medium">{tr('变量符号')}</th>
-              <th className="py-1 text-left font-medium">{tr('SRAM 地址')}</th>
-              <th className="py-1 text-right font-medium">{tr('当前值')}</th>
-              <th className="py-1 text-right font-medium">Min</th>
-              <th className="py-1 text-right font-medium">Max</th>
-              <th className="py-1 text-right font-medium">Avg</th>
-              <th className="py-1 text-right font-medium text-oz-accent-text">Cursor A</th>
-              <th className="py-1 text-right font-medium text-oz-warning-text">Cursor B</th>
-              <th className="py-1 text-right font-medium">Δy (B−A)</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-oz-divider">
-            {watchVariables.map((w, idx) => {
-              const st = channelStats[w.id]!;
-              const channelColor = getThemeChannelColor(activeTheme, idx);
-              const yA = cursors.sampleA?.values[w.id];
-              const yB = cursors.sampleB?.values[w.id];
-              const dy =
-                typeof yA === 'number' && typeof yB === 'number' ? yB - yA : null;
-              return (
-                <tr key={w.id} className="hover:bg-oz-surface">
-                  <td className="py-1">
-                    <input
-                      type="checkbox"
-                      checked={w.plotEnabled}
-                      onChange={() => onToggleWatchPlot(w.id)}
-                      style={{ accentColor: channelColor }}
-                      className="cursor-pointer"
-                    />
-                  </td>
-                  <td className="py-1">
-                    <span className="inline-flex items-center gap-1.5 text-oz-text">
-                      <span
-                        className="w-2.5 h-0.5 inline-block"
-                        style={{ backgroundColor: channelColor }}
+      {singleChannel && watchVariables[0] ? (
+        (() => {
+          const w = watchVariables[0]!;
+          const st = channelStats[w.id]!;
+          const channelColor = getThemeChannelColor(activeTheme, colorIndices?.[w.id] ?? 0);
+          const curVal = samples.at(-1)?.values[w.id] ?? w.value;
+          const yA = cursors.sampleA?.values[w.id];
+          const yB = cursors.sampleB?.values[w.id];
+          const dy = typeof yA === 'number' && typeof yB === 'number' ? yB - yA : null;
+          return (
+            <div className="bg-oz-panel border-t border-oz-border px-3 py-1.5 shrink-0 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono tabular-nums">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-2.5 h-0.5 inline-block shrink-0" style={{ backgroundColor: channelColor }} />
+                <span className="text-oz-text font-semibold">{w.name}</span>
+                <span className="text-oz-faint">0x{(w.address >>> 0).toString(16).padStart(8, '0')}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-oz-accent-text font-semibold">
+                  {Number.isFinite(curVal) ? curVal.toFixed(3) : '—'} {w.unit ?? ''}
+                </span>
+                <span className="text-oz-secondary">Min {st.min.toFixed(2)}</span>
+                <span className="text-oz-secondary">Max {st.max.toFixed(2)}</span>
+                <span className="text-oz-muted">Avg {st.avg.toFixed(2)}</span>
+                {typeof yA === 'number' && <span className="text-oz-secondary">A {yA.toFixed(3)}</span>}
+                {typeof yB === 'number' && <span className="text-oz-secondary">B {yB.toFixed(3)}</span>}
+                {dy !== null && (
+                  <span className="text-oz-text font-medium">
+                    Δy {dy >= 0 ? '+' : ''}
+                    {dy.toFixed(3)}
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        })()
+      ) : (
+        <div className="bg-oz-panel border-t border-oz-border px-4 py-2 shrink-0 overflow-x-auto">
+          <table className="w-full text-[11px] font-mono tabular-nums">
+            <thead className="text-[10px] text-oz-faint border-b border-oz-border">
+              <tr>
+                <th className="py-1 text-left font-medium w-8">{tr('图')}</th>
+                <th className="py-1 text-left font-medium">{tr('变量符号')}</th>
+                <th className="py-1 text-left font-medium">{tr('SRAM 地址')}</th>
+                <th className="py-1 text-right font-medium">{tr('当前值')}</th>
+                <th className="py-1 text-right font-medium">Min</th>
+                <th className="py-1 text-right font-medium">Max</th>
+                <th className="py-1 text-right font-medium">Avg</th>
+                <th className="py-1 text-right font-medium text-oz-accent-text">Cursor A</th>
+                <th className="py-1 text-right font-medium text-oz-warning-text">Cursor B</th>
+                <th className="py-1 text-right font-medium">Δy (B−A)</th>
+                {(onDockChannelScope || onPopoutChannelScope) && (
+                  <th className="py-1 text-right font-medium w-14">Dock</th>
+                )}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-oz-divider">
+              {watchVariables.map((w, idx) => {
+                const st = channelStats[w.id]!;
+                const channelColor = getThemeChannelColor(activeTheme, colorIndices?.[w.id] ?? idx);
+                const yA = cursors.sampleA?.values[w.id];
+                const yB = cursors.sampleB?.values[w.id];
+                const dy =
+                  typeof yA === 'number' && typeof yB === 'number' ? yB - yA : null;
+                return (
+                  <tr key={w.id} className="hover:bg-oz-surface">
+                    <td className="py-1">
+                      <input
+                        type="checkbox"
+                        checked={w.plotEnabled}
+                        onChange={() => onToggleWatchPlot(w.id)}
+                        style={{ accentColor: channelColor }}
+                        className="cursor-pointer"
                       />
-                      {w.name}
-                    </span>
-                  </td>
-                  <td className="py-1 text-oz-faint">
-                    0x{(w.address >>> 0).toString(16).padStart(8, '0')}
-                  </td>
-                  <td className="py-1 text-right text-oz-accent-text font-semibold">
-                    {Number.isFinite(samples.at(-1)?.values[w.id]??w.value)?(samples.at(-1)?.values[w.id]??w.value).toFixed(3):'—'} {w.unit ?? ''}
-                  </td>
-                  <td className="py-1 text-right text-oz-secondary">{st.min.toFixed(2)}</td>
-                  <td className="py-1 text-right text-oz-secondary">{st.max.toFixed(2)}</td>
-                  <td className="py-1 text-right text-oz-muted">{st.avg.toFixed(2)}</td>
-                  <td className="py-1 text-right text-oz-secondary">
-                    {typeof yA === 'number' ? yA.toFixed(3) : '—'}
-                  </td>
-                  <td className="py-1 text-right text-oz-secondary">
-                    {typeof yB === 'number' ? yB.toFixed(3) : '—'}
-                  </td>
-                  <td className="py-1 text-right text-oz-text font-medium">
-                    {dy !== null ? `${dy >= 0 ? '+' : ''}${dy.toFixed(3)}` : '—'}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+                    </td>
+                    <td className="py-1">
+                      <span className="inline-flex items-center gap-1.5 text-oz-text">
+                        <span
+                          className="w-2.5 h-0.5 inline-block"
+                          style={{ backgroundColor: channelColor }}
+                        />
+                        {w.name}
+                      </span>
+                    </td>
+                    <td className="py-1 text-oz-faint">
+                      0x{(w.address >>> 0).toString(16).padStart(8, '0')}
+                    </td>
+                    <td className="py-1 text-right text-oz-accent-text font-semibold">
+                      {Number.isFinite(samples.at(-1)?.values[w.id]??w.value)?(samples.at(-1)?.values[w.id]??w.value).toFixed(3):'—'} {w.unit ?? ''}
+                    </td>
+                    <td className="py-1 text-right text-oz-secondary">{st.min.toFixed(2)}</td>
+                    <td className="py-1 text-right text-oz-secondary">{st.max.toFixed(2)}</td>
+                    <td className="py-1 text-right text-oz-muted">{st.avg.toFixed(2)}</td>
+                    <td className="py-1 text-right text-oz-secondary">
+                      {typeof yA === 'number' ? yA.toFixed(3) : '—'}
+                    </td>
+                    <td className="py-1 text-right text-oz-secondary">
+                      {typeof yB === 'number' ? yB.toFixed(3) : '—'}
+                    </td>
+                    <td className="py-1 text-right text-oz-text font-medium">
+                      {dy !== null ? `${dy >= 0 ? '+' : ''}${dy.toFixed(3)}` : '—'}
+                    </td>
+                    {(onDockChannelScope || onPopoutChannelScope) && (
+                      <td className="py-1 text-right">
+                        <div className="inline-flex items-center justify-end gap-1">
+                          {onDockChannelScope && (
+                            <button
+                              type="button"
+                              data-dock-channel={w.name}
+                              title={tr('在 Dockview 中打开此信号的独立面板')}
+                              onClick={() => onDockChannelScope(w)}
+                              className="p-0.5 text-oz-muted hover:text-oz-accent-text rounded cursor-pointer"
+                            >
+                              <PanelBottomOpen className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {onPopoutChannelScope && (
+                            <button
+                              type="button"
+                              data-popout-channel={w.name}
+                              title={tr('弹出此信号至独立系统窗口')}
+                              onClick={() => onPopoutChannelScope(w)}
+                              className="p-0.5 text-oz-muted hover:text-oz-accent-text rounded cursor-pointer"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 };

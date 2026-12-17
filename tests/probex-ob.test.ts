@@ -135,6 +135,46 @@ test('only four-wire JTAG retries discovery once after IO_FAULT, releasing a fai
   }
 });
 
+test('failed 30 MHz JTAG attach (VERSION_MISMATCH) releases cleanly and recovers at 20 MHz', async () => {
+  const { RiscvJtag } = ProbeXDebugTransportKind;
+  const transport = new ProbeXVirtualTransport(() => new McuSimulator(buildRiscvRv32gcbDemoElf()));
+  const open = transport.open.bind(transport);
+  const send = transport.sendFrame.bind(transport);
+  let reply: (raw: Uint8Array) => void;
+  let configuredHz = 0;
+  let first20MhzFault = true;
+  let syncs = 0;
+  transport.open = async rx => { reply = rx; await open(rx); };
+  transport.sendFrame = async raw => {
+    const frame = decodeProbeXFrame(raw)!;
+    if (frame.tunnelId === ProbeXTunnel.Control && frame.opcode === ProbeXControlOp.CONFIGURE) {
+      configuredHz = new DataView(frame.payload.buffer, frame.payload.byteOffset, frame.payload.byteLength).getUint32(4, true);
+    }
+    if (frame.tunnelId === ProbeXTunnel.RawJtag) {
+      syncs++;
+      return reply(encodeProbeXFrame({ ...frame, flags: ProbeXFlags.RESP, payload: bytes('1800000000') }));
+    }
+    if (frame.tunnelId === ProbeXTunnel.RiscvDebug && frame.opcode === ProbeXRiscvOp.GET_INTERFACE_INFO) {
+      if (configuredHz >= 30_000_000) {
+        return reply(encodeProbeXFrame({ ...frame, flags: ProbeXFlags.RESP_ERROR, aux: ProbeXStatus.VERSION_MISMATCH }));
+      }
+      if (configuredHz === 20_000_000 && first20MhzFault) {
+        first20MhzFault = false;
+        return reply(encodeProbeXFrame({ ...frame, flags: ProbeXFlags.RESP_ERROR, aux: ProbeXStatus.VERSION_MISMATCH }));
+      }
+    }
+    return send(raw);
+  };
+  const client = new VirtualSession(transport, callbacks);
+  await client.connectAndDiscover();
+  await assert.rejects(client.attachTransport(RiscvJtag, 30_000_000), /VERSION_MISMATCH/);
+  assert.equal(client.getSession()?.activeTransport, null);
+  const recovered = await client.attachTransport(RiscvJtag, 20_000_000);
+  assert.equal(recovered.clockHz, 20_000_000);
+  assert.equal(syncs, 2);
+  await client.close();
+});
+
 test('HPM load map preserves physical zero, sector edges and sparse holes, rejects wrong targets', async () => {
   const elf = buildRiscvRv32gcbDemoElf();
   elf.programHeaders = [{ ...elf.programHeaders[0]!, type: 1, paddr: 0, vaddr: 0x200000, offset: 0, filesz: 4 }];
@@ -1893,5 +1933,99 @@ test('periodic capture rolls back the stream tag and session after a failed send
   } finally {
     transport.sendFrame = send;
     await client.close();
+  }
+});
+
+test('HPM6E00 and catalogued HPM53/5E/62/63/68/6E/6P families use NDM reset and RESET_HART UNAVAILABLE falls back cleanly', async () => {
+  const { ProbeXResponseError } = await import('../src/engine/session/requestQueue');
+  for (const id of ['hpm5100evk', 'hpm5300evk', 'hpm5e00evk', 'hpm6200evk', 'hpm6300evk', 'hpm6800evk', 'hpm6e00evk', 'hpm6p00evk']) {
+    assert.equal(targetProfile(id).reset, 'ndm', id);
+  }
+
+  let resetTxCalled = 0;
+  const fakeTransport = new ProbeXVirtualTransport(() => new McuSimulator(buildRiscvRv32gcbDemoElf()));
+  const client = new ProbeXSessionClient(fakeTransport, {
+    ...callbacks,
+    targetChipId: () => 'hpm6400',
+  });
+  Object.assign(client, {
+    session: {
+      activeTransport: { arch: 'RISCV_RV32', kind: ProbeXDebugTransportKind.RiscvJtag, clockHz: 10_000_000 },
+      limits: { reqMax: 128, respMax: 256 },
+      hello: { probePayloadMax: 512 },
+    },
+    rvCaps: { caps0: 1 << 8, caps1: 1 << 1 },
+    resetRv32System: async (halt: boolean) => {
+      assert.equal(halt, true);
+      resetTxCalled++;
+    },
+    readDpc: async () => 0x00003cd4,
+  });
+  client.request = async (_tunnel, opcode) => {
+    if (opcode === ProbeXRiscvOp.RESET_HART) {
+      throw new ProbeXResponseError({
+        flags: ProbeXFlags.RESP,
+        tunnelId: ProbeXTunnel.RiscvDebug,
+        opcode,
+        aux: ProbeXStatus.UNAVAILABLE,
+        tag: 1,
+        payload: new Uint8Array(),
+      });
+    }
+    throw Error(`Unexpected opcode ${opcode}`);
+  };
+  const halted = await client.resetHalt();
+  assert.equal(resetTxCalled, 1);
+  assert.equal(halted.pc, 0x00003cd4);
+});
+
+test('WebUSB transport pipelines 64 ordered Bulk IN transfers only while streaming', async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const reads: Array<(res: {status: string; data?: DataView}) => void> = [];
+  const frames: number[] = [];
+  const device = {
+    vendorId: 0x34b7,
+    productId: 0x8003,
+    opened: true,
+    configuration: { interfaces: [{ interfaceNumber: 0, alternate: { endpoints: [{ direction: 'out', endpointNumber: 2, packetSize: 512 }] } }] },
+    open: async () => undefined,
+    close: async () => undefined,
+    selectConfiguration: async () => undefined,
+    claimInterface: async () => undefined,
+    releaseInterface: async () => undefined,
+    transferIn: () => new Promise(resolve => reads.push(resolve)),
+    transferOut: async () => ({ status: 'ok', bytesWritten: 0 }),
+  };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { usb: { requestDevice: async () => device } } });
+  const transport = new ProbeXWebUsbTransport();
+  try {
+    await transport.open(bytes => frames.push(bytes[0]!), () => undefined);
+    assert.equal(reads.length, 1);
+
+    transport.setStreaming(true);
+    assert.equal(reads.length, 64);
+
+    // Resolve transfer #1 out of order before transfer #0; delivery must stay strictly FIFO.
+    const r0 = reads.shift()!;
+    const r1 = reads.shift()!;
+    r1({ status: 'ok', data: new DataView(Uint8Array.of(22).buffer) });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(frames, []);
+
+    r0({ status: 'ok', data: new DataView(Uint8Array.of(11).buffer) });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(frames, [11, 22]);
+    assert.equal(reads.length, 64);
+
+    transport.setStreaming(false);
+    while (reads.length > 1) {
+      reads.shift()!({ status: 'ok', data: new DataView(Uint8Array.of(0).buffer) });
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(reads.length, 1);
+  } finally {
+    await transport.close();
+    if (previous) Object.defineProperty(globalThis, 'navigator', previous);
+    else Reflect.deleteProperty(globalThis, 'navigator');
   }
 });

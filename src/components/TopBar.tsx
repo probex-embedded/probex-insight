@@ -92,7 +92,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           className="inline-flex items-center justify-center rounded-md focus:outline-none focus:ring-1 focus:ring-oz-accent transition-transform hover:scale-105 cursor-pointer shrink-0"
         >
           <img
-            src="/icon.png?v=7"
+            src="/icon.png?v=8"
             alt="ProbeX Insight"
             className={`${isCompact ? 'w-6 h-6' : 'w-7 h-7'} rounded-md object-contain`}
           />
@@ -118,7 +118,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <Dialog title={tr("关于 ProbeX Insight")} onDismiss={() => setAboutOpen(false)}>
               <div className="flex items-center gap-3.5">
                 <img
-                  src="/icon.png?v=7"
+                  src="/icon.png?v=8"
                   alt="ProbeX Insight Logo"
                   className="w-14 h-14 object-contain drop-shadow-lg shrink-0"
                 />

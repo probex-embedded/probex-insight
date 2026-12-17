@@ -846,6 +846,42 @@ test('pre-connect preferences are scoped to serial and chip and require a suppor
   assert.equal(supportsLink([link],{...pref,clockHz:12000000}),false);
 });
 
+test('firmware transport frequencies and fallback clock selection handle ProbeX Lite bitmap', async () => {
+  const { pickSupportedClockHz, transportFrequenciesHz } = await import('../src/engine/attachPreference');
+  const { decodeFreqBitmapHz, PROBEX_BOARD_PROFILES } = await import('../src/engine/probexProtocol');
+  assert.equal(PROBEX_BOARD_PROFILES[6], 'ProbeX Lite');
+  // ProbeX Lite (akalink_lite) JTAG bitmap: 100k, 500k, 1M, 2M, 5M, 10M, 15M, 20M, 30M
+  const liteBitmap: [number, number, number, number] = [0x40108427, 0, 0, (1 << 5) | (1 << 11)];
+  const liteFreqs = decodeFreqBitmapHz(liteBitmap);
+  assert.deepEqual(liteFreqs, [100_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 15_000_000, 20_000_000, 30_000_000]);
+  const rec = { kind: 1, name: 'JTAG', available: true, flags: 0, maxHz: 30_000_000, freqBitmap: liteBitmap, supportedFrequenciesHz: liteFreqs };
+  assert.deepEqual(transportFrequenciesHz(rec), liteFreqs);
+  assert.deepEqual(transportFrequenciesHz(null), []);
+  assert.deepEqual(transportFrequenciesHz({ ...rec, available: false }), []);
+  assert.equal(pickSupportedClockHz(liteFreqs, 20_000_000), 20_000_000);
+  assert.equal(pickSupportedClockHz(liteFreqs, 25_000_000), 20_000_000);
+  assert.equal(pickSupportedClockHz(liteFreqs, 4_000_000), 2_000_000);
+  assert.equal(pickSupportedClockHz(liteFreqs, 50_000), 100_000);
+  assert.equal(pickSupportedClockHz([], 10_000_000), undefined);
+});
+
+test('scopeChannelRejection validates alignment, non-Flash RAM, uncached policy, and scalar types', async () => {
+  const { scopeChannelRejection } = await import('../src/engine/watchTypes');
+  const elf = {
+    header: { architecture: 'RISCV_RV32' as const },
+    dwarfTypes: { S: { name: 'S', kind: 'struct' as const, byteSize: 4, fields: [{ name: 'a', kind: 'int' as const, typeName: 'int', byteSize: 4, offset: 0 }] } },
+    dwarfVariables: [{ name: 'arr', address: 0x00200100, scope: 'global' as const, array: { kind: 'int' as const, count: 4, stride: 4 as const }, typeName: 'int', byteSize: 16 }],
+    noncacheable: [] as [number, number][],
+  };
+  assert.ok(scopeChannelRejection('hpm5100evk', elf, 0, 'unaligned', 0x00200101, 'u32'));
+  assert.ok(scopeChannelRejection('hpm5100evk', elf, 0, 'flash', 0x80000000, 'u32'));
+  assert.ok(scopeChannelRejection('hpm6e00evk', elf, 0, 'axi_cached', 0x01200000, 'u32'));
+  assert.ok(scopeChannelRejection('hpm6e00evk', elf, 0, 'arr', 0x00200100, 'u32'));
+  assert.ok(scopeChannelRejection('hpm6e00evk', elf, 0, 'rec', 0x00200100, 'u32', 'S'));
+  assert.equal(scopeChannelRejection('hpm6e00evk', elf, 0, 'wave_count', 0x00200000, 'u32'), null);
+  assert.equal(scopeChannelRejection('hpm5100evk', elf, 0, 'wave_ramp', 0x002006b8, 'f32'), null);
+});
+
 test('array pages never read past the last element or wrap the address space', async () => {
   const {arrayPage,arrayValues} = await import('../src/engine/inspection');
   const a = {kind:'int',stride:2,count:35} as const;
@@ -1865,4 +1901,168 @@ test('reset waits for the cancelled native step to release its comparator', asyn
   await reset;
   assert.deepEqual(events, ['armed', 'removed', 'reset']);
   assert.equal(q.busy, false);
+});
+
+test('OscilloscopeCanvas vertical split layout produces stacked non-overlapping lanes', async () => {
+  const { computeCanvasLayout } = await import('../src/components/OscilloscopeCanvas');
+
+  const overlay = computeCanvasLayout(800, 400, 3, true, false, false, false);
+  assert.equal(overlay.isSplit, false);
+  assert.equal(overlay.lanes.length, 1);
+  assert.equal(overlay.padLeft, 10);
+
+  const single = computeCanvasLayout(800, 400, 1, true, false, true, true);
+  assert.equal(single.isSplit, false);
+  assert.equal(single.lanes.length, 1);
+  assert.equal(single.padLeft, 52);
+
+  const split = computeCanvasLayout(800, 400, 3, true, false, true, false);
+  assert.equal(split.isSplit, true);
+  assert.equal(split.lanes.length, 3);
+  assert.equal(split.padLeft, 56);
+  for (let i = 0; i < split.lanes.length; i++) {
+    assert.ok(split.lanes[i]!.height > 90);
+    if (i > 0) {
+      assert.ok(split.lanes[i]!.top > split.lanes[i - 1]!.top + split.lanes[i - 1]!.height);
+      assert.ok(Math.abs(split.lanes[i]!.height - split.lanes[0]!.height) < 0.01);
+    }
+  }
+  assert.equal(split.outerTop, split.lanes[0]!.top);
+  assert.equal(split.outerBottom, split.lanes[2]!.top + split.lanes[2]!.height);
+});
+
+test('useUiStore toggles and persists scopeTrackMode', async () => {
+  localStorage.clear();
+  const { useUiStore, STORAGE_SCOPE_TRACK_MODE_KEY } = await import('../src/stores/useUiStore');
+  useUiStore.getState().setScopeTrackMode('overlay');
+  assert.equal(useUiStore.getState().scopeTrackMode, 'overlay');
+  useUiStore.getState().toggleScopeTrackMode();
+  assert.equal(useUiStore.getState().scopeTrackMode, 'split');
+  assert.equal(localStorage.getItem(STORAGE_SCOPE_TRACK_MODE_KEY), 'split');
+  useUiStore.getState().toggleScopeTrackMode();
+  assert.equal(useUiStore.getState().scopeTrackMode, 'overlay');
+});
+
+test('dockController spawns and vertically splits individual signal Dockview panels', async () => {
+  const { dockController } = await import('../src/workbench/dockController');
+  interface MockPanel {
+    id: string;
+    component: string;
+    title: string;
+    params?: Record<string, unknown>;
+    position?: unknown;
+    initialWidth?: number;
+    initialHeight?: number;
+    group: { api: { width: number; height: number } };
+    api: { setActive: () => void; setTitle: (t: string) => void; close: () => void };
+  }
+  const panels: MockPanel[] = [];
+  let active: MockPanel | undefined;
+  let cleared = false;
+
+  const mkPanel = (opts: {
+    id: string;
+    component: string;
+    title: string;
+    params?: Record<string, unknown>;
+    position?: unknown;
+    initialWidth?: number;
+    initialHeight?: number;
+  }): MockPanel => {
+    const p: MockPanel = {
+      ...opts,
+      group: { api: { width: 1000, height: 600 } },
+      api: {
+        setActive: () => {
+          active = p;
+        },
+        setTitle: (t: string) => {
+          p.title = t;
+        },
+        close: () => {
+          const idx = panels.indexOf(p);
+          if (idx >= 0) panels.splice(idx, 1);
+        },
+      },
+    };
+    return p;
+  };
+
+  const mockApi = {
+    get panels() {
+      return panels;
+    },
+    get activePanel() {
+      return active;
+    },
+    clear() {
+      cleared = true;
+      panels.length = 0;
+    },
+    getPanel(id: string) {
+      return panels.find((p) => p.id === id);
+    },
+    addPanel(opts: Parameters<typeof mkPanel>[0]) {
+      const p = mkPanel(opts);
+      panels.push(p);
+      return p;
+    },
+    toJSON() {
+      return { grid: { root: {} }, panels: Object.fromEntries(panels.map((p) => [p.id, p])) };
+    },
+    fromJSON() {},
+  };
+
+  dockController.attachApi(mockApi as never);
+  try {
+    // 1. Debug perspective: spawn individual signal next to watch-locals, then stack 2nd below 1st
+    mockApi.clear();
+    panels.push(
+      mkPanel({ id: 'code-disasm', component: 'code-disasm', title: 'Code / Disasm' }),
+      mkPanel({ id: 'watch-locals', component: 'watch-locals', title: 'Watch & Locals' })
+    );
+    active = panels[0];
+    const id1 = dockController.spawnSignalScopePanel({ id: 'w-sq', name: 'wave_square' });
+    const id2 = dockController.spawnSignalScopePanel({ id: 'w-cnt', name: 'wave_count' });
+    assert.equal(id1, 'live-scope-ch-w-sq');
+    assert.equal(id2, 'live-scope-ch-w-cnt');
+    const p1 = mockApi.getPanel(id1!)!;
+    const p2 = mockApi.getPanel(id2!)!;
+    assert.deepEqual(p1.params, { channelId: 'w-sq', channelName: 'wave_square' });
+    assert.equal((p1.position as { referencePanel: MockPanel; direction: string }).referencePanel.id, 'watch-locals');
+    assert.equal((p1.position as { direction: string }).direction, 'right');
+    assert.equal((p2.position as { referencePanel: MockPanel; direction: string }).referencePanel.id, id1);
+    assert.equal((p2.position as { direction: string }).direction, 'below');
+    // Re-spawning focuses existing panel cleanly without creating a duplicate
+    assert.equal(dockController.spawnSignalScopePanel({ id: 'w-sq', name: 'wave_square' }), id1);
+    assert.equal(active?.id, id1);
+    assert.equal(panels.filter((p) => p.id === id1).length, 1);
+
+    // openOrFocusPanel('live-scope') must spawn master 'live-scope', never hijack 'live-scope-ch-*'
+    dockController.openOrFocusPanel('live-scope');
+    assert.ok(mockApi.getPanel('live-scope'));
+
+    // 2. Scope & Trace splitSignalsToDockPanels puts channel 0 right of live-scope & stacks remaining below
+    mockApi.clear();
+    panels.push(mkPanel({ id: 'live-scope', component: 'live-scope', title: 'Live Scope' }));
+    const created = dockController.splitSignalsToDockPanels([
+      { id: 'w1', name: 'ch1' },
+      { id: 'w2', name: 'ch2' },
+      { id: 'w3', name: 'ch3' },
+    ]);
+    assert.deepEqual(created, ['live-scope-ch-w1', 'live-scope-ch-w2', 'live-scope-ch-w3']);
+    const c1 = mockApi.getPanel('live-scope-ch-w1')!;
+    const c2 = mockApi.getPanel('live-scope-ch-w2')!;
+    const c3 = mockApi.getPanel('live-scope-ch-w3')!;
+    assert.equal((c1.position as { referencePanel: MockPanel; direction: string }).referencePanel.id, 'live-scope');
+    assert.equal((c1.position as { direction: string }).direction, 'right');
+    assert.equal((c2.position as { referencePanel: MockPanel; direction: string }).referencePanel.id, c1.id);
+    assert.equal((c2.position as { direction: string }).direction, 'below');
+    assert.equal(c2.initialHeight, 400);
+    assert.equal((c3.position as { referencePanel: MockPanel; direction: string }).referencePanel.id, c2.id);
+    assert.equal(c3.initialHeight, 200);
+    assert.equal(cleared, true);
+  } finally {
+    dockController.detachApi();
+  }
 });

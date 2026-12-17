@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { supportsLink } from './attachPreference';
+import { pickSupportedClockHz, supportsLink, transportFrequenciesHz } from './attachPreference';
 import { supportsTransport } from './platform';
 import { supportsSwo, targetProfile } from './targetProfile';
 import {
@@ -80,9 +80,13 @@ export class ProbeXSessionClient extends RiscvDebug {
     try {
       response = await query();
     } catch (error) {
-      // Switching back from OScan1 can leave the TAP out of sync. Only retry
-      // discovery on four-wire JTAG, once, without resetting the target CPU.
-      if (!(error instanceof ProbeXResponseError) || error.frame.aux !== ProbeXStatus.IO_FAULT ||
+      // Switching back from OScan1 or recovering from an overclocked JTAG attempt
+      // can leave the TAP out of sync. Retry discovery on four-wire JTAG once
+      // after a 24-cycle TMS=1 TAP reset without resetting the target CPU.
+      const retryable =
+        error instanceof ProbeXResponseError &&
+        (error.frame.aux === ProbeXStatus.IO_FAULT || error.frame.aux === ProbeXStatus.VERSION_MISMATCH);
+      if (!retryable ||
           kind !== ProbeXDebugTransportKind.RiscvJtag ||
           !this.session?.tunnels.some(t => t.tunnelId === ProbeXTunnel.RawJtag)) throw error;
       const sync = await this.request(ProbeXTunnel.RawJtag, 2,
@@ -196,7 +200,10 @@ export class ProbeXSessionClient extends RiscvDebug {
     kind: ProbeXDebugTransportKind,
     clockHz: number
   ): Promise<NonNullable<ProbeXDiscoveredSession['activeTransport']>> {
-    const safeClockHz = Math.min(clockHz, 4_000_000);
+    const rec = this.session?.transports.find((t) => t.kind === kind && t.available);
+    const safeClockHz =
+      pickSupportedClockHz(transportFrequenciesHz(rec), Math.min(clockHz, 4_000_000)) ??
+      Math.min(clockHz, 4_000_000);
     const meta = PROBEX_TRANSPORT_KIND_META[kind];
 
     if (meta.arch === 'ARM_CORTEX_M') {

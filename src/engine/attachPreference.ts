@@ -31,3 +31,28 @@ export function supportsLink(transports: ProbeXDebugTransportRecord[], link: Pic
   return transports.some(t => t.available && t.kind === link.kind &&
     (!t.maxHz || link.clockHz <= t.maxHz) && t.supportedFrequenciesHz.includes(link.clockHz));
 }
+
+export function transportFrequenciesHz(transport: ProbeXDebugTransportRecord | null | undefined): number[] {
+  if (!transport?.available) return [];
+  const { maxHz, supportedFrequenciesHz } = transport;
+  return supportedFrequenciesHz.filter(hz => !maxHz || hz <= maxHz);
+}
+
+/**
+ * Picks the exact desired frequency if supported by the probe firmware;
+ * otherwise selects the highest firmware-supported frequency <= desiredHz,
+ * or the lowest supported frequency if all supported rates exceed desiredHz.
+ */
+export function pickSupportedClockHz(supportedHz: readonly number[], desiredHz: number): number | undefined {
+  if (!supportedHz.length) return undefined;
+  if (supportedHz.includes(desiredHz)) return desiredHz;
+  let bestBelow: number | undefined;
+  let lowest = supportedHz[0]!;
+  for (const hz of supportedHz) {
+    if (hz < lowest) lowest = hz;
+    if (hz <= desiredHz && (bestBelow === undefined || hz > bestBelow)) {
+      bestBelow = hz;
+    }
+  }
+  return bestBelow ?? lowest;
+}

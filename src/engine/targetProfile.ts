@@ -73,7 +73,9 @@ for (const [key, device] of Object.entries(catalog)) {
       ? { cores: [[0, `Hart 0 · ${device.part}`]], reset: 'ndm' }
       : device.basePart === 'HPM6750'
         ? { release: 'rom-park-v1' }
-        : {};
+        : /^HPM(?:53|5E|62|63|68|6E|6P)/.test(device.basePart)
+          ? { reset: 'ndm' }
+          : {};
   profiles[id] = {
     memory: id,
     idcode: Number(device.idcode),

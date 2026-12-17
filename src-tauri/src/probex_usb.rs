@@ -703,7 +703,8 @@ pub async fn probex_v2_open(
     });
     let reader = tauri::async_runtime::spawn(async move {
         let mut webview = Some(frames);
-        while let Ok(data) = reader_bulk.receive().await {
+        let mut rx_queue = reader_bulk.open_in_queue(8);
+        while let Ok(data) = rx_queue.next().await {
             if data.is_empty() {
                 continue;
             }

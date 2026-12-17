@@ -177,7 +177,19 @@ export abstract class RiscvDebug extends SessionState {
       await this.resetRv32System(true);
       return { pc: await this.readDpc() };
     }
-    return this.rvHaltCommand(ProbeXRiscvOp.RESET_HART, 1);
+    try {
+      return await this.rvHaltCommand(ProbeXRiscvOp.RESET_HART, 1);
+    } catch (error) {
+      if (
+        this.features.resetTransaction &&
+        error instanceof ProbeXResponseError &&
+        error.frame.aux === ProbeXStatus.UNAVAILABLE
+      ) {
+        await this.resetRv32System(true);
+        return { pc: await this.readDpc() };
+      }
+      throw error;
+    }
   }
 
   // Some targets require a real NDM pulse. Completion and cleanup are

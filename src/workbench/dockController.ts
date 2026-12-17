@@ -142,7 +142,9 @@ class WorkbenchDockController {
     } else if (!opts?.params) {
       const existing =
         this.api.getPanel(panelId) ??
-        this.api.panels.find((p) => p.id === panelId || p.id.startsWith(`${panelId}-`));
+        (panelId === 'live-scope'
+          ? undefined
+          : this.api.panels.find((p) => p.id === panelId || p.id.startsWith(`${panelId}-`)));
       if (existing) {
         existing.api.setActive();
         return;
@@ -195,6 +197,110 @@ class WorkbenchDockController {
         : undefined,
     });
     panel.api.setActive();
+  }
+
+  /** Opens or focuses a Dockview Live Scope panel dedicated to a single watch signal. */
+  spawnSignalScopePanel(
+    watch: { id: string; name: string },
+    opts?: {
+      direction?: 'within' | 'right' | 'below' | 'left' | 'above';
+      referencePanelId?: string;
+      initialWidth?: number;
+      initialHeight?: number;
+    }
+  ): string | null {
+    if (!this.api) return null;
+    const panelId = `live-scope-ch-${encodeURIComponent(watch.id)}`;
+    const title = `Scope · ${watch.name}`;
+    const existing = this.api.getPanel(panelId);
+    if (existing) {
+      existing.api.setTitle(title);
+      existing.api.setActive();
+      return panelId;
+    }
+
+    const explicitRef = opts?.referencePanelId ? this.api.getPanel(opts.referencePanelId) : undefined;
+    const existingChannelPanels = this.api.panels.filter((p) => p.id.startsWith('live-scope-ch-'));
+    const lastChannelPanel = existingChannelPanels.at(-1);
+    const masterScopePanel = this.api.getPanel('live-scope');
+    const watchPanel = this.api.getPanel('watch-locals');
+
+    let referencePanel = explicitRef;
+    let direction = opts?.direction;
+    if (!referencePanel) {
+      if (lastChannelPanel) {
+        referencePanel = lastChannelPanel;
+        direction = 'below';
+      } else if (masterScopePanel) {
+        referencePanel = masterScopePanel;
+        direction = 'below';
+      } else if (watchPanel) {
+        referencePanel = watchPanel;
+        direction = 'right';
+      } else {
+        referencePanel = this.api.activePanel;
+        direction = 'below';
+      }
+    }
+
+    const created = this.api.addPanel({
+      id: panelId,
+      component: 'live-scope',
+      title,
+      params: {
+        channelId: watch.id,
+        channelName: watch.name,
+      },
+      position: referencePanel
+        ? { referencePanel, direction: direction ?? 'below' }
+        : undefined,
+      initialWidth: opts?.initialWidth,
+      initialHeight: opts?.initialHeight,
+    });
+    created.api.setActive();
+    this.saveActiveLayout();
+    return panelId;
+  }
+
+  /** Splits active scope channels into stacked vertical Dockview panels alongside Live Scope. */
+  splitSignalsToDockPanels(watches: Array<{ id: string; name: string }>): string[] {
+    if (!this.api || watches.length === 0) return [];
+    const master = this.api.getPanel('live-scope');
+    const createdIds: string[] = [];
+    let colHeight = 0;
+
+    for (let i = 0; i < watches.length; i++) {
+      const watch = watches[i]!;
+      const existing = this.api.getPanel(`live-scope-ch-${encodeURIComponent(watch.id)}`);
+      if (existing) {
+        if (i === 0) colHeight = existing.group?.api?.height ?? 0;
+        createdIds.push(existing.id);
+        continue;
+      }
+
+      if (i === 0) {
+        const masterWidth = master?.group?.api?.width ?? 0;
+        const id = this.spawnSignalScopePanel(watch, {
+          referencePanelId: master ? 'live-scope' : undefined,
+          direction: master ? 'right' : undefined,
+          initialWidth: masterWidth > 320 ? Math.round(masterWidth * 0.56) : undefined,
+        });
+        if (!id) continue;
+        createdIds.push(id);
+        colHeight = this.api.getPanel(id)?.group?.api?.height ?? master?.group?.api?.height ?? 0;
+      } else {
+        const prevId = createdIds[createdIds.length - 1]!;
+        const remaining = watches.length - i;
+        const id = this.spawnSignalScopePanel(watch, {
+          referencePanelId: prevId,
+          direction: 'below',
+          initialHeight:
+            colHeight > 0 ? Math.max(88, Math.round((colHeight * remaining) / watches.length)) : undefined,
+        });
+        if (id) createdIds.push(id);
+      }
+    }
+    return createdIds;
   }
 }
 

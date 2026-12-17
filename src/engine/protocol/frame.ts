@@ -96,6 +96,7 @@ export const PROBEX_BOARD_PROFILES: Record<number, string> = {
   3: 'HSLink Pro v1.2.1',
   4: 'ProbeX OB',
   5: 'ProbeX PLUS',
+  6: 'ProbeX Lite',
 };
 
 export enum ProbeXControlOp {

@@ -9,6 +9,14 @@ export type BottomTab = 'watch' | 'rtos' | 'profiling' | 'fault' | 'memory' | 'r
 export const STORAGE_DENSITY_KEY = 'probex.density';
 const LEGACY_DENSITY_KEY = 'ozonex.density';
 export const STORAGE_LAYOUT_KEY = 'probex.workbench.layout.v1';
+export const STORAGE_SCOPE_TRACK_MODE_KEY = 'probex.scopeTrackMode';
+
+export type ScopeTrackMode = 'overlay' | 'split';
+
+function readInitialScopeTrackMode(): ScopeTrackMode {
+  if (typeof localStorage === 'undefined') return 'overlay';
+  return localStorage.getItem(STORAGE_SCOPE_TRACK_MODE_KEY) === 'split' ? 'split' : 'overlay';
+}
 
 export interface PanelLayout {
   leftWidth: number;
@@ -66,6 +74,7 @@ interface UiState {
   channelAddress: string;
   channelType: WatchValueType;
   samplePeriod: number;
+  scopeTrackMode: ScopeTrackMode;
   terminalChannel: number;
   terminalPeriod: number;
 
@@ -81,6 +90,8 @@ interface UiState {
   setChannelAddress: (val: string) => void;
   setChannelType: (val: WatchValueType) => void;
   setSamplePeriod: (val: number) => void;
+  setScopeTrackMode: (mode: ScopeTrackMode) => void;
+  toggleScopeTrackMode: () => void;
   setTerminalChannel: (val: number) => void;
   setTerminalPeriod: (val: number) => void;
 }
@@ -103,6 +114,7 @@ export const useUiStore = create<UiState>((set) => ({
   channelAddress: '',
   channelType: 'u32',
   samplePeriod: 1000,
+  scopeTrackMode: readInitialScopeTrackMode(),
   terminalChannel: 0,
   terminalPeriod: 100,
 
@@ -138,6 +150,24 @@ export const useUiStore = create<UiState>((set) => ({
   setChannelAddress: (channelAddress) => set({ channelAddress }),
   setChannelType: (channelType) => set({ channelType }),
   setSamplePeriod: (samplePeriod) => set({ samplePeriod }),
+  setScopeTrackMode: (scopeTrackMode) => {
+    try {
+      localStorage.setItem(STORAGE_SCOPE_TRACK_MODE_KEY, scopeTrackMode);
+    } catch {
+      // ignore storage quota
+    }
+    set({ scopeTrackMode });
+  },
+  toggleScopeTrackMode: () =>
+    set((s) => {
+      const next: ScopeTrackMode = s.scopeTrackMode === 'overlay' ? 'split' : 'overlay';
+      try {
+        localStorage.setItem(STORAGE_SCOPE_TRACK_MODE_KEY, next);
+      } catch {
+        // ignore storage quota
+      }
+      return { scopeTrackMode: next };
+    }),
   setTerminalChannel: (terminalChannel) => set({ terminalChannel }),
   setTerminalPeriod: (terminalPeriod) => set({ terminalPeriod }),
 }));

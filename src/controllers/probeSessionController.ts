@@ -5,9 +5,9 @@ import { supportsSwo, targetProfile } from '../engine/targetProfile';
 import { memoryProfile } from '../engine/targetRegions';
 import { dispatchPopoutRpc } from '../services/windowSync';
 import { ramRange } from '../engine/inspection';
-import { stoppedWatches, scopeLayout, watchSpan, widthOf, readScalar } from '../engine/watchTypes';
+import { isLiveScalarSymbol, stoppedWatches, scopeLayout, watchSpan, widthOf, readScalar } from '../engine/watchTypes';
 import { bindWebUsbSelection } from '../stores/useSessionStore';
-import { persistentSerial, preferredLink, supportsLink } from '../engine/attachPreference';
+import { persistentSerial, pickSupportedClockHz, preferredLink, supportsLink, transportFrequenciesHz } from '../engine/attachPreference';
 import { TraceArchive } from '../engine/traceArchive';
 import { WaveformSample } from '../types/debugger';
 import { selectProbe } from '../engine/hardwareSession';
@@ -137,6 +137,58 @@ export function updateProbexWsUrl(url: string): void {
 }
 
 let scanning = false;
+let transportQueryPending: Promise<void> | null = null;
+const transportQueryTried = new Set<string>();
+
+/**
+ * Queries the selected ProbeX's firmware (`HELLO` + `ENUM_DEBUG_TRANSPORTS`) while
+ * disconnected so the UI frequency selector always reflects real probe capabilities
+ * instead of a hardcoded list.
+ */
+export function ensureProbeTransports(serial: string): void {
+  if (!serial || transportQueryPending || transportQueryTried.has(serial)) return;
+  const state = useSessionStore.getState();
+  if (
+    state.probexSession ||
+    state.isFlashing ||
+    state.probe.status === 'connecting' ||
+    telemetryBus.probexClient ||
+    state.probeTransportsBySerial[serial]
+  ) {
+    return;
+  }
+  const device = state.discoveredProbes.find((d) => d.serialNumber === serial);
+  if (!device) return;
+  transportQueryTried.add(serial);
+  const task = (async () => {
+    const transport =
+      device.source === 'webusb'
+        ? new ProbeXWebUsbTransport(serial, false)
+        : new ProbeXTauriUsbTransport(serial);
+    const client = new ProbeXSessionClient(transport, {
+      targetChipId: () => useSessionStore.getState().selectedChipId,
+      onWireLog: () => {},
+      onSessionUpdate: () => {},
+      onDisconnected: () => {},
+      onPeriodicBatch: () => {},
+      onMetricsDelta: () => {},
+    });
+    try {
+      const transports = await client.discoverTransportsOnly();
+      if (transports.length > 0) {
+        useSessionStore.getState().setProbeTransports(serial, transports);
+      }
+    } catch {
+      // Allow a retry if the probe was momentarily busy or unplugged.
+      transportQueryTried.delete(serial);
+    }
+  })();
+  transportQueryPending = task;
+  void task.finally(() => {
+    if (transportQueryPending === task) transportQueryPending = null;
+  });
+}
+
 export function scanProbes(): void {
   if (scanning) return;
   scanning = true;
@@ -227,8 +279,12 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void 
   }
 
   void (async () => {
+    if (transportQueryPending) {
+      await transportQueryPending.catch(() => undefined);
+    }
     const { setErrorBanner } = useUiStore.getState();
     const { setProbe, setProbexSession } = useSessionStore.getState();
+    setErrorBanner(null);
 
     if (telemetryBus.probexClient) {
       await telemetryBus.probexClient.close().catch((err) => setErrorBanner(String(err)));
@@ -383,11 +439,21 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void 
           ? { kind: mapChipDefaultTransport(device), clockHz: device.defaultClockHz }
           : null);
       if (attach) {
-        if (!supportsTransport(chipId,attach.kind) || !supportsLink(sess.transports, attach)) {
+        if (!supportsTransport(chipId, attach.kind)) {
           setErrorBanner('调试器不支持所选接口或时钟，请在 Hardware & Flash 中重新选择并连接目标。');
           return;
         }
-        await client.attachTransport(attach.kind, attach.clockHz);
+        let clockHz = attach.clockHz;
+        if (!supportsLink(sess.transports, attach)) {
+          const rec = sess.transports.find((t) => t.kind === attach.kind && t.available);
+          const fallbackHz = pickSupportedClockHz(transportFrequenciesHz(rec), attach.clockHz);
+          if (!fallbackHz) {
+            setErrorBanner('调试器不支持所选接口或时钟，请在 Hardware & Flash 中重新选择并连接目标。');
+            return;
+          }
+          clockHz = fallbackHz;
+        }
+        await client.attachTransport(attach.kind, clockHz);
         if (resumeCore !== client.getActiveCoreIndex()) await client.selectTargetCore(resumeCore);
         useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
         await restoreHardwareDebugResources(client);
@@ -418,6 +484,8 @@ export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number)
     useUiStore.getState().setErrorBanner('当前目标不支持此调试接口');
     return;
   }
+  useUiStore.getState().setErrorBanner(null);
+  useSessionStore.getState().setProbe((prev) => ({ ...prev, errorMessage: undefined }));
   void client
     .attachTransport(kind, clockHz)
     .then(async (active) => {
@@ -425,6 +493,7 @@ export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number)
       useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
       if (st.halted) await syncHardwareSnapshotOnHalt(client, st.pc);
       useSessionStore.getState().setActiveCoreIndex(0);
+      useUiStore.getState().setErrorBanner(null);
       useSessionStore.getState().setProbe((prev) => ({ ...prev, errorMessage: undefined }));
       await restoreHardwareDebugResources(client);
       appendRttInfo(
@@ -432,9 +501,12 @@ export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number)
       );
     })
     .catch((err) => {
+      clearTarget();
+      const msg = err instanceof Error ? err.message : String(err);
+      useUiStore.getState().setErrorBanner(msg);
       useSessionStore.getState().setProbe((prev) => ({
         ...prev,
-        errorMessage: err instanceof Error ? err.message : String(err),
+        errorMessage: msg,
       }));
     });
 }
@@ -485,6 +557,7 @@ export function setVoltagePreset(preset: ProbeXVoltagePreset): void {
 }
 
 export function togglePeriodicStream(enable: boolean, periodUs: number): void {
+  if (dispatchPopoutRpc({ op: 'togglePeriodicStream', enable, periodUs })) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   if (!enable) {
@@ -527,8 +600,7 @@ export function togglePeriodicStream(enable: boolean, periodUs: number): void {
     const {snapshot, liveRunningWatch} = useDebugStore.getState();
     const stopped = stoppedWatches(snapshot.watchVariables, selectedChipId, elf, client.getActiveCoreIndex());
     const scalar = snapshot.watchVariables.filter(w => !stopped.has(w.id) &&
-      !(w.typeName && elf.dwarfTypes?.[w.typeName]?.fields?.length) &&
-      !elf.dwarfVariables?.some(v => v.name === w.name && v.address === w.address && v.array));
+      isLiveScalarSymbol(elf, w.name, w.address, w.typeName));
     const watches = scalar.filter(w => w.plotEnabled);
     if (!watches.length || watches.length > 8) throw Error('请选择 1 至 8 个可实时读取的标量通道，停机刷新项不参与波形');
     const valid = (w: typeof watches[number]) => {

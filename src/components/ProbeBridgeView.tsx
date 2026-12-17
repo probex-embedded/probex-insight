@@ -384,10 +384,11 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                   <Select
                     aria-label={tr("调试时钟频率")}
                     className="w-full min-w-0"
-                    value={selectedFreqHz}
-                    disabled={connecting || isFlashing || (!preselect && !activeTransportRecord?.available)}
+                    value={freqChoices.length > 0 ? selectedFreqHz : ''}
+                    disabled={connecting || isFlashing || freqChoices.length === 0 || (!preselect && !activeTransportRecord?.available)}
                     onChange={e => choose(selectedKind, Number(e.target.value))}
                   >
+                    {freqChoices.length === 0 && <option value="">{tr("调试时钟")}</option>}
                     {freqChoices.map((hz) => (
                       <option key={hz} value={hz}>
                         {formatHzShort(hz)}

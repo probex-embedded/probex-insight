@@ -11,6 +11,7 @@ import {
   TargetCoreSlot,
 } from '../types/debugger';
 import { detectDesktopHost } from '../engine/desktopHost';
+import type { ProbeXDebugTransportRecord } from '../engine/probexProtocol';
 import { ProbeXDiscoveredSession } from '../engine/probexClient';
 import { FlashProgress } from '../engine/flashProgrammer';
 import { normalizeXpiFlashOptions, type HpmXpiFlashOptions } from '../engine/hpmXpiLoader';
@@ -118,6 +119,7 @@ interface SessionState {
   wireCaptureEnabled: boolean;
   selectedChipId: string;
   discoveredProbes: ProbeXUsbDeviceInfo[];
+  probeTransportsBySerial: Record<string, ProbeXDebugTransportRecord[]>;
   selectedProbeSerial: string;
   activeCoreIndex: number;
   savedAttach?: import('../engine/workspaceCache').WorkspaceView['attach'];
@@ -139,6 +141,7 @@ interface SessionState {
   setWireCaptureEnabled: (enabled: boolean) => void;
   setSelectedChipId: (chipId: string | ((prev: string) => string)) => void;
   setDiscoveredProbes: (list: ProbeXUsbDeviceInfo[]) => void;
+  setProbeTransports: (serial: string, transports: ProbeXDebugTransportRecord[]) => void;
   setSelectedProbeSerial: (sn: string | ((prev: string) => string)) => void;
   setActiveCoreIndex: (idx: number) => void;
   toggleAutoReconnect: () => void;
@@ -163,6 +166,7 @@ export const useSessionStore = create<SessionState>((set) => ({
   wireCaptureEnabled: false,
   selectedChipId: initialTarget,
   discoveredProbes: [],
+  probeTransportsBySerial: {},
   selectedProbeSerial: initialSerial,
   savedAttach: preferredLink(initialSerial, initialTarget),
   activeCoreIndex: 0,
@@ -191,15 +195,19 @@ export const useSessionStore = create<SessionState>((set) => ({
   setProbe: (next) =>
     set((s) => ({ probe: typeof next === 'function' ? next(s.probe) : next })),
   setProbexSession: (probexSession) => set(s => {
+    const probeTransportsBySerial =
+      probexSession && s.selectedProbeSerial
+        ? { ...s.probeTransportsBySerial, [s.selectedProbeSerial]: probexSession.transports }
+        : s.probeTransportsBySerial;
     const active = probexSession?.activeTransport;
-    if (!active) return { probexSession, activeCoreIndex: 0 };
-    if (!s.selectedProbeSerial) return { probexSession };
+    if (!active) return { probexSession, probeTransportsBySerial, activeCoreIndex: 0 };
+    if (!s.selectedProbeSerial) return { probexSession, probeTransportsBySerial };
     const before = s.savedAttach;
     if (before && before.serial === s.selectedProbeSerial && before.chip === s.selectedChipId &&
-        before.kind === active.kind && before.clockHz === active.clockHz) return { probexSession };
+        before.kind === active.kind && before.clockHz === active.clockHz) return { probexSession, probeTransportsBySerial };
     const savedAttach = { serial: s.selectedProbeSerial, chip: s.selectedChipId, kind: active.kind, clockHz: active.clockHz };
     rememberLink(savedAttach);
-    return { probexSession, savedAttach };
+    return { probexSession, probeTransportsBySerial, savedAttach };
   }),
   setWireCaptureEnabled: (wireCaptureEnabled) => set({ wireCaptureEnabled }),
   setSelectedChipId: (chipId) =>
@@ -211,6 +219,10 @@ export const useSessionStore = create<SessionState>((set) => ({
       return {selectedChipId, activeCoreIndex: selectedChipId === s.selectedChipId ? s.activeCoreIndex : 0};
     }),
   setDiscoveredProbes: (discoveredProbes) => set({ discoveredProbes }),
+  setProbeTransports: (serial, transports) =>
+    set((s) => ({
+      probeTransportsBySerial: { ...s.probeTransportsBySerial, [serial]: transports },
+    })),
   setSelectedProbeSerial: (sn) =>
     set((s) => {
       if (s.probexSession || s.probe.status === 'connecting' || s.isFlashing) return s;

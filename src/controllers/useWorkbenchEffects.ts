@@ -18,7 +18,7 @@ import {
   runTarget,
 } from './debugExecutionController';
 import { dockController } from '../workbench/dockController';
-import { flashCurrentElf, scanProbes } from './probeSessionController';
+import { ensureProbeTransports, flashCurrentElf, scanProbes } from './probeSessionController';
 import { monitorWorkspace, saveWorkspace } from './workspaceIoController';
 import { startMainWindowSyncHost } from '../services/windowSync';
 
@@ -214,6 +214,12 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
   const loading = useFirmwareStore(s => s.isParsingElf);
   const memory = useDebugStore(s => s.memoryFocusAddr);
   const serial = useSessionStore(s => s.selectedProbeSerial);
+  const discoveredProbes = useSessionStore(s => s.discoveredProbes);
+  const probeStatus = useSessionStore(s => s.probe.status);
+  useEffect(() => {
+    if (!serial || probexSession || isFlashing || probeStatus === 'connecting') return;
+    ensureProbeTransports(serial);
+  }, [serial, discoveredProbes, probexSession, isFlashing, probeStatus]);
   const attach = useSessionStore(s => s.savedAttach);
   useEffect(() => {
     if (loading || !elf.workspaceKey || offlineCrashDump) return;

@@ -32,6 +32,8 @@ export type PopoutRpcCommand =
   | { op: 'selectCore'; hart: number }
   | { op: 'resetProfiling' }
   | { op: 'openWatchWaveform'; id: string }
+  | { op: 'openSignalDockPanel'; id: string }
+  | { op: 'togglePeriodicStream'; enable: boolean; periodUs: number }
   | { op: 'clearSamples' }
   | { op: 'clearFault' }
   | { op: 'editPeripheralRegister'; periphName: string; regName: string; newVal: number }
@@ -48,6 +50,7 @@ export interface WindowSyncSnapshot {
   riscvSubset: ReturnType<typeof useFirmwareStore.getState>['riscvSubset'];
   customSvd: ReturnType<typeof useFirmwareStore.getState>['customSvd'];
   probexSession: ReturnType<typeof useSessionStore.getState>['probexSession'];
+  sampleHealth: ReturnType<typeof useSessionStore.getState>['sampleHealth'];
   debug: DebugData;
   profiles?: typeof telemetryBus.pcSampleCounts;
   coverage?: typeof telemetryBus.coverageMap;
@@ -142,6 +145,7 @@ function buildSnapshotPayload(): WindowSyncSnapshot {
     riscvSubset: fw.riscvSubset,
     customSvd: fw.customSvd,
     probexSession: sess.probexSession,
+    sampleHealth: sess.sampleHealth,
     diskNotice: ui.diskNotice,
     selectedChipId: sess.selectedChipId,
     activeCoreIndex: sess.activeCoreIndex,
@@ -277,6 +281,7 @@ export function startPopoutWindowSyncClient(): () => void {
     });
     useSessionStore.setState({
       probexSession: msg.probexSession,
+      sampleHealth: msg.sampleHealth,
       selectedChipId: msg.selectedChipId,
       activeCoreIndex: msg.activeCoreIndex,
     });
