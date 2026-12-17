@@ -15,7 +15,8 @@
     "hil:preflight": "node scripts/hil-preflight.mjs",
     "icons": "node scripts/generate-icons.mjs",
     "tauri:dev": "node scripts/tauri-cli.mjs dev",
-    "tauri:build": "node scripts/tauri-cli.mjs build"
+    "tauri:build": "node scripts/tauri-cli.mjs build",
+    "hil:ob": "tsx scripts/hil-hpm5100evk.ts"
   },
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.3.1",

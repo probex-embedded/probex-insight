@@ -19,7 +19,7 @@ ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **
 | **HPM6P00 系列** | 1–2 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm6p00evk` | `hpm6p81` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90002 / 0x5 / 0x1000`） |
 
 > **说明**
-> - **实板验证状态**：当前公开提交记录中包含实板回归结果的平台为 **HPM5100EVK**（ProbeX OB，25 MHz JTAG，含 5 kHz 波形采样）与 **HPM6E00EVK**（ProbeX Lite，20 MHz JTAG，含时钟回退与波形采样）。其余目录目标已通过目录参数、内存/缓存策略、XPI 配置与脚本化测试校验，但未逐一列入公开实板回归记录；在实板上使用前请按[实板验证指南](hardware-verification.md)与第 5 节流程验证。
+> - **实板验证状态**：当前公开提交记录中包含实板回归结果的平台为 **HPM5100EVK**（ProbeX OB，25 MHz JTAG，含 5 kHz 波形采样）与 **HPM6E00EVK**（ProbeX Lite，20 MHz JTAG，含时钟回退与波形采样）。其余目录目标已通过目录参数、内存/缓存策略、XPI 配置与脚本化测试校验，但未逐一列入公开实板回归记录；2026-12-17 已在分支上以 ProbeX OB `PXOB-8B645F04` + HPM5100EVK 复跑 RAM HIL 6/6 通过（见[实板验证指南](hardware-verification.md)）；其余实板项目在实板上使用前请按该指南与第 5 节流程验证。
 > - **统一 XPI Flash 加载器与自动探测**：HPMicro 全系列目录目标共用同一个位置无关的 RV32 统一加载器镜像 [`public/loaders/hpm_xpi_flash.bin`](../public/loaders/hpm_xpi_flash.bin)（SHA-256 校验固定）。运行时由 [`src/engine/hpmXpiLoader.ts`](../src/engine/hpmXpiLoader.ts) 传入目标显式声明的 `flash_init(flash_base, header, opt0, opt1, controller_base)` 配置参数，经目标 BootROM API 自动探测板载 NOR Flash 的容量、页大小与扇区大小（`flash_get_info`），再执行增量擦除、编程与回读校验，并在加载器占用 Core 0 ILM 时优先使用 Program Buffer 访问 CPU 本地内存。
 > - **调试接口**：HPMicro 全系列支持 4 线 JTAG；仅 **HPM5100 系列**支持 2 线 cJTAG（OScan1），其余系列（含 HPM6200、HPM6700/6400 等）均不支持 cJTAG。
 > - **芯片模式与开发板模式的区别**：开发板模式额外声明板载 NOR Flash 标称容量，下载前即可按板卡容量静态预检；芯片模式适用于自定义板卡，静态放行控制器地址窗口并在连接后以 `flash_get_info` 实测容量为准校验镜像范围。

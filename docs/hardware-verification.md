@@ -38,6 +38,25 @@ npm run hil:preflight
 
 脚本检查 Node/Rust 版本、工作树、Linux udev 规则、`/dev/serial/by-id/*HPMicro_ProbeX*`、GDB 可用性，以及可选的 `HPM_SDK_BASE` / `GNURISCV_TOOLCHAIN_PATH`。预检通过后再在图形桌面启动 Desktop（`npm run tauri:dev` 或安装包）。
 
+### 自动 RAM 回归（HPM5100EVK + ProbeX OB）
+
+准备 SDK 的 `hello_world` RAM ELF（如果 `build/hpm5100evk/ram/output/demo.elf` 不存在）：
+
+```bash
+cmake -S "$HPM_SDK_BASE/samples/hello_world" -B build/hpm5100evk/ram -G Ninja \
+  -DBOARD=hpm5100evk -DHPM_BUILD_TYPE=ram -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/hpm5100evk/ram -j 4
+```
+
+然后运行无界面 RAM 回归（只写 RAM，不写 Flash，结束复位并恢复原启动）：
+
+```bash
+npm run hil:ob -- --probe PXOB-8B645F04
+# 可选：--elf build/hpm5100evk/ram/output/demo.elf --clock 10000000 --no-build
+```
+
+脚本会先构建 `src-tauri/examples/probex_ob.rs` 的 stdio USB 适配器，然后验证：固件回报的调试时钟列表、按固件支持频率附着 JTAG、RAM 两段下载与独立 SBA 回读、`main` 硬件断点命中与 DCSR 原因、单步、DLM 492 字节（USB ZLP 边界）读写回读、x5 写入/恢复，以及结束时复位恢复运行。结果写入 `build/hil-hpm5100evk/<时间戳>/report.json`。该脚本不覆盖 Flash XPI、cJTAG、HPM6750 双核、UART/RTOS/SystemView、GDB 或 MCP UI 流程。
+
 ## 3. 手动实板回归清单
 
 每轮只测试一个目标与一块板。记录表中必须写明探针型号与序列号、板卡、固件 ELF 来源、接口与时钟。
@@ -80,7 +99,21 @@ ELF：<来源与 sha256>；是否带 DWARF：是/否
 
 通过后在 `docs/targets.md`「实板验证状态」中补充对应平台，并在 PR 描述中附带上面的摘要。不要在记录中提交令牌、私有固件或许可受限文件。
 
-## 5. 已知限制
+## 5. 已记录运行（2026-12-17）
+
+- 分支/基线：`fix/review-defects-2026-12-17` @ `b0178bf`，另加本次新增的 `scripts/hil-hpm5100evk.ts` / `src-tauri/examples/probex_ob.rs`。
+- 探针：ProbeX OB `PXOB-8B645F04`，固件 `2.0.0`（git `e3073da3080ba3e91e58f99f76f2ed7359959628`）。
+- 目标：HPM5100EVK / HPM5151xPEx，JTAG IDCODE `0x1000563d`，接口 JTAG @ 10 MHz。
+- ELF：`build/hpm5100evk/ram/output/demo.elf`，SHA-256 `17e165b1f389aea4fe70fa5bbc6b274520f0cbb13c9ce19ca7d99c371fed45e6`。
+- 结果：**6/6 通过**。
+  - 固件回报 JTAG 频率 100 kHz–30 MHz；附着时钟 10 MHz。
+  - RAM 段 `0x00000000`（56,456 B）与 `0x0000dc88`（1,712 B）下载并回读，入口 PC `0x00000000`，33 个寄存器。
+  - `main` `0x00002c44` 断点命中（DCSR `0x40000683`），单步至 `0x00002c46`（DCSR `0x40000703`）。
+  - DLM `0x0021fc00` 写入 492 B 并回读、字节写与 x5 写入均恢复。
+  - 结束复位后目标运行原固件；未写入 Flash。
+- 未覆盖：Flash XPI、cJTAG、HPM6750 双核、UART/RTOS/SystemView、GDB 与 MCP UI 流程。
+
+## 6. 已知限制
 
 - 仓库当前可追溯的实板验证记录请见 [docs/targets.md](targets.md)；其余目录目标仅经过目录/配置/脚本化测试。
 - 模拟器与测试夹具（`tests/fixtures/`）不能证明真实硬件行为。
