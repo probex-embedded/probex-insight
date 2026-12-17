@@ -776,7 +776,9 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
         processor: engine.processor,
         clockHz,
         link,
+        ap: engine.ap,
         packId: engine.packId,
+        securityState: engine.securityState,
         segments: segments.map((segment) => ({
           address: segment.address,
           data: Array.from(segment.data),

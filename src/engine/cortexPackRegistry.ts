@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { CortexCatalogDevice } from './cortexEngine';
 
+export type CortexSecurityState = 'disabled' | 'secure' | 'non-secure';
+
 export interface ImportedCortexTarget {
   id: string;
   packId: string;
   device: CortexCatalogDevice;
+  securityState?: CortexSecurityState;
 }
 
 const STORAGE_KEY = 'probex-cortex-pack-targets';
@@ -18,7 +21,7 @@ function storage(): Storage | null {
   }
 }
 
-function targetId(packId: string, device: CortexCatalogDevice) {
+function targetId(packId: string, device: CortexCatalogDevice, securityState?: CortexSecurityState) {
   return [
     'pack',
     packId,
@@ -26,6 +29,8 @@ function targetId(packId: string, device: CortexCatalogDevice) {
     encodeURIComponent(device.name),
     encodeURIComponent(device.core),
     encodeURIComponent(device.processor ?? ''),
+    String(device.ap),
+    securityState ?? '',
   ].join(':');
 }
 
@@ -51,10 +56,14 @@ function persist() {
   }
 }
 
-export function registerImportedCortexTarget(packId: string, device: CortexCatalogDevice) {
+export function registerImportedCortexTarget(
+  packId: string,
+  device: CortexCatalogDevice,
+  securityState?: CortexSecurityState,
+) {
   load();
-  const id = targetId(packId, device);
-  const target: ImportedCortexTarget = { id, packId, device: { ...device, packId } };
+  const id = targetId(packId, device, securityState);
+  const target: ImportedCortexTarget = { id, packId, device: { ...device, packId }, securityState };
   targets.set(id, target);
   persist();
   return target;

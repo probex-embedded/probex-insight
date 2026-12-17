@@ -15,6 +15,7 @@ export interface CortexCatalogDevice {
   core: string;
   processor: string | null;
   jtagDebug: boolean | null;
+  ap: number;
   coreProfile: {
     name: string;
     architecture: string;
@@ -45,6 +46,8 @@ export interface CortexProgramRequest {
   vendor?: string;
   core?: string;
   processor?: string | null;
+  securityState?: 'disabled' | 'secure' | 'non-secure';
+  swdTargetSel?: number;
   clockHz: number;
   cpuHz?: number;
   ap?: number;

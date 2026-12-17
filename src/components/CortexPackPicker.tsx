@@ -8,7 +8,7 @@ import {
   type CortexCatalogDevice,
   type CortexPackRecord,
 } from '../engine/cortexEngine';
-import { registerImportedCortexTarget } from '../engine/cortexPackRegistry';
+import { registerImportedCortexTarget, type CortexSecurityState } from '../engine/cortexPackRegistry';
 import { Badge, Button, Input } from '../ui';
 import { useI18n } from '../i18n';
 
@@ -21,6 +21,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
   const [devices, setDevices] = useState<CortexCatalogDevice[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [security, setSecurity] = useState<'' | CortexSecurityState>('');
   const requestSequence = useRef(0);
 
   const refresh = async (preferred?: string) => {
@@ -66,7 +67,16 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
 
   const choose = (device: CortexCatalogDevice) => {
     if (!packId) return;
-    const target = registerImportedCortexTarget(packId, device);
+    if (device.coreProfile.trustZone === 'optional' && !security) {
+      setError(en
+        ? 'This core supports optional TrustZone. Choose disabled, secure or non-secure first.'
+        : '该核心支持可选 TrustZone，请先选择已禁用、安全态或非安全态。');
+      return;
+    }
+    const state = device.coreProfile.trustZone === 'optional'
+      ? security || undefined
+      : 'disabled';
+    const target = registerImportedCortexTarget(packId, device, state);
     onSelect(target.id);
   };
 
@@ -94,6 +104,17 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
           <RefreshCw className="w-3.5 h-3.5" />
           {en ? 'Refresh' : '刷新'}
         </Button>
+        <select
+          aria-label={en ? 'TrustZone configuration' : 'TrustZone 配置'}
+          className="h-8 rounded border border-oz-border bg-oz-panel px-2 text-xs text-oz-text"
+          value={security}
+          onChange={(event) => setSecurity(event.target.value as '' | CortexSecurityState)}
+        >
+          <option value="">{en ? 'TrustZone: not specified' : 'TrustZone：未指定'}</option>
+          <option value="disabled">{en ? 'Disabled' : '已禁用'}</option>
+          <option value="secure">{en ? 'Secure state' : '安全态'}</option>
+          <option value="non-secure">{en ? 'Non-secure state' : '非安全态'}</option>
+        </select>
         <div className="relative flex-1 min-w-[180px]">
           <Search className="w-3.5 h-3.5 text-oz-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <Input

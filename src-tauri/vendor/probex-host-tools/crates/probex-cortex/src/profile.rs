@@ -51,6 +51,18 @@ impl Profile {
         processor: Option<&str>,
         pack: Option<&Path>,
     ) -> Result<Self, String> {
+        Self::load_with_ap(part, vendor, processor, None, pack)
+    }
+
+    /// Resolve one profile including the debug access port. This disambiguates
+    /// devices that expose the same core through multiple APs.
+    pub fn load_with_ap(
+        part: &str,
+        vendor: Option<&str>,
+        processor: Option<&str>,
+        ap: Option<u8>,
+        pack: Option<&Path>,
+    ) -> Result<Self, String> {
         let catalog = selected_catalog(pack)?;
         let mut matches = catalog.devices.iter().enumerate().filter(|(_, target)| {
             target.name.eq_ignore_ascii_case(part)
@@ -61,6 +73,7 @@ impl Profile {
                         .as_deref()
                         .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
                 })
+                && ap.is_none_or(|ap| target.ap == ap)
         });
         let index = matches
             .next()

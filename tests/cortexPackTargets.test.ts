@@ -14,6 +14,7 @@ test('a selected DFP device participates in target lookup and engine routing', (
     core: 'Cortex-M4',
     processor: 'CM4',
     jtagDebug: false,
+    ap: 0,
     coreProfile: {
       name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
       dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full',

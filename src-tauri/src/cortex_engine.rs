@@ -4,7 +4,7 @@
 use crate::cortex_bridge::{
     exchange_channel, ChannelExchange, CortexWireBridge, ExchangeReply, FrameRequest,
 };
-use crate::cortex_core::{core_profile, CortexCoreProfile};
+use crate::cortex_core::{core_profile, CortexCoreProfile, FeatureSupport};
 use crate::probex_usb::ProbeXUsbState;
 use probex_cortex::catalog::Catalog;
 use probex_cortex::profile::Profile;
@@ -50,6 +50,8 @@ pub struct CortexProgramRequest {
     link: Option<String>,
     bypass_ir_bits: Option<u8>,
     pack_id: Option<String>,
+    security_state: Option<String>,
+    swd_targetsel: Option<u32>,
     image_path: Option<String>,
     support_path: Option<String>,
     ram_start: Option<u32>,
@@ -290,6 +292,39 @@ fn installed_packs(app: &AppHandle) -> Result<Vec<CortexPackRecord>, String> {
     Ok(records)
 }
 
+fn validate_security_state(
+    device: &str,
+    core: &str,
+    ap: Option<u8>,
+    security_state: Option<&str>,
+) -> Result<(), String> {
+    match core_profile(core).trust_zone {
+        FeatureSupport::Optional => {
+            if !matches!(security_state, Some("disabled" | "secure" | "non-secure")) {
+                return Err(format!(
+                    "{device} supports optional TrustZone; select disabled, secure or non-secure before programming"
+                ));
+            }
+            if matches!(security_state, Some("secure" | "non-secure")) && ap.is_none() {
+                return Err(
+                    "Secure and non-secure programming require an explicit AP selection".into(),
+                );
+            }
+        }
+        FeatureSupport::No => {
+            if matches!(security_state, Some("secure" | "non-secure")) {
+                return Err(format!("{device} has no TrustZone security state"));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "TrustZone support for {core} is unknown; refusing to select a security state"
+            ))
+        }
+    }
+    Ok(())
+}
+
 fn run_engine(
     request: CortexProgramRequest,
     exchange: ChannelExchange,
@@ -303,10 +338,11 @@ fn run_engine(
         .as_deref()
         .map(|id| installed_pack_path(&app, id))
         .transpose()?;
-    let profile = Profile::load(
+    let profile = Profile::load_with_ap(
         &request.device_name,
         request.vendor.as_deref(),
         request.processor.as_deref(),
+        request.ap,
         pack_path.as_deref(),
     )?;
     let device = profile.device();
@@ -318,6 +354,12 @@ fn run_engine(
             ));
         }
     }
+    validate_security_state(
+        &device.name,
+        &device.core,
+        request.ap,
+        request.security_state.as_deref(),
+    )?;
 
     let mut segments = Vec::with_capacity(request.segments.len());
     for input in request.segments {
@@ -350,6 +392,12 @@ fn run_engine(
         request.ap,
         None,
     )?;
+    if let Some(targetsel) = request.swd_targetsel {
+        if targetsel & 1 == 0 {
+            return Err("SWD TARGETSEL must have bit 0 set".into());
+        }
+        settings.dfp_inputs.swd_targets.insert(0, targetsel);
+    }
     if let Some(cpu_hz) = request.cpu_hz {
         if cpu_hz == 0 {
             return Err("CPU frequency must be nonzero".into());
@@ -505,6 +553,7 @@ pub struct CortexCatalogDevice {
     banks: Vec<CortexCatalogBank>,
     has_script: bool,
     has_dfp_flash: bool,
+    ap: u8,
     core_profile: CortexCoreProfile,
     #[serde(skip_serializing_if = "Option::is_none")]
     pack_id: Option<String>,
@@ -599,6 +648,7 @@ pub async fn cortex_catalog_search(
                     .collect(),
                 has_script: device.script.is_some(),
                 has_dfp_flash: !device.dfp_flash.is_empty(),
+                ap: device.ap,
                 core_profile: core_profile(&device.core),
                 pack_id: pack_id.clone(),
             })
@@ -671,6 +721,15 @@ mod tests {
         let catalog = Catalog::open(&dir.join(format!("{}.pack", record.id))).unwrap();
         assert!(catalog.devices.iter().any(|device| device.name == "MOCKM4"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trust_zone_devices_require_an_explicit_security_state() {
+        assert!(validate_security_state("M33", "Cortex-M33", Some(0), None).is_err());
+        assert!(validate_security_state("M33", "Cortex-M33", Some(0), Some("secure")).is_ok());
+        assert!(validate_security_state("M33", "Cortex-M33", None, Some("secure")).is_err());
+        assert!(validate_security_state("M3", "Cortex-M3", Some(0), Some("non-secure")).is_err());
+        assert!(validate_security_state("Star", "STAR-MC1", Some(0), Some("disabled")).is_err());
     }
 
     #[test]
