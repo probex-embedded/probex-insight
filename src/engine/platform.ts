@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Product boundary. Keep the protocol, file parsers and device library reusable.
 import { CHIP_DATABASE, resolveChipId } from './chipDatabase';
+import { targetProfile } from './targetProfile';
+import { importedCortexTarget } from './cortexPackRegistry';
 import { ProbeXDebugTransportKind as Link, ProbeXTunnel, ProbeXControlOp } from './probexProtocol';
 import type { ParsedElfImage } from '../types/debugger';
 
-const enabledVendors = new Set(['HPMicro']);
-export const supportedTargets = CHIP_DATABASE.filter(
-  (c) => enabledVendors.has(c.vendor) && c.arch === 'RISCV_RV32',
-);
+// A catalog entry alone is not support. HPMicro parts opt in through their
+// generated memory profile; Cortex-M parts require an explicit qualified profile.
+export const supportedTargets = CHIP_DATABASE.filter((c) => {
+  const profile = targetProfile(c.id);
+  return profile.memory !== undefined || profile.cortexM !== undefined;
+});
 export const vendors = [...new Set(supportedTargets.map((c) => c.vendor))];
 export function chipFamilies(vendor: string) {
   return [...new Set(supportedTargets.filter((t) => t.vendor === vendor && t.category === 'chip').map((t) => t.family))]
@@ -32,6 +36,27 @@ export function searchTargets(query: string, preferred: 'chip' | 'board') {
   return { chip, board, category, matches: counts[category] };
 }
 export function supportedTarget(chip: string | undefined) {
+  const imported = importedCortexTarget(chip);
+  if (imported) {
+    const device = imported.device;
+    const bank = device.banks.find((item) => item.default) ?? device.banks[0];
+    return {
+      id: imported.id,
+      vendor: device.vendor,
+      name: device.name,
+      core: device.core,
+      arch: 'ARM_CORTEX_M' as const,
+      flashBase: bank?.start ?? 0,
+      flashSizeKB: bank?.size ? Math.round(bank.size / 1024) : 0,
+      ramBase: 0,
+      ramSizeKB: 0,
+      defaultTransport: 'ArmSwd' as const,
+      defaultClockHz: 1_000_000,
+      category: 'chip' as const,
+      family: device.family,
+      socId: imported.id,
+    };
+  }
   const resolved = resolveChipId(chip);
   if (!resolved) return undefined;
   return supportedTargets.find((c) => c.id === resolved);
@@ -39,19 +64,27 @@ export function supportedTarget(chip: string | undefined) {
 export function supportsTransport(chip: string, kind: number) {
   const device = supportedTarget(chip);
   if (!device) return false;
+  const profile = targetProfile(device.id);
+  if (profile.cortexM) return kind === Link.ArmSwd;
+  if (profile.cortexEngine) {
+    return kind === Link.ArmSwd || (kind === Link.ArmJtag && profile.cortexEngine.jtag);
+  }
   return kind === Link.RiscvJtag || (kind === Link.RiscvCjtag && device.cjtag === true);
 }
 export function supportsFrame(chip: string, tunnel: number, op: number, bytes: Uint8Array) {
+  const profile = targetProfile(chip);
+  if (profile.cortexM || profile.cortexEngine) {
+    return tunnel === ProbeXTunnel.ArmCoreSight || tunnel === ProbeXTunnel.Control;
+  }
   if (tunnel === ProbeXTunnel.ArmCoreSight || tunnel === ProbeXTunnel.WchDirect) return false;
   return (
     tunnel !== ProbeXTunnel.Control || op !== ProbeXControlOp.CONFIGURE || supportsTransport(chip, bytes[0]!)
   );
 }
 export function supportedImage({ header }: Pick<ParsedElfImage, 'header'>) {
+  if (header.elfClass !== 32 || header.endianness !== 'little') return false;
   return (
-    header.architecture === 'RISCV_RV32' &&
-    header.machine === 243 &&
-    header.elfClass === 32 &&
-    header.endianness === 'little'
+    (header.architecture === 'RISCV_RV32' && header.machine === 243) ||
+    (header.architecture === 'ARM_CORTEX_M' && header.machine === 40)
   );
 }

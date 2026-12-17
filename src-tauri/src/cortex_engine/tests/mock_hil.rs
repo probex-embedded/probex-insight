@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! Mock hardware-in-the-loop coverage for the Cortex engine bridge. The mock
+//! answers the same ARM tunnel operations as ProbeX firmware and emulates the
+//! uploaded FLM as a small state machine, so the test crosses the real bridge,
+//! engine planner, pack loader and programming sequence without a probe.
+
+use super::*;
+use crate::cortex_bridge::{ArmExchange, ExchangeReply};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+const FLASH_START: u32 = 0x0800_0000;
+const FLASH_SIZE: usize = 0x80000;
+const CPUID_M4: u32 = 0x410f_c241;
+const DHCSR: u32 = 0xe000_edf0;
+const DFSR: u32 = 0xe000_ed30;
+const CPUID: u32 = 0xe000_ed00;
+
+fn le32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn put32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+#[derive(Default)]
+struct LoaderShape {
+    init: u32,
+    uninit: Option<u32>,
+    erase: u32,
+    program: u32,
+    verify: Option<u32>,
+    blank_check: Option<u32>,
+    check_range: Option<u32>,
+    erase_size: u32,
+}
+
+struct MockState {
+    flash: Vec<u8>,
+    ram: HashMap<u32, u8>,
+    regs: [u32; 21],
+    primask: u32,
+    halted: bool,
+    debug_enabled: bool,
+    dfsr: u32,
+    code_base: Option<u32>,
+    loader: LoaderShape,
+    init_calls: usize,
+    erase_calls: usize,
+    program_calls: usize,
+}
+
+impl MockState {
+    fn new(loader: &probex_cortex::flm::Loader) -> Self {
+        Self {
+            flash: vec![0xff; FLASH_SIZE],
+            ram: HashMap::new(),
+            regs: [0; 21],
+            primask: 0,
+            halted: false,
+            debug_enabled: false,
+            dfsr: 0,
+            code_base: None,
+            loader: LoaderShape {
+                init: loader.init,
+                uninit: loader.uninit,
+                erase: loader.erase_sector,
+                program: loader.program_page,
+                verify: loader.verify,
+                blank_check: loader.blank_check,
+                check_range: loader.check_range,
+                erase_size: 2048,
+            },
+            init_calls: 0,
+            erase_calls: 0,
+            program_calls: 0,
+        }
+    }
+
+    fn read_ram(&self, address: u32, length: usize) -> Vec<u8> {
+        (0..length)
+            .map(|offset| {
+                self.ram
+                    .get(&address.wrapping_add(offset as u32))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    fn write_ram(&mut self, address: u32, data: &[u8]) {
+        for (offset, byte) in data.iter().enumerate() {
+            self.ram.insert(address.wrapping_add(offset as u32), *byte);
+        }
+    }
+
+    fn read_memory(&self, address: u32, length: usize) -> Vec<u8> {
+        if address >= DHCSR && address < DHCSR + 4 && length == 4 {
+            let mut dhcsr = 0u32;
+            if self.debug_enabled {
+                dhcsr |= 1;
+            }
+            if self.halted {
+                dhcsr |= (1 << 17) | (1 << 16);
+            }
+            return dhcsr.to_le_bytes().to_vec();
+        }
+        if address == DFSR && length == 4 {
+            return self.dfsr.to_le_bytes().to_vec();
+        }
+        if address == CPUID && length == 4 {
+            return CPUID_M4.to_le_bytes().to_vec();
+        }
+        if let Some(offset) = address.checked_sub(FLASH_START) {
+            if offset as usize + length <= self.flash.len() {
+                return self.flash[offset as usize..offset as usize + length].to_vec();
+            }
+        }
+        self.read_ram(address, length)
+    }
+
+    fn write_memory(&mut self, address: u32, data: &[u8]) {
+        if address == DFSR && data.len() == 4 {
+            self.dfsr = le32(data, 0);
+            return;
+        }
+        if address == DHCSR && data.len() == 4 {
+            let value = le32(data, 0);
+            if value & 1 != 0 {
+                self.debug_enabled = true;
+            }
+            if value & 2 != 0 {
+                self.halted = true;
+            } else if self.debug_enabled {
+                self.run_loader();
+            }
+            return;
+        }
+        if address >= FLASH_START
+            && address.wrapping_add(data.len() as u32) <= FLASH_START + self.flash.len() as u32
+        {
+            let offset = (address - FLASH_START) as usize;
+            self.flash[offset..offset + data.len()].copy_from_slice(data);
+            return;
+        }
+        self.write_ram(address, data);
+    }
+
+    fn run_loader(&mut self) {
+        let pc = self.regs[15] & !1;
+        let entries = [
+            self.loader.init,
+            self.loader.erase,
+            self.loader.program,
+            self.loader.uninit.unwrap_or(u32::MAX),
+            self.loader.verify.unwrap_or(u32::MAX),
+            self.loader.blank_check.unwrap_or(u32::MAX),
+            self.loader.check_range.unwrap_or(u32::MAX),
+        ];
+        let found = entries.iter().find_map(|&entry| {
+            let base = pc.checked_sub(entry)?;
+            let preamble = self.read_ram(base.wrapping_sub(4), 2);
+            (preamble.as_slice() == [0x00, 0xbe]).then_some((base, entry))
+        });
+        let Some((base, entry)) = found else {
+            self.halted = true;
+            return;
+        };
+        self.code_base = Some(base);
+        let mut result = 0u32;
+        if entry == self.loader.init {
+            self.init_calls += 1;
+            self.dfsr = 2;
+        } else if entry == self.loader.erase {
+            self.erase_calls += 1;
+            let address = self.regs[0];
+            let page = self.loader.erase_size.max(1);
+            let start = address & !(page - 1);
+            if start >= FLASH_START
+                && (start - FLASH_START) as usize + page as usize <= self.flash.len()
+            {
+                let offset = (start - FLASH_START) as usize;
+                self.flash[offset..offset + page as usize].fill(0xff);
+            } else {
+                result = 1;
+            }
+            self.dfsr = 2;
+        } else if entry == self.loader.program {
+            self.program_calls += 1;
+            let address = self.regs[0];
+            let length = self.regs[1] as usize;
+            let buffer = self.regs[2];
+            let data = self.read_ram(buffer, length);
+            if address >= FLASH_START
+                && (address - FLASH_START) as usize + length <= self.flash.len()
+            {
+                let offset = (address - FLASH_START) as usize;
+                self.flash[offset..offset + length].copy_from_slice(&data);
+            } else {
+                result = 1;
+            }
+            self.dfsr = 2;
+        } else if Some(entry) == self.loader.uninit
+            || Some(entry) == self.loader.verify
+            || Some(entry) == self.loader.blank_check
+            || Some(entry) == self.loader.check_range
+        {
+            self.dfsr = 2;
+        } else {
+            result = 0xdead_0000 | entry;
+            self.dfsr = 2;
+        }
+        self.regs[0] = result;
+        self.regs[15] = base.wrapping_sub(4);
+        self.halted = true;
+    }
+
+    fn core_registers(&mut self, ops: &[(bool, u8, u32)]) -> Vec<(u8, u32)> {
+        ops.iter()
+            .map(|(write, selector, value)| {
+                if *write {
+                    self.set_core_register(*selector, *value);
+                    (0, 0)
+                } else {
+                    (0, self.get_core_register(*selector))
+                }
+            })
+            .collect()
+    }
+
+    fn set_core_register(&mut self, selector: u8, value: u32) {
+        if selector == 20 {
+            self.primask = value;
+        } else if (selector as usize) < self.regs.len() {
+            self.regs[selector as usize] = if selector == 15 { value & !1 } else { value };
+        }
+    }
+
+    fn get_core_register(&self, selector: u8) -> u32 {
+        if selector == 20 {
+            self.primask
+        } else {
+            self.regs.get(selector as usize).copied().unwrap_or(0)
+        }
+    }
+}
+
+struct MockFirmware {
+    state: Arc<Mutex<MockState>>,
+}
+
+impl ArmExchange for MockFirmware {
+    fn exchange(
+        &mut self,
+        tunnel: u8,
+        opcode: u8,
+        body: &[u8],
+        _timeout_ms: u64,
+    ) -> Result<ExchangeReply, String> {
+        let mut state = self.state.lock().unwrap();
+        if tunnel == 0x00 && opcode == 0x23 {
+            return Ok(ExchangeReply {
+                status: 0,
+                body: vec![],
+            });
+        }
+        if tunnel != 0x03 {
+            return Ok(ExchangeReply {
+                status: 1,
+                body: vec![],
+            });
+        }
+        let mut out = Vec::new();
+        let mut status = 0u8;
+        match opcode {
+            0x01 => {
+                state.halted = false;
+                state.debug_enabled = false;
+                out.extend_from_slice(&[1, 0, 0, 0]);
+                put32(&mut out, 0x2ba0_1477);
+            }
+            0x02 => {
+                let flags = body[4];
+                let read = flags & 2 != 0;
+                let offset = flags & 0x0c;
+                let value = if body.len() >= 12 { le32(body, 8) } else { 0 };
+                if read {
+                    let data = match offset {
+                        0 => 0x2ba0_1477,
+                        4 if flags & 1 == 0 && value == 0 => 0xf000_0000,
+                        _ => 0,
+                    };
+                    out.extend_from_slice(&[1, 0, 0, 0]);
+                    put32(&mut out, data);
+                } else {
+                    out.push(1);
+                }
+            }
+            0x03 => {
+                let address = le32(body, 4);
+                let words = u16::from_le_bytes(body[8..10].try_into().unwrap()) as usize;
+                out = state.read_memory(address, words * 4);
+            }
+            0x04 => {
+                let address = le32(body, 4);
+                let len = u16::from_le_bytes(body[8..10].try_into().unwrap()) as usize * 4;
+                state.write_memory(address, &body[12..12 + len]);
+            }
+            0x05 => out.push(1),
+            0x06 => put32(&mut out, 0x2ba0_1477),
+            0x09 => {
+                let count = body[5] as usize;
+                let mut ops = Vec::with_capacity(count);
+                for index in 0..count {
+                    let at = 6 + index * 6;
+                    ops.push((body[at] != 0, body[at + 1], le32(body, at + 2)));
+                }
+                let values = state.core_registers(&ops);
+                out.push(values.len() as u8);
+                for (item_status, value) in values {
+                    out.push(item_status);
+                    put32(&mut out, value);
+                }
+            }
+            0x0a => status = 1,
+            0x0d => {
+                if body.is_empty() {
+                    out.extend_from_slice(&[0x0f, 0x0f, 0x07, 0x0f]);
+                    put32(&mut out, 20_000);
+                } else {
+                    out.push(0);
+                }
+            }
+            _ => status = 1,
+        }
+        Ok(ExchangeReply { status, body: out })
+    }
+}
+
+#[test]
+fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
+    let dir = std::env::temp_dir().join(format!(
+        "probex-mock-hil-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let record =
+        install_pack_into(&dir, "mock.pack".into(), pack_fixture::mock_pack_bytes()).unwrap();
+    let pack_path = dir.join(format!("{}.pack", record.id));
+    let profile = Profile::load("MOCKM4", Some("Example"), None, Some(&pack_path)).unwrap();
+    assert_eq!(profile.device().core, "Cortex-M4");
+    let mut settings = profile
+        .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
+        .unwrap();
+    let method = profile
+        .flash_method(&mut settings, Some(FLASH_START))
+        .unwrap();
+    let FlashMethod::Flm(loader, bank) = method else {
+        panic!("mock pack should select the FLM method");
+    };
+    let image: Vec<u8> = (0..700u32).map(|index| (index * 7 + 3) as u8).collect();
+    let segments = vec![Segment {
+        region: Range::new(FLASH_START, image.len() as u32).unwrap(),
+        bytes: image.clone(),
+    }];
+    let state = Arc::new(Mutex::new(MockState::new(&loader)));
+    let bridge = CortexWireBridge::new(MockFirmware {
+        state: state.clone(),
+    });
+
+    program(
+        Box::new(bridge),
+        &loader,
+        &bank,
+        &segments,
+        settings,
+        |_| {},
+    )
+    .unwrap();
+
+    let state = state.lock().unwrap();
+    assert!(state.init_calls >= 1);
+    assert!(state.erase_calls >= 1);
+    assert!(state.program_calls >= 1);
+    assert_eq!(&state.flash[..image.len()], image.as_slice());
+    assert!(state.flash[image.len()..2048]
+        .iter()
+        .all(|byte| *byte == 0xff));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -73,7 +73,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   const sess = useSessionStore.getState();
   const ui = useUiStore.getState();
 
-  if (!supportedImage(nextElf)) throw Error('当前版本仅支持 HPMicro RV32 小端 ELF32 文件');
+  if (!supportedImage(nextElf)) throw Error('当前版本不支持此 ELF 架构或格式');
   const prevArch = fw.elf.header.architecture;
   const prevBps = dbg.breakpoints.filter(b => !b.temporary);
   const prevWps = dbg.watchpoints;
@@ -272,7 +272,7 @@ export async function loadElfFile(file: File & {disk?: DiskFile}, expectedKey?: 
     const parsed = await parseElfAsync(bytes, file.name);
     if (!supportedImage(parsed)) {
       await finishElf(parsed.nativeImageId, false);
-      throw Error('当前版本仅支持 HPMicro RV32 小端 ELF32 文件');
+      throw Error('当前版本不支持此 ELF 架构或格式');
     }
     parsed.disk = file.disk;
     if (!expectedKey) parsed.modified = file.lastModified;

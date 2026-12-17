@@ -4,6 +4,16 @@ ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **
 
 ---
 
+## Cortex-M 支持（初始范围）
+
+当前仅开放 **STM32F103ZET6**（Cortex-M3、512 KiB Flash、64 KiB SRAM、2 KiB 擦除页）的 ARMv7-M SWD 路径，用于实板验证；其他 Cortex-M 条目仅保留为设备资料，不代表已支持。
+
+- 连接前必须选择该型号，并通过 SWD 附加。附加后读取 `DBGMCU_IDCODE` 和 Flash 容量寄存器，确认器件 ID 为高密度 `0x414` 且容量为 512 KiB，再用目标侧的 `ProbeX-STM32F1-2K.FLM` 执行解锁、按页擦除、编程与回读校验。算法来自 `probex-host-tools`，加载前校验 SHA-256。
+- ELF 的 Flash 段按完整 2 KiB 页规划；SRAM 初始化段单独写入。跨越 Flash 边界、重叠或超出器件范围的镜像会在擦除前被拒绝。纯 SRAM 镜像不加载 Flash 算法。
+- 当前内存访问要求内核暂停。GDB 服务、运行态采样、SWO、RTOS 感知和 Cortex-M 多核尚未启用。该目标的首轮实板结果仍待记录。
+
+---
+
 ## 1. 支持的 SoC 系列与开发板
 
 | 芯片系列 | 内核数 | 内核 ISA（按厂商 `coreArch` 规范化） | 内置开发板 | 内存映射 | 下载与复位 |

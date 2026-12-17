@@ -50,6 +50,10 @@ export class ProbeXSessionClient extends RiscvDebug {
   // High-Level Target & Debug Operations Mapped to ProbeX V2.0 Opcodes
   // ==========================================================================
 
+  public getDesktopSessionId(): number | undefined {
+    return this.transport instanceof ProbeXTauriUsbTransport ? this.transport.usbSessionId : undefined;
+  }
+
   public async setVoltagePreset(preset: ProbeXVoltagePreset): Promise<ProbeXElectricalStatus | null> {
     const res = await this.request(
       ProbeXTunnel.Control,

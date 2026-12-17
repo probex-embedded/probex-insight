@@ -270,8 +270,10 @@ export abstract class RiscvDebug extends SessionState {
         )
       );
       const vals1 = parseArmCoreRegBatchResponse(res1.payload);
+      if (vals1.length !== batch1Names.length) throw new Error('Incomplete Cortex-M core register reply');
       batch1Names.forEach((n, i) => {
-        if (vals1[i]) out[n] = vals1[i].value >>> 0;
+        if (vals1[i]!.status !== ProbeXStatus.OK) throw new Error(`Cortex-M register ${n} read failed`);
+        out[n] = vals1[i]!.value >>> 0;
       });
       const res2 = await this.request(
         ProbeXTunnel.ArmCoreSight,
@@ -279,13 +281,17 @@ export abstract class RiscvDebug extends SessionState {
         buildArmCoreRegBatchPayload(active.clockHz, [
           { kind: 0, selector: 0x10 }, // xPSR
           { kind: 0, selector: 0x11 }, // MSP
+          { kind: 0, selector: 0x12 }, // PSP
           { kind: 0, selector: 0x14 }, // SPECIAL/PRIMASK
         ])
       );
       const vals2 = parseArmCoreRegBatchResponse(res2.payload);
-      if (vals2[0]) out.xPSR = vals2[0].value >>> 0;
-      if (vals2[1]) out.MSP = vals2[1].value >>> 0;
-      if (vals2[2]) out.PRIMASK = vals2[2].value >>> 0;
+      const special = ['xPSR', 'MSP', 'PSP', 'PRIMASK'];
+      if (vals2.length !== special.length) throw new Error('Incomplete Cortex-M special register reply');
+      special.forEach((name, i) => {
+        if (vals2[i]!.status !== ProbeXStatus.OK) throw new Error(`Cortex-M register ${name} read failed`);
+        out[name] = vals2[i]!.value >>> 0;
+      });
       return out;
     }
 
@@ -820,7 +826,7 @@ export abstract class RiscvDebug extends SessionState {
           action: 7,
           clockHz: active.clockHz,
           token: id,
-          argument: addr >>> 0,
+          argument: (addr & ~1) >>> 0,
           extraArg: 0,
         })
       );
@@ -897,36 +903,8 @@ export abstract class RiscvDebug extends SessionState {
   ): Promise<void> {
     const active = this.session?.activeTransport;
     if (!active) return;
-    const cleanSlot = Math.max(0, Math.min(3, slot));
-    const cleanAddr = addr >>> 0;
-
     if (active.arch === 'ARM_CORTEX_M') {
-      // Enable DEMCR.TRCENA (0xE000EDFC bit 24)
-      const demcrBuf = await this.readMemory(0xe000edfc, 4);
-      const curDemcr =
-        demcrBuf.byteLength >= 4
-          ? new DataView(demcrBuf.buffer, demcrBuf.byteOffset, 4).getUint32(0, true)
-          : 0;
-      const nextDemcr = (curDemcr | (1 << 24)) >>> 0;
-      const writeU32 = async (targetAddr: number, val: number) => {
-        const b = new Uint8Array(4);
-        new DataView(b.buffer).setUint32(0, val >>> 0, true);
-        await this.writeMemory(targetAddr, b);
-      };
-      await writeU32(0xe000edfc, nextDemcr);
-
-      const compBase = (0xe0001020 + cleanSlot * 16) >>> 0;
-      const maskBits = size === 1 ? 0 : size === 2 ? 1 : 2;
-      // CoreSight DWT_FUNCTION: 0x5 = read, 0x6 = write, 0x7 = read/write (DATAVSIZE encoded in bits 11:10)
-      const fnCode = access === 'read' ? 0x5 : access === 'write' ? 0x6 : 0x7;
-      const datavSize = size === 1 ? 0 : size === 2 ? 1 : 2;
-      const dwtFunc = ((datavSize << 10) | fnCode) >>> 0;
-
-      await writeU32(compBase + 8, 0); // disable before updating
-      await writeU32(compBase + 0, cleanAddr);
-      await writeU32(compBase + 4, maskBits);
-      await writeU32(compBase + 8, dwtFunc);
-      return;
+      throw new Error('Cortex-M 硬件观察点尚未通过调试服务实现，不能通过普通内存写入配置 DWT');
     }
 
     // Breakpoints and watchpoints use the same physical trigger bank.
@@ -937,12 +915,8 @@ export abstract class RiscvDebug extends SessionState {
   public async removeWatchpoint(slot = 0): Promise<void> {
     const active = this.session?.activeTransport;
     if (!active) return;
-    const cleanSlot = Math.max(0, Math.min(3, slot));
-
     if (active.arch === 'ARM_CORTEX_M') {
-      const compBase = (0xe0001020 + cleanSlot * 16) >>> 0;
-      const zero = new Uint8Array(4);
-      await this.writeMemory(compBase + 8, zero);
+      // Install is refused, so there is no memory-mapped state to undo.
       return;
     }
 

@@ -1,0 +1,712 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! Rust-side entry point for the vendored probex-cortex programming engine.
+
+use crate::cortex_bridge::{
+    exchange_channel, ChannelExchange, CortexWireBridge, ExchangeReply, FrameRequest,
+};
+use crate::probex_usb::ProbeXUsbState;
+use probex_cortex::catalog::Catalog;
+use probex_cortex::profile::Profile;
+use probex_cortex::programmer::{program, program_sequence, ArmLink, FlashMethod, Progress};
+use probex_cortex::{Range, Segment};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::sync::OnceLock;
+use tauri::{AppHandle, Emitter, Manager};
+
+static CATALOG: OnceLock<Result<Catalog, String>> = OnceLock::new();
+
+fn catalog() -> Result<&'static Catalog, String> {
+    CATALOG
+        .get_or_init(|| Ok(Catalog::bundled()))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CortexSegmentInput {
+    address: u32,
+    data: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CortexProgramRequest {
+    session_id: u32,
+    device_name: String,
+    vendor: Option<String>,
+    core: Option<String>,
+    processor: Option<String>,
+    clock_hz: u32,
+    cpu_hz: Option<u32>,
+    ap: Option<u8>,
+    link: Option<String>,
+    bypass_ir_bits: Option<u8>,
+    pack_id: Option<String>,
+    image_path: Option<String>,
+    support_path: Option<String>,
+    ram_start: Option<u32>,
+    ram_size: Option<u32>,
+    stack_bytes: Option<u32>,
+    segments: Vec<CortexSegmentInput>,
+}
+
+fn report_progress(app: &AppHandle, progress: Progress) {
+    let payload = match progress {
+        Progress::Stage(stage, current, total) => serde_json::json!({
+            "kind": "stage", "stage": stage, "current": current, "total": total
+        }),
+        Progress::TransferredBytes(bytes) => serde_json::json!({
+            "kind": "bytes", "bytes": bytes
+        }),
+        Progress::Message(message) => serde_json::json!({
+            "kind": "message", "message": message
+        }),
+        Progress::Query(query) => {
+            // Let the engine fail closed instead of choosing a clock, voltage
+            // or core on the user's behalf. Interactive query answers need an
+            // explicit UI round-trip in a later command version.
+            let kind = format!("{:?}", query.kind);
+            drop(query.answer);
+            serde_json::json!({
+                "kind": "query", "unsupported": kind, "message": query.message
+            })
+        }
+    };
+    let _ = app.emit("cortex://progress", payload);
+}
+
+const MAX_PACK_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CortexPackRecord {
+    id: String,
+    file_name: String,
+    size: u64,
+    device_count: usize,
+    vendors: Vec<String>,
+}
+
+fn packs_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Application data directory is unavailable: {error}"))?
+        .join("cortex-packs");
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Unable to create DFP pack storage: {error}"))?;
+    Ok(dir)
+}
+
+fn valid_pack_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn read_pack_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata =
+        fs::metadata(path).map_err(|error| format!("Unable to inspect DFP pack: {error}"))?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_PACK_BYTES {
+        return Err(format!(
+            "DFP pack must be a nonempty file no larger than {} MiB",
+            MAX_PACK_BYTES >> 20
+        ));
+    }
+    let file = File::open(path).map_err(|error| format!("Unable to open DFP pack: {error}"))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_PACK_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Unable to read DFP pack: {error}"))?;
+    if bytes.len() as u64 > MAX_PACK_BYTES {
+        return Err("DFP pack grew while it was being imported".into());
+    }
+    Ok(bytes)
+}
+
+fn pack_record(id: &str, file_name: String, size: u64, catalog: &Catalog) -> CortexPackRecord {
+    let vendors: HashSet<&str> = catalog
+        .devices
+        .iter()
+        .map(|device| device.vendor.as_str())
+        .collect();
+    let mut vendors: Vec<String> = vendors.into_iter().map(str::to_owned).collect();
+    vendors.sort();
+    CortexPackRecord {
+        id: id.to_owned(),
+        file_name,
+        size,
+        device_count: catalog.devices.len(),
+        vendors,
+    }
+}
+
+fn install_pack_bytes(
+    app: &AppHandle,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<CortexPackRecord, String> {
+    install_pack_into(&packs_dir(app)?, file_name, bytes)
+}
+
+fn install_pack_into(
+    dir: &Path,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<CortexPackRecord, String> {
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("Unable to create DFP pack storage: {error}"))?;
+    let id: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let final_path = dir.join(format!("{id}.pack"));
+    let record_path = dir.join(format!("{id}.json"));
+    if final_path.is_file() {
+        if let Ok(record) = fs::read_to_string(&record_path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| {
+                serde_json::from_str::<CortexPackRecord>(&text).map_err(|error| error.to_string())
+            })
+        {
+            if record.id == id {
+                return Ok(record);
+            }
+        }
+        let catalog = Catalog::open(&final_path)?;
+        let record = pack_record(&id, file_name, bytes.len() as u64, &catalog);
+        write_pack_record(&record_path, &record)?;
+        return Ok(record);
+    }
+
+    let staging_path = dir.join(format!(".{id}.{}.staging.pack", std::process::id()));
+    let write_staging = || -> Result<CortexPackRecord, String> {
+        let mut staging = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging_path)
+            .map_err(|error| format!("Unable to stage DFP pack: {error}"))?;
+        staging
+            .write_all(&bytes)
+            .and_then(|_| staging.sync_all())
+            .map_err(|error| format!("Unable to save DFP pack: {error}"))?;
+        drop(staging);
+        let catalog = Catalog::open(&staging_path)?;
+        let record = pack_record(&id, file_name, bytes.len() as u64, &catalog);
+        match fs::rename(&staging_path, &final_path) {
+            Ok(()) => {}
+            Err(_) if final_path.is_file() => {
+                let _ = fs::remove_file(&staging_path);
+            }
+            Err(error) => return Err(format!("Unable to install DFP pack: {error}")),
+        }
+        write_pack_record(&record_path, &record)?;
+        Ok(record)
+    };
+    let result = write_staging();
+    if result.is_err() {
+        let _ = fs::remove_file(&staging_path);
+    }
+    result
+}
+
+fn write_pack_record(path: &Path, record: &CortexPackRecord) -> Result<(), String> {
+    let staging = path.with_extension(format!("{}.tmp", std::process::id()));
+    let text = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
+    fs::write(&staging, text).map_err(|error| format!("Unable to save pack metadata: {error}"))?;
+    fs::rename(&staging, path).map_err(|error| format!("Unable to commit pack metadata: {error}"))
+}
+
+fn installed_pack_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    if !valid_pack_id(id) {
+        return Err("Invalid DFP pack identifier".into());
+    }
+    let path = packs_dir(app)?.join(format!("{id}.pack"));
+    if !path.is_file() {
+        return Err("The selected DFP pack is no longer installed".into());
+    }
+    let metadata = fs::metadata(&path)
+        .map_err(|error| format!("Unable to inspect installed DFP pack: {error}"))?;
+    if metadata.len() == 0 || metadata.len() > MAX_PACK_BYTES {
+        return Err("Installed DFP pack is outside the accepted size limits".into());
+    }
+    let mut file =
+        File::open(&path).map_err(|error| format!("Unable to open installed DFP pack: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("Unable to verify installed DFP pack: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if actual != id {
+        return Err("Installed DFP pack no longer matches its recorded checksum".into());
+    }
+    Ok(path)
+}
+
+fn installed_packs(app: &AppHandle) -> Result<Vec<CortexPackRecord>, String> {
+    let dir = packs_dir(app)?;
+    let mut records = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(|error| format!("Unable to list DFP packs: {error}"))? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<CortexPackRecord>(&text) else {
+            continue;
+        };
+        if valid_pack_id(&record.id) && dir.join(format!("{}.pack", record.id)).is_file() {
+            records.push(record);
+        }
+    }
+    records.sort_by(|left, right| {
+        left.file_name
+            .to_lowercase()
+            .cmp(&right.file_name.to_lowercase())
+    });
+    Ok(records)
+}
+
+fn run_engine(
+    request: CortexProgramRequest,
+    exchange: ChannelExchange,
+    app: AppHandle,
+) -> Result<(), String> {
+    if request.segments.is_empty() {
+        return Err("The image contains no Flash segments".into());
+    }
+    let pack_path = request
+        .pack_id
+        .as_deref()
+        .map(|id| installed_pack_path(&app, id))
+        .transpose()?;
+    let profile = Profile::load(
+        &request.device_name,
+        request.vendor.as_deref(),
+        request.processor.as_deref(),
+        pack_path.as_deref(),
+    )?;
+    let device = profile.device();
+    if let Some(core) = request.core.as_deref() {
+        if !device.core.eq_ignore_ascii_case(core) {
+            return Err(format!(
+                "{} is a {}, not a {core}",
+                device.name, device.core
+            ));
+        }
+    }
+
+    let mut segments = Vec::with_capacity(request.segments.len());
+    for input in request.segments {
+        let length =
+            u32::try_from(input.data.len()).map_err(|_| "Program segment exceeds 4 GiB")?;
+        segments.push(Segment {
+            region: Range::new(input.address, length)?,
+            bytes: input.data,
+        });
+    }
+    segments.sort_by_key(|segment| segment.region.start);
+
+    let link = match request
+        .link
+        .as_deref()
+        .unwrap_or("swd")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "swd" => ArmLink::Swd,
+        "jtag" => ArmLink::Jtag {
+            bypass_ir_bits: request.bypass_ir_bits.unwrap_or(0),
+        },
+        other => return Err(format!("Unsupported Cortex link {other}; use swd or jtag")),
+    };
+    let mut settings = profile.settings(
+        "ProbeX".to_owned(),
+        request.clock_hz,
+        link,
+        request.ap,
+        None,
+    )?;
+    if let Some(cpu_hz) = request.cpu_hz {
+        if cpu_hz == 0 {
+            return Err("CPU frequency must be nonzero".into());
+        }
+        settings.cpu_hz = cpu_hz;
+    }
+    settings.dfp_inputs.device = device.name.clone();
+    if let Some(image) = request.image_path {
+        let path = PathBuf::from(image);
+        if !path.is_file() {
+            return Err(format!("Firmware image is unavailable: {}", path.display()));
+        }
+        settings.dfp_inputs.image = Some(path);
+    }
+    if let Some(support) = request.support_path {
+        let path = PathBuf::from(support);
+        if !path.is_dir() {
+            return Err(format!(
+                "DFP support directory is unavailable: {}",
+                path.display()
+            ));
+        }
+        settings.dfp_inputs.support = Some(path);
+    }
+
+    // A base address disambiguates multi-bank devices without assuming that
+    // the image starts at the bank's first byte.
+    let matches_image = |start: u32, size: u32| {
+        let end = start.checked_add(size).unwrap_or(u32::MAX);
+        segments
+            .iter()
+            .all(|segment| segment.region.start >= start && segment.region.end() <= u64::from(end))
+    };
+    let bank_base = device
+        .banks
+        .iter()
+        .filter(|bank| {
+            bank.default
+                && bank
+                    .size
+                    .is_some_and(|size| matches_image(bank.start, size))
+        })
+        .map(|bank| bank.start)
+        .next()
+        .or_else(|| {
+            device
+                .banks
+                .iter()
+                .filter(|bank| {
+                    bank.size
+                        .is_some_and(|size| matches_image(bank.start, size))
+                })
+                .map(|bank| bank.start)
+                .next()
+        })
+        .or_else(|| {
+            device
+                .dfp_flash
+                .iter()
+                .filter(|flash| matches_image(flash.region.start, flash.region.size as u32))
+                .map(|flash| flash.region.start)
+                .next()
+        });
+
+    let method = profile.flash_method(&mut settings, bank_base)?;
+    match (request.ram_start, request.ram_size) {
+        (Some(start), Some(size)) => settings.ram = Some(Range::new(start, size)?),
+        (None, None) => {}
+        _ => return Err("Both RAM start and RAM size are required for a manual work area".into()),
+    }
+    if let Some(stack) = request.stack_bytes {
+        if stack == 0 {
+            return Err("Stack size must be nonzero".into());
+        }
+        settings.stack_bytes = stack;
+    }
+    let bridge = CortexWireBridge::new(exchange);
+    match method {
+        FlashMethod::Flm(loader, bank) => program(
+            Box::new(bridge),
+            &loader,
+            &bank,
+            &segments,
+            settings,
+            |progress| report_progress(&app, progress),
+        ),
+        FlashMethod::Sequence(flash) => {
+            program_sequence(Box::new(bridge), &flash, &segments, settings, |progress| {
+                report_progress(&app, progress)
+            })
+        }
+    }
+}
+
+fn pump(app: AppHandle, session: u32, requests: Receiver<FrameRequest>) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Unable to start Cortex transport: {error}"))?;
+    while let Ok(request) = requests.recv() {
+        let state = app.state::<ProbeXUsbState>();
+        let result = runtime.block_on(state.cortex_exchange(
+            session,
+            request.tunnel,
+            request.opcode,
+            &request.body,
+            request.timeout_ms,
+        ));
+        let _ = request
+            .reply
+            .send(result.map(|(status, body)| ExchangeReply { status, body }));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cortex_program(app: AppHandle, request: CortexProgramRequest) -> Result<(), String> {
+    let session = request.session_id;
+    let (exchange, requests) = exchange_channel();
+    let transport_app = app.clone();
+    std::thread::Builder::new()
+        .name("cortex-transport".into())
+        .spawn(move || {
+            if let Err(error) = pump(transport_app, session, requests) {
+                eprintln!("cortex transport: {error}");
+            }
+        })
+        .map_err(|error| format!("Unable to start Cortex transport: {error}"))?;
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("cortex-engine".into())
+        .spawn(move || {
+            let result = run_engine(request, exchange, app);
+            let _ = done_tx.send(result);
+        })
+        .map_err(|error| format!("Unable to start Cortex engine: {error}"))?;
+
+    done_rx
+        .await
+        .map_err(|_| "Cortex engine stopped without a result".to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CortexCatalogDevice {
+    vendor: String,
+    family: String,
+    name: String,
+    core: String,
+    processor: Option<String>,
+    jtag_debug: Option<bool>,
+    banks: Vec<CortexCatalogBank>,
+    has_script: bool,
+    has_dfp_flash: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pack_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CortexCatalogBank {
+    name: String,
+    start: u32,
+    size: Option<u32>,
+    default: bool,
+}
+
+#[tauri::command]
+pub async fn cortex_pack_import(app: AppHandle) -> Result<Option<CortexPackRecord>, String> {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title("Import CMSIS Device Family Pack")
+        .add_filter("CMSIS DFP", &["pack", "zip"])
+        .pick_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let source = file.path().to_owned();
+    let file_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("device.pack")
+        .to_owned();
+    let bytes = tokio::task::spawn_blocking(move || read_pack_bytes(&source))
+        .await
+        .map_err(|error| format!("DFP pack read task failed: {error}"))??;
+    tokio::task::spawn_blocking(move || install_pack_bytes(&app, file_name, bytes))
+        .await
+        .map_err(|error| format!("DFP pack import task failed: {error}"))?
+        .map(Some)
+}
+
+#[tauri::command]
+pub async fn cortex_pack_list(app: AppHandle) -> Result<Vec<CortexPackRecord>, String> {
+    tokio::task::spawn_blocking(move || installed_packs(&app))
+        .await
+        .map_err(|error| format!("DFP pack listing task failed: {error}"))?
+}
+
+/// Search the vendored catalog without transferring all 23k records over IPC.
+#[tauri::command]
+pub async fn cortex_catalog_search(
+    app: AppHandle,
+    query: String,
+    limit: Option<usize>,
+    pack_id: Option<String>,
+) -> Result<Vec<CortexCatalogDevice>, String> {
+    tokio::task::spawn_blocking(move || {
+        let imported: Option<Catalog> = match pack_id.as_deref() {
+            Some(id) => Some(Catalog::open(&installed_pack_path(&app, id)?)?),
+            None => None,
+        };
+        let catalog = match &imported {
+            Some(catalog) => catalog,
+            None => catalog()?,
+        };
+        let needle = query.trim().to_ascii_lowercase();
+        let limit = limit.unwrap_or(100).min(500);
+        Ok(catalog
+            .devices
+            .iter()
+            .filter(|device| {
+                needle.is_empty()
+                    || device.name.to_ascii_lowercase().contains(&needle)
+                    || device.family.to_ascii_lowercase().contains(&needle)
+                    || device.vendor.to_ascii_lowercase().contains(&needle)
+            })
+            .take(limit)
+            .map(|device| CortexCatalogDevice {
+                vendor: device.vendor.clone(),
+                family: device.family.clone(),
+                name: device.name.clone(),
+                core: device.core.clone(),
+                processor: device.processor.clone(),
+                jtag_debug: device.jtag_debug,
+                banks: device
+                    .banks
+                    .iter()
+                    .map(|bank| CortexCatalogBank {
+                        name: bank.name.clone(),
+                        start: bank.start,
+                        size: bank.size,
+                        default: bank.default,
+                    })
+                    .collect(),
+                has_script: device.script.is_some(),
+                has_dfp_flash: !device.dfp_flash.is_empty(),
+                pack_id: pack_id.clone(),
+            })
+            .collect())
+    })
+    .await
+    .map_err(|error| format!("Cortex catalog task failed: {error}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod mock_hil;
+
+    #[test]
+    fn bundled_catalog_contains_the_broad_cortex_catalog_and_stm32f1() {
+        let catalog = catalog().expect("bundled catalog");
+        assert!(
+            catalog.devices.len() > 1_000,
+            "catalog has {} devices",
+            catalog.devices.len()
+        );
+        let device = catalog
+            .devices
+            .iter()
+            .find(|device| device.name == "STM32F103ZE" && device.core == "Cortex-M3")
+            .expect("STM32F103ZE");
+        assert!(device
+            .banks
+            .iter()
+            .any(|bank| bank.start == 0x0800_0000 && bank.size == Some(512 * 1024)));
+    }
+    #[test]
+    fn rejected_pack_does_not_leave_an_installed_artifact() {
+        let dir = std::env::temp_dir().join(format!(
+            "probex-pack-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let result = install_pack_into(&dir, "broken.pack".into(), b"not a zip".to_vec());
+        assert!(result.is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging files remained: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mock_pack_imports_with_the_engine_parser() {
+        let bytes = pack_fixture::mock_pack_bytes();
+        let dir = std::env::temp_dir().join(format!(
+            "probex-pack-import-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let record = install_pack_into(&dir, "mock.pack".into(), bytes).unwrap();
+        assert_eq!(record.device_count, 1);
+        let catalog = Catalog::open(&dir.join(format!("{}.pack", record.id))).unwrap();
+        assert!(catalog.devices.iter().any(|device| device.name == "MOCKM4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_ids_are_fixed_length_lowercase_digests() {
+        assert!(valid_pack_id(&"a".repeat(64)));
+        assert!(!valid_pack_id("../escape"));
+        assert!(!valid_pack_id(&"A".repeat(64)));
+    }
+}
+
+#[cfg(test)]
+mod pack_fixture {
+    use std::io::{Cursor, Write};
+
+    pub fn mock_pack_bytes() -> Vec<u8> {
+        let pdsc = r#"<package>
+          <vendor>Example</vendor><name>MockDFP</name><description>Mock DFP</description>
+          <devices><family Dfamily="MOCK" Dvendor="Example:1">
+            <device Dname="MOCKM4">
+              <processor Dcore="Cortex-M4" Dfpu="0" Dmpu="0" Dendian="Little-endian" Dclock="1000000"/>
+              <memory name="Flash" access="rx" start="0x08000000" size="0x80000"/>
+              <memory name="RAM" access="rwx" start="0x20000000" size="0x8000"/>
+              <algorithm name="Flash/mock.flm" start="0x08000000" size="0x80000"
+                         RAMstart="0x20000000" RAMsize="0x4000" default="1"/>
+            </device>
+          </family></devices>
+        </package>"#;
+        let loader = include_bytes!("../../public/loaders/stm32f1/ProbeX-STM32F1-2K.FLM");
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("Example.MockDFP.pdsc", options).unwrap();
+            zip.write_all(pdsc.as_bytes()).unwrap();
+            zip.start_file("Flash/mock.flm", options).unwrap();
+            zip.write_all(loader).unwrap();
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+}

@@ -1,0 +1,41 @@
+[package]
+name = "probex-mcp"
+version = "0.2.1"
+description = "Model Context Protocol (MCP) server exposing ProbeX direct-USB ARM, RISC-V, SEGGER RTT, periodic region dump, and raw JTAG/cJTAG backends for AI agents"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+cortex-m = ["dep:probex-cortex", "probex-cortex/catalog", "probex-runtime/cortex-flash"]
+cortex-m-bundled = ["cortex-m", "probex-cortex/bundled-catalog"]
+legacy-tk-viewer = []
+http = ["dep:tiny_http"]
+
+[[bin]]
+name = "probex-mcp"
+path = "src/main.rs"
+
+[dependencies]
+probex-proto = { path = "../probex-proto" }
+probex-core = { path = "../probex-core" }
+probex-runtime = { path = "../probex-runtime" }
+probex-targets = { path = "../probex-targets" }
+probex-symbols = { path = "../probex-symbols" }
+hpm-rtt = { path = "../hpm-rtt" }
+probex-cortex = { path = "../probex-cortex", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+clap = { version = "4.0", features = ["derive"] }
+thiserror = "1.0"
+tracing = "0.1"
+tempfile = "3"
+regex = "1"
+sha2 = "0.10"
+tiny_http = { version = "0.12", optional = true }
+
+
+[lints]
+workspace = true

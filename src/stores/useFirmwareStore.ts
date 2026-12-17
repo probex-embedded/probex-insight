@@ -92,7 +92,8 @@ export function computeDownloadPlan(
 ): DownloadPlan | null {
   if (!selectedChipId || !elf.fileSize || importFailed || isParsingElf || offlineCrashDump) return null;
   try {
-    if (targetProfile(selectedChipId).memory) {
+    const profile = targetProfile(selectedChipId);
+    if (profile.memory || profile.cortexM || profile.cortexEngine) {
       const image = inspectFirmware(elf, selectedChipId);
       const ranges = image.ranges.map(
         ({ start, end }) =>
@@ -102,7 +103,7 @@ export function computeDownloadPlan(
         segments: image.segments,
         main: image.main,
         kind: image.kind,
-        label: image.kind === 'ram' ? 'RAM' : 'Flash XIP',
+        label: image.kind === 'ram' ? 'RAM' : image.kind === 'flash_xip' ? 'Flash XIP' : 'Flash',
         detail: ranges.join(' · ') + ' · ' + image.bytes + ' B',
       };
     }

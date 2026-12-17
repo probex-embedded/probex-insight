@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import { useEffect, useRef, useState } from 'react';
+import { FileUp, RefreshCw, Search } from 'lucide-react';
+import {
+  importCortexPack,
+  listCortexPacks,
+  searchCortexCatalog,
+  type CortexCatalogDevice,
+  type CortexPackRecord,
+} from '../engine/cortexEngine';
+import { registerImportedCortexTarget } from '../engine/cortexPackRegistry';
+import { Badge, Button, Input } from '../ui';
+import { useI18n } from '../i18n';
+
+export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) => void }) {
+  const { locale } = useI18n();
+  const en = locale === 'en-US';
+  const [packs, setPacks] = useState<CortexPackRecord[]>([]);
+  const [packId, setPackId] = useState('');
+  const [query, setQuery] = useState('');
+  const [devices, setDevices] = useState<CortexCatalogDevice[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const requestSequence = useRef(0);
+
+  const refresh = async (preferred?: string) => {
+    setError(null);
+    try {
+      const next = await listCortexPacks();
+      setPacks(next);
+      setPackId((current) => {
+        if (preferred && next.some((pack) => pack.id === preferred)) return preferred;
+        return next.some((pack) => pack.id === current) ? current : (next[0]?.id ?? '');
+      });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  useEffect(() => {
+    void refresh();
+  }, []);
+
+  useEffect(() => {
+    if (!packId) {
+      setDevices([]);
+      return;
+    }
+    const sequence = ++requestSequence.current;
+    setBusy(true);
+    setError(null);
+    void searchCortexCatalog(query, 500, packId)
+      .then((next) => {
+        if (requestSequence.current === sequence) setDevices(next);
+      })
+      .catch((cause) => {
+        if (requestSequence.current === sequence) {
+          setDevices([]);
+          setError(cause instanceof Error ? cause.message : String(cause));
+        }
+      })
+      .finally(() => {
+        if (requestSequence.current === sequence) setBusy(false);
+      });
+  }, [packId, query]);
+
+  const choose = (device: CortexCatalogDevice) => {
+    if (!packId) return;
+    const target = registerImportedCortexTarget(packId, device);
+    onSelect(target.id);
+  };
+
+  const importPack = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      const record = await importCortexPack();
+      if (record) await refresh(record.id);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="secondary" disabled={busy} onClick={() => void importPack()}>
+          <FileUp className="w-3.5 h-3.5" />
+          {en ? 'Import CMSIS DFP pack…' : '导入 CMSIS DFP 包…'}
+        </Button>
+        <Button variant="ghost" disabled={busy} onClick={() => void refresh(packId)}>
+          <RefreshCw className="w-3.5 h-3.5" />
+          {en ? 'Refresh' : '刷新'}
+        </Button>
+        <div className="relative flex-1 min-w-[180px]">
+          <Search className="w-3.5 h-3.5 text-oz-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Input
+            className="w-full pl-8 h-8"
+            placeholder={en ? 'Search devices in the selected pack…' : '搜索所选包内的芯片…'}
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            disabled={!packId}
+          />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-[210px_1fr] border border-oz-border rounded bg-oz-canvas overflow-hidden h-[230px]">
+        <div className="border-r border-oz-border flex flex-col min-h-0">
+          <div className="px-2.5 py-1.5 text-[11px] font-semibold text-oz-muted bg-oz-panel border-b border-oz-border uppercase tracking-wide">
+            {en ? 'Installed packs' : '已安装的包'}
+          </div>
+          <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
+            {packs.map((pack) => {
+              const active = pack.id === packId;
+              return (
+                <button
+                  key={pack.id}
+                  type="button"
+                  onClick={() => setPackId(pack.id)}
+                  className={`w-full rounded px-2 py-1.5 text-left transition-colors ${
+                    active ? 'bg-oz-accent-soft text-oz-accent-text' : 'text-oz-text hover:bg-oz-hover'
+                  }`}
+                >
+                  <div className="truncate text-xs font-medium" title={pack.fileName}>{pack.fileName}</div>
+                  <div className="truncate text-[10px] text-oz-muted">
+                    {pack.deviceCount} {en ? 'devices' : '个器件'} · {pack.id.slice(0, 10)}
+                  </div>
+                </button>
+              );
+            })}
+            {!packs.length && (
+              <div className="px-2 py-6 text-center text-xs text-oz-muted">
+                {en ? 'No DFP pack imported yet' : '尚未导入 DFP 包'}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-col min-h-0">
+          <div className="px-2.5 py-1.5 text-[11px] font-semibold text-oz-muted bg-oz-panel border-b border-oz-border uppercase tracking-wide">
+            {en ? 'Devices in pack' : '包内器件'}
+          </div>
+          <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
+            {devices.map((device) => (
+              <button
+                key={`${device.vendor}:${device.name}:${device.core}:${device.processor ?? ''}`}
+                type="button"
+                onClick={() => choose(device)}
+                className="w-full rounded px-2.5 py-1.5 text-left transition-colors text-oz-text hover:bg-oz-hover"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate font-mono text-xs">{device.name}</span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {device.hasScript && <Badge tone="neutral">script</Badge>}
+                    {device.hasDfpFlash && <Badge tone="neutral">DFP</Badge>}
+                    {device.banks.length > 0 && <Badge tone="neutral">FLM</Badge>}
+                  </div>
+                </div>
+                <div className="truncate text-[10px] text-oz-muted">
+                  {device.vendor} · {device.core}
+                  {device.processor ? ` · ${device.processor}` : ''}
+                </div>
+              </button>
+            ))}
+            {!devices.length && !busy && packId && (
+              <div className="px-2 py-6 text-center text-xs text-oz-muted">
+                {en ? 'No matching devices' : '没有匹配的器件'}
+              </div>
+            )}
+            {busy && (
+              <div className="px-2 py-6 text-center text-xs text-oz-muted">
+                {en ? 'Loading…' : '正在读取…'}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+      {error && <div className="text-xs text-oz-danger break-words">{error}</div>}
+    </div>
+  );
+}

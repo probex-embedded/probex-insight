@@ -1,0 +1,7 @@
+ProbeX-STM32F1-2K.FLM
+Copyright (c) 2026, ProbeX Contributors
+Licensed under the BSD 3-Clause License.
+
+Source: probex-host-tools/desktop/assets/stm32f1-flash/ProbeX-STM32F1-2K.FLM
+Used for STM32F103 high-density Flash (device ID 0x414, 2 KiB erase pages).
+SHA-256: b1f6bd032e4be3edccc3bca9cc0c8b1a1dba4a962058afce6dfbb68fd4225b87

@@ -1,0 +1,38 @@
+[package]
+name = "probex-runtime"
+version = "0.2.1"
+description = "In-process direct-USB ProbeX session engine and client runtime"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+cortex-flash = ["dep:probex-cortex"]
+
+[[bin]]
+name = "probexd"
+path = "src/bin/probexd.rs"
+required-features = ["cortex-flash"]
+
+[dependencies]
+probex-proto = { path = "../probex-proto" }
+probex-core = { path = "../probex-core" }
+probex-cortex = { path = "../probex-cortex", default-features = false, optional = true }
+regex = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1.0"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+ctrlc = { version = "3.5", features = ["termination"] }
+libc = "0.2"
+
+[lints]
+workspace = true

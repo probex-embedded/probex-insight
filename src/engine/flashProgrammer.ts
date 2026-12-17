@@ -15,6 +15,7 @@ import { ParsedElfImage } from '../types/debugger';
 import { parseElfBinary } from './elfParser';
 import { ProbeXSessionClient } from './probexClient';
 import { hpmImageKind, loadHpmRam, programHpmXpi, type HpmXpiFlashOptions } from './hpmXpiLoader';
+import { fetchStm32F1Algorithm, planStm32F1Program, verifyStm32F103ZET6Identity } from './stm32f1Loader';
 
 export interface FlashSegment {
   address: number;
@@ -193,6 +194,21 @@ export const BUILTIN_FLASH_DRIVERS: Record<string, BuiltinFlashDriver> = {
 export function resolveBuiltinFlashDriver(chipId?: string): BuiltinFlashDriver | null {
   const driver = targetProfile(chipId).builtinFlash;
   return driver ? BUILTIN_FLASH_DRIVERS[driver]! : null;
+}
+
+/**
+ * The Cortex-M memory tunnel transfers whole words. Preserve the bytes on
+ * both sides of an initialized SRAM segment instead of padding over them.
+ */
+async function writeMemoryExact(client: ProbeXSessionClient, address: number, data: Uint8Array) {
+  if (!data.byteLength) return;
+  const start = address & ~3;
+  const end = (address + data.byteLength + 3) & ~3;
+  const current = await client.readMemory(start, end - start);
+  if (current.byteLength !== end - start) throw Error('Short SRAM read before write');
+  const merged = new Uint8Array(current);
+  merged.set(data, address - start);
+  await client.writeMemory(start, merged);
 }
 
 function u32Le(val: number): Uint8Array {
@@ -383,11 +399,17 @@ export function crc32Segments(segments: FlashSegment[]): number {
 export function extractElfFlashSegments(elf: ParsedElfImage, chipId?: string): FlashSegment[] {
   const segments: FlashSegment[] = [];
   const loadPhs = elf.programHeaders.filter((ph) => ph.type === 1 && ph.filesz > 0);
-  const physical = targetProfile(chipId).memory !== undefined;
-  if (physical && (elf.header.machine !== 243 || elf.header.elfClass !== 32 ||
+  const profile = targetProfile(chipId);
+  const physical = profile.memory !== undefined || profile.cortexM !== undefined || profile.cortexEngine !== undefined;
+  const expectedMachine = profile.cortexM ? 40 : 243;
+  if (physical && (elf.header.machine !== expectedMachine || elf.header.elfClass !== 32 ||
       elf.header.endianness !== 'little' || !loadPhs.length ||
       elf.header.phEntSize !== 32 || elf.programHeaders.length !== elf.header.phNum)) {
-    throw new Error('目标需要带完整 PT_LOAD 的小端 RV32 ELF 文件。');
+    throw new Error(
+      profile.cortexM
+        ? 'Cortex-M 目标需要带完整 PT_LOAD 的小端 ELF32 文件。'
+        : '目标需要带完整 PT_LOAD 的小端 RV32 ELF 文件。',
+    );
   }
 
   for (const ph of loadPhs) {
@@ -636,7 +658,8 @@ export function buildFlmRamWorkspace(flm: ParsedFlmAlgorithm): FlmRamWorkspace {
  */
 export function resolveTouchedFlmSectors(
   flm: ParsedFlmAlgorithm,
-  segments: FlashSegment[]
+  segments: FlashSegment[],
+  physicalSectorSize?: number
 ): number[] {
   const touched = new Set<number>();
   const devBase = flm.devAdr >>> 0;
@@ -657,7 +680,7 @@ export function resolveTouchedFlmSectors(
     }
   }
 
-  const fallbackSectorSize = Math.max(4096, flm.szPage * 4);
+  const fallbackSectorSize = physicalSectorSize ?? Math.max(4096, flm.szPage * 4);
   for (const seg of segments) {
     if (seg.data.byteLength === 0) continue;
     const segStart = seg.address >>> 0;
@@ -698,29 +721,39 @@ export async function executeFlmStubFunction(
   args: [number, number, number, number],
   timeoutMs = 3500
 ): Promise<number> {
-  await client.writeCoreRegister('R0', args[0] >>> 0);
-  await client.writeCoreRegister('R1', args[1] >>> 0);
-  await client.writeCoreRegister('R2', args[2] >>> 0);
-  await client.writeCoreRegister('R3', args[3] >>> 0);
-  await client.writeCoreRegister('R9', sbAddr >>> 0);
-  await client.writeCoreRegister('SP', spAddr >>> 0);
-  await client.writeCoreRegister('LR', ((trampolineAddr | 1) >>> 0));
-  await client.writeCoreRegister('PC', ((fnAddr | 1) >>> 0));
-  await client.writeCoreRegister('xPSR', 0x01000000);
+  const before = await client.readCoreRegisters();
+  await client.writeCoreRegister('PRIMASK', 1);
+  try {
+    await client.writeCoreRegister('R0', args[0] >>> 0);
+    await client.writeCoreRegister('R1', args[1] >>> 0);
+    await client.writeCoreRegister('R2', args[2] >>> 0);
+    await client.writeCoreRegister('R3', args[3] >>> 0);
+    await client.writeCoreRegister('R9', sbAddr >>> 0);
+    await client.writeCoreRegister('SP', spAddr >>> 0);
+    await client.writeCoreRegister('LR', ((trampolineAddr | 1) >>> 0));
+    await client.writeCoreRegister('PC', ((fnAddr | 1) >>> 0));
+    await client.writeCoreRegister('xPSR', 0x01000000);
 
-  await client.resume();
+    await client.resume();
 
-  const deadline = performance.now() + timeoutMs;
-  while (performance.now() < deadline) {
-    await new Promise((r) => globalThis.setTimeout(r, 15));
-    const st = await client.pollTargetHalted();
-    if (st.halted) {
-      const regs = await client.readCoreRegisters();
-      return (regs.R0 ?? 0) >>> 0;
+    // A status read can still describe the halted state we resumed from. Only
+    // the BKPT trampoline proves that the function actually ran and returned.
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      await new Promise((r) => globalThis.setTimeout(r, 15));
+      const st = await client.pollTargetHalted();
+      if (!st.halted || st.pc === undefined) continue;
+      const pc = st.pc & ~1;
+      if (pc === (trampolineAddr & ~1) || pc === ((trampolineAddr + 2) & ~1)) {
+        const regs = await client.readCoreRegisters();
+        return (regs.R0 ?? 0) >>> 0;
+      }
     }
+    await client.halt();
+    throw new Error(`CMSIS .FLM 函数 (0x${fnAddr.toString(16)}) 执行超时（未命中断点哨兵）。`);
+  } finally {
+    await client.writeCoreRegister('PRIMASK', before.PRIMASK ?? 0).catch(() => undefined);
   }
-  await client.halt();
-  throw new Error(`CMSIS .FLM 函数 (0x${fnAddr.toString(16)}) 执行超时（未命中断点哨兵）。`);
 }
 
 /**
@@ -782,6 +815,37 @@ export async function programAndVerifyTarget(
     client.getLinkKind() !== 'virtual-v2' &&
     client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M';
 
+  let flm = options.flm ?? null;
+  let programSegments = segments;
+  let stm32RamSegments: FlashSegment[] = [];
+  const cortexM = hpmProfile.cortexM;
+  if (cortexM) {
+    if (client.targetId !== options.chipId) throw Error('下载目标与调试会话不一致');
+    if (cortexM.loader !== 'stm32f1-512k-v1') throw Error('当前 Cortex-M 目标没有已验证的 Flash 算法');
+    const plan = planStm32F1Program(cortexM, segments);
+    flm = null;
+    if (plan.pages.length) {
+      const bytes = await fetchStm32F1Algorithm();
+      const bundled = parseCmsisFlm(bytes, 'ProbeX-STM32F1-2K.FLM');
+      if (bundled.devAdr !== cortexM.flash.base || bundled.szDev !== cortexM.flash.size ||
+          bundled.initAddr === null || bundled.eraseSectorAddr === null || bundled.programPageAddr === null) {
+        throw Error('捆绑的 STM32F1 Flash 算法与目标 Flash 几何不匹配');
+      }
+      flm = bundled;
+    }
+    programSegments = plan.pages.map((page, index): FlashSegment => ({
+      address: page.address,
+      data: page.data,
+      name: `Flash page ${index} @ 0x${page.address.toString(16)}`,
+    }));
+    stm32RamSegments = plan.ram.map((segment): FlashSegment => ({
+      address: segment.address,
+      data: segment.data,
+      name: `SRAM @ 0x${segment.address.toString(16)}`,
+    }));
+  }
+  const programBytes = programSegments.reduce((acc, segment) => acc + segment.data.byteLength, 0);
+
   // 1. Halt target CPU before touching Flash/SRAM
   options.onProgress({
     stage: 'halt',
@@ -793,8 +857,8 @@ export async function programAndVerifyTarget(
     message: '正在暂停目标内核 (Halt)...',
   });
   await client.halt();
+  if (cortexM) await verifyStm32F103ZET6Identity((address, length) => client.readMemory(address, length), cortexM);
 
-  const flm = options.flm ?? null;
   const useFlmSramStub = Boolean(
     flm &&
       flm.codeBlob.byteLength > 0 &&
@@ -815,7 +879,7 @@ export async function programAndVerifyTarget(
       stage: 'load-flm',
       percent: 10,
       bytesDone: 0,
-      bytesTotal: totalBytes,
+      bytesTotal: programBytes,
       speedKBps: 0,
       crc32: expectedCrc,
       message: `正在装载 CMSIS-FLM (${flm.deviceName}, ${flm.codeBlob.byteLength} B -> SRAM 0x${codeBaseAddr.toString(16)})...`,
@@ -857,7 +921,7 @@ export async function programAndVerifyTarget(
 
     // 3b. FLM EraseSector using exact variable-size FlashDevice.sectors[] table
     if (flm.eraseSectorAddr !== null) {
-      const sectorsToErase = resolveTouchedFlmSectors(flm, segments);
+      const sectorsToErase = resolveTouchedFlmSectors(flm, programSegments, cortexM?.flash.pageSize);
       for (let idx = 0; idx < sectorsToErase.length; idx++) {
         const secAddr = sectorsToErase[idx]!;
         options.onProgress({
@@ -886,7 +950,7 @@ export async function programAndVerifyTarget(
 
     // 3c. FLM ProgramPage(addr, sz, buf) per page
     const pageSz = Math.max(256, flm.szPage);
-    for (const seg of segments) {
+    for (const seg of programSegments) {
       for (let off = 0; off < seg.data.byteLength; off += pageSz) {
         const slice = seg.data.subarray(off, Math.min(seg.data.byteLength, off + pageSz));
         const padded = new Uint8Array(pageSz);
@@ -920,12 +984,12 @@ export async function programAndVerifyTarget(
         const elapsedSec = Math.max(0.001, (performance.now() - startedAt) / 1000);
         options.onProgress({
           stage: 'program',
-          percent: Math.round(18 + (bytesDone / totalBytes) * (options.verify ? 52 : 76)),
+          percent: Math.round(18 + (bytesDone / programBytes) * (options.verify ? 52 : 76)),
           bytesDone,
-          bytesTotal: totalBytes,
+          bytesTotal: programBytes,
           speedKBps: bytesDone / 1024 / elapsedSec,
           crc32: expectedCrc,
-          message: `FLM ProgramPage @ 0x${((seg.address + off) >>> 0).toString(16).padStart(8, '0')} (${bytesDone}/${totalBytes} B)`,
+          message: `FLM ProgramPage @ 0x${((seg.address + off) >>> 0).toString(16).padStart(8, '0')} (${bytesDone}/${programBytes} B)`,
         });
       }
     }
@@ -994,6 +1058,10 @@ export async function programAndVerifyTarget(
     if (builtinDriver) {
       await client.writeMemory(builtinDriver.crAddr, u32Le(builtinDriver.lockBits)).catch(() => undefined);
     }
+  }
+
+  for (const segment of stm32RamSegments) {
+    await writeMemoryExact(client, segment.address, segment.data);
   }
 
   // 4. Optional Readback + CRC32 verification

@@ -1225,7 +1225,7 @@ import { targetProfile } from '../src/engine/targetProfile';
 import { regionsFor } from '../src/engine/targetRegions';
 
 test('HPMicro product catalog separates part capabilities from board wiring and geometry', () => {
-  assert.deepEqual(vendors,['HPMicro']);
+  assert.deepEqual(vendors,['STMicroelectronics','HPMicro']);
   assert.deepEqual(chipFamilies('HPMicro'),[
     'HPM5100','HPM5300','HPM5E00','HPM6200','HPM6300','HPM6700/6400','HPM6800','HPM6E00','HPM6P00',
   ]);

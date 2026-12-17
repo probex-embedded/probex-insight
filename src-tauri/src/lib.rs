@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
+mod cortex_bridge;
+mod cortex_engine;
 mod debug_engine;
 mod debug_eval;
 mod debug_image;
@@ -99,6 +101,10 @@ pub fn run() {
             probex_usb::probex_debug_state,
             probex_usb::probex_native_snapshot,
             probex_usb::probex_programming,
+            cortex_engine::cortex_program,
+            cortex_engine::cortex_catalog_search,
+            cortex_engine::cortex_pack_import,
+            cortex_engine::cortex_pack_list,
             probex_usb::probex_cancel_monitor,
             probex_v2_list_devices,
             probex_v2_open,

@@ -25,16 +25,21 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     supportsTransport(id, active.kind) &&
     (profile.idcode === undefined || active.idcodeOrDpidr === profile.idcode);
   const rv = attached ? active.rv : undefined;
-  const runControl = !!rv?.step;
-  const loader = target && profile.loader;
-  const canDownload =
-    !!target &&
-    !!profile.memory &&
-    session?.link !== 'virtual-v2' &&
-    !!rv?.resetTransaction &&
-    rv.fenceI &&
-    core === 0 &&
-    !session?.streaming;
+  const cortexM = attached && active.arch === 'ARM_CORTEX_M' && profile.cortexM;
+  const engine = profile.cortexEngine;
+  const runControl = cortexM || (engine && attached) ? true : !!rv?.step;
+  const loader = target ? (profile.loader ?? (engine ? 'cortex-engine' : undefined)) : undefined;
+  const canDownload = engine
+    ? session?.link === 'tauri-usb' && core === 0 && !session?.streaming
+    : cortexM
+    ? !!profile.cortexM?.loader && core === 0 && !session?.streaming
+    : !!target &&
+      !!profile.memory &&
+      session?.link !== 'virtual-v2' &&
+      !!rv?.resetTransaction &&
+      rv.fenceI &&
+      core === 0 &&
+      !session?.streaming;
   const gdbFlash = attached && session?.link === 'tauri-usb' && !!rv?.sba && !!rv.progbufMethod &&
     canDownload && hpmGdbFlashBoards.has(id);
   return {
@@ -42,8 +47,8 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     loader,
     canDownload,
     runControl,
-    reset: profile.reset === 'ndm' ? !!rv?.resetTransaction : runControl,
-    switchCore: attached && (profile.cores?.length ?? 1) > 1 && !session?.streaming,
+    reset: engine ? false : cortexM ? true : profile.reset === 'ndm' ? !!rv?.resetTransaction : runControl,
+    switchCore: !cortexM && attached && (profile.cores?.length ?? 1) > 1 && !session?.streaming,
     liveWatch: !!rv?.sba,
     progbuf: !!rv?.progbuf,
     periodic: !!rv?.periodic,
