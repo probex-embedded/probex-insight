@@ -5,7 +5,9 @@ use crate::cortex_bridge::{
     exchange_channel, ChannelExchange, CortexWireBridge, ExchangeReply, FrameRequest,
 };
 use crate::cortex_core::{core_profile, CortexCoreProfile, FeatureSupport};
+use crate::cortex_security::{read_security_views, ApViewControl, SecurityViewSnapshot};
 use crate::probex_usb::ProbeXUsbState;
+use probex_core::ArmDapBatchTransport;
 use probex_cortex::catalog::Catalog;
 use probex_cortex::profile::Profile;
 use probex_cortex::programmer::{
@@ -63,6 +65,56 @@ pub struct CortexProgramRequest {
     ram_size: Option<u32>,
     stack_bytes: Option<u32>,
     segments: Vec<CortexSegmentInput>,
+}
+
+/// Read secure and non-secure banked registers through one explicitly selected
+/// AP. The caller holds the programming lease and has halted the core.
+#[tauri::command]
+pub async fn cortex_security_snapshot(
+    app: AppHandle,
+    session_id: u32,
+    clock_hz: u32,
+    ap: u8,
+    transport: Option<String>,
+) -> Result<SecurityViewSnapshot, String> {
+    let transport = match transport
+        .as_deref()
+        .unwrap_or("swd")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "swd" => ArmDapBatchTransport::Swd,
+        "jtag" => ArmDapBatchTransport::Jtag,
+        other => return Err(format!("Unsupported Cortex transport {other}")),
+    };
+    let (exchange, requests) = exchange_channel();
+    let transport_app = app.clone();
+    std::thread::Builder::new()
+        .name("cortex-security-transport".into())
+        .spawn(move || {
+            if let Err(error) = pump(transport_app, session_id, requests) {
+                eprintln!("cortex security transport: {error}");
+            }
+        })
+        .map_err(|error| format!("Unable to start Cortex security transport: {error}"))?;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("cortex-security-snapshot".into())
+        .spawn(move || {
+            let mut bridge = CortexWireBridge::new(exchange);
+            let result = read_security_views(
+                &mut bridge,
+                ApViewControl::SpidenBit23,
+                transport,
+                clock_hz,
+                ap,
+            );
+            let _ = done_tx.send(result);
+        })
+        .map_err(|error| format!("Unable to start Cortex security snapshot: {error}"))?;
+    done_rx
+        .await
+        .map_err(|_| "Cortex security snapshot stopped without a result".to_string())?
 }
 
 #[derive(Clone, Serialize)]
