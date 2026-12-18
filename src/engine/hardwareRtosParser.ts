@@ -424,7 +424,7 @@ async function readArmCortexMContexts(
   const active = snapshot.tasks.find((t) => t.state === 'Running');
   if (active) {
     active.securityState = state;
-    active.pc = pc & ~1;
+    active.pc = (pc & ~1) >>> 0;
     active.sp = (regs.SP ?? 0) >>> 0;
     active.savedContext = { frameSp: active.sp, ra: (regs.LR ?? 0) >>> 0 };
   }
@@ -440,11 +440,17 @@ async function readArmCortexMContexts(
     for (const task of snapshot.tasks) {
       if (task === active || !task.sp || !taskRam(client, task.sp, 0x40)) continue;
       try {
-        const length = taskRam(client, task.sp, 0x70) ? 0x70 : 0x40;
-        const frame = await client.readMemory(task.sp, length);
+        // CM4F may save R14, S16-S31, an extended frame and alignment padding.
+        const base = task.sp;
+        const region = taskRam(client, base, 0x40)!;
+        if (task.stackSize && base < task.stackBase) continue;
+        const end = Math.min(region.end, task.stackSize ? task.stackBase + task.stackSize : region.end);
+        const length = Math.min(0xf8, end - base);
+        if (length < 0x40) continue;
+        const frame = await client.readMemory(base, length);
         const parsed = parseArmRtosTaskFrame(frame, trustZone, inCode);
-        if (!parsed || !inCode(parsed.pc & ~1)) continue;
-        task.pc = parsed.pc & ~1;
+        if (!parsed || !inCode((parsed.pc & ~1) >>> 0)) continue;
+        task.pc = (parsed.pc & ~1) >>> 0;
         task.savedContext = { frameSp: task.sp, ra: parsed.lr, registers: parsed.registers };
         if (parsed.securityState) task.securityState = parsed.securityState;
         task.sp = task.sp + parsed.nextSpOffset;

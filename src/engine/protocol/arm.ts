@@ -67,7 +67,8 @@ export function buildArmCoreRegBatchPayload(
   items: ArmCoreRegBatchItem[],
   ap = 0
 ): Uint8Array {
-  const count = Math.min(16, items.length);
+  const count = items.length;
+  if (!count || count > 16) throw Error('Cortex-M register batches require 1–16 operations');
   const buf = new Uint8Array(6 + count * 6);
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, clockHz >>> 0, true);
@@ -88,6 +89,7 @@ export function parseArmCoreRegBatchResponse(
   if (payload.byteLength < 1) return [];
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const count = dv.getUint8(0);
+  if (!count || count > 16 || payload.length !== 1 + count * 5) throw Error('Invalid Cortex-M register receipt');
   const results: Array<{ status: number; value: number }> = [];
   for (let i = 0; i < count; i++) {
     const off = 1 + i * 5;
@@ -138,7 +140,10 @@ export function buildArmNativeDebugPayload(params: {
   return buf;
 }
 
-export function parseArmNativeDebugResponse(payload: Uint8Array): ArmNativeDebugReceipt {
+export function parseArmNativeDebugResponse(payload: Uint8Array, expectedAction?: number): ArmNativeDebugReceipt {
+  if (payload.length !== 32 || (expectedAction !== undefined && payload[0] !== expectedAction))
+    throw Error('Invalid Cortex-M debug receipt');
+  if (payload[1] || payload[2]) throw Error(`Cortex-M debug failed (${payload[1]}, cleanup ${payload[2]})`);
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   return {
     action: dv.getUint8(0),

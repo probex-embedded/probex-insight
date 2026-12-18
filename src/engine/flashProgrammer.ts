@@ -202,8 +202,9 @@ export function resolveBuiltinFlashDriver(chipId?: string): BuiltinFlashDriver |
  */
 async function writeMemoryExact(client: ProbeXSessionClient, address: number, data: Uint8Array) {
   if (!data.byteLength) return;
-  const start = address & ~3;
-  const end = (address + data.byteLength + 3) & ~3;
+  const start = (address & ~3) >>> 0;
+  const end = Math.ceil((address + data.byteLength) / 4) * 4;
+  if (end > 0x1_0000_0000) throw Error('SRAM range exceeds address space');
   const current = await client.readMemory(start, end - start);
   if (current.byteLength !== end - start) throw Error('Short SRAM read before write');
   const merged = new Uint8Array(current);

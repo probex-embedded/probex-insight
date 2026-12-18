@@ -36,6 +36,7 @@ export type CortexEngineProfile = {
   trustZone: 'no' | 'optional' | 'yes' | 'unknown';
   architecture: string;
   dataWatchpoints: 'none' | 'limited' | 'full' | 'unknown';
+  flashRegions?: Array<{ start: number; size: number }>;
   ramRegions?: Array<{ start: number; size: number }>;
   supportPath?: string;
   imagePath?: string;
@@ -167,6 +168,8 @@ export function targetProfile(chip = ''): TargetProfile {
         trustZone: device.coreProfile.trustZone,
         architecture: device.coreProfile.architecture,
         dataWatchpoints: device.coreProfile.dataWatchpoints,
+        flashRegions: [...(device.flashRegions ?? []),
+          ...device.banks.flatMap(({ start, size }) => size ? [{ start, size }] : [])],
         ramRegions: device.ramRegions,
         supportPath: imported.supportPath,
         imagePath: imported.imagePath,
@@ -184,13 +187,13 @@ export function targetProfile(chip = ''): TargetProfile {
 }
 
 /** Resolve the CoreSight AP for the active core slot or imported device. */
-export function cortexTargetAp(profile: TargetProfile, activeCoreIndex: number): number {
+export function cortexTargetAp(profile: TargetProfile, activeCoreIndex?: number): number {
   if (profile.cores?.length) {
-    return profile.cores.some(([id]) => id === activeCoreIndex)
+    return activeCoreIndex !== undefined && profile.cores.some(([id]) => id === activeCoreIndex)
       ? activeCoreIndex
       : profile.cores[0]![0];
   }
-  return profile.cortexEngine?.ap ?? activeCoreIndex;
+  return profile.cortexEngine?.ap ?? activeCoreIndex ?? 0;
 }
 
 // Target trace hardware and the active debug transport must both permit ITM.

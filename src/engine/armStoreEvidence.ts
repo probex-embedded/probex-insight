@@ -64,26 +64,24 @@ function parseMemoryOperand(
   if (!parts.length) return undefined;
   const base = registerValue(registers, parts[0]!);
   if (base === undefined) return undefined;
+  if (parts.length > 3) return undefined;
+  // The snapshot contains the updated base for pre-indexed stores.
+  if (match[2]) {
+    if (parts.length !== 2 || parseImmediate(parts[1]!) === undefined) return undefined;
+    return { address: base, writeback: true };
+  }
   let address = base;
-  for (const part of parts.slice(1)) {
-    if (part.startsWith('#') || /^-?0x[0-9a-f]+$/i.test(part) || /^-?\d+$/.test(part)) {
-      const offset = parseImmediate(part);
-      if (offset === undefined) return undefined;
-      address = (address + offset) >>> 0;
-      continue;
+  if (parts.length > 1) {
+    const offset = parseImmediate(parts[1]!);
+    if (offset !== undefined) {
+      if (parts.length !== 2) return undefined;
+      address = (base + offset) >>> 0;
+    } else {
+      const index = registerValue(registers, parts[1]!);
+      const shift = parts[2] === undefined ? 0 : Number(/^lsl\s+#?([0-3])$/i.exec(parts[2])?.[1]);
+      if (index === undefined || !Number.isInteger(shift)) return undefined;
+      address = (base + (index << shift)) >>> 0;
     }
-    const [indexText, ...shiftParts] = part.split(/,\s*/);
-    const indexValue = registerValue(registers, indexText ?? '');
-    if (indexValue === undefined) return undefined;
-    let shift = 0;
-    const shiftText = shiftParts.join(' ').trim().toLowerCase();
-    const shiftMatch = /^(?:lsl|asl)\s+#?(\d+)$/.exec(shiftText);
-    if (shiftText) {
-      if (!shiftMatch) return undefined;
-      shift = Number.parseInt(shiftMatch[1]!, 10);
-      if (shift < 0 || shift > 31) return undefined;
-    }
-    address = (address + ((indexValue << shift) >>> 0)) >>> 0;
   }
   return { address, writeback: match[2] === '!' };
 }
@@ -139,8 +137,7 @@ function registerRange(operands: string[], registers: Record<string, number>): {
 function candidateInstructions(elf: ParsedElfImage, pc: number): DisasmInstruction[] {
   const clean = pc >>> 0;
   const before = elf.instructions.filter((inst) => ((inst.address + inst.size) >>> 0) === clean);
-  if (before.length) return before;
-  return elf.instructions.filter((inst) => (inst.address >>> 0) === clean);
+  return before.length === 1 ? before : [];
 }
 
 /**
@@ -169,7 +166,7 @@ export function findArmStoreWriter(
       const sp = registerValue(registers, 'sp');
       if (!range || sp === undefined) continue;
       stores = range.words * 4;
-      effectiveAddress = (sp - stores) >>> 0;
+      effectiveAddress = sp;
     } else if (mnemonic.startsWith('stm') || mnemonic.startsWith('vstm')) {
       const range = registerRange(operands, registers);
       const baseOperand = operands.find((operand) => !operand.startsWith('{'));
@@ -178,20 +175,27 @@ export function findArmStoreWriter(
       const base = registerValue(registers, baseText);
       if (base === undefined) continue;
       stores = range.words * 4;
-      effectiveAddress = mnemonic.includes('db') || mnemonic.includes('fd')
-        ? (base - stores) >>> 0
-        : mnemonic.includes('ib')
-          ? (base + 4) >>> 0
-          : base;
+      const writeback = baseOperand.endsWith('!');
+      if (['stmdb', 'stmfd'].includes(mnemonic)) effectiveAddress = writeback ? base : (base - stores) >>> 0;
+      else if (['stm', 'stmia'].includes(mnemonic)) effectiveAddress = writeback ? (base - stores) >>> 0 : base;
+      else continue;
     } else {
-      const memory = operands.map((operand) => parseMemoryOperand(operand, registers)).find(Boolean);
+      const index = operands.findIndex((operand) => operand.startsWith('['));
+      if (index < 1) continue;
+      const memory = parseMemoryOperand(operands[index]!, registers);
       if (!memory) continue;
       effectiveAddress = memory.address;
+      if (index + 1 < operands.length) {
+        const post = parseImmediate(operands[index + 1]!);
+        if (memory.writeback || post === undefined || index + 2 !== operands.length || operands[index]!.includes(',')) continue;
+        effectiveAddress = (effectiveAddress - post) >>> 0;
+      }
       if (mnemonic === 'vstr' && stores === 4 && instruction.mnemonic.toLowerCase().includes('64')) stores = 8;
     }
     if (effectiveAddress === undefined) continue;
-    const watchedEnd = (watchAddress + watchWidth) >>> 0;
-    const storeEnd = (effectiveAddress + stores) >>> 0;
+    const watchedEnd = watchAddress + watchWidth;
+    const storeEnd = effectiveAddress + stores;
+    if (storeEnd > 0x1_0000_0000 || watchedEnd > 0x1_0000_0000 || watchWidth <= 0) continue;
     if (effectiveAddress < watchedEnd && storeEnd > watchAddress) {
       return {
         pc: instruction.address >>> 0,

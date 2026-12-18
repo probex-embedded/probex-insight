@@ -18,8 +18,10 @@ const ADIV5_CSW: u8 = 0x00;
 const ADIV5_IDR: u8 = 0xfc;
 const ADIV6_CSW: u64 = 0xd00;
 const ADIV6_IDR: u64 = 0xdfc;
-const CORE_MSP: u8 = 0x11;
-const CORE_PSP: u8 = 0x12;
+const MSP_NS: u8 = 0x18;
+const PSP_NS: u8 = 0x19;
+const MSP_S: u8 = 0x1a;
+const PSP_S: u8 = 0x1b;
 const CORE_VTOR: u32 = 0xe000_ed08;
 const CORE_SHCSR: u32 = 0xe000_ed24;
 const CORE_CFSR: u32 = 0xe000_ed28;
@@ -316,12 +318,18 @@ fn read_view(
     view: SecurityView,
 ) -> Result<SecurityViewRegisters, ProberError> {
     let secure_view = matches!(view, SecurityView::Secure);
+    // The CSW view does not change the current execution bank of DCRSR.
+    let (msp_sel, psp_sel) = if secure_view {
+        (MSP_S, PSP_S)
+    } else {
+        (MSP_NS, PSP_NS)
+    };
     let (msp, psp) = match port {
         ApPort::AdiV5(ap) => {
             let registers = wire.arm_core_registers_batch(
                 clock,
                 ap,
-                &[ArmCoreRegOp::Read(CORE_MSP), ArmCoreRegOp::Read(CORE_PSP)],
+                &[ArmCoreRegOp::Read(msp_sel), ArmCoreRegOp::Read(psp_sel)],
             )?;
             if registers.items.len() != 2
                 || registers.items.iter().any(|item| item.status.is_some())
@@ -333,8 +341,8 @@ fn read_view(
             (registers.items[0].value, registers.items[1].value)
         }
         ApPort::AdiV6(_) => (
-            read_core_register_v2(wire, capabilities, transport, clock, port, CORE_MSP)?,
-            read_core_register_v2(wire, capabilities, transport, clock, port, CORE_PSP)?,
+            read_core_register_v2(wire, capabilities, transport, clock, port, msp_sel)?,
+            read_core_register_v2(wire, capabilities, transport, clock, port, psp_sel)?,
         ),
     };
     let vtor = read_word(wire, capabilities, transport, clock, port, CORE_VTOR)?;
@@ -639,7 +647,11 @@ mod tests {
                         }
                         let secure = self.secure();
                         let selector = self.dcr_selector;
-                        if selector == CORE_MSP {
+                        assert!(matches!(
+                            (selector, secure),
+                            (MSP_S | PSP_S, true) | (MSP_NS | PSP_NS, false)
+                        ));
+                        if matches!(selector, MSP_S | MSP_NS) {
                             if secure {
                                 0x2000_1000
                             } else {
@@ -725,10 +737,11 @@ mod tests {
                         }
                     };
                     let value = match (selector, secure) {
-                        (CORE_MSP, true) => 0x2000_1000,
-                        (CORE_MSP, false) => 0x2000_2000,
-                        (CORE_PSP, true) => 0x2000_3000,
-                        _ => 0x2000_4000,
+                        (MSP_S, true) => 0x2000_1000,
+                        (MSP_NS, false) => 0x2000_2000,
+                        (PSP_S, true) => 0x2000_3000,
+                        (PSP_NS, false) => 0x2000_4000,
+                        _ => panic!("wrong stack bank"),
                     };
                     ArmCoreRegItemResult {
                         selector,

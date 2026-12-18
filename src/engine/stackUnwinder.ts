@@ -36,12 +36,12 @@ export interface ArmExceptionFrameLayout {
   integritySignature?: number;
 }
 
-export const ARM_SECURE_INTEGRITY_SIGNATURE = 0xfefa125a;
-export const ARM_NONSECURE_INTEGRITY_SIGNATURE = 0xfefa125b;
+export const ARM_EXTENDED_INTEGRITY_SIGNATURE = 0xfefa125a;
+export const ARM_BASIC_INTEGRITY_SIGNATURE = 0xfefa125b;
 
 export function isArmIntegritySignature(value: number): boolean {
   const word = value >>> 0;
-  return word === ARM_SECURE_INTEGRITY_SIGNATURE || word === ARM_NONSECURE_INTEGRITY_SIGNATURE;
+  return word === ARM_EXTENDED_INTEGRITY_SIGNATURE || word === ARM_BASIC_INTEGRITY_SIGNATURE;
 }
 
 export function classifyArmExceptionReturn(
@@ -53,9 +53,10 @@ export function classifyArmExceptionReturn(
     // FNC_RETURN is the secure-to-non-secure call return marker. Its stack
     // contract is not the exception frame layout, so report it explicitly and
     // stop rather than scan it as a normal LR.
-    if ((value >>> 24) === 0xfe) return 'fnc-return';
+    if (value === 0xfefefefd || value === 0xfefefffd) return 'fnc-return';
     if ((value >>> 24) !== 0xff) return 'not-exception';
-    if (((value >>> 5) & 1) === 0 && !context.trustZone) return 'unsupported';
+    if (((value & 0xffff_ff82) >>> 0) !== 0xffff_ff80 || (value & 0xc) === 4) return 'unsupported';
+    if (!(value & 0x20) && (!context.trustZone || !(value & 0x40))) return 'unsupported';
     return ((value >>> 4) & 1) === 1 ? 'basic' : 'extended-fpu';
   }
   if (((value & 0xffffff80) >>> 0) !== 0xffffff80) return 'not-exception';
@@ -90,8 +91,7 @@ export interface ArmRtosTaskFrameLayout {
 /**
  * Parse a FreeRTOS Cortex-M suspended task frame that starts at the task TCB
  * stack pointer: saved R4-R11 (0x20 bytes) followed by the exception frame.
- * On TrustZone cores a valid additional-state integrity signature at 0x40
- * selects the 0x28-byte additional state layout and reports task security.
+ * Additional secure context starts with a signature identifying the frame type.
  */
 export function parseArmRtosTaskFrame(
   frame: Uint8Array,
@@ -105,12 +105,10 @@ export function parseArmRtosTaskFrame(
   const build = (exceptionBase: number, fpSaved: boolean): ArmRtosTaskFrameLayout | null => {
     let basicBase = exceptionBase;
     let securityState: ArmRtosTaskFrameLayout['securityState'];
-    if (trustZone && frame.byteLength >= exceptionBase + 0x24) {
-      const signature = word(exceptionBase + 0x20);
-      if (isArmIntegritySignature(signature)) {
-        basicBase = exceptionBase + 0x28;
-        securityState = signature === ARM_SECURE_INTEGRITY_SIGNATURE ? 'secure' : 'non-secure';
-      }
+    if (trustZone && frame.byteLength >= exceptionBase + 4 && isArmIntegritySignature(word(exceptionBase))) {
+      if (word(exceptionBase) !== (fpSaved ? ARM_EXTENDED_INTEGRITY_SIGNATURE : ARM_BASIC_INTEGRITY_SIGNATURE)) return null;
+      basicBase += 0x28;
+      securityState = 'secure';
     }
     if (frame.byteLength < basicBase + 0x20) return null;
     const registers: Record<string, number> = {};
@@ -119,10 +117,12 @@ export function parseArmRtosTaskFrame(
     registers.r12 = word(basicBase + 0x10);
     registers.xpsr = word(basicBase + 0x1c);
     const alignmentPadding = (registers.xpsr & (1 << 9)) !== 0 ? 4 : 0;
+    const nextSpOffset = basicBase + 0x20 + (fpSaved ? 0x48 : 0) + alignmentPadding;
+    if (nextSpOffset > frame.byteLength) return null;
     return {
       lr: word(basicBase + 0x14),
       pc: word(basicBase + 0x18),
-      nextSpOffset: basicBase + 0x20 + (fpSaved ? 0x48 : 0) + alignmentPadding,
+      nextSpOffset,
       securityState,
       registers,
     };
@@ -133,8 +133,8 @@ export function parseArmRtosTaskFrame(
   // hardware exception frame. Detect that saved EXC_RETURN at offset 0x20.
   const savedReturn = word(0x20);
   const returnKind = classifyArmExceptionReturn(savedReturn, {
-    armv8m: true,
-    trustZone: true,
+    armv8m: trustZone,
+    trustZone,
   });
   const hasSavedLr = returnKind === 'basic' || returnKind === 'extended-fpu';
   const fpSaved = returnKind === 'extended-fpu';
@@ -149,6 +149,10 @@ export function parseArmRtosTaskFrame(
     if (layout) candidates.push(layout);
   };
   add(primaryBase, fpSaved);
+  // Saved FP words can look like a valid PC. Never reinterpret a truncated
+  // extended frame as a shorter basic frame.
+  if (fpSaved && !candidates.length) return null;
+  if (!isExecutable && hasSavedLr) return candidates[0] ?? null;
   // Fall back to common custom/older port layouts when the PC heuristic is
   // not executable (for example when R0 happens to resemble EXC_RETURN).
   add(0x20, false);
@@ -157,8 +161,7 @@ export function parseArmRtosTaskFrame(
   add(0x24 + 0x40, true);
   if (!candidates.length) return null;
   if (isExecutable) {
-    const valid = candidates.find((layout) => isExecutable(layout.pc & ~1));
-    if (valid) return valid;
+    return candidates.find((layout) => isExecutable((layout.pc & ~1) >>> 0)) ?? null;
   }
   return candidates[0] ?? null;
 }
@@ -170,18 +173,19 @@ export function armExceptionFrameLayout(
 ): ArmExceptionFrameLayout | null {
   const kind = classifyArmExceptionReturn(lr, context);
   if (kind !== 'basic' && kind !== 'extended-fpu') return null;
-  const additionalState = context.armv8m && ((lr >>> 5) & 1) === 0 ? 0x28 : 0;
+  const additionalState = context.armv8m && context.trustZone && (lr & 0x40) && (lr & 0x21) !== 0x21 ? 0x28 : 0;
   if (stackBytes.byteLength < additionalState + 0x20) return null;
   const view = new DataView(stackBytes.buffer, stackBytes.byteOffset, stackBytes.byteLength);
   let integritySignature: number | undefined;
   if (additionalState > 0) {
-    integritySignature = view.getUint32(0x20, true) >>> 0;
-    if (!isArmIntegritySignature(integritySignature)) return null;
+    integritySignature = view.getUint32(0, true);
+    if (integritySignature !== (kind === 'basic' ? ARM_BASIC_INTEGRITY_SIGNATURE : ARM_EXTENDED_INTEGRITY_SIGNATURE)) return null;
   }
   const xpsrOffset = additionalState + 0x1c;
   const xpsr = view.getUint32(xpsrOffset, true);
   const fpContext = kind === 'extended-fpu' ? 0x48 : 0;
   const alignmentPadding = (xpsr & (1 << 9)) !== 0 ? 4 : 0;
+  if (stackBytes.byteLength < additionalState + 0x20 + fpContext + alignmentPadding) return null;
   return {
     kind,
     stateOffset: additionalState,

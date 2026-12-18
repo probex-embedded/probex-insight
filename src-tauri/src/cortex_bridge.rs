@@ -522,6 +522,7 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
     }
 
     fn arm_core_resume(&mut self, clock_hz: u32, ap: u8) -> Result<ArmCoreStatus, ProberError> {
+        self.write_u32(clock_hz, ap, DCB_DFSR, 0x1f)?;
         self.write_u32(clock_hz, ap, DCB_DHCSR, DHCSR_DBGKEY | DHCSR_C_DEBUGEN)?;
         self.core_status(clock_hz, ap)
     }
@@ -537,6 +538,7 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
             if current & DHCSR_S_HALT == 0 {
                 return Err(protocol("ARM core is running; halt before stepping"));
             }
+            self.write_u32(clock_hz, ap, DCB_DFSR, 0x1f)?;
             self.write_u32(
                 clock_hz,
                 ap,
@@ -546,7 +548,10 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
             let deadline = Instant::now() + Duration::from_millis(200);
             loop {
                 let dhcsr = self.read_u32(clock_hz, ap, DCB_DHCSR)?;
-                if dhcsr & DHCSR_S_HALT != 0 && dhcsr & DHCSR_S_REGRDY != 0 {
+                if dhcsr & DHCSR_S_HALT != 0
+                    && dhcsr & DHCSR_S_REGRDY != 0
+                    && self.read_u32(clock_hz, ap, DCB_DFSR)? & 0x1f != 0
+                {
                     break;
                 }
                 if Instant::now() >= deadline {

@@ -92,7 +92,7 @@ export async function readStopRegisters(client: ProbeXSessionClient, previous: R
     const engine = targetProfile(client.targetId).cortexEngine;
     if (engine) rows.push(...await readTrustZoneSnapshotRows(client, engine));
     return {
-      core: { ...core, pc: (core.PC ?? 0) & ~1 },
+      core: { ...core, pc: ((core.PC ?? 0) & ~1) >>> 0 },
       view: { rows },
     };
   }

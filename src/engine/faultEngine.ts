@@ -139,7 +139,7 @@ function lookupSymbolAndInstruction(
 
 export function decodeExcReturn(excReturn: number): string {
   const val = excReturn >>> 0;
-  if ((val & 0xffffff00) !== 0xffffff00) {
+  if (((val & 0xffff_ff82) >>> 0) !== 0xffff_ff80 || (val & 0xc) === 4) {
     return `非标准 EXC_RETURN (${hex32(val)})`;
   }
   const returnToThread = ((val >>> 3) & 1) === 1;

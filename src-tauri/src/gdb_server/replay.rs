@@ -277,9 +277,8 @@ r +$OK#9a",
 
 struct ArmReplayTarget {
     regs: Mutex<[u32; 17]>,
-    points: Mutex<Vec<(bool, u8, u32, u32)>>,
+    running: AtomicBool,
     memory: Mutex<std::collections::HashMap<u32, u8>>,
-    cleared: AtomicBool,
 }
 
 impl Default for ArmReplayTarget {
@@ -291,9 +290,8 @@ impl Default for ArmReplayTarget {
         regs[16] = 0x0100_0000;
         Self {
             regs: Mutex::new(regs),
-            points: Mutex::new(Vec::new()),
+            running: AtomicBool::new(false),
             memory: Mutex::new(std::collections::HashMap::new()),
-            cleared: AtomicBool::new(false),
         }
     }
 }
@@ -320,30 +318,10 @@ impl Target for ArmReplayTarget {
     async fn publish(&self, _: Vec<Point>) {}
     fn arm_config(&self) -> Option<ArmGdb> {
         Some(ArmGdb {
-            ap: 0,
+            dwt_v2: false,
+            ap: 3,
             clock_hz: 1_000_000,
         })
-    }
-    async fn arm_point(&self, install: bool, kind: u8, addr: u32, size: u32) -> Result<(), String> {
-        if addr >= 0x2000_0000 {
-            return Err("FPB supports code below 0x20000000".into());
-        }
-        if install {
-            self.points.lock().unwrap().push((true, kind, addr, size));
-            Ok(())
-        } else {
-            let mut points = self.points.lock().unwrap();
-            let index = points
-                .iter()
-                .position(|point| point.1 == kind && point.2 == addr && point.3 == size)
-                .ok_or("Point not found")?;
-            points.remove(index);
-            Ok(())
-        }
-    }
-    async fn arm_clear_points(&self) {
-        self.cleared.store(true, Ordering::Relaxed);
-        self.points.lock().unwrap().clear();
     }
     async fn transact_v2_frame(
         &self,
@@ -356,7 +334,9 @@ impl Target for ArmReplayTarget {
         assert_eq!((tunnel, aux), (3, 0));
         match op {
             0x09 => {
+                assert_eq!(body[4], 3);
                 let count = body[5] as usize;
+                assert!((1..=16).contains(&count));
                 let mut reply = vec![count as u8];
                 for index in 0..count {
                     let at = 6 + index * 6;
@@ -377,11 +357,14 @@ impl Target for ArmReplayTarget {
                 Ok(reply)
             }
             0x03 => {
+                assert_eq!(body[10], 3);
                 let address = u32::from_le_bytes(body[4..8].try_into().unwrap());
                 let words = u16::from_le_bytes(body[8..10].try_into().unwrap()) as usize;
                 let mut reply = vec![0u8; words * 4];
                 if (0xe000_edf0..0xe000_edf4).contains(&address) && words == 1 {
-                    reply[..4].copy_from_slice(&((1u32 << 17) | (1u32 << 16)).to_le_bytes());
+                    if !self.running.load(Ordering::Relaxed) {
+                        reply[..4].copy_from_slice(&((1u32 << 17) | (1u32 << 16)).to_le_bytes());
+                    }
                 } else {
                     let memory = self.memory.lock().unwrap();
                     for (index, byte) in reply.iter_mut().enumerate() {
@@ -394,10 +377,15 @@ impl Target for ArmReplayTarget {
                 Ok(reply)
             }
             0x04 => {
+                assert_eq!(body[10], 3);
                 let address = u32::from_le_bytes(body[4..8].try_into().unwrap());
                 let words = u16::from_le_bytes(body[8..10].try_into().unwrap()) as usize;
                 if address == 0xe000_edf0 {
-                    self.regs.lock().unwrap()[15] = self.regs.lock().unwrap()[15].wrapping_add(2);
+                    self.running.store(body[12] == 1, Ordering::Relaxed);
+                    if body[12] & 4 != 0 {
+                        self.regs.lock().unwrap()[15] += 2;
+                        self.memory.lock().unwrap().insert(0xe000_ed30, 1);
+                    }
                 } else {
                     let mut memory = self.memory.lock().unwrap();
                     for index in 0..words * 4 {
@@ -455,6 +443,8 @@ async fn send_rsp_command(stream: &mut tokio::io::DuplexStream, command: &str) -
 #[tokio::test]
 async fn arm_gdb_exposes_threads_registers_points_and_saved_contexts() {
     let target = ArmReplayTarget::default();
+    target.memory.lock().unwrap().insert(0xe000_2000, 0x21);
+    target.memory.lock().unwrap().insert(0xe000_2008, 1);
     let state = server();
     let (mut client, stream) = tokio::io::duplex(4096);
     let session = serve_session(stream, &target, &state);
@@ -487,6 +477,10 @@ async fn arm_gdb_exposes_threads_registers_points_and_saved_contexts() {
         assert_eq!(send_rsp_command(&mut client, "z0,8000100,4").await, "OK");
         assert_eq!(send_rsp_command(&mut client, "Z0,20000100,2").await, "OK");
         assert_eq!(send_rsp_command(&mut client, "m20000100,2").await, "00be");
+        target.regs.lock().unwrap()[15] = 0x20000100;
+        assert_eq!(send_rsp_command(&mut client, "s").await, "T05thread:20;");
+        assert_eq!(target.regs.lock().unwrap()[15], 0x20000102);
+        assert_eq!(send_rsp_command(&mut client, "m20000100,2").await, "00be");
         assert_eq!(send_rsp_command(&mut client, "z0,20000100,2").await, "OK");
         assert_eq!(send_rsp_command(&mut client, "m20000100,2").await, "0000");
         assert_eq!(send_rsp_command(&mut client, "D").await, "OK");
@@ -499,6 +493,102 @@ async fn arm_gdb_exposes_threads_registers_points_and_saved_contexts() {
     .await
     .unwrap();
     assert!(clean);
-    assert!(target.cleared.load(Ordering::Relaxed));
-    assert!(target.points.lock().unwrap().is_empty());
+    assert_eq!(target.memory.lock().unwrap()[&0xe000_2008], 1);
+}
+
+#[tokio::test]
+async fn rv32_rejects_incorrect_register_width_before_transport() {
+    let target = Hart::default();
+    let mut ctx = GdbSessionContext::default();
+    for cmd in ["P1=12", "P1=0000000000"] {
+        assert_eq!(
+            handle_gdb_command(cmd, cmd.as_bytes(), &target, &mut ctx).await,
+            "E01"
+        );
+    }
+}
+
+#[tokio::test]
+async fn arm_memory_allows_last_byte_and_rejects_wrapping_transfers() {
+    let target = ArmReplayTarget::default();
+    arm_write_memory(&target, u32::MAX, &[42]).await.unwrap();
+    assert!(arm_write_memory(&target, u32::MAX, &[1, 2]).await.is_err());
+    assert!(arm_read_memory(&target, u32::MAX, 2).await.is_err());
+    assert_eq!(arm_read_memory(&target, u32::MAX, 1).await.unwrap(), [42]);
+}
+
+#[tokio::test]
+async fn arm_points_restore_only_owned_comparators_and_retain_failed_removal() {
+    let target = ArmReplayTarget::default();
+    let mut ctx = GdbSessionContext::default();
+    let set = |addr: u32, value: u32| {
+        for (i, b) in value.to_le_bytes().into_iter().enumerate() {
+            target.memory.lock().unwrap().insert(addr + i as u32, b);
+        }
+    };
+    set(0xe000_2000, 0x10000011);
+    set(0xe000_2008, 0x10);
+    set(0xe000_1000, 0x20000000);
+    set(0xe000_1028, 6);
+    set(0xe000_1030, 0xabc);
+    for cmd in ["Z1,20000002,2", "Z2,20000000,4"] {
+        assert_eq!(
+            handle_gdb_command(cmd, cmd.as_bytes(), &target, &mut ctx).await,
+            "OK"
+        );
+    }
+    assert_eq!(
+        arm_read_u32(&target, 0xe000_2008).await.unwrap(),
+        0x20000003
+    );
+    set(0xe000_2008, 0x20001001);
+    let remove = "z1,20000002,2";
+    assert_eq!(
+        handle_gdb_command(remove, remove.as_bytes(), &target, &mut ctx).await,
+        "E0E"
+    );
+    assert_eq!(ctx.arm_points.len(), 2);
+    set(0xe000_2008, 0x20000003);
+    let watch = "z2,20000000,4";
+    set(0xe000_1038, 0);
+    set(0xe000_1030, 0x20000300);
+    assert_eq!(
+        handle_gdb_command(watch, watch.as_bytes(), &target, &mut ctx).await,
+        "E0E"
+    );
+    assert_eq!(
+        arm_read_u32(&target, 0xe000_1030).await.unwrap(),
+        0x20000300
+    );
+    assert_eq!(ctx.arm_points.len(), 2);
+    set(0xe000_1030, 0x20000000);
+    for cmd in [remove, watch] {
+        assert_eq!(
+            handle_gdb_command(cmd, cmd.as_bytes(), &target, &mut ctx).await,
+            "OK"
+        );
+    }
+    assert!(ctx.arm_points.is_empty());
+    assert_eq!(arm_read_u32(&target, 0xe000_2008).await.unwrap(), 0x10);
+    assert_eq!(arm_read_u32(&target, 0xe000_1028).await.unwrap(), 6);
+    assert_eq!(arm_read_u32(&target, 0xe000_1030).await.unwrap(), 0xabc);
+}
+
+#[tokio::test]
+async fn continue_steps_over_bkpt_and_waits_for_a_real_stop() {
+    let target = ArmReplayTarget::default();
+    let mut ctx = GdbSessionContext::default();
+    target.regs.lock().unwrap()[15] = 0x20000100;
+    let install = "Z0,20000100,2";
+    assert_eq!(
+        handle_gdb_command(install, install.as_bytes(), &target, &mut ctx).await,
+        "OK"
+    );
+    assert_eq!(handle_gdb_command("c", b"c", &target, &mut ctx).await, "");
+    assert!(ctx.awaiting_stop);
+    assert_eq!(target.regs.lock().unwrap()[15], 0x20000102);
+    assert_eq!(target.read_memory(0x20000100, 2).await.unwrap(), [0, 0xbe]);
+    assert!(!target.control(6).await.unwrap());
+    assert!(target.control(3).await.is_err());
+    assert!(target.control(1).await.unwrap());
 }

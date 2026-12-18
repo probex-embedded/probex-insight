@@ -48,6 +48,17 @@ const PSOC6_SROM_NMI_HANDLER: u32 = 0x0000_000d;
 pub const MAX_WORK_BYTES: u64 = 64 * 1024 * 1024;
 const SCRATCH_CAP: u64 = 4 * 1024 * 1024;
 
+pub fn fpb_encoding(control: u32, address: u32) -> Option<u32> {
+    Some(match control >> 28 {
+        0 if address < 0x2000_0000 => {
+            let halfword = if address & 2 == 0 { 1 << 30 } else { 2 << 30 };
+            (address & 0x1fff_fffc) | halfword | 1
+        }
+        1 => address | 1,
+        _ => return None,
+    })
+}
+
 pub fn flash_transaction_limit(bank: &Bank) -> u64 {
     bank.stm32h7rs_xspi_board()
         .and(bank.size)
@@ -762,14 +773,47 @@ impl<'a> Arm<'a> {
             .map_err(error)
     }
     pub fn install_breakpoint(&mut self, address: u32) -> Result<(u32, u32, bool), String> {
-        let control = self.word(FP_CTRL)?;
-        let value = match control >> 28 {
-            0 if address < 0x2000_0000 => {
-                let halfword = if address & 2 == 0 { 1 << 30 } else { 2 << 30 };
-                (address & 0x1fff_fffc) | halfword | 1
+        let (register, original, enabled, value) = self
+            .prepare_breakpoint(address)?
+            .ok_or("No usable Cortex-M hardware breakpoint comparator")?;
+        let setup = self.configure_breakpoint(register, value, enabled);
+        if setup.is_err() {
+            combine(
+                setup,
+                self.write_word(register, original),
+                "Restoring the breakpoint comparator",
+            )?;
+        }
+        Ok((register, original, enabled))
+    }
+
+    pub fn configure_breakpoint(
+        &mut self,
+        register: u32,
+        value: u32,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.write_word(register, value)?;
+        if self.word(register)? != value {
+            return Err("FPB comparator readback failed".into());
+        }
+        if enabled {
+            self.write_word(FP_CTRL, 3)?;
+            if self.word(FP_CTRL)? & 1 == 0 {
+                return Err("FPB enable failed".into());
             }
-            1 => address | 1,
-            _ => return Err("Target FPB does not support that breakpoint address".into()),
+        }
+        Ok(())
+    }
+
+    /// None means no matching comparator. Transport errors must not trigger a code patch.
+    pub fn prepare_breakpoint(
+        &mut self,
+        address: u32,
+    ) -> Result<Option<(u32, u32, bool, u32)>, String> {
+        let control = self.word(FP_CTRL)?;
+        let Some(value) = fpb_encoding(control, address) else {
+            return Ok(None);
         };
         let count = ((control >> 8) & 0x70) | ((control >> 4) & 0xf);
         for index in 0..count {
@@ -778,21 +822,10 @@ impl<'a> Arm<'a> {
             if original & 1 != 0 {
                 continue;
             }
-            self.write_word(register, value)?;
             let enabled = control & 1 == 0;
-            if enabled {
-                let setup = self.write_word(FP_CTRL, 3);
-                if setup.is_err() {
-                    combine(
-                        setup,
-                        self.write_word(register, original),
-                        "Restoring the breakpoint comparator",
-                    )?;
-                }
-            }
-            return Ok((register, original, enabled));
+            return Ok(Some((register, original, enabled, value)));
         }
-        Err("No free Cortex-M hardware breakpoint comparators".into())
+        Ok(None)
     }
 
     fn reconnect_psoc6(&mut self) -> Result<u32, String> {

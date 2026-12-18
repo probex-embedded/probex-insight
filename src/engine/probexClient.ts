@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { pickSupportedClockHz, supportsLink, transportFrequenciesHz } from './attachPreference';
 import { supportsTransport } from './platform';
-import { supportsSwo, targetProfile } from './targetProfile';
+import { cortexTargetAp, supportsSwo, targetProfile } from './targetProfile';
 import {
   buildArmAttachJtagPayload,
   buildArmProbeSwdPayload,
@@ -131,7 +131,7 @@ export class ProbeXSessionClient extends RiscvDebug {
       throw new Error(`ProbeX 不支持 ${meta.name}`);
     }
     if (this.session.activeTransport) await this.releaseTransport();
-    this.activeCoreIndex = 0;
+    this.activeCoreIndex = meta.arch === 'ARM_CORTEX_M' ? cortexTargetAp(targetProfile(this.targetId)) : 0;
     this.rvCaps = { caps0: 0, caps1: 0 };
     let generation = 0;
     let idcodeOrDpidr: number;
@@ -255,6 +255,7 @@ export class ProbeXSessionClient extends RiscvDebug {
       this.nativeSession = undefined;
       this.configKey = '';
     }
+    await this.clearCortexDebugPoints();
     for (const key of this.rvTriggers.keys()) await this.removeRvTrigger(key);
     await this.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
     if (this.session) {
@@ -393,6 +394,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     let state: ReturnType<typeof parseRiscvHartStatusResponse> | undefined;
 
     if (active.arch === 'ARM_CORTEX_M') {
+      if (idx !== this.armAp()) await this.clearArmWatches();
       const engine = this.desktopCortexDebug<Record<string, unknown>>('select_ap', { ap: idx });
       if (engine) {
         await engine;
@@ -403,11 +405,7 @@ export class ProbeXSessionClient extends RiscvDebug {
         payload[0] = 0x08; // DP SELECT
         payload[1] = 0x01; // write
         dv.setUint32(2, (idx << 24) >>> 0, true);
-        try {
-          await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, payload);
-        } catch {
-          // Virtual or single-AP probe fallback: still keep activeCoreIndex tracked
-        }
+        await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, payload);
       }
     } else {
       if (this.session?.streaming) throw new Error('切换 hart 前请先停止周期采样');
@@ -417,7 +415,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     this.activeCoreIndex = idx;
     if (active.arch === 'ARM_CORTEX_M') {
       const sync = this.desktopCortexDebug<unknown>('status', { ap: idx });
-      if (sync) await sync.catch(() => undefined);
+      if (sync) await sync;
     }
 
     this.callbacks.onWireLog({

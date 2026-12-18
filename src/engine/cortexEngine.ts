@@ -29,6 +29,7 @@ export interface CortexCatalogDevice {
     cpuidPart: number | null;
   };
   banks: CortexCatalogBank[];
+  flashRegions?: Array<{ start: number; size: number }>;
   ramRegions?: Array<{ start: number; size: number }>;
   hasScript: boolean;
   hasDfpFlash: boolean;
