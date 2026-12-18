@@ -8,6 +8,9 @@ export interface ImportedCortexTarget {
   packId: string;
   device: CortexCatalogDevice;
   securityState?: CortexSecurityState;
+  supportPath?: string;
+  imagePath?: string;
+  swdTargetSel?: number;
 }
 
 const STORAGE_KEY = 'probex-cortex-pack-targets';
@@ -60,10 +63,14 @@ export function registerImportedCortexTarget(
   packId: string,
   device: CortexCatalogDevice,
   securityState?: CortexSecurityState,
+  paths: { supportPath?: string; imagePath?: string; swdTargetSel?: number } = {},
 ) {
   load();
   const id = targetId(packId, device, securityState);
-  const target: ImportedCortexTarget = { id, packId, device: { ...device, packId }, securityState };
+  const target: ImportedCortexTarget = {
+    id, packId, device: { ...device, packId }, securityState,
+    supportPath: paths.supportPath, imagePath: paths.imagePath, swdTargetSel: paths.swdTargetSel,
+  };
   targets.set(id, target);
   persist();
   return target;

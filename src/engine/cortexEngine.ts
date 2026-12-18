@@ -105,6 +105,14 @@ export function readCortexSecurityViews(sessionId: number, clockHz: number, ap: 
   });
 }
 
+export function pickCortexSupportDirectory() {
+  return invoke<string | null>('cortex_pick_support_directory', {});
+}
+
+export function pickCortexImageFile() {
+  return invoke<string | null>('cortex_pick_image_file', {});
+}
+
 export function pendingCortexQuery() {
   return invoke<CortexPendingQuery | null>('cortex_query_pending', {});
 }
