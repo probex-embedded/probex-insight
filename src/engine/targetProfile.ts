@@ -33,6 +33,7 @@ export type CortexEngineProfile = {
   jtag: boolean;
   ap: number;
   securityState?: 'disabled' | 'secure' | 'non-secure';
+  trustZone: 'no' | 'optional' | 'yes' | 'unknown';
 };
 export type TargetProfile = {
   cortexM?: CortexMProfile;
@@ -156,6 +157,7 @@ export function targetProfile(chip = ''): TargetProfile {
         jtag: device.jtagDebug === true,
         ap: device.ap,
         securityState: imported.securityState,
+        trustZone: device.coreProfile.trustZone,
       },
     };
   }
