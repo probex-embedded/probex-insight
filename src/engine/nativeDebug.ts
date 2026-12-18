@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { ParsedElfImage, StackFrame } from '../types/debugger';
-import { unwindHardwareCallStack } from './stackUnwinder';
+import { unwindHardwareCallStack, type ArmUnwindContext } from './stackUnwinder';
 
 export interface NativeMetadata {
   noncacheable?: [number, number][];
@@ -44,10 +44,15 @@ export interface FrameContext {
   bytes: Uint8Array;
 }
 
-export async function hardwareFrameBatch(elf: ParsedElfImage, batch: FrameContext[]): Promise<StackFrame[][]> {
+export async function hardwareFrameBatch(
+  elf: ParsedElfImage,
+  batch: FrameContext[],
+  unwindContext?: ArmUnwindContext,
+): Promise<StackFrame[][]> {
   if (!batch.length) return [];
   const id = elf.nativeImageId;
-  if (!id) return batch.map(({ registers, sp, bytes }) => unwindHardwareCallStack(elf, registers, sp, bytes, 12));
+  if (!id) return batch.map(({ registers, sp, bytes }) =>
+    unwindHardwareCallStack(elf, registers, sp, bytes, 12, unwindContext));
   const arm = elf.header.architecture === 'ARM_CORTEX_M';
   const contexts = batch.map(({ registers, sp, bytes }) => {
     const pc = arm ? registers.PC : registers.pc;
@@ -57,15 +62,20 @@ export async function hardwareFrameBatch(elf: ParsedElfImage, batch: FrameContex
     if (arm) regs[14] = registers.LR ?? null;
     return { pc: pc >>> 0, regs, stack: Array.from(bytes) };
   });
-  const stops = await host()!.invoke<NativeStop[]>('probex_debug_stops', { id, contexts });
+  const stops = await host()!.invoke<NativeStop[]>('probex_debug_stops', {
+    id,
+    contexts,
+    context: unwindContext,
+  });
   if (stops.length !== contexts.length || stops.some((s, i) => s.id !== id || s.pc !== contexts[i]!.pc))
     throw Error('Unwind context mismatch');
   return stops.map(stop => stop.frames);
 }
 
 export async function hardwareFrames(elf: ParsedElfImage, registers: Record<string, number>,
-  sp: number, bytes: Uint8Array, stop?: NativeStop | null) {
+  sp: number, bytes: Uint8Array, stop?: NativeStop | null,
+  unwindContext?: ArmUnwindContext) {
   const pc = elf.header.architecture === 'ARM_CORTEX_M' ? registers.PC : registers.pc;
   if (stop && stop.id === elf.nativeImageId && pc !== undefined && stop.pc === (pc >>> 0)) return stop.frames;
-  return (await hardwareFrameBatch(elf, [{ registers, sp, bytes }]))[0];
+  return (await hardwareFrameBatch(elf, [{ registers, sp, bytes }], unwindContext))[0];
 }

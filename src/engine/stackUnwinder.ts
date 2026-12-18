@@ -10,6 +10,88 @@ import { instructionAt } from './instructionIndex';
 import { ParsedElfImage, StackFrame } from '../types/debugger';
 import { parseDwarfCfiSections, unwindFrameWithCfi } from './cfiUnwinder';
 
+export type ArmExceptionFrameKind =
+  | 'not-exception'
+  | 'basic'
+  | 'extended-fpu'
+  | 'unsupported';
+
+export interface ArmUnwindContext {
+  /** ARMv8-M uses EXC_RETURN bits 6 and 5 for security and stacking rules. */
+  armv8m: boolean;
+  /** True when the device implements the ARMv8-M security extension. */
+  trustZone: boolean;
+}
+
+const CLASSIC_ARM_CONTEXT: ArmUnwindContext = { armv8m: false, trustZone: false };
+
+export interface ArmExceptionFrameLayout {
+  kind: 'basic' | 'extended-fpu';
+  stateOffset: number;
+  frameSize: number;
+  pcOffset: number;
+  lrOffset: number;
+  xpsrOffset: number;
+}
+
+export function classifyArmExceptionReturn(
+  lr: number,
+  context: ArmUnwindContext = CLASSIC_ARM_CONTEXT,
+): ArmExceptionFrameKind {
+  const value = lr >>> 0;
+  if (context.armv8m) {
+    // FNC_RETURN is the secure-to-non-secure call return marker. Its stack
+    // contract is not the exception frame layout, so stop rather than scan it
+    // as a normal LR.
+    if ((value >>> 24) === 0xfe) return 'unsupported';
+    if ((value >>> 24) !== 0xff) return 'not-exception';
+    if (((value >>> 5) & 1) === 0 && !context.trustZone) return 'unsupported';
+    return ((value >>> 4) & 1) === 1 ? 'basic' : 'extended-fpu';
+  }
+  if (((value & 0xffffff80) >>> 0) !== 0xffffff80) return 'not-exception';
+  switch (value) {
+    case 0xfffffff1:
+    case 0xfffffff9:
+    case 0xfffffffd:
+      return 'basic';
+    case 0xffffffe1:
+    case 0xffffffe9:
+    case 0xffffffed:
+      return 'extended-fpu';
+    default:
+      return 'unsupported';
+  }
+}
+
+/**
+ * Resolve the layered ARM exception frame. Additional state is below the
+ * standard R0-R3/R12/LR/PC/xPSR context; FP context is above it. The frame
+ * may include four bytes of stack-realignment padding recorded in xPSR bit 9.
+ */
+export function armExceptionFrameLayout(
+  lr: number,
+  context: ArmUnwindContext,
+  stackBytes: Uint8Array,
+): ArmExceptionFrameLayout | null {
+  const kind = classifyArmExceptionReturn(lr, context);
+  if (kind !== 'basic' && kind !== 'extended-fpu') return null;
+  const additionalState = context.armv8m && ((lr >>> 5) & 1) === 0 ? 0x28 : 0;
+  if (stackBytes.byteLength < additionalState + 0x20) return null;
+  const view = new DataView(stackBytes.buffer, stackBytes.byteOffset, stackBytes.byteLength);
+  const xpsrOffset = additionalState + 0x1c;
+  const xpsr = view.getUint32(xpsrOffset, true);
+  const fpContext = kind === 'extended-fpu' ? 0x48 : 0;
+  const alignmentPadding = (xpsr & (1 << 9)) !== 0 ? 4 : 0;
+  return {
+    kind,
+    stateOffset: additionalState,
+    frameSize: additionalState + 0x20 + fpContext + alignmentPadding,
+    pcOffset: additionalState + 0x18,
+    lrOffset: additionalState + 0x14,
+    xpsrOffset,
+  };
+}
+
 interface FuncBound {
   name: string;
   start: number;
@@ -120,7 +202,8 @@ export function unwindHardwareCallStack(
   regs: Record<string, number>,
   stackBaseSp: number,
   stackBytes: Uint8Array,
-  maxFrames = 10
+  maxFrames = 10,
+  unwindContext: ArmUnwindContext = CLASSIC_ARM_CONTEXT,
 ): StackFrame[] {
   let table = functionTables.get(elf);
   if (!table) {
@@ -214,17 +297,26 @@ export function unwindHardwareCallStack(
     return clean >= execMin && clean < execMax && clean !== (pc & ~1);
   };
 
-  if (isArm && (lr & 0xffffff00) === 0xffffff00 && stackDv && stackBytes.byteLength >= 32) {
-    // ARM Cortex-M Exception EXC_RETURN: hardware stacked [R0,R1,R2,R3,R12,LR,PC,xPSR]
-    const excPc = stackDv.getUint32(24, true) >>> 0;
-    const excLr = stackDv.getUint32(20, true) >>> 0;
+  const exceptionKind = isArm
+    ? classifyArmExceptionReturn(lr, unwindContext)
+    : 'not-exception';
+  if (exceptionKind === 'unsupported') return frames;
+  const exceptionFrame = isArm && stackDv
+    ? armExceptionFrameLayout(lr, unwindContext, stackBytes)
+    : null;
+  if (exceptionKind !== 'not-exception' && !exceptionFrame) return frames;
+  if (exceptionFrame) {
+    const excPc = stackDv!.getUint32(exceptionFrame.pcOffset, true) >>> 0;
+    const excLr = stackDv!.getUint32(exceptionFrame.lrOffset, true) >>> 0;
+    const callerSp = (sp + exceptionFrame.frameSize) >>> 0;
     if (excPc >= execMin && excPc < execMax) {
-      pushFrame(excPc, (sp + 32) >>> 0, `EXC_RETURN=0x${lr.toString(16)}`);
+      const detail = exceptionFrame.kind === 'extended-fpu' ? 'extended' : 'basic';
+      pushFrame(excPc, callerSp, `EXC_RETURN=0x${lr.toString(16)} (${detail})`);
     }
     if (isValidCodeAddr(excLr)) {
-      pushFrame((excLr - 2) >>> 0, (sp + 36) >>> 0, 'Pre-IRQ Caller');
+      pushFrame((excLr - 2) >>> 0, callerSp, 'Pre-IRQ Caller');
     }
-  } else if (isValidCodeAddr(lr)) {
+  } else if (exceptionKind === 'not-exception' && isValidCodeAddr(lr)) {
     const callerAddr = isArm ? ((lr & ~1) - 2) >>> 0 : (lr - 4) >>> 0;
     pushFrame(callerAddr, (sp + 16) >>> 0, isArm ? 'LR' : 'ra');
   }

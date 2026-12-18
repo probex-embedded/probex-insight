@@ -402,7 +402,9 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
     let mut denied = profile
         .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
         .unwrap();
-    let _ = profile.flash_method(&mut denied, Some(FLASH_START)).unwrap();
+    let _ = profile
+        .flash_method(&mut denied, Some(FLASH_START))
+        .unwrap();
     denied.security_state = Some(CortexSecurityState::Secure);
     let denied_state = Arc::new(Mutex::new(MockState::new(&loader)));
     denied_state.lock().unwrap().dauthstatus = 1 << 4;
@@ -426,7 +428,9 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
     let mut nonsecure = profile
         .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
         .unwrap();
-    let _ = profile.flash_method(&mut nonsecure, Some(FLASH_START)).unwrap();
+    let _ = profile
+        .flash_method(&mut nonsecure, Some(FLASH_START))
+        .unwrap();
     nonsecure.security_state = Some(CortexSecurityState::NonSecure);
     let nonsecure_state = Arc::new(Mutex::new(MockState::new(&loader)));
     nonsecure_state.lock().unwrap().dauthstatus = 3;

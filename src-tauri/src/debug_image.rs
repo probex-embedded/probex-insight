@@ -919,6 +919,36 @@ impl Stop {
             .find(|v| v["name"] == name)
     }
 }
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArmUnwindContext {
+    pub armv8m: bool,
+    pub trust_zone: bool,
+}
+
+fn arm_exception_kind(lr: u32, context: ArmUnwindContext) -> Option<(bool, u32)> {
+    if context.armv8m {
+        if lr >> 24 != 0xff {
+            return None;
+        }
+        let additional = if lr & (1 << 5) == 0 {
+            if !context.trust_zone {
+                return None;
+            }
+            0x28
+        } else {
+            0
+        };
+        Some((lr & (1 << 4) == 0, additional))
+    } else {
+        match lr {
+            0xffff_fff1 | 0xffff_fff9 | 0xffff_fffd => Some((false, 0)),
+            0xffff_ffe1 | 0xffff_ffe9 | 0xffff_ffed => Some((true, 0)),
+            _ => None,
+        }
+    }
+}
+
 impl Image {
     fn read_cfi<'a, S: UnwindSection<R<'a>>>(&mut self, section: &S, bases: &g::BaseAddresses) {
         let mut entries = section.entries(bases);
@@ -1381,7 +1411,16 @@ impl Image {
     }
 
     pub fn stop(&self, pc: u32, regs: [Option<u32>; 32], stack: &[u8]) -> Stop {
-        self.unwind(pc, regs, stack, None)
+        self.unwind(pc, regs, stack, None, ArmUnwindContext::default())
+    }
+    pub fn stop_with_context(
+        &self,
+        pc: u32,
+        regs: [Option<u32>; 32],
+        stack: &[u8],
+        context: ArmUnwindContext,
+    ) -> Stop {
+        self.unwind(pc, regs, stack, None, context)
     }
     pub(crate) fn hart_stop(&self, registers: &[u32], stack: &[u8]) -> Option<Stop> {
         let pc = *registers.get(32)?;
@@ -1394,6 +1433,7 @@ impl Image {
             std::array::from_fn(|i| registers.get(i).copied()),
             stack,
             trap,
+            ArmUnwindContext::default(),
         ))
     }
     fn unwind(
@@ -1402,6 +1442,7 @@ impl Image {
         mut regs: [Option<u32>; 32],
         stack: &[u8],
         mut trap: Option<(u32, u32, u32)>,
+        arm_context: ArmUnwindContext,
     ) -> Stop {
         let (sp, lr) = if self.arm { (13, 14) } else { (2, 1) };
         let base = regs[sp].unwrap_or_default();
@@ -1562,16 +1603,29 @@ impl Image {
                 continue;
             }
             let Some(raw) = caller[lr] else { break };
-            if self.arm && raw >= 0xffffffe0 {
-                if raw & 4 != 0 {
-                    break;
-                }
+            let is_exception = self.arm
+                && if arm_context.armv8m {
+                    matches!(raw >> 24, 0xfe | 0xff)
+                } else {
+                    raw >= 0xffff_ffe0
+                };
+            if is_exception {
                 let Some(frame) = caller[sp] else { break };
-                let Some(saved) = frame.checked_add(24).and_then(word) else {
+                let Some((extended_fp, additional)) = arm_exception_kind(raw, arm_context) else {
                     break;
                 };
-                caller[lr] = frame.checked_add(20).and_then(word);
-                caller[sp] = frame.checked_add(if raw & 16 == 0 { 104 } else { 32 });
+                let Some(xpsr) = frame.checked_add(additional + 0x1c).and_then(word) else {
+                    break;
+                };
+                let frame_size = additional
+                    + 0x20
+                    + if extended_fp { 0x48 } else { 0 }
+                    + if xpsr & (1 << 9) != 0 { 4 } else { 0 };
+                let Some(saved) = frame.checked_add(additional + 0x18).and_then(word) else {
+                    break;
+                };
+                caller[lr] = frame.checked_add(additional + 0x14).and_then(word);
+                caller[sp] = frame.checked_add(frame_size);
                 addr = saved & !1;
             } else {
                 let ra = raw & !1;
@@ -1613,12 +1667,14 @@ pub struct Context {
 pub async fn probex_debug_stops(
     id: u64,
     contexts: Vec<Context>,
+    context: Option<ArmUnwindContext>,
     state: State<'_, ProbeXUsbState>,
 ) -> Result<Vec<Stop>, String> {
     let image = state.images.get(id)?;
+    let unwind = context.unwrap_or_default();
     Ok(contexts
         .into_iter()
-        .map(|ctx| image.stop(ctx.pc, ctx.regs, &ctx.stack))
+        .map(|ctx| image.stop_with_context(ctx.pc, ctx.regs, &ctx.stack, unwind))
         .collect())
 }
 // The source identity comes from the current line table. A directory
@@ -2078,6 +2134,29 @@ mod tests {
         assert_eq!(stop.frames[1].address, 0x100);
         assert_eq!(stop.plan.out, Some(0x104));
         assert_eq!(image.stop(0x202, regs, &data[..7]).frames.len(), 1);
+    }
+    #[test]
+    fn native_arm_exception_layout_matches_v7_and_v8_security_rules() {
+        let classic = ArmUnwindContext {
+            armv8m: false,
+            trust_zone: false,
+        };
+        assert_eq!(arm_exception_kind(0xffff_fff9, classic), Some((false, 0)));
+        assert_eq!(arm_exception_kind(0xffff_ffe9, classic), Some((true, 0)));
+        let secured = ArmUnwindContext {
+            armv8m: true,
+            trust_zone: true,
+        };
+        assert_eq!(
+            arm_exception_kind(0xffff_ffdd, secured),
+            Some((false, 0x28))
+        );
+        assert_eq!(arm_exception_kind(0xffff_ffb1, secured), Some((false, 0)));
+        let no_security = ArmUnwindContext {
+            armv8m: true,
+            trust_zone: false,
+        };
+        assert_eq!(arm_exception_kind(0xffff_ffdd, no_security), None);
     }
 }
 
