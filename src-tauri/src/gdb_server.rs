@@ -1329,6 +1329,8 @@ async fn serve_session(
 }
 
 #[tauri::command]
+// Named Tauri IPC arguments are part of the frontend contract.
+#[allow(clippy::too_many_arguments)]
 pub async fn probex_gdb_server_start(
     port: u16,
     arch: Option<String>,
