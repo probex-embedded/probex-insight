@@ -64,7 +64,15 @@ pub fn identify_psoc6<'a>(wire: Box<dyn CortexWire + 'a>) -> Result<String, Stri
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CortexSecurityState {
+    Disabled,
+    Secure,
+    NonSecure,
+}
+
 pub struct Settings {
+    pub security_state: Option<CortexSecurityState>,
     pub debugger: String,
     pub core: String,
     pub clock_hz: u32,
@@ -353,6 +361,7 @@ pub fn program_with_cancel<'a>(
     let script = settings.script.as_ref();
     let result = (|| {
         let dpidr = arm.attach(script, &mut globals, &mut report)?;
+        arm.check_debug_authentication(settings.security_state)?;
         arm.program_attached_flm(
             loader,
             &plan,
@@ -1371,6 +1380,54 @@ impl<'a> Arm<'a> {
                     destination += width;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn check_debug_authentication(
+        &mut self,
+        state: Option<CortexSecurityState>,
+    ) -> Result<(), String> {
+        let Some(state) = state else { return Ok(()) };
+        if state == CortexSecurityState::Disabled {
+            return Ok(());
+        }
+        const DAUTHSTATUS: u32 = 0xe000_efb8;
+        let status = self
+            .word(DAUTHSTATUS)
+            .map_err(|error| format!("Cannot read DAUTHSTATUS for secure debug access: {error}"))?;
+        // Secure invasive debug occupies the SID field at bits [5:4].
+        // OpenOCD identifies a TrustZone core with this same 0x30 mask.
+        let spiden_impl = status & (1 << 4) != 0;
+        let spiden_enabled = status & (1 << 5) != 0;
+        let dbgen_impl = status & 1 != 0;
+        let dbgen_enabled = status & 2 != 0;
+        match state {
+            CortexSecurityState::Secure => {
+                if !spiden_impl {
+                    return Err(format!(
+                        "Secure invasive debug is not implemented or not visible through this AP (DAUTHSTATUS={status:#010x})"
+                    ));
+                }
+                if !spiden_enabled {
+                    return Err(format!(
+                        "Secure invasive debug is disabled (DAUTHSTATUS={status:#010x}); authenticate or enable secure debug before programming"
+                    ));
+                }
+            }
+            CortexSecurityState::NonSecure => {
+                if !dbgen_impl {
+                    return Err(format!(
+                        "Non-secure invasive debug is not implemented or not visible through this AP (DAUTHSTATUS={status:#010x})"
+                    ));
+                }
+                if !dbgen_enabled {
+                    return Err(format!(
+                        "Non-secure invasive debug is disabled (DAUTHSTATUS={status:#010x}); enable DBGEN before programming"
+                    ));
+                }
+            }
+            CortexSecurityState::Disabled => {}
         }
         Ok(())
     }

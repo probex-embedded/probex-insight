@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { decodeTrustZoneSnapshot } from '../src/engine/trustZoneSnapshot';
+
+function u32(value: number) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, value, true);
+  return out;
+}
+
+test('decodes observed TrustZone permissions, SAU and SecureFault state', () => {
+  const block = new Uint8Array(28);
+  const view = new DataView(block.buffer);
+  view.setUint32(0, 3, true); // SAU enabled, ALLNS
+  view.setUint32(4, 7, true); // 8 regions
+  view.setUint32(20, 0x18, true); // AUVIOL + INVTRAN
+  view.setUint32(24, 0x20004000, true);
+  const rows = decodeTrustZoneSnapshot({
+    dauthstatus: u32((1 << 4) | (1 << 5) | (1 << 0) | (1 << 1)),
+    aircr: u32(1 << 13),
+    block,
+  });
+  const byName = new Map(rows.map((row) => [row.name, row]));
+  const auth = byName.get('DAUTHSTATUS')!;
+  assert.equal(auth.bitFields?.find((field) => field.name === 'SPIDEN_EN')?.value, 1);
+  assert.equal(auth.bitFields?.find((field) => field.name === 'NIDEN_EN')?.value, 0);
+  assert.equal(byName.get('SAU_CTRL')?.bitFields?.find((field) => field.name === 'ENABLE')?.value, 1);
+  assert.equal(byName.get('SAU_TYPE')?.value, 7);
+  assert.equal(byName.get('SFSR')?.bitFields?.find((field) => field.name === 'AUVIOL')?.value, 1);
+  assert.equal(byName.get('SFAR')?.value, 0x20004000);
+});

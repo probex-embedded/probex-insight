@@ -133,6 +133,7 @@ impl Profile {
             return Err(format!("{} uses --transport swd", device.name));
         }
         Ok(Settings {
+            security_state: None,
             debugger: probe,
             core: device.core.clone(),
             clock_hz,

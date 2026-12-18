@@ -132,6 +132,7 @@ pub fn program_sequence_with_cancel<'a>(
     let mut globals = None;
     let result = (|| {
         arm.attach(script, &mut globals, &mut report)?;
+        arm.check_debug_authentication(settings.security_state)?;
         program_attached(
             &mut arm,
             flash,

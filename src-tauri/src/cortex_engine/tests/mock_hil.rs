@@ -45,6 +45,7 @@ struct MockState {
     debug_enabled: bool,
     dfsr: u32,
     code_base: Option<u32>,
+    dauthstatus: u32,
     loader: LoaderShape,
     init_calls: usize,
     erase_calls: usize,
@@ -62,6 +63,7 @@ impl MockState {
             debug_enabled: false,
             dfsr: 0,
             code_base: None,
+            dauthstatus: 0,
             loader: LoaderShape {
                 init: loader.init,
                 uninit: loader.uninit,
@@ -111,6 +113,9 @@ impl MockState {
         }
         if address == CPUID && length == 4 {
             return CPUID_M4.to_le_bytes().to_vec();
+        }
+        if address == 0xe000_efb8 && length == 4 {
+            return self.dauthstatus.to_le_bytes().to_vec();
         }
         if let Some(offset) = address.checked_sub(FLASH_START) {
             if offset as usize + length <= self.flash.len() {
@@ -367,7 +372,9 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
         region: Range::new(FLASH_START, image.len() as u32).unwrap(),
         bytes: image.clone(),
     }];
+    settings.security_state = Some(CortexSecurityState::Secure);
     let state = Arc::new(Mutex::new(MockState::new(&loader)));
+    state.lock().unwrap().dauthstatus = (1 << 4) | (1 << 5);
     let bridge = CortexWireBridge::new(MockFirmware {
         state: state.clone(),
     });
@@ -390,5 +397,50 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
     assert!(state.flash[image.len()..2048]
         .iter()
         .all(|byte| *byte == 0xff));
+    drop(state);
+
+    let mut denied = profile
+        .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
+        .unwrap();
+    let _ = profile.flash_method(&mut denied, Some(FLASH_START)).unwrap();
+    denied.security_state = Some(CortexSecurityState::Secure);
+    let denied_state = Arc::new(Mutex::new(MockState::new(&loader)));
+    denied_state.lock().unwrap().dauthstatus = 1 << 4;
+    let error = program(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: denied_state.clone(),
+        })),
+        &loader,
+        &bank,
+        &segments,
+        denied,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("Secure invasive debug is disabled"),
+        "{error}"
+    );
+    assert_eq!(denied_state.lock().unwrap().erase_calls, 0);
+
+    let mut nonsecure = profile
+        .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
+        .unwrap();
+    let _ = profile.flash_method(&mut nonsecure, Some(FLASH_START)).unwrap();
+    nonsecure.security_state = Some(CortexSecurityState::NonSecure);
+    let nonsecure_state = Arc::new(Mutex::new(MockState::new(&loader)));
+    nonsecure_state.lock().unwrap().dauthstatus = 3;
+    program(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: nonsecure_state.clone(),
+        })),
+        &loader,
+        &bank,
+        &segments,
+        nonsecure,
+        |_| {},
+    )
+    .unwrap();
+    assert!(nonsecure_state.lock().unwrap().erase_calls > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
