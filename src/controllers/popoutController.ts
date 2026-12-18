@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { selectCore, togglePeriodicStream } from './probeSessionController';
 import { openSignalDockPanel, openWatchWaveform } from './watchWaveform';
-import type { PopoutRpcCommand } from '../services/windowSync';
+import { dispatchPopoutRpc, type PopoutRpcCommand } from '../services/windowSync';
+import { rttPollPeriods } from '../engine/rttPoll';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { telemetryBus } from '../services/telemetryBus';
 import {
@@ -25,6 +26,15 @@ import {
   writeBytes,
   writeRegister,
 } from './debugExecutionController';
+
+export function setRttPolling(settings: Omit<Extract<PopoutRpcCommand, { op: 'setRttPolling' }>, 'op'>): void {
+  if (dispatchPopoutRpc({ op: 'setRttPolling', ...settings })) return;
+  const { enabled, channel, period } = settings;
+  if (typeof enabled === 'boolean') useSessionStore.getState().setRttAutoPoll(enabled);
+  if (channel === 0 || channel === 1) useUiStore.getState().setTerminalChannel(channel);
+  if (rttPollPeriods.some(candidate => candidate === period))
+    useUiStore.getState().setTerminalPeriod(period!);
+}
 
 /**
  * Executes an incoming bidirectional RPC command from a detached multi-monitor pop-out window.
@@ -64,8 +74,10 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
       requestHardwareMemoryPage(cmd.baseAddr, cmd.explicit);
       break;
     case 'sendTerminal':
-      sendTerminal(cmd.cmd);
+      sendTerminal(cmd.cmd, cmd.channel);
       break;
+    case 'setRttPolling':
+      return setRttPolling(cmd);
     case 'jumpToAddress':
       jumpToAddress(cmd.addr, cmd.isData);
       break;

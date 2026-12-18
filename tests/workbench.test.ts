@@ -1778,6 +1778,140 @@ test('persisted investigation evidence rejects malformed and tampered rows on lo
   assert.deepEqual(parseEvidenceRows('not-an-array'), []);
 });
 
+test('detached Fault Inspector routes its read to the current owner, not a child probe', async () => {
+  const { runProbeQuickAction } = await import('../src/controllers/debugExecutionController');
+  const { startPopoutWindowSyncClient, windowSyncOwnerId } = await import('../src/services/windowSync');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const oldChannel = globalThis.BroadcastChannel;
+  const oldClient = telemetryBus.probexClient;
+  const dbg = useDebugStore.getState();
+  const session = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const sent: import('../src/services/windowSync').SyncMessage[] = [];
+  type Msg = import('../src/services/windowSync').SyncMessage;
+  let incoming: ((msg: Msg) => void) | undefined;
+  class Channel {
+    onmessage?: (event: { data: Msg }) => void;
+    constructor() { incoming = data => this.onmessage?.({ data }); }
+    postMessage(msg: Msg) { sent.push(msg); }
+    close() {}
+  }
+  const owner = 'fault-worksheet-owner';
+  Object.defineProperty(globalThis, 'window', {configurable: true, value: {
+    location: { search: '?popout=fault-inspector&owner=' + owner + '&detachId=fault-1' },
+    addEventListener() {}, removeEventListener() {}, setInterval: () => 1,
+    clearInterval() {}, close() {},
+  }});
+  globalThis.BroadcastChannel = Channel as unknown as typeof BroadcastChannel;
+  telemetryBus.probexClient = null;
+  const stop = startPopoutWindowSyncClient();
+  try {
+    useDebugStore.setState({ status: 'halted' });
+    useSessionStore.setState({
+      probexSession: { link: 'tauri-usb', activeTransport: { arch: 'RISCV_RV32' } } as NonNullable<typeof session.probexSession>,
+      isFlashing: false,
+      gdbServerStatus: { ...session.gdbServerStatus, clientConnected: false },
+    });
+    const rpc = () => sent.filter(msg => msg.kind === 'POPOUT_RPC');
+    runProbeQuickAction('read-fault');
+    assert.equal(rpc().length, 0, 'unacknowledged owner cannot receive commands');
+    incoming?.({ kind: 'POPOUT_ACK', owner, client: windowSyncOwnerId, accepted: true });
+    runProbeQuickAction('read-fault');
+    assert.deepEqual(rpc(), [{
+      kind: 'POPOUT_RPC', owner, client: windowSyncOwnerId,
+      command: { op: 'runProbeQuickAction', action: 'read-fault' },
+    }]);
+    useDebugStore.setState({ status: 'running' });
+    runProbeQuickAction('read-fault');
+    assert.equal(rpc().length, 1, 'a running target does not dispatch a read');
+    incoming?.({ kind: 'HOST_CLOSED', owner });
+    useDebugStore.setState({ status: 'halted' });
+    runProbeQuickAction('read-fault');
+    assert.equal(rpc().length, 1, 'a departed owner cannot receive commands');
+  } finally {
+    stop();
+    telemetryBus.probexClient = oldClient;
+    useDebugStore.setState(dbg, true);
+    useUiStore.setState(ui, true);
+    useSessionStore.setState(session, true);
+    globalThis.BroadcastChannel = oldChannel;
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('fault CSR reads require a hardware halt and discard results from a superseded stop', async () => {
+  const { runProbeQuickAction } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const oldClient = telemetryBus.probexClient;
+  const oldEpoch = telemetryBus.controlEpoch;
+  const dbg = useDebugStore.getState();
+  const session = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const attached = { link: 'tauri-usb', activeTransport: { arch: 'RISCV_RV32' }, streaming: false } as NonNullable<typeof session.probexSession>;
+  const csr = {arch: 'RISCV_RV32', mcause: 2, mepc: 0x3380, mtval: 0, mstatus: 0, mtvec: 0, mie: 0, mip: 0} as const;
+  let physicalHalt = false;
+  let pollCalls = 0;
+  let readCalls = 0;
+  let finishRead: ((value: typeof csr) => void) | undefined;
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    useDebugStore.setState({ status: 'running', hardwareFaultReport: null });
+    useSessionStore.setState({
+      probexSession: attached,
+      isFlashing: false,
+      gdbServerStatus: { ...session.gdbServerStatus, clientConnected: false },
+    });
+    telemetryBus.probexClient = {
+      isConnected: () => true,
+      getSession: () => attached,
+      pollTargetHalted: async () => { pollCalls++; return { halted: physicalHalt }; },
+      readFaultRegisters: () => {
+        readCalls++;
+        return new Promise<typeof csr>(resolve => { finishRead = resolve; });
+      },
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+
+    runProbeQuickAction('read-fault');
+    useDebugStore.setState({ status: 'uncertain' });
+    runProbeQuickAction('read-fault');
+    assert.equal(pollCalls, 0, 'running/unknown state never touches the probe');
+
+    useDebugStore.setState({ status: 'halted' });
+    useSessionStore.setState({ probexSession: null });
+    runProbeQuickAction('read-fault');
+    assert.equal(pollCalls, 0, 'a disconnected workbench never touches the probe');
+    useSessionStore.setState({ probexSession: attached });
+    runProbeQuickAction('read-fault');
+    await settle();
+    assert.equal(pollCalls, 1);
+    assert.equal(readCalls, 0, 'a stale halted display cannot authorize CSR reads');
+
+    physicalHalt = true;
+    runProbeQuickAction('read-fault');
+    await settle();
+    assert.equal(readCalls, 1);
+    telemetryBus.controlEpoch++;
+    finishRead?.(csr);
+    await settle();
+    assert.equal(useDebugStore.getState().hardwareFaultReport, null);
+
+    runProbeQuickAction('read-fault');
+    await settle();
+    assert.equal(readCalls, 2);
+    finishRead?.(csr);
+    await settle();
+    assert.ok(useDebugStore.getState().hardwareFaultReport, 'valid fault report is published by its owner');
+  } finally {
+    telemetryBus.probexClient = oldClient;
+    telemetryBus.controlEpoch = oldEpoch;
+    useDebugStore.setState(dbg, true);
+    useUiStore.setState(ui, true);
+    useSessionStore.setState(session, true);
+  }
+});
+
 test('controlStep freshness guard discards queued work if the stop changed', async () => {
   const { controlStep } = await import('../src/controllers/debugExecutionController');
   const { useDebugStore } = await import('../src/stores');
