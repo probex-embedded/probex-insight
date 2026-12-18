@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { Download, RefreshCw, Search, Send, Trash2 } from 'lucide-react';
+import { rttPollPeriods } from '../engine/rttPoll';
 import React, { useMemo, useState } from 'react';
 import { useWorkspaceText } from '../i18n';
 import { RttLogEntry, SwoItmPacket, UiDensity } from '../types/debugger';
@@ -25,9 +26,10 @@ function LogTime({ ms }: { ms: number }) {
 interface Props {
   density: UiDensity;
   rttLogs: RttLogEntry[];
-  onSendRttCommand?: (cmd: string) => void;
+  onSendRttCommand?: (cmd: string, channel: 0 | 1) => void;
   onClearRttLogs: () => void;
-  onRttChannel: (channel: number) => void;
+  terminalChannel: 0 | 1;
+  onRttChannel: (channel: 0 | 1) => void;
   period: number;
   onPeriod: (period: number) => void;
   isHardwareAttached?: boolean;
@@ -44,6 +46,7 @@ export const RttTerminalView: React.FC<Props> = ({
   rttLogs,
   onSendRttCommand,
   onClearRttLogs,
+  terminalChannel,
   onRttChannel,
   period,
   onPeriod,
@@ -58,7 +61,9 @@ export const RttTerminalView: React.FC<Props> = ({
   const tr = useWorkspaceText();
   const isCompact = density === 'compact';
   const [selection, setRttChannel] = useState<'ALL' | 'RTT0' | 'RTT1' | 'SWO' | 'SERIAL'>('ALL');
-  const rttChannel = !showSwo && selection === 'SWO' ? 'ALL' : selection;
+  const selectedRtt = terminalChannel === 1 ? 'RTT1' : 'RTT0';
+  const rttChannel = !showSwo && selection === 'SWO' ? 'ALL' :
+    selection === 'RTT0' || selection === 'RTT1' ? selectedRtt : selection;
   React.useEffect(() => {
     if (!showSwo && selection === 'SWO') setRttChannel('ALL');
   }, [showSwo, selection]);
@@ -297,7 +302,7 @@ export const RttTerminalView: React.FC<Props> = ({
     if (!onSendRttCommand || !rttMode) return;
     history.current = [...history.current.slice(-49), trimmed];
     historyIndex.current = history.current.length;
-    onSendRttCommand(trimmed);
+    onSendRttCommand(trimmed, terminalChannel);
     setCmdInput('');
   };
 
@@ -336,7 +341,7 @@ export const RttTerminalView: React.FC<Props> = ({
                 type="button"
                 onClick={() => {
                   setRttChannel(ch);
-                  onRttChannel(ch === 'RTT1' ? 1 : 0);
+                  if (ch === 'RTT0' || ch === 'RTT1') onRttChannel(ch === 'RTT1' ? 1 : 0);
                 }}
                 className={`px-1.5 py-0.5 text-[10px] font-mono rounded cursor-pointer ${
                   rttChannel === ch
@@ -443,7 +448,7 @@ export const RttTerminalView: React.FC<Props> = ({
               value={period}
               onChange={(e) => onPeriod(+e.target.value)}
             >
-              {[50, 100, 200, 500].map((v) => (
+              {rttPollPeriods.map((v) => (
                 <option key={v} value={v}>
                   {v} ms
                 </option>
@@ -574,7 +579,7 @@ export const RttTerminalView: React.FC<Props> = ({
           } border-t border-oz-border bg-oz-panel flex items-center gap-2 shrink-0`}
         >
           <span className="text-[11px] font-mono text-oz-accent-text shrink-0">
-            {rttChannel === 'SERIAL' ? 'UART >' : rttChannel === 'RTT1' ? 'RTT1 >' : 'RTT0 >'}
+            {rttChannel === 'SERIAL' ? 'UART >' : selectedRtt + ' >'}
           </span>
           <Input
             size="xs"

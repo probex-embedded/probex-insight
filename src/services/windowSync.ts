@@ -31,7 +31,8 @@ export type PopoutRpcCommand =
   | { op: 'writeRegister'; name: string; value: number }
   | { op: 'writeBytes'; addr: number; bytes: number[] }
   | { op: 'requestHardwareMemoryPage'; baseAddr: number; explicit?: boolean }
-  | { op: 'sendTerminal'; cmd: string }
+  | { op: 'sendTerminal'; cmd: string; channel: 0 | 1 }
+  | { op: 'setRttPolling'; enabled?: boolean; channel?: 0 | 1; period?: number }
   | { op: 'jumpToAddress'; addr: number; isData: boolean }
   | { op: 'runProbeQuickAction'; action: ProbeXQuickAction }
   | { op: 'toggleWatchPlot'; id: string }
@@ -53,7 +54,8 @@ export type TraceArchiveView = TraceSummary & Pick<TraceArchive, 'range' | 'expo
 type TraceResult = Awaited<ReturnType<TraceArchive['range']>> | string;
 type ViewResult = TraceResult | Uint8Array;
 type ViewRequest = { kind: 'TRACE_REQUEST'; archive: number; span?: [number, number] } |
-  { kind: 'MEMORY_REQUEST'; address: number; length: number };
+  { kind: 'MEMORY_REQUEST'; address: number; length: number } |
+  { kind: 'SCOPE_ADD_REQUEST'; input: string; valueType: WatchValueType };
 
 export interface WindowSyncSnapshot {
   kind: 'STATE_SNAPSHOT';
@@ -75,6 +77,9 @@ export interface WindowSyncSnapshot {
   diskNotice: string | null;
   selectedChipId: string;
   activeCoreIndex: number;
+  rttAutoPoll: boolean;
+  terminalChannel: number;
+  terminalPeriod: number;
   offlineCrashDump?: ReturnType<typeof useFirmwareStore.getState>['offlineCrashDump'];
   trace?: (TraceSummary & { id: number }) | null;
   traceActive?: boolean;
@@ -108,6 +113,12 @@ export async function readPopoutRam(address: number, length: number) {
   const result = await popoutClient?.request?.({ kind: 'MEMORY_REQUEST', address, length });
   return result instanceof Uint8Array && result.length === length ? result : undefined;
 }
+export async function addPopoutScopeChannel(input: string, valueType: WatchValueType): Promise<void> {
+  const request = popoutClient?.request;
+  if (!request) throw Error('主窗口未连接，或已切换 ELF 工作区');
+  await request({ kind: 'SCOPE_ADD_REQUEST', input, valueType });
+}
+
 type DetachOptions = {
   detachId: string; onReady: () => boolean | void;
   state?: PopoutPanelState;
@@ -334,6 +345,9 @@ function buildSnapshotPayload(): WindowSyncSnapshot {
     diskNotice: ui.diskNotice,
     selectedChipId: sess.selectedChipId,
     activeCoreIndex: sess.activeCoreIndex,
+    rttAutoPoll: sess.rttAutoPoll,
+    terminalChannel: ui.terminalChannel,
+    terminalPeriod: ui.terminalPeriod,
     offlineCrashDump: fw.offlineCrashDump,
     // One clone preserves shared references between selectedFrame and the stack.
     debug: Object.fromEntries(Object.entries(dbg).filter(([, v]) => typeof v !== 'function')) as DebugData,
@@ -346,6 +360,7 @@ function buildSnapshotPayload(): WindowSyncSnapshot {
 export function startMainWindowSyncHost(
   onRemoteRpc?: (cmd: PopoutRpcCommand) => void,
   readRam?: (address: number, length: number) => Promise<Uint8Array | undefined>,
+  addScopeChannel?: (input: string, type: WatchValueType) => string | null,
 ): () => void {
   if (typeof BroadcastChannel === 'undefined') return () => undefined;
   const ch = new BroadcastChannel(SYNC_CHANNEL_NAME);
@@ -550,16 +565,33 @@ export function startMainWindowSyncHost(
       }
       return;
     }
-    if (msg.kind === 'POPOUT_RPC' && activeSubscriber(msg.client)) {
-      onRemoteRpc?.(msg.command);
+    if (msg.kind === 'POPOUT_RPC') {
+      const subscriber = activeSubscriber(msg.client);
+      if (!subscriber) return;
+      const op = msg.command?.op;
+      if ((op === 'setRttPolling' || op === 'sendTerminal') && subscriber.panel !== 'rtt-terminal') return;
+      if (op) onRemoteRpc?.(msg.command);
+      return;
     }
-    if (msg.kind === 'TRACE_REQUEST' || msg.kind === 'MEMORY_REQUEST') {
-      const expectedPanel = msg.kind === 'TRACE_REQUEST' ? 'trace-timeline' : 'memory-hex';
+    if (msg.kind === 'TRACE_REQUEST' || msg.kind === 'MEMORY_REQUEST' || msg.kind === 'SCOPE_ADD_REQUEST') {
+      const expectedPanel = msg.kind === 'TRACE_REQUEST' ? 'trace-timeline' :
+        msg.kind === 'SCOPE_ADD_REQUEST' ? 'live-scope' : 'memory-hex';
       if (activeSubscriber(msg.client)?.panel !== expectedPanel) return;
       const reply = (result?: ViewResult, error?: string) => {
         try { ch.postMessage({ kind: 'VIEW_REPLY', owner: windowSyncOwnerId, client: msg.client, id: msg.id, result, error } satisfies SyncMessage); }
         catch { /* the main window closed while reading data */ }
       };
+      if (msg.kind === 'SCOPE_ADD_REQUEST') {
+        if (!addScopeChannel) return reply(undefined, '主窗口不支持添加采样通道');
+        try {
+          const error = addScopeChannel(msg.input, msg.valueType);
+          if (error) reply(undefined, error);
+          else reply('');
+        } catch (error) {
+          reply(undefined, String(error));
+        }
+        return;
+      }
       if (msg.kind === 'MEMORY_REQUEST') {
         const { address, length } = msg;
         if (!Number.isInteger(address) || address < 0 || address > 0xffff_ffff || address % 16 !== 0 ||
@@ -710,7 +742,10 @@ export function startPopoutWindowSyncClient(): () => void {
     if (view.paused) useUiStore.getState().setErrorBanner(null);
     view.paused = false;
 
-    useUiStore.setState({ themeId: msg.themeId, density: msg.density, diskNotice: msg.diskNotice });
+    useUiStore.setState({
+      themeId: msg.themeId, density: msg.density, diskNotice: msg.diskNotice,
+      terminalChannel: msg.terminalChannel, terminalPeriod: msg.terminalPeriod,
+    });
     useI18nStore.setState({ locale: msg.locale });
     applyThemeDom(msg.themeId);
 
@@ -727,6 +762,7 @@ export function startPopoutWindowSyncClient(): () => void {
       gdbServerStatus: msg.gdbServerStatus,
       selectedChipId: msg.selectedChipId,
       activeCoreIndex: msg.activeCoreIndex,
+      rttAutoPoll: msg.rttAutoPoll,
     });
     if (msg.profiles) telemetryBus.pcSampleCounts = msg.profiles;
     if (msg.coverage) telemetryBus.coverageMap = msg.coverage;

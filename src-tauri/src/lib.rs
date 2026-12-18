@@ -148,6 +148,8 @@ impl PanelRegistry {
 struct DetachedWindows(Mutex<PanelRegistry>);
 
 #[tauri::command]
+// Named Tauri IPC arguments are part of the frontend contract.
+#[allow(clippy::too_many_arguments)]
 async fn probex_open_panel_window(
     window: tauri::WebviewWindow,
     detached: tauri::State<'_, DetachedWindows>,

@@ -241,7 +241,9 @@ fn restore_arm_breakpoint(
 fn require_uncached_code_patch(arm: &mut probex_cortex::programmer::Arm<'_>) -> Result<(), String> {
     // MEM-AP readback alone cannot prove CPU fetch sees the patched instruction.
     if arm.word(0xe000_ed14)? & ((1 << 16) | (1 << 17)) != 0 {
-        return Err("RAM software breakpoints require disabled Cortex-M caches; use hardware FPB".into());
+        return Err(
+            "RAM software breakpoints require disabled Cortex-M caches; use hardware FPB".into(),
+        );
     }
     Ok(())
 }
