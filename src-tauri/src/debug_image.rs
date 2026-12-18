@@ -1605,7 +1605,7 @@ impl Image {
             let Some(raw) = caller[lr] else { break };
             let is_exception = self.arm
                 && if arm_context.armv8m {
-                    raw >> 24 == 0xff
+                    matches!(raw >> 24, 0xfe | 0xff)
                 } else {
                     raw >= 0xffff_ffe0
                 };

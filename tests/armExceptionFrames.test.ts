@@ -14,6 +14,7 @@ test('classifies only layouts allowed by the target architecture', () => {
   assert.equal(classifyArmExceptionReturn(0xfffffff1, classic), 'basic');
   assert.equal(classifyArmExceptionReturn(0xffffffe9, classic), 'extended-fpu');
   assert.equal(classifyArmExceptionReturn(0xffffffb1, classic), 'unsupported');
+  assert.equal(classifyArmExceptionReturn(0xfefefefd, secured), 'unsupported');
   assert.equal(classifyArmExceptionReturn(0xffffffb1, secured), 'basic');
   assert.equal(classifyArmExceptionReturn(0xffffffdd, secured), 'basic');
   assert.equal(classifyArmExceptionReturn(0xffffffdd, { armv8m: true, trustZone: false }), 'unsupported');

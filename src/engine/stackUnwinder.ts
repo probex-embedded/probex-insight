@@ -40,6 +40,10 @@ export function classifyArmExceptionReturn(
 ): ArmExceptionFrameKind {
   const value = lr >>> 0;
   if (context.armv8m) {
+    // FNC_RETURN is the secure-to-non-secure call return marker. Its stack
+    // contract is not the exception frame layout, so stop rather than scan it
+    // as a normal LR.
+    if ((value >>> 24) === 0xfe) return 'unsupported';
     if ((value >>> 24) !== 0xff) return 'not-exception';
     if (((value >>> 5) & 1) === 0 && !context.trustZone) return 'unsupported';
     return ((value >>> 4) & 1) === 1 ? 'basic' : 'extended-fpu';
