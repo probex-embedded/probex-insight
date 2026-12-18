@@ -28,6 +28,7 @@ import { canReadSvdRegister, canWriteSvdRegister, extractFieldValue } from '../e
 import { decodeArmFault, decodeRiscvFault } from '../engine/faultEngine';
 import { stopLabel } from '../engine/codeNavigation';
 import { hardwareFrames } from '../engine/nativeDebug';
+import { findArmStoreWriter } from '../engine/armStoreEvidence';
 import { targetProfile } from '../engine/targetProfile';
 import { readHardwareRtosSnapshot, readPausedContexts, type HaltedTaskReader, type RtosWalkEvidence } from '../engine/hardwareRtosParser';
 import { evaluateCExpression, EvalResult } from '../engine/expressionEvaluator';
@@ -118,21 +119,41 @@ function legacyPointClient() {
   return client?.nativeSession ? null : client;
 }
 
+function removeBreakpointSlots(client: ProbeXSessionClient | null | undefined, id: string, hwReady: boolean) {
+  const slot = telemetryBus.bpHwSlotMap.get(id);
+  if (slot !== undefined) {
+    telemetryBus.bpHwSlotMap.delete(id);
+    if (hwReady && client) {
+      void client.removeTemporaryBreakpoint(slot).catch(err => useUiStore.getState().setErrorBanner(String(err)));
+    }
+  }
+  const extras = telemetryBus.bpExtraSlots.get(id);
+  if (extras) {
+    telemetryBus.bpExtraSlots.delete(id);
+    if (hwReady && client) {
+      for (const token of extras) {
+        void client.removeBreakpoint(token).catch(err => useUiStore.getState().setErrorBanner(String(err)));
+      }
+    }
+  }
+}
+
+function breakpointTokens(id: string, extraCount: number): number[] {
+  const existingExtra = telemetryBus.bpExtraSlots.get(id);
+  if (existingExtra?.length === extraCount) return existingExtra;
+  const tokens = Array.from({ length: extraCount }, () => telemetryBus.bpHwSlotCounter++);
+  if (tokens.length) telemetryBus.bpExtraSlots.set(id, tokens);
+  else telemetryBus.bpExtraSlots.delete(id);
+  return tokens;
+}
+
 export function clearTemporaryBreakpoints(): void {
   const client = legacyPointClient();
   const hwReady = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
   useDebugStore.getState().setBreakpoints((prev) => {
     if (!prev.some((b) => b.temporary)) return prev;
     for (const b of prev) {
-      if (b.temporary) {
-        const slot = telemetryBus.bpHwSlotMap.get(b.id);
-        if (slot !== undefined) {
-          telemetryBus.bpHwSlotMap.delete(b.id);
-          if (hwReady && client) {
-            void client.removeTemporaryBreakpoint(slot).catch(err => useUiStore.getState().setErrorBanner(String(err)));
-          }
-        }
-      }
+      if (b.temporary) removeBreakpointSlots(client, b.id, hwReady);
     }
     return prev.filter((b) => !b.temporary);
   });
@@ -149,14 +170,14 @@ export async function restoreHardwareDebugResources(client: ProbeXSessionClient)
   const { setErrorBanner } = useUiStore.getState();
   for (const bp of breakpoints) {
     if (!bp.enabled) continue;
-    if (bp.extraAddresses?.length) {
-      useDebugStore.getState().setBreakpoints(prev => prev.map(p => p.id === bp.id ? {...p, enabled:false} : p));
-      setErrorBanner('此调试通道不支持多地址断点，已停用该断点');
-      continue;
-    }
+    const extras = bp.extraAddresses ?? [];
     const slot = telemetryBus.bpHwSlotMap.get(bp.id) ?? telemetryBus.bpHwSlotCounter++;
     telemetryBus.bpHwSlotMap.set(bp.id, slot);
     await client.installBreakpoint(bp.address >>> 0, slot).catch((err) => setErrorBanner(String(err)));
+    const extraTokens = breakpointTokens(bp.id, extras.length);
+    for (let index = 0; index < extras.length; index++) {
+      await client.installBreakpoint(extras[index]! >>> 0, extraTokens[index]!).catch((err) => setErrorBanner(String(err)));
+    }
   }
   for (const wp of watchpoints) {
     if (!wp.enabled) continue;
@@ -672,6 +693,7 @@ function armGoalCapture(
     completed?: boolean;
     elapsedMs?: number;
     events?: NonNullable<ObStepCapture['events']>;
+    writer?: [number, number, number] | null;
   } = {},
 ): ObStepCapture {
   const registers = Array(42).fill(0);
@@ -690,6 +712,7 @@ function armGoalCapture(
     timed_out: extra.timedOut,
     running_us: Math.round(elapsed * 1000),
     events: extra.events,
+    writer: extra.writer ?? undefined,
   };
 }
 
@@ -735,6 +758,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
         atUs: number;
         tcb?: number;
         frames: NonNullable<ObStepCapture['events']>[number]['frames'];
+        writer?: [number, number, number];
       };
       const timeout = timeoutMs ?? 1200;
       const points: ArmGoalPoint[] = [{ address, writeSize }];
@@ -887,9 +911,19 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
             const taskOk = monitor?.task === undefined || tcb === monitor.task;
             const spOk = monitor?.sp_below === undefined || spBefore < monitor.sp_below;
             const matched = conditionOk && valueOk && taskOk && spOk;
+            const store = stopCore && point.writeSize !== undefined
+              ? findArmStoreWriter(
+                  useFirmwareStore.getState().elf,
+                  stopCore as unknown as Record<string, number>,
+                  haltPc,
+                  point.address,
+                  point.writeSize,
+                )
+              : undefined;
             rawEvents.push({
               point, pc: haltPc, sp: spBefore, ra: stopRa,
               before, after, matched, atUs, tcb, frames: stopFrames,
+              writer: store ? [store.pc, store.opcode, store.width] : undefined,
             });
             if (matched || rawEvents.length >= (monitor?.limit ?? 1)) {
               stopNow = true;
@@ -943,6 +977,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
         before: event.before,
         after: event.after,
         matched: event.matched,
+        writer: event.writer,
       }));
       capture = armGoalCapture(
         snapshot.pc,
@@ -953,6 +988,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
           completed: stopped && !timedOut && rawEvents.length > 0,
           elapsedMs,
           events: events.length ? events : undefined,
+          writer: [...rawEvents].reverse().find((event) => event.writer)?.writer ?? undefined,
         },
       );
       return capture;
@@ -1226,27 +1262,23 @@ export function toggleBreakpoint(
   useDebugStore.getState().setBreakpoints((prev) => {
     const exists = prev.find(b => matchesPoint(b, pc) || matchesPoint(b, clean));
     if (exists) {
-      const slot = telemetryBus.bpHwSlotMap.get(exists.id);
-      if (hwAttached && client && slot !== undefined) {
-        telemetryBus.bpHwSlotMap.delete(exists.id);
-        void client.removeBreakpoint(slot).catch(err => useUiStore.getState().setErrorBanner(String(err)));
-      }
+      if (hwAttached && client) removeBreakpointSlots(client, exists.id, true);
       return prev.filter((b) => b.id !== exists.id);
-    }
-    if (extraAddresses.length && hwAttached) {
-      useUiStore.getState().setErrorBanner('此调试通道不支持多地址断点');
-      return prev;
     }
     const id = `bp-${clean.toString(16)}-${Date.now()}`;
     if (hwAttached && client) {
       const slot = telemetryBus.bpHwSlotCounter++;
       telemetryBus.bpHwSlotMap.set(id, slot);
-      void client.installBreakpoint(clean, slot).catch(err => {
-        if (telemetryBus.bpHwSlotMap.get(id) !== slot || client !== telemetryBus.probexClient) return;
-        telemetryBus.bpHwSlotMap.delete(id);
-        useDebugStore.getState().setBreakpoints(points => points.filter(b => b.id !== id));
-        useUiStore.getState().setErrorBanner(String(err));
-      });
+      const extraTokens = breakpointTokens(id, extraAddresses.length);
+      const targets = [[clean, slot] as const, ...extraAddresses.map((addr, index) => [addr, extraTokens[index]!] as const)];
+      for (const [addr, token] of targets) {
+        void client.installBreakpoint(addr, token).catch(err => {
+          if (telemetryBus.bpHwSlotMap.get(id) !== slot || client !== telemetryBus.probexClient) return;
+          removeBreakpointSlots(client, id, true);
+          useDebugStore.getState().setBreakpoints(points => points.filter(b => b.id !== id));
+          useUiStore.getState().setErrorBanner(String(err));
+        });
+      }
     }
     const anchor = resolveBreakpointSymbolAnchor(clean, elf);
     return [
@@ -1281,17 +1313,18 @@ export function toggleBreakpointEnabled(id: string): void {
     prev.map((b) => {
       if (b.id !== id || b.unresolved) return b;
       const nextEnabled = !b.enabled;
-      if (nextEnabled && hwAttached && b.extraAddresses?.length) {
-        useUiStore.getState().setErrorBanner('此调试通道不支持多地址断点');
-        return b;
-      }
       if (hwAttached && client) {
-        const slot = telemetryBus.bpHwSlotMap.get(id) ?? telemetryBus.bpHwSlotCounter++;
-        telemetryBus.bpHwSlotMap.set(id, slot);
         if (nextEnabled) {
+          const slot = telemetryBus.bpHwSlotMap.get(id) ?? telemetryBus.bpHwSlotCounter++;
+          telemetryBus.bpHwSlotMap.set(id, slot);
           void client.installBreakpoint(b.address, slot).catch(() => undefined);
+          const extras = b.extraAddresses ?? [];
+          const extraTokens = breakpointTokens(id, extras.length);
+          extras.forEach((addr, index) => {
+            void client.installBreakpoint(addr, extraTokens[index]!).catch(() => undefined);
+          });
         } else {
-          void client.removeBreakpoint(slot).catch(err => useUiStore.getState().setErrorBanner(String(err)));
+          removeBreakpointSlots(client, id, true);
         }
       }
       return { ...b, enabled: nextEnabled };
@@ -1335,16 +1368,8 @@ export function resetBreakpointHits(): void {
 export function deleteBreakpoint(id: string): void {
   if (pointsLocked()) return;
   const client = legacyPointClient();
-  const slot = telemetryBus.bpHwSlotMap.get(id);
-  if (
-    client &&
-    client.isConnected() &&
-    client.getSession()?.activeTransport &&
-    slot !== undefined
-  ) {
-    telemetryBus.bpHwSlotMap.delete(id);
-    void client.removeBreakpoint(slot).catch(err => useUiStore.getState().setErrorBanner(String(err)));
-  }
+  const hwReady = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
+  removeBreakpointSlots(client, id, hwReady);
   useDebugStore.getState().setBreakpoints((prev) => prev.filter((b) => b.id !== id));
 }
 

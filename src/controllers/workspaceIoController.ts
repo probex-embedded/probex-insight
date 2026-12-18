@@ -115,6 +115,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   const cache = telemetryBus.resetSnapshotCache(nextElf);
   telemetryBus.waveformRing.clear();
   telemetryBus.bpHwSlotMap.clear();
+  telemetryBus.bpExtraSlots.clear();
   telemetryBus.bpHwSlotCounter = 1;
 
   const rttDiscovery = findRttSymbolAddress(nextElf);
@@ -151,14 +152,17 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
     if (client && !client.nativeSession && client.isConnected() && client.getSession()?.activeTransport) {
       for (const bp of bpRes.breakpoints) {
         if (!bp.enabled) continue;
-        if (bp.extraAddresses?.length) {
-          dbg.setBreakpoints(prev => prev.map(p => p.id === bp.id ? {...p, enabled:false} : p));
-          ui.setErrorBanner('此调试通道不支持多地址断点，已停用该断点');
-          continue;
-        }
         const slot = telemetryBus.bpHwSlotCounter++;
         telemetryBus.bpHwSlotMap.set(bp.id, slot);
         void client.installBreakpoint(bp.address, slot).catch(() => undefined);
+        const extras = bp.extraAddresses ?? [];
+        if (extras.length) {
+          const tokens = extras.map(() => telemetryBus.bpHwSlotCounter++);
+          telemetryBus.bpExtraSlots.set(bp.id, tokens);
+          extras.forEach((addr, index) => {
+            void client.installBreakpoint(addr, tokens[index]!).catch(() => undefined);
+          });
+        }
       }
     }
 

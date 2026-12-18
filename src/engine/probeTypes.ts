@@ -132,7 +132,7 @@ export interface ObStepCapture {
   stop_notice?: string;
   write_completed?: boolean;
   running_us?: number;
-  events?: {address:number;at_us:number;ra:number;frames:{function:string;pc:number;file?:string;line?:number}[];pc:number;sp:number;tcb?:number;before:number;after:number;matched:boolean}[];
+  events?: {address:number;at_us:number;ra:number;frames:{function:string;pc:number;file?:string;line?:number}[];pc:number;sp:number;tcb?:number;before:number;after:number;matched:boolean;writer?:[number,number,number]}[];
   writer?: [number, number, number] | null;
   timed_out?: boolean;
   serial: number;
