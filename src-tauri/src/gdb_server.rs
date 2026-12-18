@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Local RSP adapter. The USB session owns execution, hart selection and receipts.
+#[path = "gdb_server/hpm_vflash.rs"]
+mod hpm_vflash;
 #[path = "rsp.rs"]
 mod rsp;
+#[path = "gdb_server/vflash.rs"]
+mod vflash;
 use crate::probex_usb::ProbeXUsbState;
 use crate::rv32;
 use serde::Serialize;
@@ -106,6 +110,12 @@ struct GdbUsb<'a> {
     usb: &'a ProbeXUsbState,
     memory: Option<&'a str>,
     session: u32,
+    flash: Option<hpm_vflash::Config>,
+}
+
+enum FlashFailure {
+    Rejected(String),
+    EnteredLoader(String),
 }
 
 type Point = (u8, u32, u32);
@@ -113,6 +123,16 @@ type Point = (u8, u32, u32);
 // Each implementation is bound to one session. Protocol parsing, receipts,
 // retransmission and disconnect cleanup are shared by TCP and replay.
 trait Target {
+    fn flash_region(&self) -> Option<vflash::Region> {
+        None
+    }
+    fn flash_memory_map(&self) -> Option<String> {
+        Some(vflash::memory_map(self.flash_region()?, std::iter::empty()))
+    }
+    async fn program_flash(&self, _sectors: &vflash::Sectors) -> Result<(), FlashFailure> {
+        Err(FlashFailure::Rejected("No vFlash backend".into()))
+    }
+
     async fn current(&self) -> bool;
     async fn threads(&self) -> Option<Arc<Threads>>;
     async fn writable(&self, addr: u32, len: usize) -> bool;
@@ -158,6 +178,28 @@ trait Target {
 }
 
 impl Target for GdbUsb<'_> {
+    fn flash_region(&self) -> Option<vflash::Region> {
+        self.flash.map(|config| config.region)
+    }
+    fn flash_memory_map(&self) -> Option<String> {
+        Some(vflash::memory_map(
+            self.flash_region()?,
+            crate::probex_usb::session::gdb_ram_ranges(self.memory?),
+        ))
+    }
+    async fn program_flash(&self, sectors: &vflash::Sectors) -> Result<(), FlashFailure> {
+        let options = self
+            .flash
+            .ok_or_else(|| FlashFailure::Rejected("Flash downloads are disabled".into()))?;
+        self.usb
+            .begin_gdb_flash(self.session)
+            .await
+            .map_err(FlashFailure::Rejected)?;
+        let result = hpm_vflash::program(self, options, sectors).await;
+        self.usb.end_gdb_flash(self.session, result.is_ok()).await;
+        result.map_err(FlashFailure::EnteredLoader)
+    }
+
     async fn current(&self) -> bool {
         self.usb.current_session().await == Some(self.session)
     }
@@ -196,6 +238,8 @@ struct GdbSessionContext {
     selected_thread: u32,
     resume_thread: u32,
     cursor: usize,
+    flash: vflash::Stage,
+    flash_failed: bool,
 }
 
 impl GdbSessionContext {
@@ -274,7 +318,7 @@ async fn handle_gdb_command(
     usb: &impl Target,
     ctx: &mut GdbSessionContext,
 ) -> String {
-    if !usb.current().await {
+    if !usb.current().await || ctx.flash_failed {
         return "E01".into();
     }
 
@@ -284,13 +328,29 @@ async fn handle_gdb_command(
                 .split(';')
                 .any(|feature| feature == "QThreadEvents+");
         }
-        return "PacketSize=1000;vContSupported+;QStartNoAckMode+;qXfer:features:read+".to_string();
+        let mut features =
+            "PacketSize=1000;vContSupported+;QStartNoAckMode+;qXfer:features:read+".to_string();
+        if usb.flash_region().is_some() {
+            features.push_str(";qXfer:memory-map:read+");
+        }
+        return features;
     }
     if let Some(rest) = cmd.strip_prefix("qXfer:features:read:target.xml:") {
         let mut parts = rest.split(',');
         let off = parts.next().unwrap_or("0");
         let len = parts.next().unwrap_or("400");
         return slice_qxfer(&build_target_xml(), off, len);
+    }
+    if let Some(rest) = cmd.strip_prefix("qXfer:memory-map:read::") {
+        let Some(xml) = usb.flash_memory_map() else {
+            return String::new();
+        };
+        let Some((offset, len)) = rest.split_once(',').filter(|(off, len)| {
+            rsp::number(off).is_some() && rsp::number(len).is_some_and(|n| n > 0)
+        }) else {
+            return "E01".into();
+        };
+        return slice_qxfer(&xml, offset, len);
     }
     if cmd == "?" {
         return match usb.control(6).await {
@@ -320,7 +380,63 @@ async fn handle_gdb_command(
     {
         return "E01".into();
     }
-    if cmd.starts_with("vFlash") {
+    if cmd == "vFlashDone" || cmd.starts_with("vFlashErase:") || cmd == "vFlashWrite" {
+        let Some(region) = usb.flash_region() else {
+            return String::new();
+        };
+        if !threads.can_run(ctx.selected_thread) || !matches!(usb.control(6).await, Ok(true)) {
+            ctx.flash.reject();
+            return "E01".into();
+        }
+        if cmd != "vFlashDone" {
+            return if ctx.flash.stage(region, cmd, raw_cmd_bytes) {
+                "OK"
+            } else {
+                "E01"
+            }
+            .into();
+        }
+        let Some(sectors) = ctx.flash.finish() else {
+            return "E01".into();
+        };
+        for (key, remove) in ctx.rv_points.clone() {
+            if !remove.is_empty() && usb.trigger(false, &remove).await.is_err() {
+                return "E0E".into();
+            }
+            ctx.rv_points.remove(&key);
+        }
+        usb.publish(Vec::new()).await;
+        return match usb.program_flash(&sectors).await {
+            Ok(()) => "OK",
+            Err(FlashFailure::Rejected(error)) => {
+                eprintln!("GDB vFlash refused: {error}");
+                "E01"
+            }
+            Err(FlashFailure::EnteredLoader(error)) => {
+                ctx.flash_failed = true;
+                eprintln!("GDB vFlash failed: {error}");
+                "E0E"
+            }
+        }
+        .into();
+    }
+    if usb.flash_region().is_some()
+        && ["vFlashErase", "vFlashWrite", "vFlashDone"]
+            .iter()
+            .any(|verb| cmd.starts_with(verb))
+    {
+        ctx.flash.reject();
+        return "E01".into();
+    }
+    if ctx.flash.pending()
+        && (matches!(cmd, "c" | "s" | "k")
+            || cmd.starts_with(['c', 'C', 's', 'S', 'Z', 'z'])
+            || cmd.starts_with("vCont;"))
+    {
+        if cmd == "k" {
+            ctx.flash = Default::default();
+            return "OK".into();
+        }
         return "E01".into();
     }
     if cmd == "g" || cmd.starts_with('p') {
@@ -483,6 +599,7 @@ async fn handle_gdb_command(
 async fn serve_gdb_client(
     stream: TcpStream,
     memory: Option<String>,
+    flash: Option<hpm_vflash::Config>,
     expected_session: u32,
     app: AppHandle,
 ) {
@@ -494,6 +611,7 @@ async fn serve_gdb_client(
     let usb = GdbUsb {
         usb: &state,
         session,
+        flash,
         memory: memory.as_deref(),
     };
     let _ = stream.set_nodelay(true);
@@ -549,7 +667,11 @@ async fn serve_session(
                         }
                         Interrupt => {
                             ctx.awaiting_stop = false;
+                            ctx.flash = Default::default();
                             last_request = None;
+                            if ctx.flash_failed {
+                                break 'socket;
+                            }
                             match usb.control(1).await {
                                 Ok(true) => ctx.stop_reply(usb, 2).await,
                                 _ => "E01".into(),
@@ -571,6 +693,8 @@ async fn serve_session(
                             }
                             let cmd = if raw.starts_with(b"X") {
                                 "X"
+                            } else if raw.starts_with(b"vFlashWrite:") {
+                                "vFlashWrite"
                             } else if raw.is_ascii() {
                                 std::str::from_utf8(&raw).unwrap_or("")
                             } else {
@@ -636,11 +760,12 @@ async fn serve_session(
         }
         clean &= usb.trigger(false, remove).await.is_ok();
     }
-    clean
+    clean && !ctx.flash_failed
 }
 
 #[tauri::command]
 pub async fn probex_gdb_server_start(
+    flash: Option<hpm_vflash::Request>,
     port: u16,
     arch: Option<String>,
     memory: Option<String>,
@@ -666,6 +791,11 @@ pub async fn probex_gdb_server_start(
     {
         return Err("GDB requires a supported target memory map".into());
     }
+    let flash = flash
+        .map(|request| {
+            hpm_vflash::resolve(memory.as_deref().ok_or("Missing memory profile")?, request)
+        })
+        .transpose()?;
     let bind_addr = format!("127.0.0.1:{}", bind_port);
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -695,7 +825,8 @@ pub async fn probex_gdb_server_start(
             match tokio::time::timeout(Duration::from_millis(200), listener.accept()).await {
                 Ok(Ok((stream, _peer))) => {
                     client_connected.store(true, Ordering::SeqCst);
-                    serve_gdb_client(stream, memory.clone(), expected_session, app.clone()).await;
+                    serve_gdb_client(stream, memory.clone(), flash, expected_session, app.clone())
+                        .await;
                     client_connected.store(false, Ordering::SeqCst);
                 }
                 Ok(Err(_)) => break,

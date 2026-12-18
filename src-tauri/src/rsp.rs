@@ -44,17 +44,23 @@ pub fn write(packet: &[u8]) -> Option<(u32, Vec<u8>)> {
     let body = &packet[split + 1..];
     let data = match packet[0] {
         b'M' => hex(body)?,
-        b'X' => {
-            let mut out = Vec::with_capacity(len);
-            let mut iter = body.iter().copied();
-            while let Some(b) = iter.next() {
-                out.push(if b == b'}' { iter.next()? ^ 32 } else { b });
-            }
-            out
-        }
+        b'X' => unescape(body)?,
         _ => return None,
     };
     (data.len() == len).then_some((addr, data))
+}
+
+pub fn unescape(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut iter = body.iter().copied();
+    while let Some(byte) = iter.next() {
+        out.push(if byte == b'}' {
+            iter.next()? ^ 32
+        } else {
+            byte
+        });
+    }
+    Some(out)
 }
 
 fn sum(bytes: &[u8]) -> u8 {

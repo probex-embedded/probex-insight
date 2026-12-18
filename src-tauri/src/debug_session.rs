@@ -189,6 +189,13 @@ fn ram_regions(chip: &str) -> Option<&'static [RamRegion]> {
     Some(maps.get(chip)?.as_slice())
 }
 
+pub(crate) fn gdb_ram_ranges(chip: &str) -> impl Iterator<Item = (u32, u32)> {
+    ram_regions(chip)
+        .into_iter()
+        .flatten()
+        .map(|r| (r.start, r.end - r.start))
+}
+
 pub(crate) fn known_map(id: &str) -> bool {
     ram_regions(id).is_some()
 }
@@ -572,6 +579,10 @@ impl Session {
             && self.points.iter().any(|p| {
                 p.enabled && p.temporary && p.access.is_none() && self.bank.contains_key(&p.id)
             })
+    }
+
+    pub(super) fn has_armed_points(&self) -> bool {
+        !self.bank.is_empty()
     }
 
     pub(super) fn unarmed(&self) -> bool {

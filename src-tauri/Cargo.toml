@@ -23,6 +23,7 @@ tauri = { version = "2", features = [] }
 rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util"] }
 nusb = "0.1"
 gimli = { version="0.31", default-features=false, features= ["read", "std"] }

@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! HPM single-hart board adapter for the same pinned RV32 XPI loader packaged by Insight.
+use super::{rv32, vflash, Target, TUNNEL_RISCV_DEBUG};
+use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
+
+const LOADER: &[u8] = include_bytes!("../../../public/loaders/hpm_xpi_flash.bin");
+const LOADER_HASH: [u8; 32] = [
+    0x22, 0x93, 0x50, 0x8c, 0x6, 0x93, 0x86, 0x7b, 0xcb, 0xa9, 0x17, 0xa, 0xc9, 0xd3, 0xfd, 0x10,
+    0xbe, 0xe0, 0x33, 0x8, 0x2c, 0xf8, 0xe6, 0x35, 0xef, 0x52, 0x33, 0x4f, 0xb6, 0xd7, 0x1f, 0xdf,
+];
+const WORK: u32 = 0x1050;
+const STACK: u32 = 0x5090;
+const ILM: usize = 0x50a0;
+const ERASE_BLOCK: u32 = 4096;
+
+#[derive(Clone, Copy, serde::Deserialize)]
+pub struct Options {
+    header: u32,
+    opt0: u32,
+    opt1: u32,
+}
+
+impl Options {
+    fn valid(self) -> bool {
+        self.header == 0xfcf9_0002 || (self.header == 0xfcf9_0001 && self.opt1 == 0)
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct Request {
+    board: String,
+    options: Option<Options>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Config {
+    pub(super) region: vflash::Region,
+    controller: u32,
+    options: Options,
+}
+
+#[derive(serde::Deserialize)]
+struct Part {
+    cores: u32,
+    boards: Vec<Board>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Board {
+    id: String,
+    flash_base: u32,
+    #[serde(rename = "flashSizeKB")]
+    flash_size_kb: u32,
+    xpi_banks: Vec<Bank>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Bank {
+    flash_base: u32,
+    length: u32,
+    controller_base: u32,
+    #[serde(flatten)]
+    options: Options,
+}
+
+pub(super) fn resolve(memory: &str, request: Request) -> Result<Config, String> {
+    use std::{collections::HashMap, sync::OnceLock};
+    static CATALOG: OnceLock<HashMap<String, Part>> = OnceLock::new();
+    let parts = CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!("../hpm-catalog.json"))
+            .expect("bundled HPM board catalog")
+    });
+    let board = parts
+        .get(memory)
+        .filter(|part| part.cores == 1)
+        .and_then(|part| part.boards.iter().find(|board| board.id == request.board))
+        .ok_or("GDB Flash requires a matching single-hart board profile")?;
+    let [bank] = board.xpi_banks.as_slice() else {
+        return Err("GDB Flash does not support this board's multi-bank XPI layout".into());
+    };
+    if bank.flash_base != board.flash_base
+        || bank.controller_base == 0
+        || !crate::probex_usb::session::gdb_ram_ranges(memory)
+            .any(|(start, size)| start == 0 && size >= ILM as u32)
+    {
+        return Err("Invalid XPI bank or loader workspace in board profile".into());
+    }
+    let size = board
+        .flash_size_kb
+        .checked_mul(1024)
+        .filter(|&size| size <= bank.length)
+        .ok_or("Invalid board NOR size")?;
+    let region =
+        vflash::Region::new(bank.flash_base, size, ERASE_BLOCK).ok_or("Invalid GDB NOR range")?;
+    let options = request.options.unwrap_or(bank.options);
+    if !options.valid() {
+        return Err("Invalid XPI option header or option words".into());
+    }
+    Ok(Config {
+        region,
+        controller: bank.controller_base,
+        options,
+    })
+}
+
+async fn read(usb: &impl Target, op: u8, addr: u32, len: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(len);
+    for i in (0..len).step_by(1024) {
+        let n = (len - i).min(1024);
+        let req = rv32::memory(addr + i as u32, n, None).ok_or("XPI read range")?;
+        let data = usb
+            .transact_v2_frame(TUNNEL_RISCV_DEBUG, op, 0, &req, 1500)
+            .await?;
+        if data.len() != n {
+            return Err("Short XPI read".into());
+        }
+        buf.extend(data);
+    }
+    Ok(buf)
+}
+
+async fn write(usb: &impl Target, addr: u32, bytes: &[u8]) -> Result<(), String> {
+    for (i, chunk) in bytes.chunks(1024).enumerate() {
+        let req = rv32::memory(addr + (i * 1024) as u32, chunk.len(), Some(chunk))
+            .ok_or("XPI write range")?;
+        let reply = usb
+            .transact_v2_frame(TUNNEL_RISCV_DEBUG, rv32::WRITE_CPU, 0, &req, 1500)
+            .await?;
+        if !reply.is_empty() {
+            return Err("Unexpected XPI write response".into());
+        }
+    }
+    Ok(())
+}
+
+async fn fence(usb: &impl Target) -> Result<(), String> {
+    let ret = usb
+        .transact_v2_frame(TUNNEL_RISCV_DEBUG, 0x30, 0, &[4], 1500)
+        .await?;
+    if ret.len() != 4 || ret[..2] != [0, 0] {
+        return Err("XPI FENCE.I failed".into());
+    }
+    Ok(())
+}
+
+async fn registers(usb: &impl Target) -> Result<Vec<u32>, String> {
+    let data = usb
+        .transact_v2_frame(
+            TUNNEL_RISCV_DEBUG,
+            rv32::REG_BATCH,
+            0,
+            &rv32::batch(rv32::STOP),
+            1500,
+        )
+        .await?;
+    rv32::registers(&data, rv32::STOP)
+}
+
+async fn set(usb: &impl Target, regs: &[(u16, u32)]) -> Result<(), String> {
+    let mut req = (regs.len() as u16).to_le_bytes().to_vec();
+    for &(reg, val) in regs {
+        req.push(4);
+        req.extend(reg.to_le_bytes());
+        req.extend(val.to_le_bytes());
+    }
+    let ret = usb
+        .transact_v2_frame(TUNNEL_RISCV_DEBUG, rv32::WRITE_REGS, 0, &req, 1500)
+        .await?;
+    if ret.len() != regs.len() + 2 || ret[..2] != req[..2] || ret[2..].iter().any(|&byte| byte != 0)
+    {
+        return Err("XPI register write unconfirmed".into());
+    }
+    Ok(())
+}
+
+struct Invocation<'a, T> {
+    usb: &'a T,
+    uncertain: bool,
+}
+impl<T: Target> Invocation<'_, T> {
+    async fn call(&mut self, entry: u32, args: &[u32]) -> Result<(), String> {
+        let mut regs: Vec<_> = args
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (0x100a + i as u16, v))
+            .collect();
+        regs.extend([(0x1001, entry + 4), (0x1002, STACK), (0x7b1, entry)]);
+        set(self.usb, &regs).await?;
+        // Keep this latched until the exact expected EBREAK is proven. A
+        // USB timeout or an unexpected halt must not result in a later write
+        // to working ILM or another ROM call.
+        self.uncertain = true;
+        self.usb.control(2).await?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if self.usb.control(6).await? {
+                let out = registers(self.usb).await?;
+                if out[32] != entry + 4 || (out[41] >> 6) & 7 != 1 {
+                    return Err(format!(
+                        "XPI call {entry:#x}: unexpected halt at {:#x}",
+                        out[32]
+                    ));
+                }
+                self.uncertain = false;
+                return if out[10] == 0 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "XPI call {entry:#x}: loader returned {:#x}",
+                        out[10]
+                    ))
+                };
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("XPI call {entry:#x} timed out"));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn program(&mut self, config: Config, sectors: &vflash::Sectors) -> Result<(), String> {
+        self.call(
+            0,
+            &[
+                config.region.base,
+                config.options.header,
+                config.options.opt0,
+                config.options.opt1,
+                config.controller,
+            ],
+        )
+        .await?;
+        let result = self.sectors(config, sectors).await;
+        if !self.uncertain {
+            self.call(36, &[]).await?;
+        }
+        result
+    }
+
+    async fn sectors(&mut self, config: Config, sectors: &vflash::Sectors) -> Result<(), String> {
+        self.call(24, &[config.region.base, WORK]).await?;
+        let geo = read(self.usb, rv32::READ_CPU, WORK, 16).await?;
+        let word = |i: usize| u32::from_le_bytes(geo[i..i + 4].try_into().unwrap());
+        let total = word(0);
+        let page = word(4);
+        let sector = word(8);
+        // Fail before erase if the board disagrees with the RSP memory map.
+        if total < config.region.size
+            || !total.is_multiple_of(config.region.block)
+            || sector != config.region.block
+            || !page.is_power_of_two()
+            || page > sector
+        {
+            return Err(format!(
+                "Unexpected NOR capacity or block size: capacity={total}, page={page}, erase block={sector}"
+            ));
+        }
+        for (&addr, data) in sectors {
+            let offset = addr - config.region.base;
+            self.call(18, &[config.region.base, WORK, offset, sector])
+                .await?;
+            if read(self.usb, rv32::READ_CPU, WORK, data.len()).await? == *data {
+                continue;
+            }
+            self.call(6, &[config.region.base, offset, sector]).await?;
+            self.call(18, &[config.region.base, WORK, offset, sector])
+                .await?;
+            if read(self.usb, rv32::READ_CPU, WORK, sector as usize)
+                .await?
+                .iter()
+                .any(|&b| b != 0xff)
+            {
+                return Err(format!("XPI erase readback mismatch at {addr:#x}"));
+            }
+            if data.iter().any(|&b| b != 0xff) {
+                write(self.usb, WORK, data).await?;
+                self.call(12, &[config.region.base, offset, WORK, sector])
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn program(
+    usb: &impl Target,
+    config: Config,
+    sectors: &vflash::Sectors,
+) -> Result<(), String> {
+    let region = config.region;
+    if sectors.is_empty()
+        || sectors.iter().any(|(&addr, bytes)| {
+            addr < region.base
+                || addr >= region.base + region.size
+                || !addr.is_multiple_of(region.block)
+                || bytes.len() != region.block as usize
+        })
+    {
+        return Err("Staged flash sectors do not belong to the active XPI bank".into());
+    }
+    if LOADER.len() != WORK as usize || Sha256::digest(LOADER)[..] != LOADER_HASH {
+        return Err("XPI loader integrity failure".into());
+    }
+    if !usb.control(6).await? {
+        return Err("vFlash requires a halted hart".into());
+    }
+    let before = registers(usb).await?;
+    let ilm = read(usb, rv32::READ_CPU, 0, ILM).await?;
+    let mut invocation = Invocation {
+        usb,
+        uncertain: false,
+    };
+    let result = async {
+        write(usb, 0, LOADER).await?;
+        if read(usb, rv32::READ_CPU, 0, LOADER.len()).await? != LOADER {
+            return Err("XPI loader RAM readback mismatch".into());
+        }
+        fence(usb).await?;
+        // Same machine-mode, ebreak, interrupt and MPRV policy as the UI loader.
+        set(
+            usb,
+            &[
+                (0x7b0, (before[41] & !7) | 0xb003),
+                (0x300, before[33] & !0x2000f),
+            ],
+        )
+        .await?;
+        let configured = registers(usb).await?;
+        if configured[41] & 0x8007 != 0x8003 || configured[33] & 0x2000f != 0 {
+            return Err("XPI debug setup failed".into());
+        }
+        invocation.program(config, sectors).await
+    }
+    .await;
+    if invocation.uncertain {
+        return Err(format!(
+            "XPI completion unknown; leave target stopped and recover: {}",
+            result.unwrap_err()
+        ));
+    }
+    write(usb, 0, &ilm).await?;
+    fence(usb).await?;
+    let mut restore: Vec<_> = (1..=31).map(|i| (0x1000 + i as u16, before[i])).collect();
+    restore.extend([
+        (0x7b0, before[41]),
+        (0x300, before[33]),
+        (0x7b1, before[32]),
+    ]);
+    set(usb, &restore).await?;
+    let after = registers(usb).await?;
+    if before[..34] != after[..34]
+        || (before[41] ^ after[41]) & !0x1c0 != 0
+        || read(usb, rv32::READ_CPU, 0, ILM).await? != ilm
+    {
+        return Err("XPI target context restore mismatch".into());
+    }
+    result?;
+    for (&addr, expected) in sectors {
+        if read(usb, 0x27, addr, expected.len()).await? != *expected {
+            return Err(format!(
+                "XPI independent SBA readback mismatch at {addr:#x}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gdb_server::{threads::Threads, Point};
+    use std::sync::{Arc, Mutex};
+
+    const BASE: u32 = 0x8000_0000;
+    const SIZE: u32 = 0x10_0000;
+    const SECTOR: u32 = 4096;
+
+    fn hpm5100() -> Config {
+        resolve(
+            "hpm5151xpex",
+            Request {
+                board: "hpm5100evk".into(),
+                options: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn catalog_routes_distinct_single_hart_boards_and_rejects_wrong_or_unisolated_targets() {
+        let x = hpm5100();
+        let get = |memory, board: &str| {
+            resolve(
+                memory,
+                Request {
+                    board: board.into(),
+                    options: None,
+                },
+            )
+        };
+        let y = get("hpm5361xcbx", "hpm5300evk").unwrap();
+        assert_eq!(x.controller, 0xf00e_0000);
+        assert_eq!(y.controller, 0xf300_0000);
+        assert_eq!(
+            get("hpm6360xpax", "hpm6300evk").unwrap().region.size,
+            16 * 1024 * 1024
+        );
+        for (memory, board) in [
+            ("hpm5151xpex", "hpm5300evk"),
+            ("hpm6750xvmx", "hpm6750evk2"),
+            ("hpm5e31xgnx", "hpm5e00evk"),
+            ("hpm5151xpex", "unknown"),
+        ] {
+            assert!(get(memory, board).is_err());
+        }
+    }
+
+    const BEFORE: u8 = 0x5a;
+    struct FakeNor {
+        config: Config,
+        regs: [u32; rv32::STOP],
+        ilm: Vec<u8>,
+        flash: Vec<u8>,
+        calls: Vec<u32>,
+        corrupt: bool,
+        lose: Option<u32>,
+        bad_erase_block: bool,
+    }
+
+    impl FakeNor {
+        fn new(config: Config) -> Self {
+            let mut regs = std::array::from_fn(|i| i as u32 * 0x010101);
+            regs[32] = BASE + 0x4000;
+            regs[41] = 0x4000_0003;
+            Self {
+                config,
+                regs,
+                ilm: vec![BEFORE; ILM],
+                flash: vec![0x00; SIZE as usize],
+                calls: Vec::new(),
+                corrupt: false,
+                lose: None,
+                bad_erase_block: false,
+            }
+        }
+    }
+
+    struct Probe(Mutex<FakeNor>);
+    impl Target for Probe {
+        fn flash_region(&self) -> Option<vflash::Region> {
+            Some(self.0.lock().unwrap().config.region)
+        }
+        async fn program_flash(
+            &self,
+            sectors: &vflash::Sectors,
+        ) -> Result<(), crate::gdb_server::FlashFailure> {
+            let config = self.0.lock().unwrap().config;
+            program(self, config, sectors)
+                .await
+                .map_err(crate::gdb_server::FlashFailure::EnteredLoader)
+        }
+        async fn current(&self) -> bool {
+            true
+        }
+        async fn threads(&self) -> Option<Arc<Threads>> {
+            Some(Arc::new(Threads::default()))
+        }
+        async fn writable(&self, _: u32, _: usize) -> bool {
+            false
+        }
+        async fn trigger(&self, _: bool, _: &[u8]) -> Result<Vec<u8>, String> {
+            panic!("unexpected trigger")
+        }
+        async fn publish(&self, _: Vec<Point>) {}
+        async fn control(&self, action: u8) -> Result<bool, String> {
+            if action == 6 {
+                return Ok(true);
+            }
+            assert_eq!(action, 2);
+            let mut n = self.0.lock().unwrap();
+            let pc = n.regs[32];
+            n.calls.push(pc);
+            if n.lose == Some(pc) {
+                return Err("lost loader receipt".into());
+            }
+            let a = [n.regs[10], n.regs[11], n.regs[12], n.regs[13], n.regs[14]];
+            if pc != 36 {
+                assert_eq!(a[0], BASE);
+            }
+            match pc {
+                0 => assert_eq!(
+                    &a[1..],
+                    &[
+                        n.config.options.header,
+                        n.config.options.opt0,
+                        n.config.options.opt1,
+                        n.config.controller,
+                    ]
+                ),
+                6 => n.flash[a[1] as usize..(a[1] + a[2]) as usize].fill(0xff),
+                12 => {
+                    let x = n.ilm[a[2] as usize..(a[2] + a[3]) as usize].to_vec();
+                    n.flash[a[1] as usize..(a[1] + a[3]) as usize].copy_from_slice(&x);
+                    if n.corrupt {
+                        n.flash[a[1] as usize] ^= 1;
+                    }
+                }
+                18 => {
+                    let x = n.flash[a[2] as usize..(a[2] + a[3]) as usize].to_vec();
+                    n.ilm[a[1] as usize..(a[1] + a[3]) as usize].copy_from_slice(&x);
+                }
+                24 => {
+                    let sector = if n.bad_erase_block { 8192u32 } else { SECTOR };
+                    let info = [SIZE, 256, sector, 0].map(u32::to_le_bytes).concat();
+                    n.ilm[WORK as usize..WORK as usize + 16].copy_from_slice(&info);
+                }
+                36 => {}
+                _ => panic!("unexpected entry {pc}"),
+            }
+            n.regs[10] = 0;
+            n.regs[32] = pc + 4;
+            n.regs[41] = (n.regs[41] & !0x1c0) | 0x40;
+            Ok(true)
+        }
+        async fn transact_v2_frame(
+            &self,
+            _: u8,
+            op: u8,
+            _: u8,
+            req: &[u8],
+            _: u64,
+        ) -> Result<Vec<u8>, String> {
+            let mut n = self.0.lock().unwrap();
+            match op {
+                rv32::READ_CPU | rv32::WRITE_CPU | 0x27 => {
+                    let len = req[0] as usize
+                        * u16::from_le_bytes(req[1..3].try_into().unwrap()) as usize;
+                    let addr = u32::from_le_bytes(req[3..7].try_into().unwrap()) as usize;
+                    assert!(len <= 1024);
+                    match op {
+                        rv32::WRITE_CPU => {
+                            n.ilm[addr..addr + len].copy_from_slice(&req[12..]);
+                            Ok(Vec::new())
+                        }
+                        rv32::READ_CPU => Ok(n.ilm[addr..addr + len].to_vec()),
+                        _ => {
+                            let offset = addr - BASE as usize;
+                            Ok(n.flash[offset..offset + len].to_vec())
+                        }
+                    }
+                }
+                rv32::REG_BATCH => {
+                    assert_eq!(req, rv32::batch(rv32::STOP));
+                    let mut ret = req[..2].to_vec();
+                    for reg in n.regs {
+                        ret.extend([0, 4]);
+                        ret.extend(reg.to_le_bytes());
+                    }
+                    Ok(ret)
+                }
+                rv32::WRITE_REGS => {
+                    const SPECIAL: [(u16, usize); 3] = [(0x7b1, 32), (0x300, 33), (0x7b0, 41)];
+                    for item in req[2..].as_chunks::<7>().0 {
+                        let reg = u16::from_le_bytes(item[1..3].try_into().unwrap());
+                        let idx = SPECIAL
+                            .iter()
+                            .find(|item| item.0 == reg)
+                            .map(|item| item.1)
+                            .unwrap_or_else(|| (reg - 0x1000) as usize);
+                        n.regs[idx] = u32::from_le_bytes(item[3..7].try_into().unwrap());
+                    }
+                    let mut ret = req[..2].to_vec();
+                    ret.resize(2 + (req.len() - 2) / 7, 0);
+                    Ok(ret)
+                }
+                0x30 => Ok(vec![0; 4]),
+                _ => panic!("unexpected operation {op:#x}"),
+            }
+        }
+    }
+
+    fn fixture() -> (Probe, Config, vflash::Sectors) {
+        let mut sectors = vflash::Sectors::new();
+        let mut data = vec![0xff; SECTOR as usize];
+        data[19..23].copy_from_slice(b"\x00#$\xff");
+        sectors.insert(BASE + SECTOR, data);
+        sectors.insert(BASE + 3 * SECTOR, vec![0xff; SECTOR as usize]);
+        (
+            Probe(Mutex::new(FakeNor::new(hpm5100()))),
+            hpm5100(),
+            sectors,
+        )
+    }
+
+    #[tokio::test]
+    async fn commits_requested_sectors_only_and_restores_context() {
+        let (probe, options, sectors) = fixture();
+        let before = probe.0.lock().unwrap().regs;
+        program(&probe, options, &sectors).await.unwrap();
+        let n = probe.0.lock().unwrap();
+        assert_eq!(n.regs, before);
+        assert!(n.ilm.iter().all(|&b| b == BEFORE));
+        assert_eq!(n.calls, [0, 24, 18, 6, 18, 12, 18, 6, 18, 36]);
+        assert!(n.flash[..4096].iter().all(|&b| b == 0));
+        assert_eq!(&n.flash[4096..8192], &sectors[&(BASE + SECTOR)]);
+        assert!(n.flash[8192..12288].iter().all(|&b| b == 0));
+        assert!(n.flash[12288..16384].iter().all(|&b| b == 0xff));
+    }
+
+    #[tokio::test]
+    async fn same_writer_programs_a_different_hpm_controller_profile() {
+        let config = resolve(
+            "hpm5361xcbx",
+            Request {
+                board: "hpm5300evk".into(),
+                options: None,
+            },
+        )
+        .unwrap();
+        let probe = Probe(Mutex::new(FakeNor::new(config)));
+        let (_, _, sectors) = fixture();
+        program(&probe, config, &sectors).await.unwrap();
+        let nor = probe.0.lock().unwrap();
+        assert_eq!(&nor.flash[4096..8192], &sectors[&(BASE + SECTOR)]);
+        assert_eq!(nor.calls.first(), Some(&0));
+        assert_eq!(nor.calls.last(), Some(&36));
+    }
+
+    #[tokio::test]
+    async fn bad_erase_block_never_erases_and_corruption_never_reports_success() {
+        let (probe, options, sectors) = fixture();
+        probe.0.lock().unwrap().bad_erase_block = true;
+        assert!(program(&probe, options, &sectors)
+            .await
+            .unwrap_err()
+            .contains("capacity or block size"));
+        assert_eq!(probe.0.lock().unwrap().calls, [0, 24, 36]);
+        let (probe, options, sectors) = fixture();
+        probe.0.lock().unwrap().corrupt = true;
+        assert!(program(&probe, options, &sectors)
+            .await
+            .unwrap_err()
+            .contains("readback mismatch"));
+    }
+
+    #[tokio::test]
+    async fn lost_erase_receipt_forbids_deinit_restore_and_further_writes() {
+        let (probe, options, sectors) = fixture();
+        probe.0.lock().unwrap().lose = Some(6);
+        assert!(program(&probe, options, &sectors)
+            .await
+            .unwrap_err()
+            .contains("completion unknown"));
+        let n = probe.0.lock().unwrap();
+        assert_eq!(n.calls, [0, 24, 18, 6]);
+        assert_eq!(&n.ilm[..LOADER.len()], LOADER);
+    }
+
+    #[tokio::test]
+    async fn framed_rsp_drives_flash_and_disconnect_discards_pending_bytes() {
+        use crate::gdb_server::{serve_session, GdbServerState, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn packet(stream: &mut tokio::io::DuplexStream, cmd: &[u8]) -> String {
+            let checksum = cmd.iter().fold(0u8, |x, &b| x.wrapping_add(b));
+            stream.write_all(b"$").await.unwrap();
+            stream.write_all(cmd).await.unwrap();
+            stream
+                .write_all(format!("#{checksum:02x}").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), b'+');
+            assert_eq!(stream.read_u8().await.unwrap(), b'$');
+            let mut reply = Vec::new();
+            loop {
+                let b = stream.read_u8().await.unwrap();
+                if b == b'#' {
+                    break;
+                }
+                reply.push(b);
+            }
+            let mut received = [0; 2];
+            stream.read_exact(&mut received).await.unwrap();
+            stream.write_all(b"+").await.unwrap();
+            String::from_utf8(reply).unwrap()
+        }
+
+        let (probe, _, _) = fixture();
+        let server = GdbServerState::default();
+        server.running.store(true, Ordering::Relaxed);
+        let (mut client, wire) = tokio::io::duplex(8192);
+        let drive = async {
+            assert!(packet(&mut client, b"qSupported")
+                .await
+                .contains("qXfer:memory-map:read+"));
+            let xml = packet(&mut client, b"qXfer:memory-map:read::0,400").await;
+            assert!(xml.contains(r#"type="flash" start="0x80000000""#));
+            assert!(xml.contains(r#"name="blocksize">0x1000"#));
+            assert_eq!(
+                packet(&mut client, b"vFlashErase:80001000,1000").await,
+                "OK"
+            );
+            assert_eq!(
+                packet(&mut client, b"vFlashWrite:80001007:\x00\xff}\x03}\x04}]").await,
+                "OK"
+            );
+            assert_eq!(packet(&mut client, b"c").await, "E01");
+            assert!(probe.0.lock().unwrap().calls.is_empty());
+            assert_eq!(packet(&mut client, b"vFlashDone").await, "OK");
+            assert_eq!(packet(&mut client, b"vFlashDone").await, "E01");
+            let offset = 0x1007;
+            assert_eq!(
+                &probe.0.lock().unwrap().flash[offset..offset + 5],
+                b"\x00\xff#$}"
+            );
+            assert_eq!(
+                packet(&mut client, b"vFlashErase:80002000,1000").await,
+                "OK"
+            );
+            drop(client);
+        };
+        let (clean, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve_session(wire, &probe, &server), drive)
+        })
+        .await
+        .unwrap();
+        assert!(clean);
+        assert_eq!(probe.0.lock().unwrap().calls, [0, 24, 18, 6, 18, 12, 36]);
+        assert_eq!(probe.0.lock().unwrap().flash[0x2000], 0);
+    }
+}
