@@ -92,6 +92,19 @@ export function listCortexPacks() {
   return invoke<CortexPackRecord[]>('cortex_pack_list', {});
 }
 
+export interface CortexSecurityViewSnapshot {
+  cswBefore: number;
+  secure: { msp: number; psp: number; vtor: number };
+  nonSecure: { msp: number; psp: number; vtor: number };
+}
+
+/** The caller holds the programming lease, has halted the core and chose the AP. */
+export function readCortexSecurityViews(sessionId: number, clockHz: number, ap: number, transport: 'swd' | 'jtag' = 'swd') {
+  return invoke<CortexSecurityViewSnapshot>('cortex_security_snapshot', {
+    sessionId, clockHz, ap, transport,
+  });
+}
+
 export function pendingCortexQuery() {
   return invoke<CortexPendingQuery | null>('cortex_query_pending', {});
 }
