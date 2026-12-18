@@ -1396,8 +1396,10 @@ impl<'a> Arm<'a> {
         let status = self
             .word(DAUTHSTATUS)
             .map_err(|error| format!("Cannot read DAUTHSTATUS for secure debug access: {error}"))?;
-        let spiden_impl = status & (1 << 8) != 0;
-        let spiden_enabled = status & (1 << 9) != 0;
+        // Secure invasive debug occupies the SID field at bits [5:4].
+        // OpenOCD identifies a TrustZone core with this same 0x30 mask.
+        let spiden_impl = status & (1 << 4) != 0;
+        let spiden_enabled = status & (1 << 5) != 0;
         let dbgen_impl = status & 1 != 0;
         let dbgen_enabled = status & 2 != 0;
         match state {

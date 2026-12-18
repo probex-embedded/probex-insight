@@ -374,7 +374,7 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
     }];
     settings.security_state = Some(CortexSecurityState::Secure);
     let state = Arc::new(Mutex::new(MockState::new(&loader)));
-    state.lock().unwrap().dauthstatus = (1 << 8) | (1 << 9);
+    state.lock().unwrap().dauthstatus = (1 << 4) | (1 << 5);
     let bridge = CortexWireBridge::new(MockFirmware {
         state: state.clone(),
     });
@@ -407,7 +407,7 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
         .unwrap();
     denied.security_state = Some(CortexSecurityState::Secure);
     let denied_state = Arc::new(Mutex::new(MockState::new(&loader)));
-    denied_state.lock().unwrap().dauthstatus = 1 << 8;
+    denied_state.lock().unwrap().dauthstatus = 1 << 4;
     let error = program(
         Box::new(CortexWireBridge::new(MockFirmware {
             state: denied_state.clone(),

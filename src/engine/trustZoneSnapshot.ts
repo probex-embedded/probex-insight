@@ -44,12 +44,12 @@ export function decodeTrustZoneSnapshot(reads: TrustZoneReads): RegisterInfo[] {
     rows.push(row('DAUTHSTATUS', auth, [
       { name: 'DBGEN_IMP', bitRange: '0', value: bit(auth, 0), description: 'Non-secure invasive debug implemented' },
       { name: 'DBGEN_EN', bitRange: '1', value: bit(auth, 1), description: 'Non-secure invasive debug enabled' },
-      { name: 'NIDEN_IMP', bitRange: '4', value: bit(auth, 4), description: 'Non-secure non-invasive debug implemented' },
-      { name: 'NIDEN_EN', bitRange: '5', value: bit(auth, 5), description: 'Non-secure non-invasive debug enabled' },
-      { name: 'SPIDEN_IMP', bitRange: '8', value: bit(auth, 8), description: 'Secure invasive debug implemented' },
-      { name: 'SPIDEN_EN', bitRange: '9', value: bit(auth, 9), description: 'Secure invasive debug enabled' },
-      { name: 'SPNIDEN_IMP', bitRange: '12', value: bit(auth, 12), description: 'Secure non-invasive debug implemented' },
-      { name: 'SPNIDEN_EN', bitRange: '13', value: bit(auth, 13), description: 'Secure non-invasive debug enabled' },
+      { name: 'NIDEN_IMP', bitRange: '2', value: bit(auth, 2), description: 'Non-secure non-invasive debug implemented' },
+      { name: 'NIDEN_EN', bitRange: '3', value: bit(auth, 3), description: 'Non-secure non-invasive debug enabled' },
+      { name: 'SPIDEN_IMP', bitRange: '4', value: bit(auth, 4), description: 'Secure invasive debug implemented' },
+      { name: 'SPIDEN_EN', bitRange: '5', value: bit(auth, 5), description: 'Secure invasive debug enabled' },
+      { name: 'SPNIDEN_IMP', bitRange: '6', value: bit(auth, 6), description: 'Secure non-invasive debug implemented' },
+      { name: 'SPNIDEN_EN', bitRange: '7', value: bit(auth, 7), description: 'Secure non-invasive debug enabled' },
     ]));
   }
 

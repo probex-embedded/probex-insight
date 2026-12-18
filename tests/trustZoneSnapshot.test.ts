@@ -17,7 +17,7 @@ test('decodes observed TrustZone permissions, SAU and SecureFault state', () => 
   view.setUint32(20, 0x18, true); // AUVIOL + INVTRAN
   view.setUint32(24, 0x20004000, true);
   const rows = decodeTrustZoneSnapshot({
-    dauthstatus: u32((1 << 8) | (1 << 9) | (1 << 0) | (1 << 1)),
+    dauthstatus: u32((1 << 4) | (1 << 5) | (1 << 0) | (1 << 1)),
     aircr: u32(1 << 13),
     block,
   });
