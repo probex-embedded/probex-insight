@@ -45,6 +45,7 @@ struct MockState {
     debug_enabled: bool,
     dfsr: u32,
     code_base: Option<u32>,
+    dauthstatus: u32,
     loader: LoaderShape,
     init_calls: usize,
     erase_calls: usize,
@@ -62,6 +63,7 @@ impl MockState {
             debug_enabled: false,
             dfsr: 0,
             code_base: None,
+            dauthstatus: 0,
             loader: LoaderShape {
                 init: loader.init,
                 uninit: loader.uninit,
@@ -111,6 +113,9 @@ impl MockState {
         }
         if address == CPUID && length == 4 {
             return CPUID_M4.to_le_bytes().to_vec();
+        }
+        if address == 0xe000_efe8 && length == 4 {
+            return self.dauthstatus.to_le_bytes().to_vec();
         }
         if let Some(offset) = address.checked_sub(FLASH_START) {
             if offset as usize + length <= self.flash.len() {

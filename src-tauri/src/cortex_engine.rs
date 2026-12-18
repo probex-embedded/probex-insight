@@ -8,7 +8,9 @@ use crate::cortex_core::{core_profile, CortexCoreProfile, FeatureSupport};
 use crate::probex_usb::ProbeXUsbState;
 use probex_cortex::catalog::Catalog;
 use probex_cortex::profile::Profile;
-use probex_cortex::programmer::{program, program_sequence, ArmLink, FlashMethod, Progress};
+use probex_cortex::programmer::{
+    program, program_sequence, ArmLink, CortexSecurityState, FlashMethod, Progress,
+};
 use probex_cortex::{Range, Segment};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -392,6 +394,12 @@ fn run_engine(
         request.ap,
         None,
     )?;
+    settings.security_state = match request.security_state.as_deref() {
+        Some("disabled") => Some(CortexSecurityState::Disabled),
+        Some("secure") => Some(CortexSecurityState::Secure),
+        Some("non-secure") => Some(CortexSecurityState::NonSecure),
+        _ => None,
+    };
     if let Some(targetsel) = request.swd_targetsel {
         if targetsel & 1 == 0 {
             return Err("SWD TARGETSEL must have bit 0 set".into());
