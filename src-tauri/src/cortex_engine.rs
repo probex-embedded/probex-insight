@@ -5,7 +5,7 @@ use crate::cortex_bridge::{
     exchange_channel, ChannelExchange, CortexWireBridge, ExchangeReply, FrameRequest,
 };
 use crate::cortex_core::{core_profile, CortexCoreProfile, FeatureSupport};
-use crate::cortex_security::{read_security_views, ApViewControl, SecurityViewSnapshot};
+use crate::cortex_security::{read_security_views, ApPort, SecurityViewSnapshot};
 use crate::probex_usb::ProbeXUsbState;
 use probex_core::ArmDapBatchTransport;
 use probex_cortex::catalog::Catalog;
@@ -75,6 +75,7 @@ pub async fn cortex_security_snapshot(
     session_id: u32,
     clock_hz: u32,
     ap: u8,
+    ap_base: Option<u64>,
     transport: Option<String>,
 ) -> Result<SecurityViewSnapshot, String> {
     let transport = match transport
@@ -102,13 +103,8 @@ pub async fn cortex_security_snapshot(
         .name("cortex-security-snapshot".into())
         .spawn(move || {
             let mut bridge = CortexWireBridge::new(exchange);
-            let result = read_security_views(
-                &mut bridge,
-                ApViewControl::SpidenBit23,
-                transport,
-                clock_hz,
-                ap,
-            );
+            let port = ap_base.map_or(ApPort::AdiV5(ap), ApPort::AdiV6);
+            let result = read_security_views(&mut bridge, transport, clock_hz, port);
             let _ = done_tx.send(result);
         })
         .map_err(|error| format!("Unable to start Cortex security snapshot: {error}"))?;

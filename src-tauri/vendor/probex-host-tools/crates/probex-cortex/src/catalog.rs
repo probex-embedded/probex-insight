@@ -26,7 +26,7 @@ use super::flm::{Loader, PinnedLayout};
 use super::{number, Range};
 pub use crate::types::read_file;
 pub use crate::types::{Bank, DfpFlashBlock, DfpFlashRegion};
-use crate::types::{Origin, Source};
+use crate::types::{FlashOwnership, Origin, Source};
 
 const MAX_DESCRIPTION: usize = 32 * 1024 * 1024;
 const MAX_LOADER: usize = 8 * 1024 * 1024;
@@ -764,6 +764,7 @@ impl Device {
             board_profile: None,
             internal_board_flash: false,
             loader: STM32H7RS_BOOT.0.into(),
+            ownership: FlashOwnership::Unknown,
             origin: Origin::Stm32H7RsBoot,
         });
         for (index, (part, board, chip, bytes)) in STM32H7RS_XSPI.iter().enumerate() {
@@ -785,6 +786,7 @@ impl Device {
                 board_profile: Some(format!("{board} · {name}")),
                 internal_board_flash: false,
                 loader: format!("{board}-{chip}.FLM"),
+                ownership: FlashOwnership::Unknown,
                 origin: Origin::Stm32H7RsXspi(index),
             });
         }
@@ -828,6 +830,7 @@ impl Device {
             board_profile: None,
             internal_board_flash: false,
             loader: STM32H7_FLASH[index].0.into(),
+            ownership: FlashOwnership::Unknown,
             origin: Origin::Stm32H7(index),
         });
     }
@@ -873,6 +876,7 @@ impl Device {
             board_profile: None,
             internal_board_flash: false,
             loader: STM32_RADIO_FLASH[index].0.into(),
+            ownership: FlashOwnership::Unknown,
             origin: Origin::Stm32Radio(index),
         });
     }
@@ -904,6 +908,7 @@ impl Device {
             board_profile: None,
             internal_board_flash: false,
             loader: STM32_RADIO_FLASH[index].0.into(),
+            ownership: FlashOwnership::Unknown,
             origin: Origin::Stm32Radio(index),
         });
     }
@@ -929,6 +934,7 @@ impl Device {
             board_profile: None,
             internal_board_flash: false,
             loader: STM32U3A6_FILE.into(),
+            ownership: FlashOwnership::Unknown,
             origin: Origin::Stm32U3a6,
         });
     }
@@ -982,6 +988,7 @@ impl Device {
             board_profile: None,
             internal_board_flash: false,
             loader: stm32f1_algorithm(id).0.into(),
+            ownership: FlashOwnership::Unknown,
             origin: Origin::Stm32F1(id),
         });
     }
@@ -1046,6 +1053,7 @@ impl Device {
             board_profile: None,
             internal_board_flash: false,
             loader: RA_FACI[index].0.into(),
+            ownership: FlashOwnership::Unknown,
             origin: Origin::RenesasFaci(index),
         };
         self.flash_regions
@@ -1229,6 +1237,7 @@ impl Catalog {
                         board_profile: None,
                         internal_board_flash: false,
                         loader: String::new(),
+                        ownership: FlashOwnership::Unknown,
                         origin: Origin::External(0),
                     }],
                 }]
@@ -1321,6 +1330,7 @@ impl Catalog {
                 board_profile: None,
                 internal_board_flash: false,
                 loader: String::new(),
+                ownership: FlashOwnership::Unknown,
                 origin: Origin::Psoc6,
             }],
         };
@@ -1728,6 +1738,8 @@ impl Catalog {
             secure.size = Some(flash.size);
             secure.default = false;
             secure.loader = RT685_AUD_SECURE_FILE.into();
+            secure.ownership = FlashOwnership::Secure;
+            bank.ownership = FlashOwnership::NonSecure;
             secure.origin = Origin::Rt685AudSecure;
             device.banks.push(secure);
         }
@@ -1762,6 +1774,7 @@ impl Catalog {
                             board_profile: Some(board.nor.into()),
                             internal_board_flash: false,
                             loader: board.filename.into(),
+                            ownership: FlashOwnership::Unknown,
                             origin: Origin::Rt11xx(index),
                         });
                         (
@@ -1875,6 +1888,12 @@ impl Catalog {
                             setup: None,
                             board_profile: None,
                             internal_board_flash: false,
+                            ownership: match index {
+                                GD32_W515_NORMAL => FlashOwnership::Disabled,
+                                GD32_W515_NS => FlashOwnership::NonSecure,
+                                GD32_W515_SECURE => FlashOwnership::Secure,
+                                _ => FlashOwnership::Unknown,
+                            },
                             loader: GD32_MAIN_FLASH[index].1.into(),
                             origin: Origin::Gd32MainFlash(index),
                         });
@@ -1916,6 +1935,7 @@ impl Catalog {
                 board_profile: None,
                 internal_board_flash: false,
                 loader: GD32_MAIN_FLASH[index].1.into(),
+                ownership: FlashOwnership::Unknown,
                 origin: Origin::Gd32MainFlash(index),
             };
             if index == GD32_F4_SINGLE {
@@ -1988,6 +2008,7 @@ impl Catalog {
                 board_profile: None,
                 internal_board_flash: false,
                 loader: RA_LOW_POWER[index].0.into(),
+                ownership: FlashOwnership::Unknown,
                 origin: Origin::RenesasLowPower(index),
             });
         }
@@ -2034,6 +2055,7 @@ impl Catalog {
                 board_profile: None,
                 internal_board_flash: false,
                 loader: RA8_MRAM_FILE.into(),
+                ownership: FlashOwnership::Unknown,
                 origin: Origin::RenesasRa8Mram,
             });
         }
@@ -2062,6 +2084,7 @@ impl Catalog {
                 board_profile: None,
                 internal_board_flash: false,
                 loader: loader.filename.into(),
+                ownership: FlashOwnership::Unknown,
                 origin: Origin::NsingFlash(index),
             });
         }
@@ -2093,6 +2116,7 @@ impl Catalog {
                 board_profile: None,
                 internal_board_flash: false,
                 loader: profile.filename.into(),
+                ownership: FlashOwnership::Unknown,
                 origin: Origin::XhscEfm(index),
             });
         }
@@ -2118,6 +2142,7 @@ impl Catalog {
                 board_profile: None,
                 internal_board_flash: false,
                 loader: NSING_H76_FILE.into(),
+                ownership: FlashOwnership::Unknown,
                 origin: Origin::NsingH76,
             });
         }
@@ -2145,6 +2170,7 @@ impl Catalog {
                     board_profile: Some(profile),
                     internal_board_flash: false,
                     loader: format!("{board}-{chip}.FLM"),
+                    ownership: FlashOwnership::Unknown,
                     origin: Origin::Stm32N6(index),
                 });
             }
@@ -2517,6 +2543,7 @@ impl PinnedDevice {
                 setup: None,
                 board_profile: None,
                 internal_board_flash: false,
+                ownership: FlashOwnership::from_label(&self.source),
                 loader: self.source.clone(),
                 origin,
             }],
@@ -2811,6 +2838,7 @@ fn flashinfo(node: Node<'_, '_>) -> Result<DfpFlashRegion, String> {
     }
     let region = Range::new(start, u32::try_from(end - u64::from(start)).map_err(show)?)?;
     Ok(DfpFlashRegion {
+        ownership: FlashOwnership::from_label(&name),
         name,
         region,
         page_size,
@@ -3023,10 +3051,15 @@ fn parse_pdsc(
                         (Some(work), _) => Some(work),
                         (None, system) => system,
                     };
+                    let memory_label = memory
+                        .iter()
+                        .find(|(_, (region, _, flash, _))| *flash && region.start == declared.start)
+                        .map_or("", |(id, _)| id.as_str());
+                    let bank_name = board.unwrap_or(basename);
                     banks.insert(
                         (declared.start, loader.to_owned()),
                         Bank {
-                            name: board.unwrap_or(basename).to_owned(),
+                            name: bank_name.to_owned(),
                             start: declared.start,
                             size: Some(actual),
                             default: affirmative(item.attribute("default")),
@@ -3034,6 +3067,11 @@ fn parse_pdsc(
                             setup: None,
                             board_profile: board.map(str::to_owned),
                             internal_board_flash: affirmative(item.attribute("probeInternalFlash")),
+                            ownership: FlashOwnership::from_labels(&[
+                                bank_name,
+                                basename,
+                                memory_label,
+                            ]),
                             loader: loader.replace('\\', "/"),
                             origin: Origin::External(0),
                         },
@@ -3148,12 +3186,14 @@ fn parse_jlink(doc: &Document<'_>) -> Result<Vec<Device>, String> {
                 {
                     continue;
                 }
+                let bank_name = format!(
+                    "{} · {}",
+                    bank.attribute("Name").unwrap_or("Flash"),
+                    entry.attribute("Name").unwrap_or("Default")
+                );
+                let ownership = FlashOwnership::from_labels(&[&bank_name, loader]);
                 banks.push(Bank {
-                    name: format!(
-                        "{} · {}",
-                        bank.attribute("Name").unwrap_or("Flash"),
-                        entry.attribute("Name").unwrap_or("Default")
-                    ),
+                    name: bank_name,
                     start,
                     size: entry
                         .attribute("MaxSize")
@@ -3168,6 +3208,7 @@ fn parse_jlink(doc: &Document<'_>) -> Result<Vec<Device>, String> {
                         .map(str::to_owned),
                     board_profile: None,
                     internal_board_flash: false,
+                    ownership,
                     loader: loader.replace('\\', "/"),
                     origin: Origin::External(0),
                 });
@@ -3339,6 +3380,7 @@ mod tests {
                     let loader = catalog.loader(bank)?;
                     let script = device.default_script()?;
                     let settings = Settings {
+                        security_state: None,
                         debugger: String::new(),
                         core: device.core.clone(),
                         clock_hz: 1_000_000,

@@ -27,6 +27,7 @@ pub fn plan(
     erase: &[Range],
     settings: &Settings,
 ) -> Result<Vec<Sector>, String> {
+    check_flash_ownership(flash.ownership, settings.security_state, &flash.name)?;
     check_script(settings.script.as_ref())?;
     if flash.page_size == 0 || (image.is_empty() && erase.is_empty()) {
         return Err("DFP Flash requires page geometry and a non-empty operation".into());
@@ -156,6 +157,7 @@ pub fn program_attached(
     report: &mut dyn FnMut(Progress),
 ) -> Result<(), String> {
     let script = settings.script.as_ref();
+    arm.apply_security_view(settings.security_state)?;
     arm.check_core(&settings.core)?;
     arm.halt()?;
     arm.hook(script, "AfterHalt", globals, report)?;

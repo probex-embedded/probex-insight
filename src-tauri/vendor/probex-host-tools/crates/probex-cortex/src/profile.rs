@@ -92,23 +92,38 @@ impl Profile {
     }
 
     pub fn default_bank(&self, address: Option<u32>, link: ArmLink) -> Result<&Bank, String> {
+        self.select_bank(address, link, None)
+    }
+
+    fn select_bank(
+        &self,
+        address: Option<u32>,
+        link: ArmLink,
+        state: Option<programmer::CortexSecurityState>,
+    ) -> Result<&Bank, String> {
         let suitable = |bank: &&Bank| {
             (match link {
                 ArmLink::Swd => true,
                 ArmLink::Jtag { bypass_ir_bits } => bank.supports_jtag_flash(bypass_ir_bits),
             }) && address.is_none_or(|base| base == bank.start)
         };
-        let mut candidates = self.device().banks.iter().filter(suitable);
-        let first = candidates.next().ok_or("No compatible Flash bank")?;
-        if candidates.next().is_none() {
-            return Ok(first);
-        }
-        let mut defaults = self
-            .device()
-            .banks
+        let matching: Vec<&Bank> = self.device().banks.iter().filter(suitable).collect();
+        let Some(first) = matching.first() else {
+            return Err("No compatible Flash bank".into());
+        };
+        let compatible: Vec<&Bank> = matching
             .iter()
-            .filter(suitable)
-            .filter(|bank| bank.default);
+            .copied()
+            .filter(|bank| programmer::flash_ownership_matches(bank.ownership, state))
+            .collect();
+        if compatible.is_empty() {
+            programmer::check_flash_ownership(first.ownership, state, &first.name)?;
+            return Err("No compatible Flash bank".into());
+        }
+        if compatible.len() == 1 {
+            return Ok(compatible[0]);
+        }
+        let mut defaults = compatible.iter().copied().filter(|bank| bank.default);
         if let Some(bank) = defaults.next() {
             if defaults.next().is_none() {
                 return Ok(bank);
@@ -163,14 +178,33 @@ impl Profile {
             script.has("DfpFlashEraseSetup") || script.has("DfpFlashProgramSetup")
         });
         if needs_sequence {
-            let mut regions = device
+            let matching: Vec<_> = device
                 .dfp_flash
                 .iter()
-                .filter(|flash| bank_base.is_none_or(|base| flash.region.start == base));
-            let flash = regions.next().ok_or("No matching DFP Flash region")?;
-            if regions.next().is_some() {
-                return Err("Multiple DFP Flash regions match. Select --flash-base.".into());
-            }
+                .filter(|flash| bank_base.is_none_or(|base| flash.region.start == base))
+                .collect();
+            let Some(first) = matching.first() else {
+                return Err("No matching DFP Flash region".into());
+            };
+            let compatible: Vec<_> = matching
+                .iter()
+                .copied()
+                .filter(|flash| {
+                    programmer::flash_ownership_matches(flash.ownership, settings.security_state)
+                })
+                .collect();
+            let flash = match compatible.as_slice() {
+                [flash] => *flash,
+                [] => {
+                    programmer::check_flash_ownership(
+                        first.ownership,
+                        settings.security_state,
+                        &first.name,
+                    )?;
+                    return Err("No matching DFP Flash region".into());
+                }
+                _ => return Err("Multiple DFP Flash regions match. Select --flash-base.".into()),
+            };
             settings.ram = device
                 .banks
                 .iter()
@@ -188,7 +222,7 @@ impl Profile {
                 .collect();
             return Ok(FlashMethod::Sequence(flash.clone()));
         }
-        let bank = self.default_bank(bank_base, settings.link)?;
+        let bank = self.select_bank(bank_base, settings.link, settings.security_state)?;
         let loader = self.catalog.loader(bank)?;
         settings.ram = bank.ram;
         settings.stack_bytes = programmer::default_stack(&loader, bank.ram);
@@ -236,5 +270,96 @@ impl Profile {
                 report,
             ),
         }
+    }
+}
+
+#[cfg(all(test, feature = "bundled-catalog"))]
+mod tests {
+    use super::*;
+    use crate::programmer::CortexSecurityState;
+
+    const GD32_NS_BASE: u32 = 0x0800_0000;
+    const GD32_SECURE_BASE: u32 = 0x0c00_0000;
+
+    #[test]
+    fn secure_flash_ownership_selects_and_checks_the_matching_view() {
+        let profile = Profile::load("GD32W515PIQ6", Some("GigaDevice"), None, None).unwrap();
+        let mut secure = profile
+            .settings("test".into(), 1_000_000, ArmLink::Swd, None, None)
+            .unwrap();
+        secure.security_state = Some(CortexSecurityState::Secure);
+        let FlashMethod::Flm(_, bank) = profile
+            .flash_method(&mut secure, Some(GD32_SECURE_BASE))
+            .unwrap()
+        else {
+            panic!("expected FLM");
+        };
+        assert_eq!(bank.start, GD32_SECURE_BASE);
+        assert_eq!(bank.ownership, crate::types::FlashOwnership::Secure);
+
+        let error = profile
+            .flash_method(&mut secure, Some(GD32_NS_BASE))
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("cannot program it in the Secure state"),
+            "{error}"
+        );
+
+        let mut nonsecure = profile
+            .settings("test".into(), 1_000_000, ArmLink::Swd, None, None)
+            .unwrap();
+        nonsecure.security_state = Some(CortexSecurityState::NonSecure);
+        let FlashMethod::Flm(_, bank) = profile
+            .flash_method(&mut nonsecure, Some(GD32_NS_BASE))
+            .unwrap()
+        else {
+            panic!("expected FLM");
+        };
+        assert!(bank.name.contains("Non-secure"), "{}", bank.name);
+        assert_eq!(
+            bank.ownership,
+            crate::types::FlashOwnership::NonSecure
+        );
+
+        let mut disabled = profile
+            .settings("test".into(), 1_000_000, ArmLink::Swd, None, None)
+            .unwrap();
+        disabled.security_state = Some(CortexSecurityState::Disabled);
+        let FlashMethod::Flm(_, bank) = profile
+            .flash_method(&mut disabled, Some(GD32_NS_BASE))
+            .unwrap()
+        else {
+            panic!("expected FLM");
+        };
+        assert!(bank.name.contains("TrustZone off"), "{}", bank.name);
+        assert!(profile.flash_method(&mut disabled, Some(GD32_SECURE_BASE)).is_err());
+    }
+
+    #[test]
+    fn programming_plan_refuses_flash_owned_by_the_other_security_view() {
+        let profile = Profile::load("GD32W515PIQ6", Some("GigaDevice"), None, None).unwrap();
+        let mut secure = profile
+            .settings("test".into(), 1_000_000, ArmLink::Swd, None, None)
+            .unwrap();
+        secure.security_state = Some(CortexSecurityState::Secure);
+        let FlashMethod::Flm(loader, bank) = profile
+            .flash_method(&mut secure, Some(GD32_SECURE_BASE))
+            .unwrap()
+        else {
+            panic!("expected FLM");
+        };
+        let segments = vec![crate::Segment {
+            region: crate::Range::new(GD32_SECURE_BASE, 16).unwrap(),
+            bytes: vec![0xff; 16],
+        }];
+        secure.security_state = Some(CortexSecurityState::NonSecure);
+        let error = programmer::plan(&loader, &bank, &segments, &[], &secure)
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("cannot program it in the Non-secure state"),
+            "{error}"
+        );
     }
 }

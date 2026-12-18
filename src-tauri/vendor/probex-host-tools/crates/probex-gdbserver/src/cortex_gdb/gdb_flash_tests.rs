@@ -10,6 +10,7 @@ use probex_core::{FirmwareStatus, Session, TransportError, TunnelTransport};
 use super::*;
 use probex_cortex::{
     catalog::{Catalog, DfpFlashBlock, DfpFlashRegion},
+    types::FlashOwnership,
     development_boards,
     flm::Loader,
     programmer::{ArmLink, DfpInputs},
@@ -1116,6 +1117,7 @@ fn gdb_load_runs_dfp_programming_sequences_and_readback() {
         }
     "#;
     let flash = DfpFlashRegion {
+        ownership: FlashOwnership::Unknown,
         name: "DFP test geometry".into(),
         region: Range::new(0x1000, 48).unwrap(),
         page_size: 4,

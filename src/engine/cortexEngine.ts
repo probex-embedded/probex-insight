@@ -99,9 +99,15 @@ export interface CortexSecurityViewSnapshot {
 }
 
 /** The caller holds the programming lease, has halted the core and chose the AP. */
-export function readCortexSecurityViews(sessionId: number, clockHz: number, ap: number, transport: 'swd' | 'jtag' = 'swd') {
+export function readCortexSecurityViews(
+  sessionId: number,
+  clockHz: number,
+  ap: number,
+  transport: 'swd' | 'jtag' = 'swd',
+  apBase?: number,
+) {
   return invoke<CortexSecurityViewSnapshot>('cortex_security_snapshot', {
-    sessionId, clockHz, ap, transport,
+    sessionId, clockHz, ap, apBase, transport,
   });
 }
 

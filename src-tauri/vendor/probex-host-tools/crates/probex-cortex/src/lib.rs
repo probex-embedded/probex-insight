@@ -10,7 +10,7 @@ pub use image::Segment;
 pub use object;
 pub use probex_script::Script;
 pub use programmer::{DfpQuery, Progress, QueryKind};
-pub use types::{is_cortex_m, number, read_file, Range};
+pub use types::{is_cortex_m, number, read_file, ApViewControl, FlashOwnership, Range, SecurityView};
 #[cfg(feature = "catalog")]
 pub mod catalog;
 #[cfg(feature = "bundled-catalog")]

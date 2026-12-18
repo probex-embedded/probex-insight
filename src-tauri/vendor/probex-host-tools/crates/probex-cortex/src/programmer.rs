@@ -22,7 +22,7 @@ pub use super::dfp_files::Inputs as DfpInputs;
 use super::{
     flm::Loader,
     image::{self, Segment},
-    types::{Bank, DfpFlashRegion},
+    types::{ApViewControl, Bank, DfpFlashRegion, FlashOwnership, SecurityView},
     Range,
 };
 
@@ -32,6 +32,10 @@ pub mod dfp_flash;
 mod dfp_runtime;
 pub use dfp_flash::{prepare_sequence, program_sequence, program_sequence_with_cancel};
 
+const AP_CSW: u8 = 0x00;
+const AP_IDR: u8 = 0xfc;
+const ADIV6_AP_CSW: u64 = 0xd00;
+const ADIV6_AP_IDR: u64 = 0xdfc;
 const DHCSR: u32 = 0xe000_edf0;
 const DFSR: u32 = 0xe000_ed30;
 const CPUID: u32 = 0xe000_ed00;
@@ -69,6 +73,60 @@ pub enum CortexSecurityState {
     Disabled,
     Secure,
     NonSecure,
+}
+
+impl CortexSecurityState {
+    /// Translate the selected programming state into an AP transaction view.
+    /// `Disabled` leaves the AP view untouched.
+    pub const fn security_view(self) -> Option<SecurityView> {
+        match self {
+            Self::Disabled => None,
+            Self::Secure => Some(SecurityView::Secure),
+            Self::NonSecure => Some(SecurityView::NonSecure),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "TrustZone-disabled",
+            Self::Secure => "Secure",
+            Self::NonSecure => "Non-secure",
+        }
+    }
+}
+
+/// Whether a catalog Flash region can hold the selected security state.
+/// `Unknown` ownership is allowed because many TrustZone parts partition
+/// their Flash at runtime rather than declaring it in the DFP.
+pub fn flash_ownership_matches(
+    ownership: FlashOwnership,
+    state: Option<CortexSecurityState>,
+) -> bool {
+    match (state, ownership) {
+        (None, _) | (_, FlashOwnership::Unknown) => true,
+        (Some(CortexSecurityState::Disabled), FlashOwnership::Disabled) => true,
+        (Some(CortexSecurityState::Secure), FlashOwnership::Secure) => true,
+        (Some(CortexSecurityState::NonSecure), FlashOwnership::NonSecure) => true,
+        _ => false,
+    }
+}
+
+/// Refuse to erase or program a Flash region whose catalog ownership conflicts
+/// with the explicitly selected security state.
+pub fn check_flash_ownership(
+    ownership: FlashOwnership,
+    state: Option<CortexSecurityState>,
+    region: &str,
+) -> Result<(), String> {
+    if flash_ownership_matches(ownership, state) {
+        return Ok(());
+    }
+    let requested = state.map_or("unspecified", CortexSecurityState::label);
+    Err(format!(
+        "{region} is {} Flash (catalog ownership: {}); cannot program it in the {requested} state",
+        ownership.label(),
+        ownership.label()
+    ))
 }
 
 pub struct Settings {
@@ -281,6 +339,7 @@ pub fn plan(
     erase: &[Range],
     settings: &Settings,
 ) -> Result<FlashPlan, String> {
+    check_flash_ownership(bank.ownership, settings.security_state, &bank.name)?;
     let (flash, layout) = flm_layout(loader, bank, settings)?;
     image::validate(segments)?;
     let limit = flash_transaction_limit(bank);
@@ -382,6 +441,10 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+fn state_label(state: Option<CortexSecurityState>) -> &'static str {
+    state.map_or("default", CortexSecurityState::label)
+}
+
 fn combine(
     result: Result<(), String>,
     cleanup: Result<(), String>,
@@ -411,6 +474,9 @@ pub struct Arm<'a> {
     dfp_files: DfpFiles,
     dfp_ports: DebugPorts,
     dfp_algorithm: Option<(Loader, Range)>,
+    ap_view_saved: Option<(ApPort, u32)>,
+    ap_view_control: Option<ApViewControl>,
+    ap_view_applied: Option<(ApPort, SecurityView)>,
 }
 
 impl Drop for Arm<'_> {
@@ -424,6 +490,12 @@ impl Drop for Arm<'_> {
             let _ = self.wire.release_transport();
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApPort {
+    V1(u8),
+    V2(u64),
 }
 
 #[derive(Default)]
@@ -507,6 +579,7 @@ impl<'a> Arm<'a> {
             globals,
             report,
         } = hooks;
+        self.apply_security_view(settings.security_state)?;
         self.check_identity(loader, dpidr)?;
         self.check_core(if loader.fixed.is_some() {
             "Cortex-M0+"
@@ -732,6 +805,9 @@ impl<'a> Arm<'a> {
             dfp_files: DfpFiles::default(),
             dfp_ports: DebugPorts::default(),
             dfp_algorithm: None,
+            ap_view_saved: None,
+            ap_view_control: None,
+            ap_view_applied: None,
         }
     }
 
@@ -758,6 +834,9 @@ impl<'a> Arm<'a> {
             dfp_files: DfpFiles::default(),
             dfp_ports: DebugPorts::default(),
             dfp_algorithm: None,
+            ap_view_saved: None,
+            ap_view_control: None,
+            ap_view_applied: None,
         }
     }
 
@@ -1005,6 +1084,7 @@ impl<'a> Arm<'a> {
         result: Result<(), String>,
     ) -> Result<(), String> {
         let disconnect = self.hook(script, "OnDisconnectTarget", globals, report);
+        let restore_view = self.restore_security_view();
         let release = if self.reset_asserted {
             self.reset(ArmNresetOp::Release).map(|_| ())
         } else {
@@ -1012,9 +1092,10 @@ impl<'a> Arm<'a> {
         };
         let result = combine(
             combine(result, disconnect, "OnDisconnectTarget"),
-            release,
-            "Releasing nRESET",
+            restore_view,
+            "Restoring the AP security view",
         );
+        let result = combine(result, release, "Releasing nRESET");
         if self.jtag_started || self.swj_used {
             self.jtag_started = false;
             self.swj_used = false;
@@ -1382,6 +1463,139 @@ impl<'a> Arm<'a> {
             }
         }
         Ok(())
+    }
+
+    fn ap_port(&self) -> ApPort {
+        self.dfp_ports
+            .apv2
+            .map_or(ApPort::V1(self.ap), ApPort::V2)
+    }
+
+    fn ap_register(
+        &mut self,
+        port: ApPort,
+        offset_v1: u8,
+        offset_v2: u64,
+        write: Option<u32>,
+    ) -> Result<u32, String> {
+        let read = write.is_none();
+        let value = write.unwrap_or(0);
+        let op = match port {
+            ApPort::V1(ap) => ArmDapBatchOp::Register {
+                ap: Some(ap),
+                read,
+                offset: offset_v1,
+                value,
+                ignore_fault: false,
+            },
+            ApPort::V2(base) => {
+                if base & 0xfff != 0 {
+                    return Err("APv2 base address must be 4 KiB aligned".into());
+                }
+                let address = base
+                    .checked_add(offset_v2)
+                    .ok_or("APv2 register address overflow")?;
+                ArmDapBatchOp::AccessPortV2 {
+                    read,
+                    address,
+                    value,
+                }
+            }
+        };
+        let caps = self.dfp_capabilities()?;
+        let transport = self.link.batch_transport();
+        if !caps.supports(transport, op) {
+            return Err(match port {
+                ApPort::V1(_) => {
+                    "Debugger firmware cannot access AP registers through DFP batches".into()
+                }
+                ApPort::V2(_) => "Debugger firmware cannot access APv2 registers".into(),
+            });
+        }
+        let items = self.dfp_batch(&[op])?;
+        let item = items
+            .first()
+            .ok_or("AP register access returned no result")?;
+        Ok(item.value as u32)
+    }
+
+    /// Map the selected security state onto the AP's transaction view.
+    /// The original CSW is restored when the session disconnects or on failure.
+    fn apply_security_view(&mut self, state: Option<CortexSecurityState>) -> Result<(), String> {
+        let Some(view) = state.and_then(CortexSecurityState::security_view) else {
+            return Ok(());
+        };
+        let port = self.ap_port();
+        if self.ap_view_applied == Some((port, view)) && self.ap_view_saved.is_some() {
+            return Ok(());
+        }
+        let original = if let Some((saved_port, csw)) = self.ap_view_saved {
+            if saved_port != port {
+                return Err("Cannot switch AP ports while a security view is active".into());
+            }
+            csw
+        } else {
+            let idr = self
+                .ap_register(port, AP_IDR, ADIV6_AP_IDR, None)
+                .map_err(|error| format!("Cannot read AP IDR for security view mapping: {error}"))?;
+            let control = ApViewControl::from_idr(idr)
+                .map_err(|error| format!("Cannot select AP security view: {error}"))?;
+            let csw = self
+                .ap_register(port, AP_CSW, ADIV6_AP_CSW, None)
+                .map_err(|error| format!("Cannot read AP CSW for security view mapping: {error}"))?;
+            self.ap_view_saved = Some((port, csw));
+            self.ap_view_control = Some(control);
+            csw
+        };
+        let control = self
+            .ap_view_control
+            .ok_or("AP security view mapping is unavailable")?;
+        let desired = control.select(original, view);
+        if desired != original {
+            if let Err(error) = self.ap_register(port, AP_CSW, ADIV6_AP_CSW, Some(desired)) {
+                let restore = self.ap_register(port, AP_CSW, ADIV6_AP_CSW, Some(original));
+                self.ap_view_saved = None;
+                self.ap_view_control = None;
+                return match restore {
+                    Ok(_) => Err(format!("Cannot switch the AP to the {} view: {error}", state_label(state))),
+                    Err(restore) => Err(format!(
+                        "Cannot switch the AP to the {} view: {error}; restoring AP CSW failed: {restore}",
+                        state_label(state)
+                    )),
+                };
+            }
+        }
+        let readback = self
+            .ap_register(port, AP_CSW, ADIV6_AP_CSW, None)
+            .map_err(|error| format!("Cannot verify the AP security view: {error}"))?;
+        if control.select(readback, view) != readback {
+            let restore = self.ap_register(port, AP_CSW, ADIV6_AP_CSW, Some(original));
+            self.ap_view_saved = None;
+            self.ap_view_control = None;
+            let error = format!(
+                "AP did not accept the {} view (CSW={readback:#010x})",
+                state_label(state)
+            );
+            return match restore {
+                Ok(_) => Err(error),
+                Err(restore) => Err(format!("{error}; restoring AP CSW failed: {restore}")),
+            };
+        }
+        self.ap_view_applied = Some((port, view));
+        Ok(())
+    }
+
+    fn restore_security_view(&mut self) -> Result<(), String> {
+        let Some((port, csw)) = self.ap_view_saved.take() else {
+            self.ap_view_applied = None;
+            self.ap_view_control = None;
+            return Ok(());
+        };
+        self.ap_view_applied = None;
+        self.ap_view_control = None;
+        self.ap_register(port, AP_CSW, ADIV6_AP_CSW, Some(csw))
+            .map(|_| ())
+            .map_err(|error| format!("Cannot restore AP CSW: {error}"))
     }
 
     fn check_debug_authentication(
@@ -2405,6 +2619,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let settings = Settings {
+            security_state: None,
             debugger: String::new(),
             core: "Cortex-M4".into(),
             clock_hz: 1_000_000,
@@ -2418,6 +2633,7 @@ mod tests {
         };
         let region = Range::new(0x1000, 4).unwrap();
         let flash = super::super::catalog::DfpFlashRegion {
+            ownership: FlashOwnership::Unknown,
             name: "Flash".into(),
             region,
             page_size: 8,
@@ -2695,6 +2911,42 @@ mod tests {
         arm.hook(Some(&script), "SetupTarget", &mut None, &mut |_| {})
             .unwrap();
         assert_eq!(*commands.lock().unwrap(), [0x0a, 0x0b]);
+    }
+
+    #[test]
+    fn security_state_maps_to_ap_view_and_flash_ownership() {
+        assert_eq!(CortexSecurityState::Disabled.security_view(), None);
+        assert_eq!(
+            CortexSecurityState::Secure.security_view(),
+            Some(crate::types::SecurityView::Secure)
+        );
+        assert_eq!(
+            CortexSecurityState::NonSecure.security_view(),
+            Some(crate::types::SecurityView::NonSecure)
+        );
+        assert!(flash_ownership_matches(
+            crate::types::FlashOwnership::Secure,
+            Some(CortexSecurityState::Secure)
+        ));
+        assert!(!flash_ownership_matches(
+            crate::types::FlashOwnership::NonSecure,
+            Some(CortexSecurityState::Secure)
+        ));
+        assert!(!flash_ownership_matches(
+            crate::types::FlashOwnership::Disabled,
+            Some(CortexSecurityState::NonSecure)
+        ));
+        assert!(flash_ownership_matches(
+            crate::types::FlashOwnership::Unknown,
+            Some(CortexSecurityState::Secure)
+        ));
+        let error = check_flash_ownership(
+            crate::types::FlashOwnership::NonSecure,
+            Some(CortexSecurityState::Secure),
+            "Non-secure Flash",
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot program it in the Secure state"), "{error}");
     }
 
     #[test]
