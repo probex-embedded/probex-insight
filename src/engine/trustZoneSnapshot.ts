@@ -109,7 +109,7 @@ export async function readTrustZoneSnapshotRows(
       () => ({ ok: false as const }),
     );
   const [dauth, aircr, block] = await Promise.all([
-    read(0xe000_efe8, 4),
+    read(0xe000_efb8, 4),
     read(0xe000_ed0c, 4),
     read(0xe000_edd0, 28),
   ]);

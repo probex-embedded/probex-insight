@@ -1392,7 +1392,7 @@ impl<'a> Arm<'a> {
         if state == CortexSecurityState::Disabled {
             return Ok(());
         }
-        const DAUTHSTATUS: u32 = 0xe000_efe8;
+        const DAUTHSTATUS: u32 = 0xe000_efb8;
         let status = self
             .word(DAUTHSTATUS)
             .map_err(|error| format!("Cannot read DAUTHSTATUS for secure debug access: {error}"))?;

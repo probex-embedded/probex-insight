@@ -114,7 +114,7 @@ impl MockState {
         if address == CPUID && length == 4 {
             return CPUID_M4.to_le_bytes().to_vec();
         }
-        if address == 0xe000_efe8 && length == 4 {
+        if address == 0xe000_efb8 && length == 4 {
             return self.dauthstatus.to_le_bytes().to_vec();
         }
         if let Some(offset) = address.checked_sub(FLASH_START) {
