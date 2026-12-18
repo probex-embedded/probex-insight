@@ -48,6 +48,11 @@ export abstract class RiscvDebug extends SessionState {
     return cortexTargetAp(targetProfile(this.targetId), this.activeCoreIndex);
   }
 
+  public async clearCortexDebugPoints(): Promise<void> {
+    const engine = this.desktopCortexDebug<Record<string, unknown>>('clear_breakpoints');
+    if (engine) await engine.catch(() => undefined);
+  }
+
   protected desktopCortexDebug<T>(action: string, args: Record<string, unknown> = {}): Promise<T> | undefined {
     if (!(this.transport instanceof ProbeXTauriUsbTransport)) return undefined;
     const sessionId = this.transport.usbSessionId;

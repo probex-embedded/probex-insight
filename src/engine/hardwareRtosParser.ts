@@ -3,6 +3,7 @@ import { freeRtosAbi, savedFrameAbi, sdkThreads } from './rtosAbi';
 import { ramPolicy } from './targetMemory';
 import { hardwareFrameBatch, type FrameContext } from './nativeDebug';
 import { targetProfile } from './targetProfile';
+import { parseArmRtosTaskFrame } from './stackUnwinder';
 /**
  * Real Hardware RTOS Kernel Memory Awareness Reader
  *
@@ -424,17 +425,20 @@ async function readArmCortexMContexts(
     const inCode = (address: number) => elf.sections.some(
       (section) => (section.flags & 4) !== 0 && address >= section.addr && address < section.addr + section.size,
     );
+    const trustZone = ['optional', 'yes'].includes(
+      targetProfile(client.chip).cortexEngine?.trustZone ?? '',
+    );
     for (const task of snapshot.tasks) {
       if (task === active || !task.sp || !taskRam(client, task.sp, 0x40)) continue;
       try {
-        const frame = await client.readMemory(task.sp, 0x40);
-        if (frame.byteLength < 0x40) continue;
-        const word = (offset: number) => readU32LE(frame, offset);
-        const savedPc = word(0x38);
-        if (!inCode(savedPc & ~1)) continue;
-        task.pc = savedPc & ~1;
-        task.savedContext = { frameSp: task.sp, ra: word(0x34) };
-        task.sp = task.sp + 0x40;
+        const length = taskRam(client, task.sp, 0x70) ? 0x70 : 0x40;
+        const frame = await client.readMemory(task.sp, length);
+        const parsed = parseArmRtosTaskFrame(frame, trustZone);
+        if (!parsed || !inCode(parsed.pc & ~1)) continue;
+        task.pc = parsed.pc & ~1;
+        task.savedContext = { frameSp: task.sp, ra: parsed.lr, registers: parsed.registers };
+        if (parsed.securityState) task.securityState = parsed.securityState;
+        task.sp = task.sp + parsed.nextSpOffset;
         if (task.stackSize && task.sp >= task.stackBase && task.sp <= task.stackBase + task.stackSize) {
           task.stackUsed = task.stackBase + task.stackSize - task.sp;
         }

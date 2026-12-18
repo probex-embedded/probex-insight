@@ -5,9 +5,11 @@ import { readFileSync } from 'node:fs';
 import { unwindHardwareCallStack } from '../src/engine/stackUnwinder';
 import type { ParsedElfImage } from '../src/types/debugger';
 import {
+  ARM_NONSECURE_INTEGRITY_SIGNATURE,
   ARM_SECURE_INTEGRITY_SIGNATURE,
   armExceptionFrameLayout,
   classifyArmExceptionReturn,
+  parseArmRtosTaskFrame,
   type ArmUnwindContext,
 } from '../src/engine/stackUnwinder';
 
@@ -93,4 +95,39 @@ test('TS unwind layout matches shared Rust frame vectors', () => {
     assert.equal(frames[1]?.address, vector.expectedPc);
     assert.equal(frames[1]?.sp, vector.expectedSp);
   }
+});
+
+
+test('parses FreeRTOS Cortex-M task frames including TrustZone security state', () => {
+  const classic = new Uint8Array(0x70);
+  const classicView = new DataView(classic.buffer);
+  classicView.setUint32(0x00, 0x0404_0404, true);
+  classicView.setUint32(0x1c, 0x0b0b_0b0b, true);
+  classicView.setUint32(0x20, 0x0000_0007, true);
+  classicView.setUint32(0x34, 0x0800_1111, true);
+  classicView.setUint32(0x38, 0x0800_2222, true);
+  const plain = parseArmRtosTaskFrame(classic, false);
+  assert.ok(plain);
+  assert.equal(plain.pc, 0x0800_2222);
+  assert.equal(plain.lr, 0x0800_1111);
+  assert.equal(plain.nextSpOffset, 0x40);
+  assert.equal(plain.securityState, undefined);
+  assert.equal(plain.registers.r0, 7);
+  assert.equal(plain.registers.r4, 0x0404_0404);
+  assert.equal(plain.registers.r11, 0x0b0b_0b0b);
+
+  const secured = new Uint8Array(0x70);
+  const securedView = new DataView(secured.buffer);
+  securedView.setUint32(0x40, ARM_SECURE_INTEGRITY_SIGNATURE, true);
+  securedView.setUint32(0x5c, 0x0800_3333, true);
+  securedView.setUint32(0x60, 0x0800_4444, true);
+  const secureFrame = parseArmRtosTaskFrame(secured, true);
+  assert.ok(secureFrame);
+  assert.equal(secureFrame.pc, 0x0800_4444);
+  assert.equal(secureFrame.lr, 0x0800_3333);
+  assert.equal(secureFrame.nextSpOffset, 0x68);
+  assert.equal(secureFrame.securityState, 'secure');
+
+  securedView.setUint32(0x40, ARM_NONSECURE_INTEGRITY_SIGNATURE, true);
+  assert.equal(parseArmRtosTaskFrame(secured, true)?.securityState, 'non-secure');
 });

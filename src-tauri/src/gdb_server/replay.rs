@@ -278,6 +278,7 @@ r +$OK#9a",
 struct ArmReplayTarget {
     regs: Mutex<[u32; 17]>,
     points: Mutex<Vec<(bool, u8, u32, u32)>>,
+    memory: Mutex<std::collections::HashMap<u32, u8>>,
     cleared: AtomicBool,
 }
 
@@ -291,6 +292,7 @@ impl Default for ArmReplayTarget {
         Self {
             regs: Mutex::new(regs),
             points: Mutex::new(Vec::new()),
+            memory: Mutex::new(std::collections::HashMap::new()),
             cleared: AtomicBool::new(false),
         }
     }
@@ -323,6 +325,9 @@ impl Target for ArmReplayTarget {
         })
     }
     async fn arm_point(&self, install: bool, kind: u8, addr: u32, size: u32) -> Result<(), String> {
+        if addr >= 0x2000_0000 {
+            return Err("FPB supports code below 0x20000000".into());
+        }
         if install {
             self.points.lock().unwrap().push((true, kind, addr, size));
             Ok(())
@@ -377,13 +382,27 @@ impl Target for ArmReplayTarget {
                 let mut reply = vec![0u8; words * 4];
                 if (0xe000_edf0..0xe000_edf4).contains(&address) && words == 1 {
                     reply[..4].copy_from_slice(&((1u32 << 17) | (1u32 << 16)).to_le_bytes());
+                } else {
+                    let memory = self.memory.lock().unwrap();
+                    for (index, byte) in reply.iter_mut().enumerate() {
+                        *byte = memory
+                            .get(&(address.wrapping_add(index as u32)))
+                            .copied()
+                            .unwrap_or(0);
+                    }
                 }
                 Ok(reply)
             }
             0x04 => {
                 let address = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                let words = u16::from_le_bytes(body[8..10].try_into().unwrap()) as usize;
                 if address == 0xe000_edf0 {
                     self.regs.lock().unwrap()[15] = self.regs.lock().unwrap()[15].wrapping_add(2);
+                } else {
+                    let mut memory = self.memory.lock().unwrap();
+                    for index in 0..words * 4 {
+                        memory.insert(address.wrapping_add(index as u32), body[12 + index]);
+                    }
                 }
                 Ok(vec![])
             }
@@ -466,6 +485,10 @@ async fn arm_gdb_exposes_threads_registers_points_and_saved_contexts() {
         assert_eq!(send_rsp_command(&mut client, "m8000000,0").await, "E01");
         assert_eq!(send_rsp_command(&mut client, "Z0,8000100,4").await, "OK");
         assert_eq!(send_rsp_command(&mut client, "z0,8000100,4").await, "OK");
+        assert_eq!(send_rsp_command(&mut client, "Z0,20000100,2").await, "OK");
+        assert_eq!(send_rsp_command(&mut client, "m20000100,2").await, "00be");
+        assert_eq!(send_rsp_command(&mut client, "z0,20000100,2").await, "OK");
+        assert_eq!(send_rsp_command(&mut client, "m20000100,2").await, "0000");
         assert_eq!(send_rsp_command(&mut client, "D").await, "OK");
         let mut done = [0u8; 1];
         assert_eq!(client.read(&mut done).await.unwrap(), 0);

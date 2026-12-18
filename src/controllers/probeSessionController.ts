@@ -822,6 +822,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
         stage: 'halt', percent: 0, bytesDone: 0, bytesTotal: total,
         speedKBps: 0, crc32: 0, message: 'Cortex 引擎正在接管目标…',
       });
+      await client.clearCortexDebugPoints();
       if (active) await client.releaseTransport();
       try {
         await programWithCortexEngine({
@@ -865,6 +866,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       const primaryCore = targetProfile(sess.selectedChipId).cores?.[0]?.[0] ?? 0;
       if (primaryCore !== client.getActiveCoreIndex()) await client.selectTargetCore(primaryCore);
       useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
+      await restoreHardwareDebugResources(client);
       const st = await client.pollTargetHalted();
       useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
       const plan = computeDownloadPlan(

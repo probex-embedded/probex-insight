@@ -31,8 +31,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 static CATALOG: OnceLock<Result<Catalog, String>> = OnceLock::new();
-type ArmBreakpoints = Mutex<HashMap<(u32, u8, u32), (u32, u32, bool)>>;
+#[derive(Clone, Copy)]
+enum ArmBreakpoint {
+    Fpb {
+        register: u32,
+        original: u32,
+        enabled: bool,
+        clock_hz: u32,
+    },
+    Software {
+        address: u32,
+        original: u16,
+        clock_hz: u32,
+    },
+}
+
+type ArmBreakpoints = Mutex<HashMap<(u32, u8, u32), ArmBreakpoint>>;
 static ARM_BREAKPOINTS: OnceLock<ArmBreakpoints> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+pub(crate) struct ArmSoftwareBreakpoint {
+    pub address: u32,
+    pub original: u16,
+    pub clock_hz: u32,
+}
 
 fn catalog() -> Result<&'static Catalog, String> {
     CATALOG
@@ -63,7 +85,9 @@ pub struct CortexProgramRequest {
     bypass_ir_bits: Option<u8>,
     pack_id: Option<String>,
     security_state: Option<String>,
+    #[serde(rename = "swdTargetSel", alias = "swdTargetsel")]
     swd_targetsel: Option<u32>,
+    query_timeout_ms: Option<u64>,
     image_path: Option<String>,
     support_path: Option<String>,
     ram_start: Option<u32>,
@@ -141,6 +165,182 @@ fn pump_debug(
             .send(result.map(|(status, body)| ExchangeReply { status, body }));
     }
     Ok(())
+}
+
+fn restore_arm_breakpoint(
+    arm: &mut probex_cortex::programmer::Arm<'_>,
+    point: ArmBreakpoint,
+) -> Result<(), String> {
+    match point {
+        ArmBreakpoint::Fpb {
+            register,
+            original,
+            enabled,
+            ..
+        } => {
+            arm.write_word(register, original)?;
+            if enabled {
+                arm.write_word(0xe000_2000, 2)?;
+            }
+            Ok(())
+        }
+        ArmBreakpoint::Software {
+            address, original, ..
+        } => {
+            let aligned = address & !3;
+            let offset = (address - aligned) as usize;
+            let mut word = [0u8; 4];
+            arm.debug_memory(aligned, &mut word, true)?;
+            word[offset..offset + 2].copy_from_slice(&original.to_le_bytes());
+            arm.debug_memory(aligned, &mut word, false)
+        }
+    }
+}
+
+fn arm_breakpoint_install(
+    arm: &mut probex_cortex::programmer::Arm<'_>,
+    session: u32,
+    ap: u8,
+    token: u32,
+    address: u32,
+    clock_hz: u32,
+) -> Result<serde_json::Value, String> {
+    let key = (session, ap, token);
+    let registry = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let existing = registry.lock().unwrap().remove(&key);
+    if let Some(point) = existing {
+        restore_arm_breakpoint(arm, point)?;
+    }
+    let address = address & !1;
+    match arm.install_breakpoint(address) {
+        Ok((register, original, enabled)) => {
+            registry.lock().unwrap().insert(
+                key,
+                ArmBreakpoint::Fpb {
+                    register,
+                    original,
+                    enabled,
+                    clock_hz,
+                },
+            );
+            Ok(serde_json::json!({
+                "register": register, "enabled": enabled, "software": false
+            }))
+        }
+        Err(fpb_error) => {
+            let aligned = address & !3;
+            let offset = (address - aligned) as usize;
+            let mut original_word = [0u8; 4];
+            if let Err(error) = arm.debug_memory(aligned, &mut original_word, true) {
+                return Err(format!(
+                    "Cortex breakpoint at {address:#010x} failed (FPB: {fpb_error}; software read: {error})"
+                ));
+            }
+            let original = [original_word[offset], original_word[offset + 1]];
+            let mut patch = original_word;
+            patch[offset] = 0x00;
+            patch[offset + 1] = 0xbe;
+            if let Err(error) = arm.debug_memory(aligned, &mut patch, false) {
+                let mut restore = original_word;
+                let _ = arm.debug_memory(aligned, &mut restore, false);
+                return Err(format!(
+                    "Cortex breakpoint at {address:#010x} failed (FPB: {fpb_error}; software write: {error})"
+                ));
+            }
+            let mut verify = [0u8; 4];
+            let verified = arm
+                .debug_memory(aligned, &mut verify, true)
+                .map(|()| verify == patch)
+                .unwrap_or(false);
+            if !verified {
+                let mut restore = original_word;
+                let _ = arm.debug_memory(aligned, &mut restore, false);
+                return Err(format!(
+                    "Cortex breakpoint at {address:#010x} failed: FPB unavailable ({fpb_error}) and BKPT readback mismatch"
+                ));
+            }
+            registry.lock().unwrap().insert(
+                key,
+                ArmBreakpoint::Software {
+                    address,
+                    original: u16::from_le_bytes(original),
+                    clock_hz,
+                },
+            );
+            Ok(serde_json::json!({
+                "address": address, "software": true
+            }))
+        }
+    }
+}
+
+fn arm_breakpoint_remove(
+    arm: &mut probex_cortex::programmer::Arm<'_>,
+    session: u32,
+    ap: u8,
+    token: u32,
+) -> Result<(), String> {
+    let key = (session, ap, token);
+    let point = ARM_BREAKPOINTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap()
+        .remove(&key);
+    if let Some(point) = point {
+        restore_arm_breakpoint(arm, point)?;
+    }
+    Ok(())
+}
+
+fn arm_breakpoints_clear(
+    arm: &mut probex_cortex::programmer::Arm<'_>,
+    session: u32,
+    ap: u8,
+) -> Result<(), String> {
+    let registry = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let keys: Vec<_> = registry
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|key| key.0 == session && key.1 == ap)
+        .copied()
+        .collect();
+    for key in keys {
+        if let Some(point) = registry.lock().unwrap().remove(&key) {
+            restore_arm_breakpoint(arm, point)?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove FPB breakpoint records for a closed session so their comparators
+/// can be restored before releasing the transport.
+pub(crate) fn take_arm_fpb_breakpoints(session: u32) -> Vec<(u8, u32, u32, bool, u32)> {
+    let Some(points) = ARM_BREAKPOINTS.get() else {
+        return Vec::new();
+    };
+    let Ok(mut points) = points.lock() else {
+        return Vec::new();
+    };
+    let keys: Vec<_> = points
+        .iter()
+        .filter_map(|(key, point)| {
+            (matches!(point, ArmBreakpoint::Fpb { .. }) && key.0 == session).then_some(*key)
+        })
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| {
+            points.remove(&key).and_then(|point| match point {
+                ArmBreakpoint::Fpb {
+                    register,
+                    original,
+                    enabled,
+                    clock_hz,
+                } => Some((key.1, register, original, enabled, clock_hz)),
+                ArmBreakpoint::Software { .. } => None,
+            })
+        })
+        .collect()
 }
 
 /// Reset the Cortex-M core via SYSRESETREQ, require S_RESET_ST evidence and
@@ -301,40 +501,25 @@ pub async fn cortex_debug_arm(
                     "install_breakpoint" => {
                         let address = address.ok_or("Missing breakpoint address")?;
                         let token = token.unwrap_or(1);
-                        let key = (session_id, ap, token);
-                        if let Some((register, original, enabled)) = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().remove(&key) {
-                            arm.write_word(register, original)?;
-                            if enabled {
-                                arm.write_word(0xe000_2000, 2)?;
-                            }
-                        }
-                        let (register, original, enabled) = arm.install_breakpoint(address & !1)?;
-                        ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().insert(key, (register, original, enabled));
-                        (serde_json::json!({ "register": register, "enabled": enabled }), None)
+                        (
+                            arm_breakpoint_install(
+                                &mut arm,
+                                session_id,
+                                ap,
+                                token,
+                                address,
+                                clock_hz,
+                            )?,
+                            None,
+                        )
                     }
                     "remove_breakpoint" => {
                         let token = token.unwrap_or(1);
-                        let key = (session_id, ap, token);
-                        let point = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().remove(&key);
-                        if let Some((register, original, enabled)) = point {
-                            arm.write_word(register, original)?;
-                            if enabled {
-                                arm.write_word(0xe000_2000, 2)?;
-                            }
-                        }
+                        arm_breakpoint_remove(&mut arm, session_id, ap, token)?;
                         (serde_json::json!({}), None)
                     }
                     "clear_breakpoints" => {
-                        let points: Vec<_> = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap()
-                            .keys().filter(|(session, _, _)| *session == session_id).copied().collect();
-                        for key in points {
-                            if let Some((register, original, enabled)) = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().remove(&key) {
-                                arm.write_word(register, original)?;
-                                if enabled {
-                                    arm.write_word(0xe000_2000, 2)?;
-                                }
-                            }
-                        }
+                        arm_breakpoints_clear(&mut arm, session_id, ap)?;
                         (serde_json::json!({}), None)
                     }
                     other => return Err(format!("Unsupported Cortex debug action {other}")),
@@ -467,13 +652,51 @@ pub(crate) fn abort_queries() {
     clear_queries();
 }
 
-/// Forget cached FPB breakpoints for a closed USB session.
+/// Forget cached ARM breakpoints for a closed USB session.
 pub(crate) fn clear_arm_breakpoints(session: u32) {
     if let Some(points) = ARM_BREAKPOINTS.get() {
         if let Ok(mut points) = points.lock() {
             points.retain(|(owner, _, _), _| *owner != session);
         }
     }
+}
+
+/// Remove software breakpoint records for a session so the caller can patch
+/// the original instructions back before releasing the transport.
+pub(crate) fn take_arm_software_breakpoints(session: u32) -> Vec<(u8, ArmSoftwareBreakpoint)> {
+    let Some(points) = ARM_BREAKPOINTS.get() else {
+        return Vec::new();
+    };
+    let Ok(mut points) = points.lock() else {
+        return Vec::new();
+    };
+    let keys: Vec<_> = points
+        .iter()
+        .filter_map(|(key, point)| {
+            matches!(point, ArmBreakpoint::Software { .. })
+                .then_some((key.0 == session).then_some(*key))
+                .flatten()
+        })
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| {
+            points.remove(&key).and_then(|point| match point {
+                ArmBreakpoint::Software {
+                    address,
+                    original,
+                    clock_hz,
+                } => Some((
+                    key.1,
+                    ArmSoftwareBreakpoint {
+                        address,
+                        original,
+                        clock_hz,
+                    },
+                )),
+                ArmBreakpoint::Fpb { .. } => None,
+            })
+        })
+        .collect()
 }
 
 fn epoch_ms() -> u64 {
@@ -855,6 +1078,12 @@ fn run_engine(
             return Err("SWD TARGETSEL must have bit 0 set".into());
         }
         settings.dfp_inputs.swd_targets.insert(0, targetsel);
+    }
+    if let Some(timeout_ms) = request.query_timeout_ms {
+        if !(100..=600_000).contains(&timeout_ms) {
+            return Err("DFP query timeout must be between 100 ms and 600000 ms".into());
+        }
+        settings.dfp_inputs.query_timeout = Some(std::time::Duration::from_millis(timeout_ms));
     }
     if let Some(cpu_hz) = request.cpu_hz {
         if cpu_hz == 0 {
@@ -1437,6 +1666,21 @@ mod tests {
         assert!(
             validate_security_state("Mystery", "MysteryCore", Some(0), Some("disabled")).is_err()
         );
+    }
+
+    #[test]
+    fn cortex_request_accepts_camel_case_targetsel_and_query_timeout() {
+        let request: CortexProgramRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": 1,
+            "deviceName": "DEMO",
+            "clockHz": 1_000_000,
+            "swdTargetSel": 0x1234_5677u32,
+            "queryTimeoutMs": 5000,
+            "segments": []
+        }))
+        .unwrap();
+        assert_eq!(request.swd_targetsel, Some(0x1234_5677));
+        assert_eq!(request.query_timeout_ms, Some(5000));
     }
 
     #[test]

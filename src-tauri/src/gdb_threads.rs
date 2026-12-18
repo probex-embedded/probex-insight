@@ -12,6 +12,8 @@ pub struct Thread {
     sp: Option<u32>,
     ra: Option<u32>,
     fp: Option<u32>,
+    #[serde(default)]
+    registers: Option<std::collections::HashMap<String, u32>>,
 }
 
 #[derive(Default, Clone)]
@@ -155,12 +157,21 @@ impl Threads {
         if index.is_some_and(|i| i >= 17) {
             return Some("E01".into());
         }
-        let word = |i| {
+        let lookup = |name: &str| {
+            t.registers.as_ref().and_then(|registers| {
+                registers
+                    .get(name)
+                    .or_else(|| registers.get(&name.to_ascii_uppercase()))
+                    .copied()
+            })
+        };
+        let word = |i: usize| {
             match i {
+                0..=12 => lookup(&format!("r{i}")),
                 13 => t.sp,
                 14 => t.ra,
                 15 => t.pc.map(|pc| pc & !1),
-                16 => Some(0x0100_0000),
+                16 => lookup("xpsr").or(Some(0x0100_0000)),
                 _ => None,
             }
             .map_or_else(|| "xxxxxxxx".into(), |v| bytes_to_hex(&v.to_le_bytes()))
@@ -206,11 +217,14 @@ fn saved_thread_is_not_current_hart() {
 fn saved_arm_thread_uses_cortex_m_register_order() {
     let t = Threads {
         tasks: serde_json::from_str(
-            r#"[{"id":48,"name":"Worker","state":"Blocked","pc":512,"sp":4096,"ra":511}]"#,
+            r#"[{"id":48,"name":"Worker","state":"Blocked","pc":512,"sp":4096,"ra":511,"registers":{"r0":273,"r4":274,"r12":281,"xpsr":16777216}}]"#,
         )
         .unwrap(),
         ..Default::default()
     };
+    assert_eq!(t.saved_arm(48, Some(0)).unwrap(), "11010000");
+    assert_eq!(t.saved_arm(48, Some(4)).unwrap(), "12010000");
+    assert_eq!(t.saved_arm(48, Some(12)).unwrap(), "19010000");
     assert_eq!(t.saved_arm(48, Some(15)).unwrap(), "00020000");
     assert_eq!(t.saved_arm(48, Some(13)).unwrap(), "00100000");
     assert_eq!(t.saved_arm(48, Some(14)).unwrap(), "ff010000");

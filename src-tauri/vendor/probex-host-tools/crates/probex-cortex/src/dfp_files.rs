@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Clone, Default)]
@@ -14,6 +15,8 @@ pub struct Inputs {
     pub swd_targets: BTreeMap<u32, u32>,
     pub jtag_ir: Vec<u8>,
     pub algorithms: Vec<(String, super::flm::Loader)>,
+    /// Maximum wait for an interactive DFP query. None keeps the 120 s default.
+    pub query_timeout: Option<Duration>,
 }
 
 #[derive(Default)]

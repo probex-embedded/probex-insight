@@ -78,6 +78,52 @@ export function classifyArmExceptionReturn(
  * standard R0-R3/R12/LR/PC/xPSR context; FP context is above it. The frame
  * may include four bytes of stack-realignment padding recorded in xPSR bit 9.
  */
+export interface ArmRtosTaskFrameLayout {
+  lr: number;
+  pc: number;
+  nextSpOffset: number;
+  securityState?: 'secure' | 'non-secure';
+  /** Registers recovered from the FreeRTOS saved R4-R11 and hardware frame. */
+  registers: Record<string, number>;
+}
+
+/**
+ * Parse a FreeRTOS Cortex-M suspended task frame that starts at the task TCB
+ * stack pointer: saved R4-R11 (0x20 bytes) followed by the exception frame.
+ * On TrustZone cores a valid additional-state integrity signature at 0x40
+ * selects the 0x28-byte additional state layout and reports task security.
+ */
+export function parseArmRtosTaskFrame(
+  frame: Uint8Array,
+  trustZone: boolean,
+): ArmRtosTaskFrameLayout | null {
+  if (frame.byteLength < 0x40) return null;
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  const word = (offset: number) => view.getUint32(offset, true) >>> 0;
+  let basicBase = 0x20;
+  let securityState: ArmRtosTaskFrameLayout['securityState'];
+  if (trustZone && frame.byteLength >= 0x44) {
+    const signature = word(0x40);
+    if (isArmIntegritySignature(signature)) {
+      basicBase = 0x48;
+      securityState = signature === ARM_SECURE_INTEGRITY_SIGNATURE ? 'secure' : 'non-secure';
+    }
+  }
+  if (frame.byteLength < basicBase + 0x20) return null;
+  const registers: Record<string, number> = {};
+  for (let index = 4; index <= 11; index++) registers[`r${index}`] = word((index - 4) * 4);
+  for (let index = 0; index <= 3; index++) registers[`r${index}`] = word(basicBase + index * 4);
+  registers.r12 = word(basicBase + 0x10);
+  registers.xpsr = word(basicBase + 0x1c);
+  return {
+    lr: word(basicBase + 0x14),
+    pc: word(basicBase + 0x18),
+    nextSpOffset: basicBase + 0x20,
+    securityState,
+    registers,
+  };
+}
+
 export function armExceptionFrameLayout(
   lr: number,
   context: ArmUnwindContext,

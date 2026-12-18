@@ -62,6 +62,7 @@ export interface CortexProgramRequest {
   processor?: string | null;
   securityState?: 'disabled' | 'secure' | 'non-secure';
   swdTargetSel?: number;
+  queryTimeoutMs?: number;
   clockHz: number;
   cpuHz?: number;
   ap?: number;
