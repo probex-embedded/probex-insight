@@ -10,6 +10,36 @@ import { instructionAt } from './instructionIndex';
 import { ParsedElfImage, StackFrame } from '../types/debugger';
 import { parseDwarfCfiSections, unwindFrameWithCfi } from './cfiUnwinder';
 
+export type ArmExceptionFrameKind =
+  | 'not-exception'
+  | 'basic'
+  | 'extended-fpu'
+  | 'unsupported';
+
+/**
+ * ARMv8-M reuses EXC_RETURN bits for security state and DOMAIN, and secure
+ * exceptions may carry additional context. Only parse the classic basic frame
+ * values. Extended FP frames and any other security-extended value stop the
+ * generic frame walk instead of reading the basic registers from the wrong
+ * stack offset.
+ */
+export function classifyArmExceptionReturn(lr: number): ArmExceptionFrameKind {
+  const value = lr >>> 0;
+  if (((value & 0xffffff80) >>> 0) !== 0xffffff80) return 'not-exception';
+  switch (value) {
+    case 0xfffffff1:
+    case 0xfffffff9:
+    case 0xfffffffd:
+      return 'basic';
+    case 0xffffffe1:
+    case 0xffffffe9:
+    case 0xffffffed:
+      return 'extended-fpu';
+    default:
+      return 'unsupported';
+  }
+}
+
 interface FuncBound {
   name: string;
   start: number;
@@ -214,8 +244,14 @@ export function unwindHardwareCallStack(
     return clean >= execMin && clean < execMax && clean !== (pc & ~1);
   };
 
-  if (isArm && (lr & 0xffffff00) === 0xffffff00 && stackDv && stackBytes.byteLength >= 32) {
-    // ARM Cortex-M Exception EXC_RETURN: hardware stacked [R0,R1,R2,R3,R12,LR,PC,xPSR]
+  const exceptionFrame = isArm ? classifyArmExceptionReturn(lr) : 'not-exception';
+  if (exceptionFrame === 'extended-fpu' || exceptionFrame === 'unsupported') {
+    // The safe answer is the top frame already captured above. Guessing the
+    // offset could mix Secure and Non-secure stacks or FP and basic frames.
+    return frames;
+  }
+  if (exceptionFrame === 'basic' && stackDv && stackBytes.byteLength >= 32) {
+    // ARM Cortex-M basic frame: [R0,R1,R2,R3,R12,LR,PC,xPSR].
     const excPc = stackDv.getUint32(24, true) >>> 0;
     const excLr = stackDv.getUint32(20, true) >>> 0;
     if (excPc >= execMin && excPc < execMax) {
@@ -224,7 +260,7 @@ export function unwindHardwareCallStack(
     if (isValidCodeAddr(excLr)) {
       pushFrame((excLr - 2) >>> 0, (sp + 36) >>> 0, 'Pre-IRQ Caller');
     }
-  } else if (isValidCodeAddr(lr)) {
+  } else if (exceptionFrame === 'not-exception' && isValidCodeAddr(lr)) {
     const callerAddr = isArm ? ((lr & ~1) - 2) >>> 0 : (lr - 4) >>> 0;
     pushFrame(callerAddr, (sp + 16) >>> 0, isArm ? 'LR' : 'ra');
   }
