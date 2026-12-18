@@ -34,6 +34,7 @@ export type CortexEngineProfile = {
   ap: number;
   securityState?: 'disabled' | 'secure' | 'non-secure';
   trustZone: 'no' | 'optional' | 'yes' | 'unknown';
+  architecture: string;
 };
 export type TargetProfile = {
   cortexM?: CortexMProfile;
@@ -158,6 +159,7 @@ export function targetProfile(chip = ''): TargetProfile {
         ap: device.ap,
         securityState: imported.securityState,
         trustZone: device.coreProfile.trustZone,
+        architecture: device.coreProfile.architecture,
       },
     };
   }

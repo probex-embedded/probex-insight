@@ -27,6 +27,7 @@ import { canReadSvdRegister, canWriteSvdRegister, extractFieldValue } from '../e
 import { decodeArmFault, decodeRiscvFault } from '../engine/faultEngine';
 import { stopLabel } from '../engine/codeNavigation';
 import { hardwareFrames } from '../engine/nativeDebug';
+import { targetProfile } from '../engine/targetProfile';
 import { readHardwareRtosSnapshot, readPausedContexts, type HaltedTaskReader, type RtosWalkEvidence } from '../engine/hardwareRtosParser';
 import { evaluateCExpression, EvalResult } from '../engine/expressionEvaluator';
 import { resolveBreakpointSymbolAnchor } from '../engine/projectWorkspace';
@@ -228,7 +229,13 @@ export async function syncHardwareSnapshotOnHalt(
     let lastSnap = cache.capture(effectivePc, view.rows, 1 + intermediate.length);
     let stack: typeof dbg.hardwareCallStack = null;
 
-    const sp = elf.header.architecture === 'RISCV_RV32' ? (regs.x2 ?? 0) : (regs.SP ?? 0);
+    let sp = elf.header.architecture === 'RISCV_RV32' ? (regs.x2 ?? 0) : (regs.SP ?? 0);
+    if (elf.header.architecture === 'ARM_CORTEX_M') {
+      const excReturn = (regs.LR ?? 0) >>> 0;
+      // EXC_RETURN.SPSEL=1 means the exception frame lives on PSP, while the
+      // handler stack register points at MSP. Read the frame from PSP instead.
+      if ((excReturn >>> 24) === 0xff && ((excReturn >>> 2) & 1) === 1 && regs.PSP) sp = regs.PSP;
+    }
     if (capture?.session && capture.session.generation === client.nativeSession?.generation) {
       cache.applyNative(capture.values ?? []);
     }
@@ -247,6 +254,11 @@ export async function syncHardwareSnapshotOnHalt(
       offset += length;
     }
     const chip = useSessionStore.getState().selectedChipId;
+    const engineTarget = targetProfile(chip).cortexEngine;
+    const unwindContext = engineTarget ? {
+      armv8m: engineTarget.architecture.startsWith('armv8'),
+      trustZone: engineTarget.trustZone === 'optional' || engineTarget.trustZone === 'yes',
+    } : undefined;
     const hart = client.getActiveCoreIndex();
     const batch = spans.filter(span => {
       const { address, length } = span;
@@ -272,7 +284,7 @@ export async function syncHardwareSnapshotOnHalt(
         if (!current()) return;
         if (!bytes.length) continue;
         if (sp && span === spans[0]) {
-          const frames = await hardwareFrames(elf, regs, sp >>> 0, bytes, capture?.stack ? capture.debug : null);
+          const frames = await hardwareFrames(elf, regs, sp >>> 0, bytes, capture?.stack ? capture.debug : null, unwindContext);
           if (frames?.length) stack = frames;
         } else {
           cache.cache(span.address, bytes);
