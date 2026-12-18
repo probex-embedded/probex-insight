@@ -87,8 +87,14 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
         : '该核心支持可选 TrustZone，请先选择已禁用、安全态或非安全态。');
       return;
     }
-    const parsedTargetSel = targetSel.trim() ? Number.parseInt(targetSel.replace(/^0x/i, ''), 16) : undefined;
-    if (parsedTargetSel !== undefined && (!Number.isSafeInteger(parsedTargetSel) || parsedTargetSel < 0 || (parsedTargetSel & 1) === 0)) {
+    const targetSelText = targetSel.trim();
+    const parsedTargetSel = targetSelText ? Number.parseInt(targetSelText.replace(/^0x/i, ''), 16) : undefined;
+    const validTargetSel = parsedTargetSel === undefined || (
+      /^(?:0x)?[0-9a-f]+$/i.test(targetSelText) &&
+      Number.isSafeInteger(parsedTargetSel) && parsedTargetSel >= 0 && parsedTargetSel <= 0xffff_ffff &&
+      (parsedTargetSel & 1) === 1
+    );
+    if (!validTargetSel) {
       setError(en ? 'TARGETSEL must be a 32-bit value with bit 0 set.' : 'TARGETSEL 必须是 bit 0 为 1 的 32 位值。');
       return;
     }

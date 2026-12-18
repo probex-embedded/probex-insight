@@ -152,7 +152,7 @@ export function readCortexSecurityViews(
   apBase?: number,
 ) {
   return invoke<CortexSecurityViewSnapshot>('cortex_security_snapshot', {
-    sessionId, clockHz, ap, apBase, transport,
+    sessionId, clockHz, ap, apBase: apBase ?? null, transport,
   });
 }
 

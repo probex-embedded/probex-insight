@@ -500,7 +500,7 @@ fn validate_security_state(
     security_state: Option<&str>,
 ) -> Result<(), String> {
     match core_profile(core).trust_zone {
-        FeatureSupport::Optional => {
+        FeatureSupport::Optional | FeatureSupport::Yes => {
             if !matches!(security_state, Some("disabled" | "secure" | "non-secure")) {
                 return Err(format!(
                     "{device} supports optional TrustZone; select disabled, secure or non-secure before programming"

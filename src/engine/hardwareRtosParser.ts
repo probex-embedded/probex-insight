@@ -2,6 +2,7 @@
 import { freeRtosAbi, savedFrameAbi, sdkThreads } from './rtosAbi';
 import { ramPolicy } from './targetMemory';
 import { hardwareFrameBatch, type FrameContext } from './nativeDebug';
+import { targetProfile } from './targetProfile';
 /**
  * Real Hardware RTOS Kernel Memory Awareness Reader
  *
@@ -377,6 +378,8 @@ export async function readHardwareRtosSnapshot(
 }
 
 async function readArmSecurityState(client: HaltedTaskReader): Promise<'secure' | 'non-secure' | 'unknown'> {
+  const trustZone = targetProfile(client.chip).cortexEngine?.trustZone;
+  if (trustZone !== 'optional' && trustZone !== 'yes') return 'unknown';
   try {
     const bytes = await client.readMemory(0xe000ee08, 4);
     if (bytes.byteLength < 4) return 'unknown';

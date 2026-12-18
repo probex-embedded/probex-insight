@@ -96,15 +96,16 @@ impl CortexSecurityState {
 }
 
 fn core_has_trust_zone(core: &str) -> bool {
+    let upper = core.trim().to_ascii_uppercase();
     matches!(
-        core.trim().to_ascii_uppercase().as_str(),
+        upper.as_str(),
         "CORTEX-M23"
             | "CORTEX-M33"
             | "CORTEX-M35P"
             | "CORTEX-M52"
             | "CORTEX-M55"
             | "CORTEX-M85"
-    )
+    ) || upper.starts_with("STAR-MC")
 }
 
 /// Whether a catalog Flash region can hold the selected security state.
