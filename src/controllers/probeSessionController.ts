@@ -578,8 +578,8 @@ export function setVoltagePreset(preset: ProbeXVoltagePreset): void {
   });
 }
 
-export function togglePeriodicStream(enable: boolean, periodUs: number): void {
-  if (dispatchPopoutRpc({ op: 'togglePeriodicStream', enable, periodUs })) return;
+export function togglePeriodicStream(enable: boolean, periodUs: number, trace?: boolean): void {
+  if (dispatchPopoutRpc({ op: 'togglePeriodicStream', enable, periodUs, trace })) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   if (!enable) {
@@ -600,7 +600,8 @@ export function togglePeriodicStream(enable: boolean, periodUs: number): void {
   try {
     if (status !== 'running') throw Error('请先运行目标');
     const caps = deviceCapabilities(selectedChipId, client.getSession());
-    if (activeView === 'rtos-trace') {
+    if (trace ?? activeView === 'rtos-trace') {
+      if (client.getSession()?.streaming) throw Error('请先停止当前采集');
       if (!caps.systemView || useSessionStore.getState().gdbServerStatus.running)
         throw Error('SystemView 需要 Desktop RTT 上下行支持，并且 GDB 服务已停止');
       const rtt = findRttSymbolAddress(elf);

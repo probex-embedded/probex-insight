@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { asyncCallback } from '../engine/asyncCallback';
-import type { TraceArchive } from '../engine/traceArchive';
+import type { TraceArchiveView } from '../services/windowSync';
 import React, { useMemo, useState } from 'react';
 import { Crosshair, Search, Layers } from 'lucide-react';
 import {
@@ -16,7 +16,7 @@ import { SystemViewTimeline } from './SystemViewTimeline';
 interface RtosSystemViewProps {
   awareness: boolean;
   halted: boolean;
-  archive: TraceArchive | null;
+  archive: TraceArchiveView | null;
   rtos: RtosSnapshot;
   revision: number;
   activeTheme: ThemeDefinition;

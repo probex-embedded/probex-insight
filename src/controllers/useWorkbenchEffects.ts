@@ -15,6 +15,7 @@ import {
   appendRttInfo,
   controlStep,
   haltTarget,
+  inspectRam,
   runTarget,
 } from './debugExecutionController';
 import { dockController } from '../workbench/dockController';
@@ -81,7 +82,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
       if (cmd.op === 'jumpToAddress') {
         dockController.openOrFocusPanel(cmd.isData ? 'memory-hex' : 'code-disasm');
       }
-    });
+    }, inspectRam);
     return () => {
       window.clearInterval(discovery);
       stopSync();

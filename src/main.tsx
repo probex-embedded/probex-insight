@@ -26,7 +26,7 @@ if (validPanel) {
   }
   const title = params.get('title') || validPanel.title;
   createRoot(document.getElementById('root')!).render(
-    <PopoutApp panelId={validPanel.id as PanelId} title={title} params={parsedParams} />
+    <PopoutApp panelId={validPanel.id as PanelId} title={title} params={parsedParams} detachId={params.get('detachId') || undefined} />
   );
 } else {
   const stop = startStopMonitor();

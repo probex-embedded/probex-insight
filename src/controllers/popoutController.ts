@@ -2,7 +2,8 @@
 import { selectCore, togglePeriodicStream } from './probeSessionController';
 import { openSignalDockPanel, openWatchWaveform } from './watchWaveform';
 import type { PopoutRpcCommand } from '../services/windowSync';
-import { useDebugStore, useFirmwareStore, useSessionStore } from '../stores';
+import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
+import { telemetryBus } from '../services/telemetryBus';
 import {
   addWatchpoint,
   addWatchSymbol,
@@ -102,7 +103,15 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
     case 'openSignalDockPanel':
       return openSignalDockPanel(cmd.id);
     case 'togglePeriodicStream':
-      return togglePeriodicStream(cmd.enable, cmd.periodUs);
+      return togglePeriodicStream(cmd.enable, cmd.periodUs, cmd.trace);
+    case 'clearTrace':
+      if (telemetryBus.traceCapture) {
+        useUiStore.getState().setErrorBanner('请先停止采集再清空时间轴');
+        return;
+      }
+      telemetryBus.traceArchive = null;
+      useDebugStore.getState().bumpTraceVersion();
+      break;
     case 'toggleWatchPlot':
       toggleWatchPlot(cmd.id);
       break;

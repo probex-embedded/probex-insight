@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { isPopoutWindow } from '../services/windowSync';
+import { isPopoutWindow, readPopoutRam } from '../services/windowSync';
 import { useWorkspaceText } from '../i18n';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Camera, Download, RefreshCw, Search, X } from 'lucide-react';
@@ -93,7 +93,8 @@ export const MemoryViewerPanel: React.FC<MemoryViewerPanelProps> = ({
     if (!length) return;
     let cancelled = false;
     const timer = setTimeout(() => {
-      void inspectRam(baseAddr, length).then(data => {
+      const read = isPopoutWindow() ? readPopoutRam : inspectRam;
+      void read(baseAddr, length).then(data => {
         if (!cancelled && data) setLocalPage({ baseAddr, name: 'RAM', data, writable: true });
       }).catch(err => { if (!cancelled) useUiStore.getState().setErrorBanner(String(err)); });
     }, 50);
