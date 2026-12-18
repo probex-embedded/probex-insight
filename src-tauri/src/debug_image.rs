@@ -926,8 +926,20 @@ pub struct ArmUnwindContext {
     pub trust_zone: bool,
 }
 
+const ARM_SECURE_INTEGRITY_SIGNATURE: u32 = 0xfefa_125a;
+const ARM_NONSECURE_INTEGRITY_SIGNATURE: u32 = 0xfefa_125b;
+
+fn arm_integrity_signature_valid(value: u32) -> bool {
+    value == ARM_SECURE_INTEGRITY_SIGNATURE || value == ARM_NONSECURE_INTEGRITY_SIGNATURE
+}
+
 fn arm_exception_kind(lr: u32, context: ArmUnwindContext) -> Option<(bool, u32)> {
     if context.armv8m {
+        if lr >> 24 == 0xfe {
+            // FNC_RETURN marks a secure-to-non-secure function return, not an
+            // exception frame; do not interpret its stack as an exception frame.
+            return None;
+        }
         if lr >> 24 != 0xff {
             return None;
         }
@@ -1614,6 +1626,14 @@ impl Image {
                 let Some((extended_fp, additional)) = arm_exception_kind(raw, arm_context) else {
                     break;
                 };
+                if additional > 0 {
+                    let Some(signature) = frame.checked_add(0x20).and_then(word) else {
+                        break;
+                    };
+                    if !arm_integrity_signature_valid(signature) {
+                        break;
+                    }
+                }
                 let Some(xpsr) = frame.checked_add(additional + 0x1c).and_then(word) else {
                     break;
                 };
@@ -2157,6 +2177,11 @@ mod tests {
             trust_zone: false,
         };
         assert_eq!(arm_exception_kind(0xffff_ffdd, no_security), None);
+        // FNC_RETURN is not an exception frame and must stop unwinding.
+        assert_eq!(arm_exception_kind(0xfefe_fffd, secured), None);
+        assert!(arm_integrity_signature_valid(ARM_SECURE_INTEGRITY_SIGNATURE));
+        assert!(arm_integrity_signature_valid(ARM_NONSECURE_INTEGRITY_SIGNATURE));
+        assert!(!arm_integrity_signature_valid(0));
     }
 }
 

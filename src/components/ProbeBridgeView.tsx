@@ -50,6 +50,7 @@ import {
 } from '../engine/probexProtocol';
 import { ProbeXDiscoveredSession } from '../engine/probexClient';
 import { FlashProgress } from '../engine/flashProgrammer';
+import { cancelCortexProgram } from '../engine/cortexEngine';
 
 export type ProbeXQuickAction =
   'halt' | 'resume' | 'step' | 'reset' | 'read-regs' | 'read-mem' | 'read-fault' | 'poll-rtt';
@@ -504,9 +505,14 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                 >
                   {flashProgress.message}
                 </span>
-                <span className="text-oz-muted shrink-0 ml-2">
+                <span className="text-oz-muted shrink-0 ml-2 flex items-center gap-2">
                   {flashProgress.percent}%
                   {flashProgress.speedKBps > 0 ? ` · ${flashProgress.speedKBps.toFixed(1)} KB/s` : ''}
+                  {isFlashing && flashProgress.stage !== 'done' && flashProgress.stage !== 'error' && (
+                    <Button size="xs" variant="secondary" onClick={() => void cancelCortexProgram().catch(() => undefined)}>
+                      {tr('取消')}
+                    </Button>
+                  )}
                 </span>
               </div>
               <div className="h-1.5 w-full bg-oz-canvas border border-oz-border rounded-xs overflow-hidden">

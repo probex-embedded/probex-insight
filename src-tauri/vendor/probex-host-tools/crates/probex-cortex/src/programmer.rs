@@ -95,15 +95,32 @@ impl CortexSecurityState {
     }
 }
 
+fn core_has_trust_zone(core: &str) -> bool {
+    matches!(
+        core.trim().to_ascii_uppercase().as_str(),
+        "CORTEX-M23"
+            | "CORTEX-M33"
+            | "CORTEX-M35P"
+            | "CORTEX-M52"
+            | "CORTEX-M55"
+            | "CORTEX-M85"
+    )
+}
+
 /// Whether a catalog Flash region can hold the selected security state.
-/// `Unknown` ownership is allowed because many TrustZone parts partition
-/// their Flash at runtime rather than declaring it in the DFP.
+/// When the core implements TrustZone, an explicit Secure or Non-secure state
+/// requires declared ownership; `Unknown` is refused rather than guessed.
 pub fn flash_ownership_matches(
     ownership: FlashOwnership,
     state: Option<CortexSecurityState>,
+    core: Option<&str>,
 ) -> bool {
     match (state, ownership) {
-        (None, _) | (_, FlashOwnership::Unknown) => true,
+        (None, _) => true,
+        (Some(_), FlashOwnership::Unknown) => match state {
+            Some(CortexSecurityState::Disabled) => true,
+            _ => !core.is_some_and(core_has_trust_zone),
+        },
         (Some(CortexSecurityState::Disabled), FlashOwnership::Disabled) => true,
         (Some(CortexSecurityState::Secure), FlashOwnership::Secure) => true,
         (Some(CortexSecurityState::NonSecure), FlashOwnership::NonSecure) => true,
@@ -117,8 +134,9 @@ pub fn check_flash_ownership(
     ownership: FlashOwnership,
     state: Option<CortexSecurityState>,
     region: &str,
+    core: Option<&str>,
 ) -> Result<(), String> {
-    if flash_ownership_matches(ownership, state) {
+    if flash_ownership_matches(ownership, state, core) {
         return Ok(());
     }
     let requested = state.map_or("unspecified", CortexSecurityState::label);
@@ -339,7 +357,12 @@ pub fn plan(
     erase: &[Range],
     settings: &Settings,
 ) -> Result<FlashPlan, String> {
-    check_flash_ownership(bank.ownership, settings.security_state, &bank.name)?;
+    check_flash_ownership(
+        bank.ownership,
+        settings.security_state,
+        &bank.name,
+        Some(&settings.core),
+    )?;
     let (flash, layout) = flm_layout(loader, bank, settings)?;
     image::validate(segments)?;
     let limit = flash_transaction_limit(bank);
@@ -443,6 +466,13 @@ fn error(e: impl std::fmt::Display) -> String {
 
 fn state_label(state: Option<CortexSecurityState>) -> &'static str {
     state.map_or("default", CortexSecurityState::label)
+}
+
+fn core_may_have_fpu(core: &str) -> bool {
+    matches!(
+        core.trim().to_ascii_uppercase().as_str(),
+        "CORTEX-M4" | "CORTEX-M7" | "CORTEX-M33" | "CORTEX-M35P" | "CORTEX-M52" | "CORTEX-M55" | "CORTEX-M85"
+    )
 }
 
 fn combine(
@@ -626,7 +656,11 @@ impl<'a> Arm<'a> {
                     "Releasing Flashloader RAM initialization resources",
                 )?;
             }
-            self.with_flash_work_area(loader, &plan.layout, |arm| {
+            self.with_flash_work_area(
+                loader,
+                &plan.layout,
+                core_may_have_fpu(&settings.core),
+                |arm| {
                 arm.run_loader(
                     loader,
                     &plan.layout,
@@ -639,7 +673,8 @@ impl<'a> Arm<'a> {
                         report,
                     },
                 )
-            })
+            },
+            )
         })();
         let after = self.hook(script, "HandleAfterFlashProg", globals, report);
         combine(outcome, after, "HandleAfterFlashProg")
@@ -1755,10 +1790,19 @@ impl<'a> Arm<'a> {
         &mut self,
         loader: &Loader,
         layout: &Layout,
+        preserve_fpu: bool,
         execute: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         let registers: Vec<_> = (0..=18).chain(std::iter::once(20)).map(Reg::Read).collect();
         let saved = self.regs(&registers)?;
+        let fpu_reads: Vec<_> = std::iter::once(Reg::Read(0x21))
+            .chain((0..32).map(|index| Reg::Read(0x40 + index)))
+            .collect();
+        let saved_fpu = if preserve_fpu {
+            self.regs(&fpu_reads).ok()
+        } else {
+            None
+        };
         let psoc6_vectors = if loader.fixed.is_some() {
             if self.word(8)? != PSOC6_SROM_NMI_HANDLER {
                 return Err("PSoC 6 ROM system-call vector is unavailable".into());
@@ -1822,6 +1866,18 @@ impl<'a> Arm<'a> {
                     .map(|(i, &value)| Reg::Write(i as u8, value)),
             );
             self.regs(&registers)?;
+            if let Some(saved_fpu) = saved_fpu {
+                let mut operations = Vec::with_capacity(saved_fpu.len());
+                for (index, value) in saved_fpu.into_iter().enumerate() {
+                    let selector = if index == 0 {
+                        0x21
+                    } else {
+                        0x40 + (index - 1) as u8
+                    };
+                    operations.push(Reg::Write(selector, value));
+                }
+                self.regs(&operations)?;
+            }
             if let Some(fixed) = loader.fixed.filter(|_| resume_secondary) {
                 self.wire
                     .arm_core_resume(self.clock, fixed.secondary_ap)
@@ -2926,24 +2982,39 @@ mod tests {
         );
         assert!(flash_ownership_matches(
             crate::types::FlashOwnership::Secure,
-            Some(CortexSecurityState::Secure)
+            Some(CortexSecurityState::Secure),
+            Some("Cortex-M33")
         ));
         assert!(!flash_ownership_matches(
             crate::types::FlashOwnership::NonSecure,
-            Some(CortexSecurityState::Secure)
+            Some(CortexSecurityState::Secure),
+            Some("Cortex-M33")
         ));
         assert!(!flash_ownership_matches(
             crate::types::FlashOwnership::Disabled,
-            Some(CortexSecurityState::NonSecure)
+            Some(CortexSecurityState::NonSecure),
+            Some("Cortex-M33")
+        ));
+        assert!(!flash_ownership_matches(
+            crate::types::FlashOwnership::Unknown,
+            Some(CortexSecurityState::Secure),
+            Some("Cortex-M33")
         ));
         assert!(flash_ownership_matches(
             crate::types::FlashOwnership::Unknown,
-            Some(CortexSecurityState::Secure)
+            Some(CortexSecurityState::Secure),
+            Some("Cortex-M4")
+        ));
+        assert!(flash_ownership_matches(
+            crate::types::FlashOwnership::Unknown,
+            Some(CortexSecurityState::Disabled),
+            Some("Cortex-M33")
         ));
         let error = check_flash_ownership(
             crate::types::FlashOwnership::NonSecure,
             Some(CortexSecurityState::Secure),
             "Non-secure Flash",
+            Some("Cortex-M33"),
         )
         .unwrap_err();
         assert!(error.contains("cannot program it in the Secure state"), "{error}");

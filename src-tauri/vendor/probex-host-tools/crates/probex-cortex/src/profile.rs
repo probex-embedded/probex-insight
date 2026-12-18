@@ -111,13 +111,14 @@ impl Profile {
         let Some(first) = matching.first() else {
             return Err("No compatible Flash bank".into());
         };
+        let core = self.device().core.as_str();
         let compatible: Vec<&Bank> = matching
             .iter()
             .copied()
-            .filter(|bank| programmer::flash_ownership_matches(bank.ownership, state))
+            .filter(|bank| programmer::flash_ownership_matches(bank.ownership, state, Some(core)))
             .collect();
         if compatible.is_empty() {
-            programmer::check_flash_ownership(first.ownership, state, &first.name)?;
+            programmer::check_flash_ownership(first.ownership, state, &first.name, Some(core))?;
             return Err("No compatible Flash bank".into());
         }
         if compatible.len() == 1 {
@@ -190,7 +191,11 @@ impl Profile {
                 .iter()
                 .copied()
                 .filter(|flash| {
-                    programmer::flash_ownership_matches(flash.ownership, settings.security_state)
+                    programmer::flash_ownership_matches(
+                        flash.ownership,
+                        settings.security_state,
+                        Some(&device.core),
+                    )
                 })
                 .collect();
             let flash = match compatible.as_slice() {
@@ -200,6 +205,7 @@ impl Profile {
                         first.ownership,
                         settings.security_state,
                         &first.name,
+                        Some(&device.core),
                     )?;
                     return Err("No matching DFP Flash region".into());
                 }

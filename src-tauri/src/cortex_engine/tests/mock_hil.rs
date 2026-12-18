@@ -43,7 +43,7 @@ struct LoaderShape {
 struct MockState {
     flash: Vec<u8>,
     ram: HashMap<u32, u8>,
-    regs: [u32; 21],
+    regs: [u32; 128],
     primask: u32,
     halted: bool,
     debug_enabled: bool,
@@ -51,6 +51,7 @@ struct MockState {
     code_base: Option<u32>,
     dauthstatus: u32,
     ap_idr: u32,
+    cpuid: u32,
     csw: u32,
     csw_writes: Vec<u32>,
     loader: LoaderShape,
@@ -64,7 +65,7 @@ impl MockState {
         Self {
             flash: vec![0xff; FLASH_SIZE],
             ram: HashMap::new(),
-            regs: [0; 21],
+            regs: [0; 128],
             primask: 0,
             halted: false,
             debug_enabled: false,
@@ -72,6 +73,7 @@ impl MockState {
             code_base: None,
             dauthstatus: 0,
             ap_idr: 0x0477_0035,
+            cpuid: CPUID_M4,
             csw: 0x6300_0052,
             csw_writes: Vec::new(),
             loader: LoaderShape {
@@ -122,7 +124,7 @@ impl MockState {
             return self.dfsr.to_le_bytes().to_vec();
         }
         if address == CPUID && length == 4 {
-            return CPUID_M4.to_le_bytes().to_vec();
+            return self.cpuid.to_le_bytes().to_vec();
         }
         if address == 0xe000_efb8 && length == 4 {
             return self.dauthstatus.to_le_bytes().to_vec();
@@ -521,5 +523,70 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
         nonsecure_state.csw_writes
     );
     drop(nonsecure_state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mock_hil_runs_dfp_dynamic_sequence_with_selected_algorithm() {
+    let dir = std::env::temp_dir().join(format!(
+        "probex-mock-dfp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let record = install_pack_into(
+        &dir,
+        "sequence.pack".into(),
+        pack_fixture::mock_dfp_sequence_pack_bytes(),
+    )
+    .unwrap();
+    let pack_path = dir.join(format!("{}.pack", record.id));
+    let profile = Profile::load("MOCKSEQUENCE", Some("Example"), None, Some(&pack_path)).unwrap();
+    let catalog = Catalog::open(&pack_path).unwrap();
+    let loader = catalog.loader(&profile.device().banks[0]).unwrap();
+    let mut settings = profile
+        .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
+        .unwrap();
+    settings.security_state = Some(CortexSecurityState::Secure);
+    let method = profile
+        .flash_method(&mut settings, Some(FLASH_START))
+        .unwrap();
+    let FlashMethod::Sequence(flash) = method else {
+        panic!("expected a DFP sequence method");
+    };
+    assert_eq!(flash.name, "Secure Flash");
+    assert_eq!(flash.ownership, probex_cortex::FlashOwnership::Secure);
+    let image: Vec<u8> = (0..700u32).map(|index| (index * 5 + 1) as u8).collect();
+    let segments = vec![Segment {
+        region: Range::new(FLASH_START, image.len() as u32).unwrap(),
+        bytes: image.clone(),
+    }];
+    let state = Arc::new(Mutex::new(MockState::new(&loader)));
+    {
+        let mut state = state.lock().unwrap();
+        state.dauthstatus = (1 << 4) | (1 << 5);
+        state.cpuid = 0x410f_d210;
+        state.regs[0x21] = 0x2000_0000;
+        state.regs[0x40] = 0x3f80_0000;
+    }
+    program_sequence(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: state.clone(),
+        })),
+        &flash,
+        &segments,
+        settings,
+        |_| {},
+    )
+    .unwrap();
+    let state = state.lock().unwrap();
+    assert_eq!(&state.flash[..image.len()], image.as_slice());
+    assert_eq!(state.csw, 0x6300_0052, "AP CSW must be restored");
+    assert!(state.csw_writes.contains(&0x2300_0052));
+    assert_eq!(state.regs[0x21], 0x2000_0000, "FPSCR must be restored");
+    assert_eq!(state.regs[0x40], 0x3f80_0000, "S0 must be restored");
+    drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }

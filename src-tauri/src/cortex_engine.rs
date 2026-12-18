@@ -11,7 +11,8 @@ use probex_core::ArmDapBatchTransport;
 use probex_cortex::catalog::Catalog;
 use probex_cortex::profile::Profile;
 use probex_cortex::programmer::{
-    program, program_sequence, ArmLink, CortexSecurityState, FlashMethod, Progress,
+    program, program_sequence, program_sequence_with_cancel, program_with_cancel, ArmLink,
+    CortexSecurityState, FlashMethod, Progress,
 };
 use probex_cortex::{Range, Segment};
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -148,6 +149,67 @@ struct QueryEntry {
     query: CortexPendingQuery,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CortexProgramProgress {
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
+    current: u64,
+    total: u64,
+    bytes_done: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+static PROGRAM_PROGRESS: OnceLock<Mutex<Option<CortexProgramProgress>>> = OnceLock::new();
+static PROGRAM_CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn progress_slot() -> &'static Mutex<Option<CortexProgramProgress>> {
+    PROGRAM_PROGRESS.get_or_init(|| Mutex::new(None))
+}
+
+fn set_program_progress(progress: Option<CortexProgramProgress>) {
+    if let Ok(mut slot) = progress_slot().lock() {
+        *slot = progress;
+    }
+}
+
+fn update_program_progress(progress: &Progress) {
+    let Ok(mut slot) = progress_slot().lock() else {
+        return;
+    };
+    let entry = slot.get_or_insert_with(|| CortexProgramProgress {
+        kind: "stage".into(),
+        stage: Some("Attach".into()),
+        current: 0,
+        total: 1,
+        bytes_done: 0,
+        message: Some("Preparing Cortex programming".into()),
+    });
+    match progress {
+        Progress::Stage(stage, current, total) => {
+            entry.kind = "stage".into();
+            entry.stage = Some((*stage).to_string());
+            entry.current = *current as u64;
+            entry.total = *total as u64;
+            entry.message = Some(format!("{stage} ({current}/{total})"));
+        }
+        Progress::TransferredBytes(bytes) => {
+            entry.bytes_done = entry.bytes_done.saturating_add(*bytes as u64);
+            entry.kind = "bytes".into();
+        }
+        Progress::Message(message) => {
+            entry.kind = "message".into();
+            entry.message = Some(message.clone());
+        }
+        Progress::Query(query) => {
+            entry.kind = "message".into();
+            entry.message = Some(query.message.clone());
+        }
+    }
+}
+
 static NEXT_QUERY: AtomicU64 = AtomicU64::new(1);
 static QUERIES: OnceLock<Mutex<HashMap<u64, QueryEntry>>> = OnceLock::new();
 
@@ -169,6 +231,7 @@ fn epoch_ms() -> u64 {
 }
 
 fn report_progress(app: &AppHandle, progress: Progress) {
+    update_program_progress(&progress);
     let payload = match progress {
         Progress::Stage(stage, current, total) => serde_json::json!({
             "kind": "stage", "stage": stage, "current": current, "total": total
@@ -614,20 +677,31 @@ fn run_engine(
         settings.stack_bytes = stack;
     }
     let bridge = CortexWireBridge::new(exchange);
+    let check_cancel = || {
+        if PROGRAM_CANCEL.load(Ordering::Relaxed) {
+            Err("Programming cancelled by user".to_string())
+        } else {
+            Ok(())
+        }
+    };
     match method {
-        FlashMethod::Flm(loader, bank) => program(
+        FlashMethod::Flm(loader, bank) => program_with_cancel(
             Box::new(bridge),
             &loader,
             &bank,
             &segments,
             settings,
             |progress| report_progress(&app, progress),
+            check_cancel,
         ),
-        FlashMethod::Sequence(flash) => {
-            program_sequence(Box::new(bridge), &flash, &segments, settings, |progress| {
-                report_progress(&app, progress)
-            })
-        }
+        FlashMethod::Sequence(flash) => program_sequence_with_cancel(
+            Box::new(bridge),
+            &flash,
+            &segments,
+            settings,
+            |progress| report_progress(&app, progress),
+            check_cancel,
+        ),
     }
 }
 
@@ -656,6 +730,15 @@ fn pump(app: AppHandle, session: u32, requests: Receiver<FrameRequest>) -> Resul
 pub async fn cortex_program(app: AppHandle, request: CortexProgramRequest) -> Result<(), String> {
     let session = request.session_id;
     clear_queries();
+    PROGRAM_CANCEL.store(false, Ordering::Relaxed);
+    set_program_progress(Some(CortexProgramProgress {
+        kind: "stage".into(),
+        stage: Some("Attach".into()),
+        current: 0,
+        total: 1,
+        bytes_done: 0,
+        message: Some("Starting Cortex programming".into()),
+    }));
     let (exchange, requests) = exchange_channel();
     let transport_app = app.clone();
     std::thread::Builder::new()
@@ -680,7 +763,35 @@ pub async fn cortex_program(app: AppHandle, request: CortexProgramRequest) -> Re
         .await
         .map_err(|_| "Cortex engine stopped without a result".to_string())?;
     clear_queries();
+    if let Ok(mut slot) = progress_slot().lock() {
+        if let Some(entry) = slot.as_mut() {
+            match &result {
+                Ok(()) => {
+                    entry.kind = "done".into();
+                    entry.stage = Some("done".into());
+                    entry.current = entry.total.max(1);
+                    entry.total = entry.total.max(1);
+                    entry.message = Some("Programming complete".into());
+                }
+                Err(error) => {
+                    entry.kind = "error".into();
+                    entry.message = Some(error.clone());
+                }
+            }
+        }
+    }
     result
+}
+
+#[tauri::command]
+pub fn cortex_program_progress() -> Option<CortexProgramProgress> {
+    progress_slot().lock().ok().and_then(|slot| slot.clone())
+}
+
+#[tauri::command]
+pub fn cortex_cancel_program() -> Result<(), String> {
+    PROGRAM_CANCEL.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 #[tauri::command]
@@ -729,6 +840,7 @@ pub struct CortexCatalogDevice {
     has_dfp_flash: bool,
     ap: u8,
     core_profile: CortexCoreProfile,
+    support_level: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pack_id: Option<String>,
 }
@@ -774,6 +886,67 @@ pub async fn cortex_pack_list(app: AppHandle) -> Result<Vec<CortexPackRecord>, S
         .map_err(|error| format!("DFP pack listing task failed: {error}"))?
 }
 
+#[tauri::command]
+pub async fn cortex_pack_delete(app: AppHandle, id: String) -> Result<(), String> {
+    if !valid_pack_id(&id) {
+        return Err("Invalid DFP pack identifier".into());
+    }
+    let dir = packs_dir(&app)?;
+    let pack_path = dir.join(format!("{id}.pack"));
+    let record_path = dir.join(format!("{id}.json"));
+    if !pack_path.is_file() {
+        return Err("The selected DFP pack is no longer installed".into());
+    }
+    fs::remove_file(&pack_path)
+        .map_err(|error| format!("Unable to remove DFP pack: {error}"))?;
+    let _ = fs::remove_file(&record_path);
+    Ok(())
+}
+
+fn catalog_devices_response(
+    catalog: &Catalog,
+    query: &str,
+    limit: usize,
+    pack_id: Option<String>,
+) -> Vec<CortexCatalogDevice> {
+    let needle = query.trim().to_ascii_lowercase();
+    catalog
+        .devices
+        .iter()
+        .filter(|device| {
+            needle.is_empty()
+                || device.name.to_ascii_lowercase().contains(&needle)
+                || device.family.to_ascii_lowercase().contains(&needle)
+                || device.vendor.to_ascii_lowercase().contains(&needle)
+        })
+        .take(limit)
+        .map(|device| CortexCatalogDevice {
+            vendor: device.vendor.clone(),
+            family: device.family.clone(),
+            name: device.name.clone(),
+            core: device.core.clone(),
+            processor: device.processor.clone(),
+            jtag_debug: device.jtag_debug,
+            banks: device
+                .banks
+                .iter()
+                .map(|bank| CortexCatalogBank {
+                    name: bank.name.clone(),
+                    start: bank.start,
+                    size: bank.size,
+                    default: bank.default,
+                })
+                .collect(),
+            has_script: device.script.is_some(),
+            has_dfp_flash: !device.dfp_flash.is_empty(),
+            ap: device.ap,
+            core_profile: core_profile(&device.core),
+            support_level: if pack_id.is_some() { "catalog" } else { "model" },
+            pack_id: pack_id.clone(),
+        })
+        .collect()
+}
+
 /// Search the vendored catalog without transferring all 23k records over IPC.
 #[tauri::command]
 pub async fn cortex_catalog_search(
@@ -791,42 +964,39 @@ pub async fn cortex_catalog_search(
             Some(catalog) => catalog,
             None => catalog()?,
         };
-        let needle = query.trim().to_ascii_lowercase();
         let limit = limit.unwrap_or(100).min(500);
-        Ok(catalog
-            .devices
-            .iter()
-            .filter(|device| {
-                needle.is_empty()
-                    || device.name.to_ascii_lowercase().contains(&needle)
-                    || device.family.to_ascii_lowercase().contains(&needle)
-                    || device.vendor.to_ascii_lowercase().contains(&needle)
-            })
-            .take(limit)
-            .map(|device| CortexCatalogDevice {
-                vendor: device.vendor.clone(),
-                family: device.family.clone(),
-                name: device.name.clone(),
-                core: device.core.clone(),
-                processor: device.processor.clone(),
-                jtag_debug: device.jtag_debug,
-                banks: device
-                    .banks
-                    .iter()
-                    .map(|bank| CortexCatalogBank {
-                        name: bank.name.clone(),
-                        start: bank.start,
-                        size: bank.size,
-                        default: bank.default,
-                    })
-                    .collect(),
-                has_script: device.script.is_some(),
-                has_dfp_flash: !device.dfp_flash.is_empty(),
-                ap: device.ap,
-                core_profile: core_profile(&device.core),
-                pack_id: pack_id.clone(),
-            })
-            .collect())
+        Ok(catalog_devices_response(catalog, &query, limit, pack_id))
+    })
+    .await
+    .map_err(|error| format!("Cortex catalog task failed: {error}"))?
+}
+
+/// Search the bundled catalog and every installed DFP pack in one response.
+#[tauri::command]
+pub async fn cortex_catalog_search_all(
+    app: AppHandle,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<CortexCatalogDevice>, String> {
+    tokio::task::spawn_blocking(move || {
+        let limit = limit.unwrap_or(100).min(500);
+        let mut devices = catalog_devices_response(catalog()?, &query, limit, None);
+        for record in installed_packs(&app)? {
+            if devices.len() >= limit {
+                break;
+            }
+            let Ok(imported) = Catalog::open(&installed_pack_path(&app, &record.id)?) else {
+                continue;
+            };
+            let remaining = limit - devices.len();
+            devices.extend(catalog_devices_response(
+                &imported,
+                &query,
+                remaining,
+                Some(record.id),
+            ));
+        }
+        Ok(devices)
     })
     .await
     .map_err(|error| format!("Cortex catalog task failed: {error}"))?
@@ -952,6 +1122,51 @@ mod pack_fixture {
               <memory name="RAM" access="rwx" start="0x20000000" size="0x8000"/>
               <algorithm name="Flash/mock.flm" start="0x08000000" size="0x80000"
                          RAMstart="0x20000000" RAMsize="0x4000" default="1"/>
+            </device>
+          </family></devices>
+        </package>"#;
+        let loader = include_bytes!("../../public/loaders/stm32f1/ProbeX-STM32F1-2K.FLM");
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("Example.MockDFP.pdsc", options).unwrap();
+            zip.write_all(pdsc.as_bytes()).unwrap();
+            zip.start_file("Flash/mock.flm", options).unwrap();
+            zip.write_all(loader).unwrap();
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    pub fn mock_dfp_sequence_pack_bytes() -> Vec<u8> {
+        let pdsc = r#"<package>
+          <vendor>Example</vendor><name>MockDFP</name><description>Mock DFP sequences</description>
+          <devices><family Dfamily="MOCK" Dvendor="Example:1">
+            <device Dname="MOCKSEQUENCE">
+              <processor Dcore="Cortex-M33" Dfpu="0" Dmpu="0" Dendian="Little-endian" Dclock="1000000"/>
+              <memory name="Secure Flash" access="rx" start="0x08000000" size="0x80000"/>
+              <memory name="RAM" access="rwx" start="0x20000000" size="0x8000"/>
+              <algorithm name="Flash/mock.flm" start="0x08000000" size="0x80000"
+                         RAMstart="0x20000000" RAMsize="0x4000" default="1"/>
+              <flashinfo name="Secure Flash" start="0x08000000" pagesize="0x400">
+                <block count="1" size="0x800" arg="0"/>
+              </flashinfo>
+              <sequences>
+                <sequence name="FlashEraseSetup">
+                  <block>FlashLoadAlgorithm("Flash/mock.flm", 0x20000000, 0x4000); __Result = 0;</block>
+                </sequence>
+                <sequence name="FlashProgramSetup">
+                  <block>FlashLoadAlgorithm("Flash/mock.flm", 0x20000000, 0x4000); __Result = 0;</block>
+                </sequence>
+                <sequence name="FlashEraseSector">
+                  <block>__Result = 0;</block>
+                </sequence>
+                <sequence name="FlashProgramPage">
+                  <block>__Result = 0;</block>
+                </sequence>
+              </sequences>
             </device>
           </family></devices>
         </package>"#;

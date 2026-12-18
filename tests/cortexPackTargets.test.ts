@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { importedCortexTargets, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
 import { targetProfile } from '../src/engine/targetProfile';
 import { ProbeXDebugTransportKind as Link } from '../src/engine/protocol/frame';
@@ -28,4 +28,26 @@ test('a selected DFP device participates in target lookup and engine routing', (
   assert.equal(targetProfile(target.id).cortexEngine?.deviceName, 'DEMO123');
   assert.equal(supportsTransport(target.id, Link.ArmSwd), true);
   assert.equal(supportsTransport(target.id, Link.ArmJtag), false);
+});
+
+test('stale imported targets are pruned when a DFP pack is removed', () => {
+  const device = {
+    vendor: 'Example',
+    family: 'Demo',
+    name: 'PRUNE_ME',
+    core: 'Cortex-M4',
+    processor: 'CM4',
+    jtagDebug: false,
+    ap: 0,
+    coreProfile: {
+      name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24,
+    },
+    banks: [{ name: 'Main', start: 0x0800_0000, size: 262144, default: true }],
+    hasScript: false,
+    hasDfpFlash: false,
+  };
+  const target = registerImportedCortexTarget('b'.repeat(64), device);
+  assert.equal(pruneImportedCortexTargets(['c'.repeat(64)]), true);
+  assert.equal(importedCortexTargets().some((entry) => entry.id === target.id), false);
 });

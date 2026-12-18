@@ -34,6 +34,7 @@ pub struct GdbServerState {
     client_connected: Arc<AtomicBool>,
     packets_handled: Mutex<u64>,
     port: Arc<Mutex<u16>>,
+    arch: Mutex<String>,
 }
 
 impl Default for GdbServerState {
@@ -44,6 +45,7 @@ impl Default for GdbServerState {
             client_connected: Arc::new(AtomicBool::new(false)),
             packets_handled: Mutex::new(0),
             port: Arc::new(Mutex::new(3333)),
+            arch: Mutex::new("RISCV_RV32".into()),
         }
     }
 }
@@ -53,6 +55,25 @@ async fn send(stream: &mut (impl tokio::io::AsyncWrite + Unpin), frame: &str) ->
         tokio::time::timeout(Duration::from_secs(2), stream.write_all(frame.as_bytes())).await,
         Ok(Ok(()))
     )
+}
+
+fn build_arm_target_xml() -> String {
+    let mut xml = String::with_capacity(2048);
+    xml.push_str("<?xml version=\"1.0\"?>");
+    xml.push_str("<target version=\"1.0\">");
+    xml.push_str("<architecture>arm</architecture>");
+    xml.push_str("<feature name=\"org.gnu.gdb.arm.m-profile\">");
+    for i in 0..13u32 {
+        xml.push_str(&format!(
+            "<reg name=\"r{i}\" bitsize=\"32\" regnum=\"{i}\" type=\"int\"/>"
+        ));
+    }
+    xml.push_str("<reg name=\"sp\" bitsize=\"32\" regnum=\"13\" type=\"data_ptr\"/>");
+    xml.push_str("<reg name=\"lr\" bitsize=\"32\" regnum=\"14\" type=\"int\"/>");
+    xml.push_str("<reg name=\"pc\" bitsize=\"32\" regnum=\"15\" type=\"code_ptr\"/>");
+    xml.push_str("<reg name=\"xpsr\" bitsize=\"32\" regnum=\"16\" type=\"int\"/>");
+    xml.push_str("</feature></target>");
+    xml
 }
 
 fn build_target_xml() -> String {
@@ -101,11 +122,18 @@ fn bytes_to_hex(data: &[u8]) -> String {
     s
 }
 
+#[derive(Clone, Copy)]
+struct ArmGdb {
+    ap: u8,
+    clock_hz: u32,
+}
+
 // A TCP connection cannot follow a reopened probe.
 struct GdbUsb<'a> {
     usb: &'a ProbeXUsbState,
     memory: Option<&'a str>,
     session: u32,
+    arm: Option<ArmGdb>,
 }
 
 type Point = (u8, u32, u32);
@@ -127,7 +155,14 @@ trait Target {
         timeout: u64,
     ) -> Result<Vec<u8>, String>;
 
+    fn arm_config(&self) -> Option<ArmGdb> {
+        None
+    }
+
     async fn registers(&self) -> Option<Vec<u8>> {
+        if self.arm_config().is_some() {
+            return arm_registers(self).await.ok();
+        }
         let data = self
             .transact_v2_frame(1, rv32::REG_BATCH, 0, &rv32::batch(rv32::CORE), 1500)
             .await
@@ -141,7 +176,67 @@ trait Target {
         )
     }
 
+    async fn write_register(&self, reg: usize, value: u32) -> Result<(), String> {
+        if self.arm_config().is_some() {
+            if reg > 16 {
+                return Err("Invalid ARM GDB register".into());
+            }
+            return arm_register_write(self, reg as u8, value).await;
+        }
+        let Some(body) = rv32::write_register(reg, &value.to_le_bytes()) else {
+            return Err("Invalid register".into());
+        };
+        match self
+            .transact_v2_frame(1, rv32::WRITE_REGS, 0, &body, 1000)
+            .await
+        {
+            Ok(reply) if reply == [1, 0, 0] => Ok(()),
+            _ => Err("Register write failed".into()),
+        }
+    }
+
+    async fn read_memory(&self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
+        if self.arm_config().is_some() {
+            return arm_read_memory(self, addr, len).await;
+        }
+        let Some(body) = rv32::memory(addr, len, None) else {
+            return Err("Invalid RV32 memory read".into());
+        };
+        match self
+            .transact_v2_frame(1, rv32::READ_CPU, 0, &body, 1500)
+            .await
+        {
+            Ok(data) if data.len() == len => Ok(data),
+            _ => Err("Memory read failed".into()),
+        }
+    }
+
+    async fn write_memory(&self, addr: u32, data: &[u8]) -> Result<(), String> {
+        if self.arm_config().is_some() {
+            return arm_write_memory(self, addr, data).await;
+        }
+        let Some(body) = rv32::memory(addr, data.len(), Some(data)) else {
+            return Err("Invalid RV32 memory write".into());
+        };
+        match self
+            .transact_v2_frame(1, rv32::WRITE_CPU, 0, &body, 1500)
+            .await
+        {
+            Ok(reply) if reply.is_empty() => Ok(()),
+            _ => Err("Memory write failed".into()),
+        }
+    }
+
+    async fn arm_point(&self, _install: bool, _kind: u8, _addr: u32, _size: u32) -> Result<(), String> {
+        Err("Not supported".into())
+    }
+
+    async fn arm_clear_points(&self) {}
+
     async fn control(&self, action: u8) -> Result<bool, String> {
+        if self.arm_config().is_some() {
+            return arm_control(self, action).await;
+        }
         // 0x3a is a trigger transaction, not a hart control command.
         let (op, body): (u8, &[u8]) = match action {
             1 => (8, &[]),
@@ -157,6 +252,169 @@ trait Target {
     }
 }
 
+async fn arm_registers(usb: &(impl Target + ?Sized)) -> Result<Vec<u8>, String> {
+    let ops: Vec<(bool, u8, u32)> = (0..17u8).map(|selector| (false, selector, 0)).collect();
+    let values = arm_core_batch(usb, &ops).await?;
+    Ok(values.into_iter().flat_map(u32::to_le_bytes).collect())
+}
+
+async fn arm_core_batch(
+    usb: &(impl Target + ?Sized),
+    ops: &[(bool, u8, u32)],
+) -> Result<Vec<u32>, String> {
+    let config = usb.arm_config().ok_or("Not an ARM target")?;
+    let mut body = Vec::with_capacity(6 + ops.len() * 6);
+    body.extend_from_slice(&config.clock_hz.to_le_bytes());
+    body.push(config.ap);
+    body.push(ops.len() as u8);
+    for &(write, selector, value) in ops {
+        if write {
+            body.push(1);
+            body.push(selector);
+            body.extend_from_slice(&value.to_le_bytes());
+        } else {
+            body.extend_from_slice(&[0, selector, 0, 0, 0, 0]);
+        }
+    }
+    let reply = usb
+        .transact_v2_frame(0x03, 0x09, 0, &body, 1500)
+        .await?;
+    if reply.is_empty() || usize::from(reply[0]) != ops.len() || reply.len() < 1 + ops.len() * 5 {
+        return Err("Invalid ARM core register batch reply".into());
+    }
+    let mut values = Vec::with_capacity(ops.len());
+    for index in 0..ops.len() {
+        let at = 1 + index * 5;
+        if reply[at] != 0 {
+            return Err(format!("ARM core register {} failed", ops[index].1));
+        }
+        values.push(u32::from_le_bytes(
+            reply[at + 1..at + 5].try_into().expect("four bytes"),
+        ));
+    }
+    Ok(values)
+}
+
+async fn arm_register_write(usb: &(impl Target + ?Sized), selector: u8, value: u32) -> Result<(), String> {
+    arm_core_batch(usb, &[(true, selector, value)])
+        .await
+        .map(|_| ())
+}
+
+async fn arm_read_memory(usb: &(impl Target + ?Sized), addr: u32, len: usize) -> Result<Vec<u8>, String> {
+    let config = usb.arm_config().ok_or("Not an ARM target")?;
+    let start = addr & !3;
+    let extra = (addr - start) as usize;
+    let words = (extra + len).div_ceil(4);
+    let mut out = Vec::with_capacity(words * 4);
+    let mut remaining = words;
+    let mut cursor = start;
+    while remaining > 0 {
+        let chunk = remaining.min(2040);
+        let mut body = Vec::with_capacity(12);
+        body.extend_from_slice(&config.clock_hz.to_le_bytes());
+        body.extend_from_slice(&cursor.to_le_bytes());
+        body.extend_from_slice(&(chunk as u16).to_le_bytes());
+        body.push(config.ap);
+        body.push(0);
+        let reply = usb.transact_v2_frame(0x03, 0x03, 0, &body, 1500).await?;
+        if reply.len() != chunk * 4 {
+            return Err("Short ARM memory read".into());
+        }
+        out.extend_from_slice(&reply);
+        cursor = cursor
+            .checked_add((chunk * 4) as u32)
+            .ok_or("Memory address overflow")?;
+        remaining -= chunk;
+    }
+    Ok(out[extra..extra + len].to_vec())
+}
+
+async fn arm_write_memory(usb: &(impl Target + ?Sized), addr: u32, data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let config = usb.arm_config().ok_or("Not an ARM target")?;
+    let start = addr & !3;
+    let end = addr
+        .checked_add(data.len() as u32)
+        .ok_or("Memory address overflow")?;
+    let words = (end - start).div_ceil(4);
+    let mut bytes = if addr & 3 != 0 || data.len() % 4 != 0 {
+        arm_read_memory(usb, start, words as usize * 4).await?
+    } else {
+        vec![0; words as usize * 4]
+    };
+    let offset = (addr - start) as usize;
+    bytes[offset..offset + data.len()].copy_from_slice(data);
+    let mut cursor = start;
+    for chunk in bytes.chunks(2040) {
+        let chunk_words = chunk.len() / 4;
+        let mut body = Vec::with_capacity(12 + chunk.len());
+        body.extend_from_slice(&config.clock_hz.to_le_bytes());
+        body.extend_from_slice(&cursor.to_le_bytes());
+        body.extend_from_slice(&(chunk_words as u16).to_le_bytes());
+        body.push(config.ap);
+        body.push(0);
+        body.extend_from_slice(chunk);
+        usb.transact_v2_frame(0x03, 0x04, 0, &body, 1500).await?;
+        cursor = cursor
+            .checked_add((chunk.len()) as u32)
+            .ok_or("Memory address overflow")?;
+    }
+    Ok(())
+}
+
+async fn arm_read_u32(usb: &(impl Target + ?Sized), addr: u32) -> Result<u32, String> {
+    let data = arm_read_memory(usb, addr, 4).await?;
+    Ok(u32::from_le_bytes(data.try_into().expect("four bytes")))
+}
+
+async fn arm_write_u32(usb: &(impl Target + ?Sized), addr: u32, value: u32) -> Result<(), String> {
+    arm_write_memory(usb, addr, &value.to_le_bytes()).await
+}
+
+async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, String> {
+    const DHCSR: u32 = 0xe000_edf0;
+    const DFSR: u32 = 0xe000_ed30;
+    match action {
+        1 => {
+            arm_write_u32(usb, DHCSR, 0xa05f_0003).await?;
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            loop {
+                if arm_read_u32(usb, DHCSR).await? & (1 << 17) != 0 {
+                    return Ok(true);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("Timed out waiting for Cortex-M halt".into());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        2 => {
+            arm_write_u32(usb, DHCSR, 0xa05f_0001).await?;
+            Ok(false)
+        }
+        3 => {
+            arm_write_u32(usb, DFSR, 0x1f).await?;
+            arm_write_u32(usb, DHCSR, 0xa05f_0005).await?;
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            loop {
+                let value = arm_read_u32(usb, DHCSR).await?;
+                if value & (1 << 17) != 0 && value & (1 << 16) != 0 {
+                    return Ok(true);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("Timed out waiting for Cortex-M step".into());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        6 => Ok(arm_read_u32(usb, DHCSR).await? & (1 << 17) != 0),
+        _ => Err("Invalid control".into()),
+    }
+}
+
 impl Target for GdbUsb<'_> {
     async fn current(&self) -> bool {
         self.usb.current_session().await == Some(self.session)
@@ -165,11 +423,128 @@ impl Target for GdbUsb<'_> {
         self.usb.gdb_threads(Some(self.session)).await
     }
     async fn writable(&self, addr: u32, len: usize) -> bool {
+        if self.arm.is_some() {
+            if let Some(map) = self.memory {
+                return self.usb.gdb_ram(self.session, map, addr, len).await;
+            }
+            return true;
+        }
         let Some(map) = self.memory else { return false };
         self.usb.gdb_ram(self.session, map, addr, len).await
     }
     async fn trigger(&self, install: bool, args: &[u8]) -> Result<Vec<u8>, String> {
         self.usb.gdb_trigger(self.session, install, args).await
+    }
+    fn arm_config(&self) -> Option<ArmGdb> {
+        self.arm
+    }
+    async fn arm_point(&self, install: bool, kind: u8, addr: u32, size: u32) -> Result<(), String> {
+        if self.arm.is_none() {
+            return Err("Not an ARM target".into());
+        }
+        match kind {
+            0 | 1 => {
+                const FP_CTRL: u32 = 0xe000_2000;
+                const FP_COMP0: u32 = 0xe000_2008;
+                let ctrl = arm_read_u32(self, FP_CTRL).await?;
+                let count = ((ctrl >> 8) & 0x70) | ((ctrl >> 4) & 0xf);
+                if count == 0 {
+                    return Err("Target has no FPB comparators".into());
+                }
+                let address = addr & !1;
+                if address >= 0x2000_0000 {
+                    return Err("FPB supports code breakpoints below 0x20000000".into());
+                }
+                let halfword = if address & 2 == 0 { 1 << 30 } else { 2 << 30 };
+                let encoded = (address & 0x1fff_fffc) | halfword | 1;
+                for index in 0..count {
+                    let comp = FP_COMP0 + index * 4;
+                    let current = arm_read_u32(self, comp).await?;
+                    if install {
+                        if current & 1 == 0 {
+                            let ctrl = arm_read_u32(self, FP_CTRL).await?;
+                            if ctrl & 1 == 0 {
+                                arm_write_u32(self, FP_CTRL, 3).await?;
+                            }
+                            arm_write_u32(self, comp, encoded).await?;
+                            return Ok(());
+                        }
+                    } else if current & 1 != 0
+                        && (((current & 0x1fff_fffc) | 1) == (encoded & !0x4000_0000)
+                            || ((current & 0x1fff_fffc) | 1) == (encoded & !0x8000_0000))
+                    {
+                        arm_write_u32(self, comp, 0).await?;
+                        return Ok(());
+                    }
+                }
+                if install {
+                    Err("No free FPB comparator".into())
+                } else {
+                    Ok(())
+                }
+            }
+            2 | 3 | 4 => {
+                if !matches!(size, 1 | 2 | 4) || addr & (size - 1) != 0 {
+                    return Err("Invalid watchpoint size or alignment".into());
+                }
+                const DEMCR: u32 = 0xe000_edfc;
+                const DWT_COMP0: u32 = 0xe000_1020;
+                if install {
+                    let demcr = arm_read_u32(self, DEMCR).await?;
+                    if demcr & (1 << 24) == 0 {
+                        arm_write_u32(self, DEMCR, demcr | (1 << 24)).await?;
+                    }
+                    for slot in 0..4u32 {
+                        let base = DWT_COMP0 + slot * 16;
+                        if arm_read_u32(self, base + 8).await? & 0xf == 0 {
+                            let mask = match size {
+                                1 => 0,
+                                2 => 1,
+                                _ => 2,
+                            };
+                            let function = match kind {
+                                2 => 6,
+                                3 => 5,
+                                _ => 7,
+                            };
+                            arm_write_u32(self, base + 4, mask).await?;
+                            arm_write_u32(self, base, addr).await?;
+                            arm_write_u32(self, base + 8, function).await?;
+                            return Ok(());
+                        }
+                    }
+                    Err("No free DWT comparator".into())
+                } else {
+                    for slot in 0..4u32 {
+                        let base = DWT_COMP0 + slot * 16;
+                        let function = arm_read_u32(self, base + 8).await? & 0xf;
+                        let comp = arm_read_u32(self, base).await?;
+                        if function != 0 && comp == addr {
+                            arm_write_u32(self, base + 8, 0).await?;
+                            break;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            _ => Err("Unsupported breakpoint type".into()),
+        }
+    }
+    async fn arm_clear_points(&self) {
+        if self.arm.is_none() {
+            return;
+        }
+        const FP_CTRL: u32 = 0xe000_2000;
+        const FP_COMP0: u32 = 0xe000_2008;
+        if let Ok(ctrl) = arm_read_u32(self, FP_CTRL).await {
+            let count = ((ctrl >> 8) & 0x70) | ((ctrl >> 4) & 0xf);
+            for index in 0..count {
+                let _ = arm_write_u32(self, FP_COMP0 + index * 4, 0).await;
+            }
+        }
+        for slot in 0..4u32 {
+            let _ = arm_write_u32(self, 0xe000_1020 + slot * 16 + 8, 0).await;
+        }
     }
     async fn publish(&self, points: Vec<Point>) {
         self.usb.publish_points(self.session, points).await;
@@ -290,7 +665,12 @@ async fn handle_gdb_command(
         let mut parts = rest.split(',');
         let off = parts.next().unwrap_or("0");
         let len = parts.next().unwrap_or("400");
-        return slice_qxfer(&build_target_xml(), off, len);
+        let xml = if usb.arm_config().is_some() {
+            build_arm_target_xml()
+        } else {
+            build_target_xml()
+        };
+        return slice_qxfer(&xml, off, len);
     }
     if cmd == "?" {
         return match usb.control(6).await {
@@ -353,15 +733,18 @@ async fn handle_gdb_command(
         let (Some(reg), Some(data)) = (rsp::number(reg), rsp::hex(hex.as_bytes())) else {
             return "E01".into();
         };
-        let Some(body) = rv32::write_register(reg as usize, &data) else {
+        if usb.arm_config().is_some() && data.len() != 4 {
             return "E01".into();
+        }
+        let value = if data.len() == 4 {
+            u32::from_le_bytes(data.try_into().expect("four bytes"))
+        } else {
+            0
         };
-        return match usb
-            .transact_v2_frame(1, rv32::WRITE_REGS, 0, &body, 1000)
-            .await
-        {
-            Ok(reply) if reply == [1, 0, 0] => "OK",
-            _ => "E01",
+        return match usb.write_register(reg as usize, value).await {
+            Ok(()) if usb.arm_config().is_some() => "OK",
+            Ok(()) => "OK",
+            Err(_) => "E01",
         }
         .into();
     }
@@ -369,13 +752,7 @@ async fn handle_gdb_command(
         let Some((addr, len)) = rsp::span(rest) else {
             return "E01".into();
         };
-        let Some(body) = rv32::memory(addr, len, None) else {
-            return "E01".into();
-        };
-        return match usb
-            .transact_v2_frame(1, rv32::READ_CPU, 0, &body, 1500)
-            .await
-        {
+        return match usb.read_memory(addr, len).await {
             Ok(data) if data.len() == len => bytes_to_hex(&data),
             _ => "E0E".into(),
         };
@@ -388,10 +765,7 @@ async fn handle_gdb_command(
             if !usb.writable(addr, data.len()).await {
                 return "E0E".into();
             }
-            let Some(body) = rv32::memory(addr, data.len(), Some(&data)) else {
-                return "E01".into();
-            };
-            matches!(usb.transact_v2_frame(1,rv32::WRITE_CPU,0,&body,1500).await,Ok(reply) if reply.is_empty())
+            usb.write_memory(addr, &data).await.is_ok()
         };
         return if ok { "OK" } else { "E0E" }.into();
     }
@@ -408,6 +782,25 @@ async fn handle_gdb_command(
             return "E01".into();
         };
         let key = (kind, addr, size);
+        if usb.arm_config().is_some() {
+            if kind > 4 {
+                return "E01".into();
+            }
+            if install && ctx.rv_points.contains_key(&key) {
+                return "OK".into();
+            }
+            return match usb.arm_point(install, kind, addr, size).await {
+                Ok(()) => {
+                    if install {
+                        ctx.rv_points.insert(key, Vec::new());
+                    } else {
+                        ctx.rv_points.remove(&key);
+                    }
+                    "OK".into()
+                }
+                Err(_) => "E0E".into(),
+            };
+        }
         if install {
             if ctx.rv_points.contains_key(&key) {
                 return "OK".into();
@@ -485,6 +878,7 @@ async fn serve_gdb_client(
     memory: Option<String>,
     expected_session: u32,
     app: AppHandle,
+    arm: Option<ArmGdb>,
 ) {
     let server = app.state::<GdbServerState>();
     let state = app.state::<ProbeXUsbState>();
@@ -495,6 +889,7 @@ async fn serve_gdb_client(
         usb: &state,
         session,
         memory: memory.as_deref(),
+        arm,
     };
     let _ = stream.set_nodelay(true);
     let clean = serve_session(stream, &usb, &server).await;
@@ -630,6 +1025,9 @@ async fn serve_session(
     if ctx.rv_points.values().any(|r| !r.is_empty()) && !matches!(usb.control(6).await, Ok(true)) {
         clean = matches!(usb.control(1).await, Ok(true));
     }
+    if usb.arm_config().is_some() {
+        usb.arm_clear_points().await;
+    }
     for remove in ctx.rv_points.values() {
         if remove.is_empty() {
             continue;
@@ -644,6 +1042,8 @@ pub async fn probex_gdb_server_start(
     port: u16,
     arch: Option<String>,
     memory: Option<String>,
+    ap: Option<u8>,
+    clock_hz: Option<u32>,
     app: AppHandle,
     state: State<'_, GdbServerState>,
 ) -> Result<GdbServerStatus, String> {
@@ -657,15 +1057,29 @@ pub async fn probex_gdb_server_start(
         .await
         .ok_or("Attach a target before starting GDB")?;
     let bind_port = if port == 0 { 3333 } else { port };
-    if arch.as_deref() != Some("RISCV_RV32") {
-        return Err("Only HPMicro RV32 targets are enabled".into());
+    let is_arm = arch.as_deref() == Some("ARM_CORTEX_M");
+    if arch.as_deref() != Some("RISCV_RV32") && !is_arm {
+        return Err("GDB supports RISCV_RV32 and ARM_CORTEX_M targets".into());
     }
-    if !memory
-        .as_deref()
-        .is_some_and(crate::probex_usb::session::known_map)
+    if !is_arm
+        && !memory
+            .as_deref()
+            .is_some_and(crate::probex_usb::session::known_map)
     {
         return Err("GDB requires a supported target memory map".into());
     }
+    let arm = if is_arm {
+        let clock_hz = clock_hz.unwrap_or(1_000_000);
+        if clock_hz == 0 {
+            return Err("GDB requires a nonzero SWD clock".into());
+        }
+        Some(ArmGdb {
+            ap: ap.unwrap_or(0),
+            clock_hz,
+        })
+    } else {
+        None
+    };
     let bind_addr = format!("127.0.0.1:{}", bind_port);
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -678,6 +1092,9 @@ pub async fn probex_gdb_server_start(
         *cnt = 0;
     }
     state.running.store(true, Ordering::SeqCst);
+    if let Ok(mut current_arch) = state.arch.lock() {
+        *current_arch = if is_arm { "ARM_CORTEX_M" } else { "RISCV_RV32" }.into();
+    }
 
     let usb = app.state::<ProbeXUsbState>();
     let count = usb
@@ -695,7 +1112,7 @@ pub async fn probex_gdb_server_start(
             match tokio::time::timeout(Duration::from_millis(200), listener.accept()).await {
                 Ok(Ok((stream, _peer))) => {
                     client_connected.store(true, Ordering::SeqCst);
-                    serve_gdb_client(stream, memory.clone(), expected_session, app.clone()).await;
+                    serve_gdb_client(stream, memory.clone(), expected_session, app.clone(), arm).await;
                     client_connected.store(false, Ordering::SeqCst);
                 }
                 Ok(Err(_)) => break,
@@ -754,11 +1171,16 @@ pub async fn probex_gdb_server_status(
 fn server_status(state: &GdbServerState, thread_count: usize) -> GdbServerStatus {
     let port = state.port.lock().map(|p| *p).unwrap_or(3333);
     let packets_handled = state.packets_handled.lock().map(|c| *c).unwrap_or(0);
+    let arch = state
+        .arch
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_else(|_| "RISCV_RV32".into());
     GdbServerStatus {
         running: state.running.load(Ordering::SeqCst),
         bind_addr: format!("127.0.0.1:{}", port),
         port,
-        arch: "RISCV_RV32".into(),
+        arch,
         client_connected: state.client_connected.load(Ordering::SeqCst),
         packets_handled,
         thread_count,
@@ -785,6 +1207,15 @@ fn target_description_matches_the_rv32_register_packet() {
     assert!(xml.contains("<architecture>riscv:rv32</architecture>"));
     assert_eq!(xml.matches("<reg ").count(), 33);
     assert!(xml.contains("regnum=\"32\""));
+}
+
+#[test]
+fn arm_target_description_matches_the_cortex_m_register_packet() {
+    let xml = build_arm_target_xml();
+    assert!(xml.contains("<architecture>arm</architecture>"));
+    assert_eq!(xml.matches("<reg ").count(), 17);
+    assert!(xml.contains("name=\"pc\" bitsize=\"32\" regnum=\"15\""));
+    assert!(xml.contains("name=\"xpsr\" bitsize=\"32\" regnum=\"16\""));
 }
 
 #[cfg(test)]

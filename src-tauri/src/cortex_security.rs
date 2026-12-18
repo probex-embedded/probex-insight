@@ -21,6 +21,17 @@ const ADIV6_IDR: u64 = 0xdfc;
 const CORE_MSP: u8 = 0x11;
 const CORE_PSP: u8 = 0x12;
 const CORE_VTOR: u32 = 0xe000_ed08;
+const CORE_SHCSR: u32 = 0xe000_ed24;
+const CORE_CFSR: u32 = 0xe000_ed28;
+const CORE_HFSR: u32 = 0xe000_ed2c;
+const CORE_DFSR: u32 = 0xe000_ed30;
+const CORE_MMFAR: u32 = 0xe000_ed34;
+const CORE_BFAR: u32 = 0xe000_ed38;
+const CORE_AFSR: u32 = 0xe000_ed3c;
+const CORE_SFSR: u32 = 0xe000_ede4;
+const CORE_SFAR: u32 = 0xe000_ede8;
+const DSCSR: u32 = 0xe000_ee08;
+const DSCSR_CDS: u32 = 1 << 16;
 const DHCSR: u32 = 0xe000_edf0;
 const DCRSR: u32 = 0xe000_edf4;
 const DCRDR: u32 = 0xe000_edf8;
@@ -34,11 +45,29 @@ pub enum ApPort {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionSecurityState {
+    Secure,
+    NonSecure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecurityViewRegisters {
     pub msp: u32,
     pub psp: u32,
     pub vtor: u32,
+    pub shcsr: u32,
+    pub cfsr: u32,
+    pub hfsr: u32,
+    pub dfsr: u32,
+    pub mmfar: u32,
+    pub bfar: u32,
+    pub afsr: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfsr: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sfar: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -47,6 +76,8 @@ pub struct SecurityViewSnapshot {
     pub csw_before: u32,
     pub secure: SecurityViewRegisters,
     pub non_secure: SecurityViewRegisters,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_security: Option<ExecutionSecurityState>,
 }
 
 fn protocol(message: impl Into<String>) -> ProberError {
@@ -214,14 +245,94 @@ fn read_core_register_v2(
     }
 }
 
+fn read_word(
+    wire: &mut dyn CortexWire,
+    capabilities: ArmDfpCapabilities,
+    transport: ArmDapBatchTransport,
+    clock: u32,
+    port: ApPort,
+    address: u32,
+) -> Result<u32, ProberError> {
+    match port {
+        ApPort::AdiV5(ap) => {
+            let bytes = wire.arm_mem_read(clock, ap, address, 1)?;
+            if bytes.len() != 4 {
+                return Err(protocol(format!(
+                    "short memory read at {address:#010x} for the selected AP view"
+                )));
+            }
+            Ok(u32::from_le_bytes(
+                bytes[..4].try_into().expect("four bytes"),
+            ))
+        }
+        ApPort::AdiV6(_) => {
+            extended_mem_read(wire, capabilities, transport, clock, port, address)
+        }
+    }
+}
+
+fn read_fault_registers(
+    wire: &mut dyn CortexWire,
+    capabilities: ArmDfpCapabilities,
+    transport: ArmDapBatchTransport,
+    clock: u32,
+    port: ApPort,
+    secure_view: bool,
+) -> Result<
+    (
+        [u32; 7],
+        Option<u32>,
+        Option<u32>,
+    ),
+    ProberError,
+> {
+    let mut common = [0u32; 7];
+    for (slot, address) in common.iter_mut().zip([
+        CORE_SHCSR,
+        CORE_CFSR,
+        CORE_HFSR,
+        CORE_DFSR,
+        CORE_MMFAR,
+        CORE_BFAR,
+        CORE_AFSR,
+    ]) {
+        *slot = read_word(wire, capabilities, transport, clock, port, address)?;
+    }
+    let (sfsr, sfar) = if secure_view {
+        (
+            Some(read_word(
+                wire,
+                capabilities,
+                transport,
+                clock,
+                port,
+                CORE_SFSR,
+            )?),
+            Some(read_word(
+                wire,
+                capabilities,
+                transport,
+                clock,
+                port,
+                CORE_SFAR,
+            )?),
+        )
+    } else {
+        (None, None)
+    };
+    Ok((common, sfsr, sfar))
+}
+
 fn read_view(
     wire: &mut dyn CortexWire,
     capabilities: ArmDfpCapabilities,
     transport: ArmDapBatchTransport,
     clock: u32,
     port: ApPort,
+    view: SecurityView,
 ) -> Result<SecurityViewRegisters, ProberError> {
-    match port {
+    let secure_view = matches!(view, SecurityView::Secure);
+    let (msp, psp) = match port {
         ApPort::AdiV5(ap) => {
             let registers = wire.arm_core_registers_batch(
                 clock,
@@ -235,36 +346,30 @@ fn read_view(
                     "failed to read banked MSP/PSP for the selected AP view",
                 ));
             }
-            let vtor = wire.arm_mem_read(clock, ap, CORE_VTOR, 1)?;
-            if vtor.len() != 4 {
-                return Err(protocol("short VTOR read for the selected AP view"));
-            }
-            Ok(SecurityViewRegisters {
-                msp: registers.items[0].value,
-                psp: registers.items[1].value,
-                vtor: u32::from_le_bytes(vtor[..4].try_into().expect("four bytes")),
-            })
+            (registers.items[0].value, registers.items[1].value)
         }
-        ApPort::AdiV6(_) => Ok(SecurityViewRegisters {
-            msp: read_core_register_v2(
-                wire,
-                capabilities,
-                transport,
-                clock,
-                port,
-                CORE_MSP,
-            )?,
-            psp: read_core_register_v2(
-                wire,
-                capabilities,
-                transport,
-                clock,
-                port,
-                CORE_PSP,
-            )?,
-            vtor: extended_mem_read(wire, capabilities, transport, clock, port, CORE_VTOR)?,
-        }),
-    }
+        ApPort::AdiV6(_) => (
+            read_core_register_v2(wire, capabilities, transport, clock, port, CORE_MSP)?,
+            read_core_register_v2(wire, capabilities, transport, clock, port, CORE_PSP)?,
+        ),
+    };
+    let vtor = read_word(wire, capabilities, transport, clock, port, CORE_VTOR)?;
+    let ([shcsr, cfsr, hfsr, dfsr, mmfar, bfar, afsr], sfsr, sfar) =
+        read_fault_registers(wire, capabilities, transport, clock, port, secure_view)?;
+    Ok(SecurityViewRegisters {
+        msp,
+        psp,
+        vtor,
+        shcsr,
+        cfsr,
+        hfsr,
+        dfsr,
+        mmfar,
+        bfar,
+        afsr,
+        sfsr,
+        sfar,
+    })
 }
 
 pub fn read_security_views(
@@ -313,8 +418,15 @@ pub fn read_security_views(
             Some(control.select(csw, SecurityView::Secure)),
         )
         .map_err(|error| format!("Cannot switch AP to the secure view: {error}"))?;
-        let secure = read_view(wire, capabilities, transport, clock, port)
-            .map_err(|error| format!("Cannot read secure view registers: {error}"))?;
+        let secure = read_view(
+            wire,
+            capabilities,
+            transport,
+            clock,
+            port,
+            SecurityView::Secure,
+        )
+        .map_err(|error| format!("Cannot read secure view registers: {error}"))?;
         ap_register(
             wire,
             capabilities,
@@ -326,12 +438,20 @@ pub fn read_security_views(
             Some(control.select(csw, SecurityView::NonSecure)),
         )
         .map_err(|error| format!("Cannot switch AP to the non-secure view: {error}"))?;
-        let non_secure = read_view(wire, capabilities, transport, clock, port)
-            .map_err(|error| format!("Cannot read non-secure view registers: {error}"))?;
+        let non_secure = read_view(
+            wire,
+            capabilities,
+            transport,
+            clock,
+            port,
+            SecurityView::NonSecure,
+        )
+        .map_err(|error| format!("Cannot read non-secure view registers: {error}"))?;
         Ok(SecurityViewSnapshot {
             csw_before: csw,
             secure,
             non_secure,
+            current_security: None,
         })
     })();
     let restore = ap_register(
@@ -347,7 +467,25 @@ pub fn read_security_views(
     .map(|_| ())
     .map_err(|error| format!("Cannot restore AP CSW after security snapshot: {error}"));
     match (result, restore) {
-        (Ok(snapshot), Ok(())) => Ok(snapshot),
+        (Ok(mut snapshot), Ok(())) => {
+            snapshot.current_security = read_word(
+                wire,
+                capabilities,
+                transport,
+                clock,
+                port,
+                DSCSR,
+            )
+            .ok()
+            .map(|dscsr| {
+                if dscsr & DSCSR_CDS != 0 {
+                    ExecutionSecurityState::Secure
+                } else {
+                    ExecutionSecurityState::NonSecure
+                }
+            });
+            Ok(snapshot)
+        }
         (Err(error), Ok(())) => Err(error),
         (Ok(_), Err(restore)) => Err(restore),
         (Err(error), Err(restore)) => Err(format!("{error}; {restore}")),
@@ -380,6 +518,24 @@ mod tests {
         fn secure(&self) -> bool {
             let control = ApViewControl::from_idr(self.idr).unwrap();
             !control.is_non_secure(self.csw)
+        }
+
+        fn register_word(&self, address: u32) -> u32 {
+            let secure = self.secure();
+            match address {
+                CORE_VTOR => if secure { 0x0020_0000 } else { 0x0021_0000 },
+                CORE_SHCSR => 0x0007_0000,
+                CORE_CFSR => if secure { 0x0002_0000 } else { 0x0000_0001 },
+                CORE_HFSR => 0x0000_0000,
+                CORE_DFSR => 0x0000_0001,
+                CORE_MMFAR => 0x2000_1234,
+                CORE_BFAR => 0x4000_5678,
+                CORE_AFSR => 0x0000_0000,
+                CORE_SFSR => 0x0000_0048,
+                CORE_SFAR => 0x2000_4000,
+                DSCSR => DSCSR_CDS,
+                _ => 0,
+            }
         }
     }
 
@@ -487,19 +643,35 @@ mod tests {
                         0
                     }
                     (DHCSR, true) => 1 << 16,
-                    (DCRDR | CORE_VTOR, true) => {
+                    (DCRDR, true) => {
                         if self.fail_secure && self.secure() {
                             return Err(protocol("secure read denied"));
                         }
+                        let secure = self.secure();
                         let selector = self.dcr_selector;
-                        match (address as u32, self.secure()) {
-                            (CORE_VTOR, true) => 0x0020_0000,
-                            (CORE_VTOR, false) => 0x0021_0000,
-                            (_, true) if selector == CORE_MSP => 0x2000_1000,
-                            (_, true) => 0x2000_3000,
-                            (_, false) if selector == CORE_MSP => 0x2000_2000,
-                            _ => 0x2000_4000,
+                        if selector == CORE_MSP {
+                            if secure { 0x2000_1000 } else { 0x2000_2000 }
+                        } else if secure {
+                            0x2000_3000
+                        } else {
+                            0x2000_4000
                         }
+                    }
+                    (CORE_VTOR, true)
+                    | (CORE_SHCSR, true)
+                    | (CORE_CFSR, true)
+                    | (CORE_HFSR, true)
+                    | (CORE_DFSR, true)
+                    | (CORE_MMFAR, true)
+                    | (CORE_BFAR, true)
+                    | (CORE_AFSR, true)
+                    | (CORE_SFSR, true)
+                    | (CORE_SFAR, true)
+                    | (DSCSR, true) => {
+                        if self.fail_secure && self.secure() {
+                            return Err(protocol("secure read denied"));
+                        }
+                        self.register_word(address as u32)
                     }
                     _ => value as u32,
                 },
@@ -523,16 +695,7 @@ mod tests {
             if self.fail_secure && self.secure() {
                 return Err(protocol("secure read denied"));
             }
-            let vtor: u32 = if self.secure() {
-                0x0020_0000
-            } else {
-                0x0021_0000
-            };
-            Ok(if address == CORE_VTOR {
-                vtor.to_le_bytes().to_vec()
-            } else {
-                vec![0; 4]
-            })
+            Ok(self.register_word(address).to_le_bytes().to_vec())
         }
         fn arm_mem_write(&mut self, _: u32, _: u8, _: u32, _: &[u8]) -> Result<(), ProberError> {
             unimplemented!()
@@ -662,6 +825,17 @@ mod tests {
         assert_eq!(snapshot.non_secure.msp, 0x2000_2000);
         assert_eq!(snapshot.secure.vtor, 0x0020_0000);
         assert_eq!(snapshot.non_secure.vtor, 0x0021_0000);
+        assert_eq!(snapshot.secure.cfsr, 0x0002_0000);
+        assert_eq!(snapshot.non_secure.cfsr, 0x0000_0001);
+        assert_eq!(snapshot.secure.mmfar, 0x2000_1234);
+        assert_eq!(snapshot.non_secure.bfar, 0x4000_5678);
+        assert_eq!(snapshot.secure.sfsr, Some(0x48));
+        assert_eq!(snapshot.secure.sfar, Some(0x2000_4000));
+        assert_eq!(snapshot.non_secure.sfsr, None);
+        assert_eq!(
+            snapshot.current_security,
+            Some(ExecutionSecurityState::Secure)
+        );
         assert_eq!(ap.csw, 0x2300_0052);
     }
 
@@ -686,6 +860,8 @@ mod tests {
         assert_eq!(snapshot.non_secure.psp, 0x2000_4000);
         assert_eq!(snapshot.secure.vtor, 0x0020_0000);
         assert_eq!(snapshot.non_secure.vtor, 0x0021_0000);
+        assert_eq!(snapshot.secure.sfsr, Some(0x48));
+        assert_eq!(snapshot.non_secure.sfsr, None);
         assert_eq!(ap.csw, 0x2300_0052);
     }
 

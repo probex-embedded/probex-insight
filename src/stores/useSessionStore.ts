@@ -15,6 +15,7 @@ import type { ProbeXDebugTransportRecord } from '../engine/probexProtocol';
 import { ProbeXDiscoveredSession } from '../engine/probexClient';
 import { FlashProgress } from '../engine/flashProgrammer';
 import { normalizeXpiFlashOptions, type HpmXpiFlashOptions } from '../engine/hpmXpiLoader';
+import type { CortexPendingQuery } from '../engine/cortexEngine';
 
 export const STORAGE_WS_URL_KEY = 'probex.probe.wsUrl';
 const LEGACY_WS_URL_KEY = 'ozonex.probe.wsUrl';
@@ -28,6 +29,11 @@ export interface GdbServerStatusState {
   clientConnected: boolean;
   packetsHandled: number;
   threadCount: number;
+}
+
+export interface PendingCortexQueryState {
+  query: CortexPendingQuery;
+  resolve: (value: number | null) => void;
 }
 
 export interface SampleHealthState {
@@ -126,6 +132,7 @@ interface SessionState {
   autoReconnect: boolean;
   isFlashing: boolean;
   flashProgress: FlashProgress | null;
+  cortexQuery: PendingCortexQueryState | null;
   gdbServerStatus: GdbServerStatusState;
   gpioPins: GpioPinState[];
   rttCtrlAddr: number;
@@ -147,6 +154,8 @@ interface SessionState {
   toggleAutoReconnect: () => void;
   setIsFlashing: (v: boolean) => void;
   setFlashProgress: (p: FlashProgress | null) => void;
+  setCortexQuery: (query: PendingCortexQueryState | null) => void;
+  answerCortexQueryDialog: (value: number | null) => void;
   setGdbServerStatus: (
     st: GdbServerStatusState | ((prev: GdbServerStatusState) => GdbServerStatusState)
   ) => void;
@@ -160,7 +169,7 @@ interface SessionState {
 const initialTarget = supportedTarget(readStorage(targetKey) ?? '')?.id ?? '';
 const initialSerial = readStorage(serialKey) ?? '';
 
-export const useSessionStore = create<SessionState>((set) => ({
+export const useSessionStore = create<SessionState>((set, get) => ({
   probe: createInitialProbeState(),
   probexSession: null,
   wireCaptureEnabled: false,
@@ -173,6 +182,7 @@ export const useSessionStore = create<SessionState>((set) => ({
   autoReconnect: true,
   isFlashing: false,
   flashProgress: null,
+  cortexQuery: null,
   gdbServerStatus: {
     running: false,
     port: 3333,
@@ -235,6 +245,12 @@ export const useSessionStore = create<SessionState>((set) => ({
   toggleAutoReconnect: () => set((s) => ({ autoReconnect: !s.autoReconnect })),
   setIsFlashing: (isFlashing) => set({ isFlashing }),
   setFlashProgress: (flashProgress) => set({ flashProgress }),
+  setCortexQuery: (cortexQuery) => set({ cortexQuery }),
+  answerCortexQueryDialog: (value) => {
+    const pending = get().cortexQuery;
+    set({ cortexQuery: null });
+    pending?.resolve(value);
+  },
   setGdbServerStatus: (st) =>
     set((s) => ({
       gdbServerStatus: typeof st === 'function' ? st(s.gdbServerStatus) : st,

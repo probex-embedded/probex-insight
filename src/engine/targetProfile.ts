@@ -35,6 +35,7 @@ export type CortexEngineProfile = {
   securityState?: 'disabled' | 'secure' | 'non-secure';
   trustZone: 'no' | 'optional' | 'yes' | 'unknown';
   architecture: string;
+  dataWatchpoints: 'none' | 'limited' | 'full' | 'unknown';
   supportPath?: string;
   imagePath?: string;
   swdTargetSel?: number;
@@ -163,6 +164,7 @@ export function targetProfile(chip = ''): TargetProfile {
         securityState: imported.securityState,
         trustZone: device.coreProfile.trustZone,
         architecture: device.coreProfile.architecture,
+        dataWatchpoints: device.coreProfile.dataWatchpoints,
         supportPath: imported.supportPath,
         imagePath: imported.imagePath,
         swdTargetSel: imported.swdTargetSel,

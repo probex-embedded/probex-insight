@@ -410,8 +410,11 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     const frame = hardwareCallStack?.[0];
     const caller = hardwareCallStack?.[1];
     // Reuse the published stop. No extra reads from the target or panel switches.
+    const armRegisters = /^(R[0-9]|R1[0-2]|SP|LR|PC|xPSR)$/;
+    const rvRegisters = /^(x1|x2|x1[0-7])$/;
+    const registerPattern = fw.elf.header.architecture === 'ARM_CORTEX_M' ? armRegisters : rvRegisters;
     const registers = Object.fromEntries(
-      snapshot.registers.filter((r) => /^(x1|x2|x1[0-7])$/.test(r.name)).map((r) => [r.name, hex(r.value)]),
+      snapshot.registers.filter((r) => registerPattern.test(r.name)).map((r) => [r.name, hex(r.value)]),
     );
     const locals = frame?.locals?.slice(0, 8) ?? [];
     const changed = Object.entries(registers).filter(([key, value]) => {

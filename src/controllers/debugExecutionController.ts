@@ -544,6 +544,9 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
               shcsr: f.shcsr,
               dfsr: f.dfsr,
               afsr: f.afsr,
+              sfsr: f.sfsr,
+              sfar: f.sfar,
+              currentSecurity: f.currentSecurity,
               excReturn: 0xfffffffd,
               stackedFrame: {
                 r0: curSnap.registers.find((r) => r.name === 'R0')?.value ?? 0,
@@ -671,7 +674,8 @@ export async function controlStep(
     requireHardware();
     return false;
   }
-  if (!c.getSession()?.activeTransport?.rv?.step) return false;
+  const activeTransport = c.getSession()?.activeTransport;
+  if (!activeTransport?.rv?.step && activeTransport?.arch !== 'ARM_CORTEX_M') return false;
   const { elf } = useFirmwareStore.getState();
   const cache = telemetryBus.snapshotCache;
   const current = () => c === telemetryBus.probexClient && cache === telemetryBus.snapshotCache &&
@@ -1041,15 +1045,24 @@ export function addWatchpoint(addr: number, size: 1 | 2 | 4, access: 'write' | '
   if (dispatchPopoutRpc({ op: 'addWatchpoint', addr, size, access }) || pointsLocked()) return;
   const elf = useFirmwareStore.getState().elf;
   const { setErrorBanner } = useUiStore.getState();
+  const client0 = telemetryBus.probexClient;
+  const caps = deviceCapabilities(
+    useSessionStore.getState().selectedChipId,
+    client0?.getSession() ?? null,
+  );
+  if (caps.watchpointSlots === 0) {
+    setErrorBanner('当前目标内核不支持 DWT 硬件数据观察点。');
+    return;
+  }
 
   useDebugStore.getState().setWatchpoints((prev) => {
-    if (prev.length >= 4) {
-      setErrorBanner('硬件数据观察点最多支持 4 个比较器槽位 (DWT / Trigger Slot 0–3)。');
+    if (prev.length >= caps.watchpointSlots) {
+      setErrorBanner(`硬件数据观察点最多支持 ${caps.watchpointSlots} 个比较器槽位。`);
       return prev;
     }
     const usedSlots = new Set(prev.map((w) => w.slot));
     let slot = 0;
-    while (usedSlots.has(slot) && slot < 4) slot++;
+    while (usedSlots.has(slot) && slot < caps.watchpointSlots) slot++;
     const sym = elf.symbols.find((s) => (s.value >>> 0) === (addr >>> 0));
     const nextWp: Watchpoint = {
       id: `wp-${addr.toString(16)}-${Date.now()}`,

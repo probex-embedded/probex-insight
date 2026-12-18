@@ -142,11 +142,17 @@ export const FaultInspectorView: React.FC<FaultInspectorViewProps> = ({
           </div>
 
           <div className="text-xs font-mono text-oz-muted truncate">
-            <span>RISC-V RV32 Trap Analyzer</span>
+            <span>{report.architecture === 'ARM_CORTEX_M' ? 'ARM Cortex-M Fault Analyzer' : 'RISC-V RV32 Trap Analyzer'}</span>
             <span className="mx-1.5" aria-hidden="true">·</span>
             <span className={report.hasFault ? 'text-oz-danger-text font-semibold' : 'text-oz-success-text'}>
               {report.hasFault ? `${report.exceptionName} (${report.exceptionCode})` : tr('Nominal · 无活跃异常')}
             </span>
+            {report.secureFault && (
+              <>
+                <span className="mx-1.5" aria-hidden="true">·</span>
+                <span className="text-oz-warning-text font-semibold">{report.secureFault.summary}</span>
+              </>
+            )}
           </div>
         </div>
 
@@ -175,7 +181,9 @@ export const FaultInspectorView: React.FC<FaultInspectorViewProps> = ({
       {sourceMode === 'live' ? (
         <div className="px-4 py-2 bg-oz-panel border-b border-oz-border flex items-center justify-between gap-3 shrink-0">
           <span className="text-xs text-oz-muted">
-            {tr('连接目标并暂停 CPU 后，可即时读取异常状态寄存器（RISC-V mcause/mepc/mtval）。')}
+            {report.architecture === 'ARM_CORTEX_M'
+              ? tr('连接目标并暂停 CPU 后，可即时读取异常状态寄存器（ARM CFSR/HFSR/SFSR/SFAR）。')
+              : tr('连接目标并暂停 CPU 后，可即时读取异常状态寄存器（RISC-V mcause/mepc/mtval）。')}
           </span>
           <Button variant="accent" size="xs" onClick={onReadFault}>
             <RefreshCw className="w-3 h-3" />

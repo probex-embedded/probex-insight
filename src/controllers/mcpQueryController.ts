@@ -82,6 +82,12 @@ export async function queryStop(
   }
   const { pc } = snapshot;
   async function memory(address: number, length: number) {
+    if (elf.header.architecture === 'ARM_CORTEX_M') {
+      if (!valid()) throw Error('Inspection interrupted');
+      const bytes = await client!.readMemory(address, length);
+      if (bytes.length !== length) throw Error('Short ARM memory response');
+      return { data: bytes, method: 'MEM-AP', bus: hex32(address) };
+    }
     const plan = ramReadPlan(elf, before.target, hart!, address, length, client!.features);
     if (!valid()) throw Error('Inspection interrupted');
     const bytes = await (plan.method === 'SBA'

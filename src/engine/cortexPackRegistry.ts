@@ -86,3 +86,18 @@ export function importedCortexTargets() {
   load();
   return [...targets.values()];
 }
+
+/** Drop remembered targets whose DFP pack was deleted or replaced. */
+export function pruneImportedCortexTargets(validPackIds: Iterable<string>) {
+  load();
+  const valid = new Set(validPackIds);
+  let removed = false;
+  for (const [id, target] of targets) {
+    if (!valid.has(target.packId)) {
+      targets.delete(id);
+      removed = true;
+    }
+  }
+  if (removed) persist();
+  return removed;
+}

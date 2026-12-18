@@ -763,35 +763,66 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       if (sessionId === undefined) throw Error('Cortex 引擎需要桌面端 USB 会话');
       const link = active?.kind === ProbeXDebugTransportKind.ArmJtag ? 'jtag' : 'swd';
       const clockHz = active?.clockHz ?? 1_000_000;
+      const activeKind = active?.kind;
       useSessionStore.getState().setFlashProgress({
         stage: 'halt', percent: 0, bytesDone: 0, bytesTotal: total,
         speedKBps: 0, crc32: 0, message: 'Cortex 引擎正在接管目标…',
       });
       if (active) await client.releaseTransport();
-      await programWithCortexEngine({
-        sessionId,
-        deviceName: engine.deviceName,
-        vendor: engine.vendor,
-        core: engine.core,
-        processor: engine.processor,
-        clockHz,
-        link,
-        ap: engine.ap,
-        packId: engine.packId,
-        securityState: engine.securityState,
-        supportPath: engine.supportPath,
-        imagePath: engine.imagePath,
-        swdTargetSel: engine.swdTargetSel,
-        segments: segments.map((segment) => ({
-          address: segment.address,
-          data: Array.from(segment.data),
-        })),
-      });
+      try {
+        await programWithCortexEngine({
+          sessionId,
+          deviceName: engine.deviceName,
+          vendor: engine.vendor,
+          core: engine.core,
+          processor: engine.processor,
+          clockHz,
+          link,
+          ap: engine.ap,
+          packId: engine.packId,
+          securityState: engine.securityState,
+          supportPath: engine.supportPath,
+          imagePath: engine.imagePath,
+          swdTargetSel: engine.swdTargetSel,
+          segments: segments.map((segment) => ({
+            address: segment.address,
+            data: Array.from(segment.data),
+          })),
+        }, {
+          onProgress: (progress) => useSessionStore.getState().setFlashProgress(progress),
+          resolveQuery: (query) => new Promise<number | null>((resolve) => {
+            useSessionStore.getState().setCortexQuery({ query, resolve });
+          }),
+        });
+      } finally {
+        useSessionStore.getState().setCortexQuery(null);
+      }
       useSessionStore.getState().setFlashProgress({
         stage: 'done', percent: 100, bytesDone: total, bytesTotal: total,
         speedKBps: 0, crc32: 0, message: '引擎已完成烧录并释放调试接口',
       });
       appendRttInfo(`Cortex engine: ${fw.elf.fileName} (${total} B) programmed by DFP ${engine.packId.slice(0, 12)}`);
+      if (activeKind) {
+        await client.attachTransport(activeKind, clockHz);
+        const st = await client.pollTargetHalted();
+        useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
+        const plan = computeDownloadPlan(
+          fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump,
+        );
+        const main = plan?.main;
+        if (main !== undefined) {
+          if (!st.halted) await client.halt();
+          const run = await client.runToTemporaryBreakpoint(main, 97);
+          const expected = fw.elf.header.architecture === 'ARM_CORTEX_M' ? main & ~1 : main;
+          if (run.pc === undefined || (run.pc & ~1) !== expected) {
+            throw Error('未停在 main，请检查目标 PC');
+          }
+          useDebugStore.getState().setStatus('halted');
+          await syncHardwareSnapshotOnHalt(client, run.pc);
+        } else if (st.halted) {
+          await syncHardwareSnapshotOnHalt(client, st.pc);
+        }
+      }
     }, true);
   }
   const downloadPlan = computeDownloadPlan(
@@ -1003,11 +1034,14 @@ export function toggleGdbServer(port: number): void {
   ).__TAURI_INTERNALS__;
 
   const { gdbServerStatus, setGdbServerStatus } = useSessionStore.getState();
-  const arch = telemetryBus.probexClient?.getSession()?.activeTransport?.arch;
-  const memory = memoryProfile(useSessionStore.getState().selectedChipId);
+  const activeTransport = telemetryBus.probexClient?.getSession()?.activeTransport;
+  const arch = activeTransport?.arch;
   const state = useSessionStore.getState();
+  const memory = memoryProfile(state.selectedChipId);
+  const engine = targetProfile(state.selectedChipId).cortexEngine;
   if (!gdbServerStatus.running && (!deviceCapabilities(state.selectedChipId, state.probexSession).gdb ||
-      arch !== 'RISCV_RV32' || state.isFlashing || useDebugStore.getState().status !== 'halted')) {
+      (arch !== 'RISCV_RV32' && arch !== 'ARM_CORTEX_M') || state.isFlashing ||
+      useDebugStore.getState().status !== 'halted')) {
     useUiStore.getState().setErrorBanner('请先通过 Desktop 连接支持 GDB 的目标并暂停');
     return;
   }
@@ -1042,7 +1076,13 @@ export function toggleGdbServer(port: number): void {
         client_connected: boolean;
         packets_handled: number;
         thread_count?: number;
-      }>('probex_gdb_server_start', { port, arch, memory })
+      }>('probex_gdb_server_start', {
+        port,
+        arch,
+        memory,
+        ap: engine?.ap ?? 0,
+        clockHz: activeTransport?.clockHz ?? 1_000_000,
+      })
         .then((st) => {
           setGdbServerStatus({
             running: st.running,

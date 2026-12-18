@@ -167,7 +167,7 @@ function observeSession() {
         try {
           const faultRegs = await client.readFaultRegisters();
           if (faultRegs.arch === 'ARM_CORTEX_M') {
-            if ((faultRegs.cfsr | faultRegs.hfsr) !== 0) {
+            if ((faultRegs.cfsr | faultRegs.hfsr | (faultRegs.sfsr ?? 0)) !== 0) {
               const report = decodeArmFault(
                 {
                   hfsr: faultRegs.hfsr,
@@ -177,6 +177,9 @@ function observeSession() {
                   shcsr: faultRegs.shcsr,
                   dfsr: faultRegs.dfsr,
                   afsr: faultRegs.afsr,
+                  sfsr: faultRegs.sfsr,
+                  sfar: faultRegs.sfar,
+                  currentSecurity: faultRegs.currentSecurity,
                   excReturn: regs.LR ?? 0xfffffffd,
                   stackedFrame: {
                     r0: regs.R0 ?? 0,

@@ -3,11 +3,13 @@ import type { RegisterInfo } from '../types/debugger';
 import type { RegisterBitField } from '../types/debugger';
 import type { ProbeXSessionClient } from './probexClient';
 import type { CortexEngineProfile } from './targetProfile';
+import type { CortexSecurityViewSnapshot } from './cortexEngine';
 
 export interface TrustZoneReads {
   dauthstatus?: Uint8Array;
   aircr?: Uint8Array;
   block?: Uint8Array;
+  dscsr?: Uint8Array;
 }
 
 function u32(bytes: Uint8Array | undefined): number | undefined {
@@ -61,6 +63,14 @@ export function decodeTrustZoneSnapshot(reads: TrustZoneReads): RegisterInfo[] {
     ]));
   }
 
+  const dscsr = u32(reads.dscsr);
+  if (dscsr !== undefined) {
+    rows.push(row('DSCSR', dscsr, [
+      { name: 'CDS', bitRange: '16', value: bit(dscsr, 16), description: 'Current execution security state: 1 = Secure' },
+      { name: 'CDSKEY', bitRange: '17', value: bit(dscsr, 17), description: 'Writes to CDS are ignored when clear' },
+    ]));
+  }
+
   const block = reads.block;
   if (block && block.byteLength >= 28) {
     const view = new DataView(block.buffer, block.byteOffset, 28);
@@ -108,14 +118,47 @@ export async function readTrustZoneSnapshotRows(
       (value) => ({ ok: true as const, value }),
       () => ({ ok: false as const }),
     );
-  const [dauth, aircr, block] = await Promise.all([
+  const [dauth, aircr, block, dscsr] = await Promise.all([
     read(0xe000_efb8, 4),
     read(0xe000_ed0c, 4),
     read(0xe000_edd0, 28),
+    read(0xe000_ee08, 4),
   ]);
   return decodeTrustZoneSnapshot({
     dauthstatus: dauth.ok ? dauth.value : undefined,
     aircr: aircr.ok ? aircr.value : undefined,
     block: block.ok ? block.value : undefined,
+    dscsr: dscsr.ok ? dscsr.value : undefined,
   });
+}
+
+/** Decode both banked debug views captured through the halted core's AP. */
+export function decodeSecurityViewSnapshot(snapshot: CortexSecurityViewSnapshot): RegisterInfo[] {
+  const rows: RegisterInfo[] = [];
+  if (snapshot.currentSecurity) {
+    rows.push(row(
+      'CURRENT_SECURITY',
+      snapshot.currentSecurity === 'secure' ? 1 : 0,
+      [{
+        name: 'CDS',
+        bitRange: '16',
+        value: snapshot.currentSecurity === 'secure' ? 1 : 0,
+        description: snapshot.currentSecurity === 'secure' ? 'Secure state' : 'Non-secure state',
+      }],
+    ));
+  }
+  const add = (suffix: string, view: CortexSecurityViewSnapshot['secure']) => {
+    for (const [name, value] of [
+      ['MSP', view.msp], ['PSP', view.psp], ['VTOR', view.vtor],
+      ['SHCSR', view.shcsr], ['CFSR', view.cfsr], ['HFSR', view.hfsr],
+      ['DFSR', view.dfsr], ['MMFAR', view.mmfar], ['BFAR', view.bfar], ['AFSR', view.afsr],
+      ...(view.sfsr === undefined ? [] : [['SFSR', view.sfsr] as const]),
+      ...(view.sfar === undefined ? [] : [['SFAR', view.sfar] as const]),
+    ] as Array<readonly [string, number]>) {
+      rows.push(row(`${name}_${suffix}`, value));
+    }
+  };
+  add('S', snapshot.secure);
+  add('NS', snapshot.nonSecure);
+  return rows;
 }

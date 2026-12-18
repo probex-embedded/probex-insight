@@ -101,7 +101,7 @@ pub fn core_profile(core: &str) -> CortexCoreProfile {
             FeatureSupport::No,
             FeatureSupport::No,
             FeatureSupport::No,
-            WatchpointSupport::Unknown,
+            WatchpointSupport::None,
         ),
         "CORTEX-M0+" | "CORTEX-M0PLUS" => profile(
             "Cortex-M0+",
@@ -111,7 +111,7 @@ pub fn core_profile(core: &str) -> CortexCoreProfile {
             FeatureSupport::No,
             FeatureSupport::No,
             FeatureSupport::No,
-            WatchpointSupport::Unknown,
+            WatchpointSupport::None,
         ),
         "CORTEX-M3" => profile(
             "Cortex-M3",
@@ -221,6 +221,22 @@ pub fn core_profile(core: &str) -> CortexCoreProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn armv6m_cores_report_no_data_watchpoint_support() {
+        assert_eq!(
+            core_profile("Cortex-M0").data_watchpoints,
+            WatchpointSupport::None
+        );
+        assert_eq!(
+            core_profile("Cortex-M0+").data_watchpoints,
+            WatchpointSupport::None
+        );
+        assert_eq!(
+            core_profile("Cortex-M4").data_watchpoints,
+            WatchpointSupport::Full
+        );
+    }
 
     #[test]
     fn trust_zone_is_optional_and_never_inferred_from_the_core_alone() {

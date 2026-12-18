@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { useEffect, useRef, useState } from 'react';
-import { FileUp, RefreshCw, Search } from 'lucide-react';
+import { FileUp, RefreshCw, Search, Trash2 } from 'lucide-react';
 import {
+  deleteCortexPack,
   importCortexPack,
   listCortexPacks,
   pickCortexImageFile,
   pickCortexSupportDirectory,
+  searchAllCortexCatalog,
   searchCortexCatalog,
   type CortexCatalogDevice,
   type CortexPackRecord,
 } from '../engine/cortexEngine';
-import { registerImportedCortexTarget, type CortexSecurityState } from '../engine/cortexPackRegistry';
+import {
+  pruneImportedCortexTargets,
+  registerImportedCortexTarget,
+  type CortexSecurityState,
+} from '../engine/cortexPackRegistry';
 import { Badge, Button, Input } from '../ui';
 import { useI18n } from '../i18n';
 
@@ -34,8 +40,10 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     try {
       const next = await listCortexPacks();
       setPacks(next);
+      pruneImportedCortexTargets(next.map((pack) => pack.id));
       setPackId((current) => {
         if (preferred && next.some((pack) => pack.id === preferred)) return preferred;
+        if (current === '*') return '*';
         return next.some((pack) => pack.id === current) ? current : (next[0]?.id ?? '');
       });
     } catch (cause) {
@@ -55,7 +63,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     const sequence = ++requestSequence.current;
     setBusy(true);
     setError(null);
-    void searchCortexCatalog(query, 500, packId)
+    void (packId === '*' ? searchAllCortexCatalog(query, 500) : searchCortexCatalog(query, 500, packId))
       .then((next) => {
         if (requestSequence.current === sequence) setDevices(next);
       })
@@ -71,7 +79,8 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
   }, [packId, query]);
 
   const choose = (device: CortexCatalogDevice) => {
-    if (!packId) return;
+    const targetPackId = device.packId ?? (packId === '*' ? '' : packId);
+    if (!targetPackId) return;
     if (device.coreProfile.trustZone === 'optional' && !security) {
       setError(en
         ? 'This core supports optional TrustZone. Choose disabled, secure or non-secure first.'
@@ -86,12 +95,26 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     const state = device.coreProfile.trustZone === 'optional'
       ? security || undefined
       : 'disabled';
-    const target = registerImportedCortexTarget(packId, device, state, {
+    const target = registerImportedCortexTarget(targetPackId, device, state, {
       supportPath: supportPath || undefined,
       imagePath: imagePath || undefined,
       swdTargetSel: parsedTargetSel,
     });
     onSelect(target.id);
+  };
+
+  const removePack = async (id: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await deleteCortexPack(id);
+      await refresh();
+      pruneImportedCortexTargets(packs.filter((pack) => pack.id !== id).map((pack) => pack.id));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const importPack = async () => {
@@ -171,22 +194,53 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
             {en ? 'Installed packs' : '已安装的包'}
           </div>
           <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
+            {packs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setPackId('*')}
+                className={`w-full rounded px-2 py-1.5 text-left transition-colors ${
+                  packId === '*' ? 'bg-oz-accent-soft text-oz-accent-text' : 'text-oz-text hover:bg-oz-hover'
+                }`}
+              >
+                <div className="truncate text-xs font-medium">{en ? 'All installed packs' : '全部已安装包'}</div>
+                <div className="truncate text-[10px] text-oz-muted">
+                  {en ? 'Search across packs' : '跨包搜索'}
+                </div>
+              </button>
+            )}
             {packs.map((pack) => {
               const active = pack.id === packId;
               return (
-                <button
+                <div
                   key={pack.id}
-                  type="button"
-                  onClick={() => setPackId(pack.id)}
-                  className={`w-full rounded px-2 py-1.5 text-left transition-colors ${
+                  className={`flex items-center gap-1 rounded transition-colors ${
                     active ? 'bg-oz-accent-soft text-oz-accent-text' : 'text-oz-text hover:bg-oz-hover'
                   }`}
                 >
-                  <div className="truncate text-xs font-medium" title={pack.fileName}>{pack.fileName}</div>
-                  <div className="truncate text-[10px] text-oz-muted">
-                    {pack.deviceCount} {en ? 'devices' : '个器件'} · {pack.id.slice(0, 10)}
-                  </div>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setPackId(pack.id)}
+                    className="min-w-0 flex-1 rounded px-2 py-1.5 text-left"
+                  >
+                    <div className="truncate text-xs font-medium" title={pack.fileName}>{pack.fileName}</div>
+                    <div className="truncate text-[10px] text-oz-muted">
+                      {pack.deviceCount} {en ? 'devices' : '个器件'} · {pack.id.slice(0, 10)}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={en ? 'Delete pack' : '删除 DFP 包'}
+                    title={en ? 'Delete pack' : '删除 DFP 包'}
+                    disabled={busy}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void removePack(pack.id);
+                    }}
+                    className="mr-1 rounded p-1 text-oz-muted hover:text-oz-danger-text disabled:opacity-40"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               );
             })}
             {!packs.length && (
@@ -218,11 +272,19 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
                     {device.hasScript && <Badge tone="neutral">script</Badge>}
                     {device.hasDfpFlash && <Badge tone="neutral">DFP</Badge>}
                     {device.banks.length > 0 && <Badge tone="neutral">FLM</Badge>}
+                    <Badge tone={device.supportLevel === 'verified' ? 'success' : 'neutral'}>
+                      {device.supportLevel === 'verified'
+                        ? en ? 'Verified' : '已验证'
+                        : device.supportLevel === 'model'
+                          ? en ? 'Model' : '模型验证'
+                          : en ? 'Catalog' : '仅目录'}
+                    </Badge>
                   </div>
                 </div>
                 <div className="truncate text-[10px] text-oz-muted">
                   {device.vendor} · {device.core} · {device.coreProfile.architecture}
                   {device.processor ? ` · ${device.processor}` : ''}
+                  {packId === '*' && device.packId ? ` · pack ${device.packId.slice(0, 8)}` : ''}
                 </div>
               </button>
             ))}

@@ -2,6 +2,7 @@
 import type { ProbeXDiscoveredSession } from './probexClient';
 import { supportedTarget, supportsTransport } from './platform';
 import { supportsSwo, targetProfile } from './targetProfile';
+import { findChipById } from './chipDatabase';
 
 type Session = Pick<ProbeXDiscoveredSession, 'activeTransport' | 'link' | 'streaming'>;
 
@@ -20,6 +21,10 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
   const cortexM = attached && active.arch === 'ARM_CORTEX_M' && profile.cortexM;
   const engine = profile.cortexEngine;
   const runControl = cortexM || (engine && attached) ? true : !!rv?.step;
+  const legacyCore = findChipById(id)?.core ?? '';
+  const dataWatchpoints = engine?.dataWatchpoints
+    ?? (target?.arch === 'ARM_CORTEX_M' && /Cortex-M0(?:\+|plus)?\b/i.test(legacyCore) ? 'none' : 'full');
+  const watchpointSlots = dataWatchpoints === 'none' ? 0 : dataWatchpoints === 'limited' ? 2 : 4;
   const loader = target ? (profile.loader ?? (engine ? 'cortex-engine' : undefined)) : undefined;
   const canDownload = engine
     ? session?.link === 'tauri-usb' && core === 0 && !session?.streaming
@@ -37,16 +42,18 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     loader,
     canDownload,
     runControl,
+    dataWatchpoints,
+    watchpointSlots,
     reset: engine ? false : cortexM ? true : profile.reset === 'ndm' ? !!rv?.resetTransaction : runControl,
     switchCore: !cortexM && attached && (profile.cores?.length ?? 1) > 1 && !session?.streaming,
-    liveWatch: !!rv?.sba,
+    liveWatch: !!rv?.sba || (attached && active?.arch === 'ARM_CORTEX_M'),
     progbuf: !!rv?.progbuf,
-    periodic: !!rv?.periodic,
+    periodic: !!rv?.periodic || (attached && active?.arch === 'ARM_CORTEX_M'),
     rttRead: !!rv?.rttRead,
     rttWrite: !!rv?.rttWrite,
     systemView: !!rv?.rttRead && rv.rttWrite && session?.link === 'tauri-usb' && !!profile.memory,
     swo: !!target && supportsSwo(id, active?.arch),
-    gdb: attached && session?.link === 'tauri-usb' && !!profile.memory && runControl,
+    gdb: attached && session?.link === 'tauri-usb' && (!!profile.memory || !!engine) && runControl,
     rtos: attached && !!profile.rtosAbi,
   };
 }

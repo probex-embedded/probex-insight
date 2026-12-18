@@ -16,6 +16,7 @@ import React, { useMemo, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectionSettings } from './components/ConnectionSettings';
+import { CortexQueryDialog } from './components/CortexQueryDialog';
 import { DebugToolbar } from './components/DebugToolbar';
 import { StatusBar } from './components/StatusBar';
 import { TopBar } from './components/TopBar';
@@ -79,6 +80,7 @@ export default function App() {
     discoveredProbes: s.discoveredProbes, selectedProbeSerial: s.selectedProbeSerial,
     setSelectedProbeSerial: s.setSelectedProbeSerial,
   })));
+  const cortexQueryOpen = useSessionStore((s) => Boolean(s.cortexQuery));
   const dbg = useDebugStore(useShallow(s => ({
     peripherals: s.snapshot.peripherals, status: s.status,
     hasFault: (s.hardwareFaultReport ?? s.snapshot.fault).hasFault,
@@ -141,7 +143,7 @@ export default function App() {
 
   return (
     <div
-      inert={sess.isFlashing}
+      inert={sess.isFlashing && !cortexQueryOpen}
       aria-busy={sess.isFlashing}
       onDragOver={(e) => {
         e.preventDefault();
@@ -397,6 +399,8 @@ export default function App() {
           dockController.openOrFocusPanel('code-disasm');
         }}
       />
+
+      <CortexQueryDialog />
 
       {/* Drag & Drop Overlay */}
       {ui.isDraggingFile && (
