@@ -11,20 +11,24 @@ import {
   ProbeXFlags,
   ProbeXFrame,
   ProbeXRiscvOp,
+  ProbeXStatus,
   ProbeXTunnel,
   statusName,
 } from '../probexProtocol';
 import type {
   ProbeXDiscoveredSession,
+  ProbeXPeriodicSampleBatch,
   IProbeXFrameTransport,
   ProbeXClientCallbacks,
 } from '../probeTypes';
 import type { ProbeXSessionClient } from '../probexClient';
+import { cortexTargetAp, targetProfile } from '../targetProfile';
 
-type CaptureClient = Pick<ProbeXSessionClient, 'getSession' | 'isWireLoggingEnabled' | 'cancelMonitor' | 'request'>;
+type CaptureClient = Pick<ProbeXSessionClient, 'targetId' | 'getActiveCoreIndex' | 'getSession' | 'isWireLoggingEnabled' | 'cancelMonitor' | 'request'>;
 
 export class PeriodicCapture {
   activeStreamTag: number | null = null;
+  private stopPending?: Promise<void>;
 
   constructor(
     private readonly client: CaptureClient,
@@ -38,92 +42,62 @@ export class PeriodicCapture {
   private get session(): ProbeXDiscoveredSession | null { return this.client.getSession(); }
   private set session(value: ProbeXDiscoveredSession) { this.setSession(value); }
 
-  samplingFailed(message: string) {
+  resetStream() {
     this.activeStreamTag = null;
     this.transport.setStreaming?.(false);
-    if (this.session) this.session = { ...this.session, streaming: false };
-    this.callbacks.onSamplingError?.(message);
+  }
+
+  private finishStream(received = 0) {
+    this.resetStream();
+    if (!this.session) return;
+    this.session = { ...this.session, streaming: false, streamSamplesRx: this.session.streamSamplesRx + received };
     this.callbacks.onSessionUpdate(this.session);
   }
 
-  handleStreamFrame(frame: ProbeXFrame, raw: Uint8Array): void {
-    if (frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP) {
-      if (frame.tag !== this.activeStreamTag) return;
-      if (frame.flags & ProbeXFlags.ERROR) return this.samplingFailed(statusName(frame.aux));
-    }
-    const isFinal = (frame.flags & ProbeXFlags.MORE) === 0;
-    const isError = (frame.flags & ProbeXFlags.ERROR) !== 0;
+  samplingFailed(message: string) {
+    this.finishStream();
+    this.callbacks.onSamplingError?.(message);
+  }
 
-    if (isError) {
-      this.transport.setStreaming?.(false);
-      this.callbacks.onWireLog({
-        direction: 'RX',
-        raw: formatHexPreview(raw, 24),
-        summary: `STREAM ERROR ${statusName(frame.aux)}`,
-      });
-      if (this.session) {
-        this.session = { ...this.session, streaming: false };
-        this.callbacks.onSessionUpdate(this.session);
-      }
+  handleStreamFrame(frame: ProbeXFrame, raw: Uint8Array): void {
+    const arm = frame.tunnelId === ProbeXTunnel.ArmCoreSight && frame.opcode === ProbeXArmOp.STRICT_DUMP;
+    const rv = frame.tunnelId === ProbeXTunnel.RiscvDebug && frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP;
+    if ((!arm && !rv) || frame.tag !== this.activeStreamTag) return;
+    const final = !(frame.flags & ProbeXFlags.MORE);
+    if (frame.flags & ProbeXFlags.ERROR) {
+      // The firmware replies to STOP separately and ends the original ARM
+      // stream with CANCELLED. That is not a sample failure.
+      if (arm && this.stopPending && final && frame.aux === ProbeXStatus.CANCELLED) this.finishStream();
+      else this.samplingFailed(statusName(frame.aux));
       return;
     }
 
-    if (
-      frame.tunnelId === ProbeXTunnel.ArmCoreSight &&
-      frame.opcode === ProbeXArmOp.STRICT_DUMP
-    ) {
-      if (isFinal) this.transport.setStreaming?.(false);
-      const decoded = parseArmStrictDumpStream(frame.payload);
-      if (decoded && decoded.records.length > 0) {
-        const hz = Math.max(1, decoded.timerHz);
-        this.callbacks.onPeriodicBatch({
-          arch: 'ARM_CORTEX_M',
-          timerHz: hz,
-          sampleBytes: decoded.sampleBytes,
-          records: decoded.records.map((r) => ({
-            timestampMs: Number((r.timestampTicks * 1000n) / BigInt(hz)),
-            data: r.data,
-          })),
-        });
-        if (this.session) {
-          this.session = {
-            ...this.session,
-            streaming: !isFinal,
-            streamSamplesRx: this.session.streamSamplesRx + decoded.records.length,
-          };
-          this.callbacks.onSessionUpdate(this.session);
-        }
-      }
-    } else if (
-      frame.tunnelId === ProbeXTunnel.RiscvDebug &&
-      frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP
-    ) {
-      const decoded = parseRiscvPeriodicDumpStream(frame.payload);
-      if (isFinal) {
-        this.activeStreamTag = null;
-        this.transport.setStreaming?.(false);
-      }
-      if (decoded) {
-        const hz = Math.max(1, decoded.timerHz);
-        this.callbacks.onPeriodicBatch({
-          arch: 'RISCV_RV32',
-          seq: decoded.seq, late: !!(decoded.frameFlags & 1),
-          timerHz: hz,
-          sampleBytes: decoded.sampleBytes,
-          records: decoded.records.map((r) => ({
-            timestampMs: Number(r.timestampTicks) * 1000 / hz,
-            data: r.data,
-          })),
-        });
-        if (this.session) {
-          this.session = {
-            ...this.session,
-            streaming: !isFinal,
-            streamSamplesRx: this.session.streamSamplesRx + decoded.records.length,
-          };
-          this.callbacks.onSessionUpdate(this.session);
-        }
-      }
+    const armData = arm ? parseArmStrictDumpStream(frame.payload) : null;
+    const rvData = rv ? parseRiscvPeriodicDumpStream(frame.payload) : null;
+    const data = armData ?? rvData;
+    let received = 0;
+    if (data?.records.length) {
+      const hz = Math.max(1, data.timerHz);
+      const batch: ProbeXPeriodicSampleBatch = {
+        arch: arm ? 'ARM_CORTEX_M' : 'RISCV_RV32',
+        seq: rvData?.seq,
+        late: rvData ? !!(rvData.frameFlags & 1) : undefined,
+        timerHz: hz,
+        sampleBytes: data.sampleBytes,
+        records: data.records.map((r) => ({
+          timestampMs: Number(r.timestampTicks) * 1000 / hz,
+          data: r.data,
+        })),
+      };
+      // The UI still needs the last valid samples before the stream closes.
+      this.callbacks.onPeriodicBatch(batch);
+      received = batch.records.length;
+    }
+    if (final) {
+      this.finishStream(received);
+    } else if (received && this.session) {
+      this.session = { ...this.session, streamSamplesRx: this.session.streamSamplesRx + received };
+      this.callbacks.onSessionUpdate(this.session);
     }
 
     if (this.client.isWireLoggingEnabled() && this.session && this.session.streamSamplesRx % 16 <= 4) {
@@ -142,6 +116,8 @@ export class PeriodicCapture {
   ): Promise<void> {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道再启动周期采样。');
+    if (this.activeStreamTag !== null || this.stopPending || this.session?.streaming)
+      throw Error('请等待上一条周期采样结束');
     if (active.arch === 'RISCV_RV32' && !active.rv?.periodic)
       throw Error('调试器不支持连续周期采样');
     const tag = this.allocTag();
@@ -149,6 +125,7 @@ export class PeriodicCapture {
       active.arch === 'ARM_CORTEX_M'
         ? buildArmStrictDumpPayload({
             clockHz: active.clockHz,
+            ap: cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex()),
             samples: 0, // continuous
             periodUs,
             samplesPerFrame,
@@ -183,47 +160,35 @@ export class PeriodicCapture {
       raw: formatHexPreview(encoded, 28),
       summary: `${describeProbeXFrame(frame)} (Continuous SignalWave)`,
     });
+    this.activeStreamTag = tag;
     if (this.session) {
       this.session = { ...this.session, streaming: true };
       this.callbacks.onSessionUpdate(this.session);
     }
     this.client.cancelMonitor();
-    this.activeStreamTag = tag;
     this.transport.setStreaming?.(true);
     try {
       await this.transport.sendFrame(encoded);
     } catch (error) {
-      this.samplingFailed(String(error));
+      if (this.activeStreamTag === tag) this.samplingFailed(String(error));
       throw error;
     }
   }
 
   public async stopPeriodicSampling(): Promise<void> {
+    if (this.stopPending) return this.stopPending;
     const active = this.session?.activeTransport;
-    if (!active) {
-      this.transport.setStreaming?.(false);
-      return;
-    }
-    try {
+    const tag = this.activeStreamTag;
+    if (!active || tag === null) return;
+    this.stopPending = Promise.resolve().then(async () => {
       if (active.arch === 'ARM_CORTEX_M') {
-        // §7.3 Arm 0x0F empty body stops continuous STRICT_DUMP
-        await this.client.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.STRICT_DUMP, new Uint8Array(0));
+        // §7.3 Arm 0x0F with an empty body stops continuous STRICT_DUMP.
+        await this.client.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.STRICT_DUMP);
       } else {
-        // §6.4 RISC-V 0x16 CANCEL_MEMORY_STREAM
-        await this.client.request(
-          ProbeXTunnel.RiscvDebug,
-          ProbeXRiscvOp.CANCEL_MEMORY_STREAM,
-          new Uint8Array(0)
-        );
+        await this.client.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.CANCEL_MEMORY_STREAM);
       }
-      this.activeStreamTag = null;
-      if (this.session) {
-        this.session = { ...this.session, streaming: false };
-        this.callbacks.onSessionUpdate(this.session);
-      }
-    } finally {
-      this.transport.setStreaming?.(false);
-    }
+      if (this.activeStreamTag === tag) this.finishStream();
+    }).finally(() => { this.stopPending = undefined; });
+    return this.stopPending;
   }
-
 }

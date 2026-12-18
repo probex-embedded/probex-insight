@@ -25,6 +25,7 @@ export const STORAGE_PROBEX_WS_URL_KEY = 'probex.v2.wsUrl';
 
 export interface GdbServerStatusState {
   running: boolean;
+  recoveryRequired?: boolean;
   port: number;
   clientConnected: boolean;
   packetsHandled: number;

@@ -7,6 +7,7 @@ import {
   encodeProbeXFrame,
   formatHexPreview,
   isSessionFaultFrame,
+  ProbeXArmOp,
   ProbeXFlags,
   ProbeXFrame,
   ProbeXRiscvOp,
@@ -41,6 +42,7 @@ interface PendingReq {
 export abstract class RequestQueue {
   protected abstract handleStreamFrame(frame: ProbeXFrame, raw: Uint8Array): void;
   protected abstract samplingFailed(message: string): void;
+  protected abstract resetPeriodicStream(): void;
 
   protected transport: IProbeXFrameTransport;
   protected callbacks: ProbeXClientCallbacks;
@@ -168,7 +170,14 @@ export abstract class RequestQueue {
         raw: formatHexPreview(raw, 16),
         summary: 'SESSION_FAULT (tag=0, LENGTH_MISMATCH) — session reset required',
       });
-      this.rejectAllPending(new Error('ProbeX SESSION_FAULT (LENGTH_MISMATCH)'));
+      const error = new Error('ProbeX SESSION_FAULT (LENGTH_MISMATCH). Disconnect and reconnect.');
+      this.rejectAllPending(error);
+      if (this.session) {
+        this.resetPeriodicStream();
+        this.session = { ...this.session, activeTransport: null, streaming: false };
+        this.callbacks.onSessionUpdate(this.session);
+        this.callbacks.onSamplingError?.(error.message);
+      }
       return;
     }
 
@@ -179,8 +188,10 @@ export abstract class RequestQueue {
       return;
     }
 
-    if (frame.tag === this.getActiveStreamTag() && frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP &&
-        typeBits === ProbeXFlags.RESP && frame.aux !== ProbeXStatus.OK) {
+    if (frame.tag === this.getActiveStreamTag() && typeBits === ProbeXFlags.RESP &&
+        (frame.flags & ProbeXFlags.ERROR || frame.aux !== ProbeXStatus.OK) &&
+        ((frame.tunnelId === ProbeXTunnel.RiscvDebug && frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP) ||
+         (frame.tunnelId === ProbeXTunnel.ArmCoreSight && frame.opcode === ProbeXArmOp.STRICT_DUMP))) {
       this.samplingFailed(statusName(frame.aux));
       return;
     }

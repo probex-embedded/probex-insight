@@ -297,7 +297,7 @@ fn endpoint_tools(control: bool, hardware: bool, ram: bool) -> Vec<Value> {
         schema["properties"][k] = json!({"type":"string","maxLength":64});
     }
     if control && ram {
-        for (name,description) in [("insight_restart","Restore the current approved RAM image including initialized data, verify and halt at main. Requires current stopId."),("insight_download","Load one GUI-approved RAM image by exact image SHA-256 from capabilities, verify and halt at main. Refresh symbols and stopId afterwards.")]{
+        for (name,description) in [("insight_restart","Restore the current approved RAM image, verify and reach main. Requires current stopId and ramRestart permission from capabilities."),("insight_download","Load one GUI-approved RAM image by exact image SHA-256 from capabilities and verify. Imported Cortex-M images stay halted without starting; check started and refresh symbols and stopId.")]{
  let mut required=vec!["purpose","stopId"];
  let mut props=json!({"purpose":{"type":"string","maxLength":120},"stopId":{"type":"string","maxLength":120}});
  if name=="insight_download" {required.push("image");props["image"]=json!({"type":"string","maxLength":64});}

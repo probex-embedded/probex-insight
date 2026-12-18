@@ -100,6 +100,7 @@ struct ActiveUsbHandle {
     threads: std::sync::Arc<Threads>,
     gdb_flashing: bool,
     gdb_points: Vec<(u8, u32, u32)>,
+    gdb_arm_recovery: Option<crate::gdb_server::ArmRecovery>,
     desktop_points: std::collections::HashMap<(u32, u8), ([u8; 14], Vec<u8>)>,
     external: Option<tokio::sync::watch::Sender<(u64, crate::debug_engine::Target, bool)>>,
     trace: Option<TraceReader>,
@@ -217,6 +218,15 @@ impl ProbeXUsbState {
         Some(self.order().ok()?.session)
     }
 
+    pub(crate) async fn gdb_session_current(&self, session: u32) -> bool {
+        let guard = self.active.lock().await;
+        self.order()
+            .is_ok_and(|order| order.verify(session).is_ok())
+            && guard
+                .as_ref()
+                .is_some_and(|handle| !handle.reader.inner().is_finished())
+    }
+
     pub async fn gdb_threads(&self, session: Option<u32>) -> Option<std::sync::Arc<Threads>> {
         let guard = self.active.lock().await;
         if let Some(session) = session {
@@ -278,6 +288,9 @@ impl ProbeXUsbState {
         let handle = guard.as_mut().ok_or("USB closed")?;
         if handle.trace.is_some() {
             return Err("Trace active".into());
+        }
+        if let Some(recovery) = &handle.gdb_arm_recovery {
+            return Err(gdb_arm_recovery_message(recovery));
         }
         let session = self.order()?.session;
         if session != expected {
@@ -345,6 +358,87 @@ impl ProbeXUsbState {
                 tx.send_replace((handle.engine.revision, handle.engine.target, false));
             }
         }
+    }
+
+    pub(crate) async fn store_gdb_arm_recovery(
+        &self,
+        session: u32,
+        recovery: crate::gdb_server::ArmRecovery,
+    ) {
+        let mut guard = self.active.lock().await;
+        if self
+            .order()
+            .is_ok_and(|order| order.verify(session).is_ok())
+        {
+            if let Some(handle) = guard.as_mut() {
+                handle.gdb_arm_recovery = Some(recovery);
+            }
+        }
+    }
+
+    // Only called on an explicit stop after the client has exited. Hold the
+    // operation lock across retry so open/close or AP selection cannot race it.
+    pub(crate) async fn retry_gdb_arm_recovery(&self) -> Result<(), String> {
+        let _operation = self.cortex_operation.lock().await;
+        let (session, mut recovery) = {
+            let guard = self.active.lock().await;
+            let Some(handle) = guard.as_ref() else {
+                return Ok(());
+            };
+            let Some(recovery) = handle.gdb_arm_recovery.clone() else {
+                return Ok(());
+            };
+            if handle.reader.inner().is_finished() {
+                return Err(gdb_arm_recovery_message(&recovery));
+            }
+            (self.order()?.session, recovery)
+        };
+        recovery.retry(self, session).await;
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if recovery.count() != 0 {
+            let message = gdb_arm_recovery_message(&recovery);
+            handle.gdb_arm_recovery = Some(recovery);
+            return Err(message);
+        }
+        handle.gdb_arm_recovery = None;
+        handle.engine.temporary = false;
+        handle.engine.target = if handle.reader.inner().is_finished() {
+            crate::debug_engine::Target::Uncertain
+        } else {
+            crate::debug_engine::Target::Halted
+        };
+        handle.engine.revision = handle.engine.revision.wrapping_add(1);
+        handle.snapshot = None;
+        if let Some(tx) = &handle.external {
+            tx.send_replace((handle.engine.revision, handle.engine.target, false));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn gdb_arm_recovery_frame(
+        &self,
+        session: u32,
+        arm: crate::gdb_server::ArmGdb,
+        (tunnel, opcode, aux): (u8, u8, u8),
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if handle.reader.inner().is_finished()
+            || handle.engine.gdb_active()
+            || handle.engine.programming
+            || !handle.gdb_arm_recovery.as_ref().is_some_and(|recovery| {
+                recovery.arm == arm && u32::from(recovery.ap()) == handle.engine.selected_hart()
+            })
+        {
+            return Err("Original Cortex-M recovery session unavailable".into());
+        }
+        self.exchange(handle, tunnel, opcode, aux, payload, timeout_ms)
+            .await
     }
 
     // Each client owns only the comparators for which it holds a receipt.
@@ -853,16 +947,13 @@ pub async fn probex_v2_open(
     let _operation = state.cortex_operation.lock().await;
     let mut guard = state.active.lock().await;
     if let Some(prev) = guard.as_mut() {
+        ensure_breakpoint_recovery_safe(prev)?;
         let previous = state.order()?.session;
-        // One final retry on the original handle. Never replay an old
-        // comparator or instruction on a newly connected target.
-        if let Err(error) = restore_arm_points(&state, prev, previous).await {
-            eprintln!("Unrestored breakpoints on retired USB session {previous}: {error}");
-        }
+        // Never retire the original handle if breakpoint recovery is unresolved.
+        restore_arm_points(&state, prev, previous).await.map_err(|error| {
+            format!("Cortex-M breakpoint cleanup on the original probe failed: {error}. If that target is disconnected, reset/reload it before restarting ProbeX.")
+        })?;
         secondary_core::restore(&state, prev).await?;
-        for (token, _) in crate::cortex_engine::arm_points(previous) {
-            crate::cortex_engine::forget_arm_point(previous, token);
-        }
     }
     let session_id = state.order()?.open()?;
     state.progress.notify_waiters();
@@ -943,6 +1034,7 @@ pub async fn probex_v2_open(
         threads: Default::default(),
         gdb_flashing: false,
         gdb_points: Vec::new(),
+        gdb_arm_recovery: None,
         desktop_points: Default::default(),
         trace: None,
         bulk,
@@ -1231,14 +1323,36 @@ pub async fn probex_debug_state(
 ) -> Result<serde_json::Value, String> {
     let guard = state.active.lock().await;
     state.order()?.verify(session_id)?;
-    let engine = &guard.as_ref().ok_or("USB closed")?.engine;
+    let handle = guard.as_ref().ok_or("USB closed")?;
+    let engine = &handle.engine;
     let mut snapshot = serde_json::json!(engine);
     snapshot["sessionId"] = session_id.into();
     snapshot["gdbPoints"] = serde_json::json!(guard.as_ref().unwrap().gdb_points);
     snapshot["triggerSequence"] = guard.as_ref().unwrap().trigger_order.sequence.into();
     snapshot["gdb"] = engine.gdb_active().into();
+    snapshot["gdbRecovery"] = serde_json::json!(handle
+        .gdb_arm_recovery
+        .as_ref()
+        .map(gdb_arm_recovery_message));
     snapshot["session"] = guard.as_ref().unwrap().workbench.view();
     Ok(snapshot)
+}
+
+fn gdb_arm_recovery_message(recovery: &crate::gdb_server::ArmRecovery) -> String {
+    format!(
+        "GDB could not restore {} Cortex-M debug point(s) on AP {}. Keep the original target attached and retry Stop GDB. If the original connection is lost, reset/reload that target before restarting ProbeX. No saved writes will be applied to a new connection.",
+        recovery.count(), recovery.ap(),
+    )
+}
+
+fn ensure_breakpoint_recovery_safe(handle: &ActiveUsbHandle) -> Result<(), String> {
+    if let Some(recovery) = &handle.gdb_arm_recovery {
+        return Err(gdb_arm_recovery_message(recovery));
+    }
+    if handle.engine.gdb_active() {
+        return Err("Stop the GDB server before disconnecting the probe".into());
+    }
+    Ok(())
 }
 
 async fn restore_arm_point(
@@ -1321,6 +1435,7 @@ pub async fn probex_v2_close(
     let mut guard = state.active.lock().await;
     state.order()?.verify(session_id)?;
     if let Some(handle) = guard.as_mut() {
+        ensure_breakpoint_recovery_safe(handle)?;
         crate::cortex_engine::abort_queries();
         restore_arm_points(&state, handle, session_id).await?;
     }

@@ -89,6 +89,7 @@ interface ProbeBridgeViewProps {
   onToggleAutoReconnect: () => void;
   gdbServerStatus: {
     running: boolean;
+    recoveryRequired?: boolean;
     port: number;
     clientConnected: boolean;
     packetsHandled: number;
@@ -735,7 +736,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                           gdbServerStatus.running ? 'text-oz-success-text' : 'text-oz-faint'
                         }`}
                       >
-                        {gdbServerStatus.running ? `LISTENING :${gdbServerStatus.port}` : 'IDLE'}
+                        {gdbServerStatus.recoveryRequired ? tr('需要恢复断点') : gdbServerStatus.running ? `LISTENING :${gdbServerStatus.port}` : 'IDLE'}
                       </span>
                     </div>
                     <p className="text-[11px] text-oz-muted leading-relaxed">
@@ -748,18 +749,18 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                         aria-label="GDB port"
                         value={gdbPortDraft}
                         onChange={(e) => setGdbPortDraft(e.target.value)}
-                        disabled={gdbServerStatus.running}
+                        disabled={gdbServerStatus.running || gdbServerStatus.recoveryRequired}
                         className="w-20"
                       />
                       <Button
-                        variant={gdbServerStatus.running ? 'danger' : 'primary'}
-                        disabled={!gdbServerStatus.running && (!caps.gdb || !halted || isFlashing)}
+                        variant={gdbServerStatus.running || gdbServerStatus.recoveryRequired ? 'danger' : 'primary'}
+                        disabled={!gdbServerStatus.running && !gdbServerStatus.recoveryRequired && (!caps.gdb || !halted || isFlashing)}
                         onClick={() => {
                           onToggleGdbServer(Number.parseInt(gdbPortDraft, 10) || 3333, canGdbFlash && allowGdbFlash);
                           setAllowGdbFlash(false);
                         }}
                       >
-                        {gdbServerStatus.running ? tr("停止服务") : tr("启动 GDB Server")}
+                        {gdbServerStatus.recoveryRequired ? tr("重试清理断点") : gdbServerStatus.running ? tr("停止服务") : tr("启动 GDB Server")}
                       </Button>
                     </div>
                     {canGdbFlash && !gdbServerStatus.running && (

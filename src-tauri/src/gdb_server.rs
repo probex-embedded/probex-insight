@@ -126,8 +126,8 @@ fn bytes_to_hex(data: &[u8]) -> String {
     s
 }
 
-#[derive(Clone, Copy)]
-struct ArmGdb {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArmGdb {
     dwt_v2: bool,
     ap: u8,
     clock_hz: u32,
@@ -137,8 +137,10 @@ struct ArmGdb {
 struct GdbUsb<'a> {
     usb: &'a ProbeXUsbState,
     memory: Option<&'a str>,
+    arm_ram: &'a [(u32, u64)],
     session: u32,
     arm: Option<ArmGdb>,
+    recovering: bool,
     flash: Option<hpm_vflash::Config>,
 }
 
@@ -167,6 +169,7 @@ trait Target {
     async fn writable(&self, addr: u32, len: usize) -> bool;
     async fn trigger(&self, install: bool, args: &[u8]) -> Result<Vec<u8>, String>;
     async fn publish(&self, points: Vec<Point>);
+    async fn retain_arm_recovery(&self, _recovery: ArmRecovery) {}
     async fn transact_v2_frame(
         &self,
         tunnel: u8,
@@ -321,6 +324,18 @@ async fn arm_register_write(
         .map(|_| ())
 }
 
+fn arm_ram_writable(regions: &[(u32, u64)], addr: u32, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    arm_memory_span(addr, len).is_ok_and(|(start, _, words)| {
+        let end = u64::from(start) + (words as u64) * 4;
+        regions
+            .iter()
+            .any(|&(lo, hi)| start >= lo && end <= hi && hi <= 1u64 << 32)
+    })
+}
+
 fn arm_memory_span(addr: u32, len: usize) -> Result<(u32, usize, usize), String> {
     if len as u64 > (1u64 << 32) - u64::from(addr) {
         return Err("Memory address overflow".into());
@@ -400,6 +415,14 @@ async fn arm_write_u32(usb: &(impl Target + ?Sized), addr: u32, value: u32) -> R
     arm_write_memory(usb, addr, &value.to_le_bytes()).await
 }
 
+async fn require_arm_caches_off(usb: &impl Target) -> Result<(), String> {
+    // MEM-AP readback is not an instruction-fetch receipt.
+    if arm_read_u32(usb, 0xe000_ed14).await? & (3 << 16) != 0 {
+        return Err("Cortex-M software breakpoint requires caches disabled".into());
+    }
+    Ok(())
+}
+
 async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, String> {
     const DHCSR: u32 = 0xe000_edf0;
     const DFSR: u32 = 0xe000_ed30;
@@ -473,17 +496,14 @@ impl Target for GdbUsb<'_> {
     }
 
     async fn current(&self) -> bool {
-        self.usb.current_session().await == Some(self.session)
+        self.usb.gdb_session_current(self.session).await
     }
     async fn threads(&self) -> Option<Arc<Threads>> {
         self.usb.gdb_threads(Some(self.session)).await
     }
     async fn writable(&self, addr: u32, len: usize) -> bool {
         if self.arm.is_some() {
-            if let Some(map) = self.memory {
-                return self.usb.gdb_ram(self.session, map, addr, len).await;
-            }
-            return true;
+            return arm_ram_writable(self.arm_ram, addr, len);
         }
         let Some(map) = self.memory else { return false };
         self.usb.gdb_ram(self.session, map, addr, len).await
@@ -497,6 +517,11 @@ impl Target for GdbUsb<'_> {
     async fn publish(&self, points: Vec<Point>) {
         self.usb.publish_points(self.session, points).await;
     }
+    async fn retain_arm_recovery(&self, recovery: ArmRecovery) {
+        self.usb
+            .store_gdb_arm_recovery(self.session, recovery)
+            .await;
+    }
     async fn transact_v2_frame(
         &self,
         tunnel: u8,
@@ -505,6 +530,18 @@ impl Target for GdbUsb<'_> {
         body: &[u8],
         timeout: u64,
     ) -> Result<Vec<u8>, String> {
+        if self.recovering {
+            return self
+                .usb
+                .gdb_arm_recovery_frame(
+                    self.session,
+                    self.arm.ok_or("No ARM recovery")?,
+                    (tunnel, op, aux),
+                    body,
+                    timeout,
+                )
+                .await;
+        }
         self.usb
             .transact_v2_frame(self.session, tunnel, op, aux, body, timeout)
             .await
@@ -554,7 +591,8 @@ async fn arm_prepare_point(
                 }
             }
         }
-        if kind == 0 && (0x2000_0000..0x4000_0000).contains(&addr) && usb.writable(addr, 2).await {
+        if kind == 0 && usb.writable(addr, 2).await {
+            require_arm_caches_off(usb).await?;
             let original = usb.read_memory(addr, 2).await?;
             let value = u16::from_le_bytes(original.try_into().map_err(|_| "Short instruction")?);
             if value & 0xff00 != 0xbe00 {
@@ -702,10 +740,50 @@ impl ArmPoint {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ArmPointRecord {
+    point: ArmPoint,
+    confirmed: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct ArmRecovery {
+    pub(crate) arm: ArmGdb,
+    points: HashMap<Point, ArmPointRecord>,
+}
+
+impl ArmRecovery {
+    pub(crate) fn count(&self) -> usize {
+        self.points.len()
+    }
+
+    pub(crate) fn ap(&self) -> u8 {
+        self.arm.ap
+    }
+
+    pub(crate) async fn retry(&mut self, usb: &ProbeXUsbState, session: u32) {
+        let target = GdbUsb {
+            usb,
+            session,
+            arm: Some(self.arm),
+            flash: None,
+            memory: None,
+            arm_ram: &[],
+            recovering: true,
+        };
+        let mut ctx = GdbSessionContext {
+            arm_points: std::mem::take(&mut self.points),
+            ..Default::default()
+        };
+        ctx.clean_points(&target).await;
+        self.points = ctx.arm_points;
+    }
+}
+
 #[derive(Default)]
 struct GdbSessionContext {
     rv_points: HashMap<(u8, u32, u32), Vec<u8>>,
-    arm_points: HashMap<Point, ArmPoint>,
+    arm_points: HashMap<Point, ArmPointRecord>,
     awaiting_stop: bool,
     thread_aware: bool,
     selected_thread: u32,
@@ -716,6 +794,37 @@ struct GdbSessionContext {
 }
 
 impl GdbSessionContext {
+    fn arm_recovery_required(&self) -> bool {
+        self.arm_points.values().any(|point| !point.confirmed)
+    }
+
+    async fn clean_points(&mut self, usb: &impl Target) -> bool {
+        // A failed cleanup leaves the exact original state available for retry.
+        // Never resume a target on behalf of a disconnected client.
+        for record in self.arm_points.values_mut() {
+            record.confirmed = false;
+        }
+        self.rv_points.retain(|_, remove| !remove.is_empty());
+        if (!self.rv_points.is_empty() || !self.arm_points.is_empty())
+            && (!usb.current().await
+                || (!matches!(usb.control(6).await, Ok(true))
+                    && !matches!(usb.control(1).await, Ok(true))))
+        {
+            return false;
+        }
+        for (key, record) in self.arm_points.clone() {
+            if record.point.apply(usb, key.1, false).await.is_ok() {
+                self.arm_points.remove(&key);
+            }
+        }
+        for (key, remove) in self.rv_points.clone() {
+            if usb.trigger(false, &remove).await.is_ok() {
+                self.rv_points.remove(&key);
+            }
+        }
+        self.arm_points.is_empty() && self.rv_points.is_empty()
+    }
+
     async fn stop_reply(&self, usb: &impl Target, signal: u8) -> String {
         // Simple clients expect Sxx. GDB needs the active thread even on
         // the initial stop, before it has enumerated tasks.
@@ -838,6 +947,15 @@ async fn handle_gdb_command(
     }
     if cmd == "qAttached" {
         return "1".to_string();
+    }
+    if cmd == "D" {
+        ctx.awaiting_stop = false;
+        return if ctx.clean_points(usb).await {
+            "OK"
+        } else {
+            "E0E"
+        }
+        .into();
     }
     let Some(threads) = usb.threads().await else {
         return "E01".into();
@@ -1000,11 +1118,12 @@ async fn handle_gdb_command(
         if usb.arm_config().is_some() {
             let addr = if kind <= 1 { addr & !1 } else { addr };
             let key = (kind, addr, size);
-            if let Some(point) = ctx.arm_points.get(&key).copied() {
+            if let Some(record) = ctx.arm_points.get_mut(&key) {
                 if install {
-                    return "OK".into();
+                    return if record.confirmed { "OK" } else { "E0E" }.into();
                 }
-                if point.apply(usb, addr, false).await.is_err() {
+                record.confirmed = false;
+                if record.point.apply(usb, addr, false).await.is_err() {
                     return "E0E".into();
                 }
                 ctx.arm_points.remove(&key);
@@ -1013,19 +1132,29 @@ async fn handle_gdb_command(
             if !install {
                 return "OK".into();
             }
+            if ctx.arm_recovery_required() {
+                return "E0E".into();
+            }
             if kind <= 1 && ctx.arm_points.keys().any(|(k, a, _)| *k <= 1 && *a == addr) {
                 return "E0E".into();
             }
             let Ok(point) = arm_prepare_point(usb, key).await else {
                 return "E0E".into();
             };
-            ctx.arm_points.insert(key, point);
+            ctx.arm_points.insert(
+                key,
+                ArmPointRecord {
+                    point,
+                    confirmed: false,
+                },
+            );
             if point.apply(usb, addr, true).await.is_err() {
                 if point.apply(usb, addr, false).await.is_ok() {
                     ctx.arm_points.remove(&key);
                 }
                 return "E0E".into();
             }
+            ctx.arm_points.get_mut(&key).unwrap().confirmed = true;
             return "OK".into();
         }
         if install {
@@ -1060,6 +1189,9 @@ async fn handle_gdb_command(
         };
     }
     if matches!(action, "s" | "c") {
+        if ctx.arm_recovery_required() {
+            return "E0E".into();
+        }
         let id = match cmd
             .split_once(':')
             .map(|(_, v)| v.split(';').next().unwrap())
@@ -1079,23 +1211,35 @@ async fn handle_gdb_command(
         && ctx
             .arm_points
             .values()
-            .any(|p| matches!(p, ArmPoint::Software(_)))
+            .any(|p| matches!(p.point, ArmPoint::Software(_)))
     {
+        if require_arm_caches_off(usb).await.is_err() {
+            return "E0E".into();
+        }
         let Ok(regs) = arm_core_batch(usb, &[(false, 15, 0)]).await else {
             return "E01".into();
         };
         let pc = regs[0] & !1;
-        if let Some(point) = ctx.arm_points.iter().find_map(|((_, addr, _), p)| {
-            (*addr == pc && matches!(p, ArmPoint::Software(_))).then_some(*p)
-        }) {
-            if point.apply(usb, pc, false).await.is_err() {
+        if let Some(record) = ctx
+            .arm_points
+            .iter_mut()
+            .find_map(|((_, addr, _), record)| {
+                (*addr == pc && matches!(record.point, ArmPoint::Software(_))).then_some(record)
+            })
+        {
+            record.confirmed = false;
+            if record.point.apply(usb, pc, false).await.is_err() {
                 return "E0E".into();
             }
             let step = usb.control(3).await;
             if !matches!(step, Ok(true)) && !matches!(usb.control(1).await, Ok(true)) {
                 return "E01".into();
             }
-            if point.apply(usb, pc, true).await.is_err() || !matches!(step, Ok(true)) {
+            if record.point.apply(usb, pc, true).await.is_err() {
+                return "E01".into();
+            }
+            record.confirmed = true;
+            if !matches!(step, Ok(true)) {
                 return "E01".into();
             }
             if action == "s" || !matches!(arm_read_u32(usb, 0xe000_ed30).await, Ok(1)) {
@@ -1119,7 +1263,7 @@ async fn handle_gdb_command(
             Err(_) => "E01".into(),
         };
     }
-    if cmd == "QStartNoAckMode" || cmd == "k" || cmd == "D" || cmd == "vCont?" {
+    if cmd == "QStartNoAckMode" || cmd == "k" || cmd == "vCont?" {
         if cmd == "vCont?" {
             return "vCont;c;s;t".to_string();
         }
@@ -1131,6 +1275,7 @@ async fn handle_gdb_command(
 async fn serve_gdb_client(
     stream: TcpStream,
     memory: Option<String>,
+    arm_ram: &[(u32, u64)],
     flash: Option<hpm_vflash::Config>,
     expected_session: u32,
     app: AppHandle,
@@ -1149,7 +1294,9 @@ async fn serve_gdb_client(
         session,
         flash,
         memory: memory.as_deref(),
+        arm_ram,
         arm,
+        recovering: false,
     };
     let _ = stream.set_nodelay(true);
     let clean = serve_session(stream, &usb, &server).await;
@@ -1241,7 +1388,7 @@ async fn serve_session(
                                 *count += 1;
                             }
                             let result = if cmd == "invalid-encoding"
-                                || (ctx.awaiting_stop && !cmd.starts_with("vCont;t"))
+                                || (ctx.awaiting_stop && cmd != "D" && !cmd.starts_with("vCont;t"))
                             {
                                 // Binary vFlashWrite payloads were recognized above. A rejected
                                 // Flash packet must also invalidate any earlier staged erase.
@@ -1251,12 +1398,16 @@ async fn serve_session(
                                 "E01".into()
                             } else {
                                 let reply = handle_gdb_command(cmd, &raw, usb, &mut ctx).await;
-                                if reply == "OK" && cmd.starts_with(['Z', 'z']) {
+                                if (reply == "OK" && cmd.starts_with(['Z', 'z']))
+                                    || ctx.arm_recovery_required()
+                                {
                                     let points = ctx
                                         .rv_points
                                         .keys()
-                                        .chain(ctx.arm_points.keys())
                                         .copied()
+                                        .chain(ctx.arm_points.iter().filter_map(|(key, record)| {
+                                            record.confirmed.then_some(*key)
+                                        }))
                                         .collect();
                                     usb.publish(points).await;
                                 }
@@ -1265,7 +1416,7 @@ async fn serve_session(
                             if cmd == "QStartNoAckMode" && result == "OK" {
                                 replies.no_ack = true;
                             }
-                            close = matches!(cmd, "D" | "k");
+                            close = cmd == "k" || (cmd == "D" && result == "OK");
                             if !replies.no_ack {
                                 last_request = Some(raw);
                             }
@@ -1294,26 +1445,15 @@ async fn serve_session(
             Err(_) => continue,
         }
     }
-    // Firmware requires a halted hart to restore comparator fingerprints.
-    // If a client disappears with owned points, recover them before releasing
-    // execution. Never resume an ambiguous stop on the client's behalf.
-    let mut clean = true;
-    if (ctx.rv_points.values().any(|r| !r.is_empty()) || !ctx.arm_points.is_empty())
-        && !matches!(usb.control(6).await, Ok(true))
-    {
-        clean = matches!(usb.control(1).await, Ok(true));
-    }
-    if !clean {
-        return false;
-    }
-    for ((_, addr, _), point) in &ctx.arm_points {
-        clean &= point.apply(usb, *addr, false).await.is_ok();
-    }
-    for remove in ctx.rv_points.values() {
-        if remove.is_empty() {
-            continue;
+    let clean = ctx.clean_points(usb).await;
+    if !ctx.arm_points.is_empty() {
+        if let Some(arm) = usb.arm_config() {
+            usb.retain_arm_recovery(ArmRecovery {
+                arm,
+                points: ctx.arm_points,
+            })
+            .await;
         }
-        clean &= usb.trigger(false, remove).await.is_ok();
     }
     clean && !ctx.flash_failed
 }
@@ -1326,6 +1466,7 @@ pub async fn probex_gdb_server_start(
     memory: Option<String>,
     ap: Option<u8>,
     dwt_v2: Option<bool>,
+    arm_ram: Option<Vec<(u32, u64)>>,
     clock_hz: Option<u32>,
     app: AppHandle,
 ) -> Result<GdbServerStatus, String> {
@@ -1364,6 +1505,7 @@ pub async fn probex_gdb_server_start(
     } else {
         None
     };
+    let arm_ram = arm_ram.unwrap_or_default();
     if is_arm && flash.is_some() {
         return Err("GDB Flash requires a RISC-V target".into());
     }
@@ -1405,8 +1547,16 @@ pub async fn probex_gdb_server_start(
             match tokio::time::timeout(Duration::from_millis(200), listener.accept()).await {
                 Ok(Ok((stream, _peer))) => {
                     client_connected.store(true, Ordering::SeqCst);
-                    serve_gdb_client(stream, memory.clone(), flash, expected_session, app.clone(), arm)
-                        .await;
+                    serve_gdb_client(
+                        stream,
+                        memory.clone(),
+                        &arm_ram,
+                        flash,
+                        expected_session,
+                        app.clone(),
+                        arm,
+                    )
+                    .await;
                     client_connected.store(false, Ordering::SeqCst);
                 }
                 Ok(Err(_)) => break,
@@ -1422,15 +1572,17 @@ pub async fn probex_gdb_server_start(
 }
 
 #[tauri::command]
-pub async fn probex_gdb_server_stop(
-    state: State<'_, GdbServerState>,
-) -> Result<GdbServerStatus, String> {
+pub async fn probex_gdb_server_stop(app: AppHandle) -> Result<GdbServerStatus, String> {
+    let state = app.state::<GdbServerState>();
     let mut task = state.task.lock().await;
     state.running.store(false, Ordering::SeqCst);
     if let Some(handle) = task.take() {
         let _ = handle.await;
     }
     state.client_connected.store(false, Ordering::SeqCst);
+    app.state::<ProbeXUsbState>()
+        .retry_gdb_arm_recovery()
+        .await?;
     drop(task);
     Ok(server_status(&state, 0))
 }

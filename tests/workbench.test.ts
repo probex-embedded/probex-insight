@@ -2591,3 +2591,90 @@ test('run to main preserves unsigned RV32 addresses and only strips the Thumb fl
   assert.ok(!atMain(0x80001001, 0x80001000, 'RISCV_RV32'));
   assert.ok(atMain(0x80001000, 0x80001001, 'ARM_CORTEX_M'));
 });
+
+test('approved Cortex-M RAM download verifies bytes and never resumes the old PC', async () => {
+  const { registerImportedCortexTarget } = await import('../src/engine/cortexPackRegistry');
+  const { programCurrentElf } = await import('../src/controllers/probeSessionController');
+  const { cancelTaskRefresh } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const target = registerImportedCortexTarget('6'.repeat(64), {
+    vendor: 'Example', family: 'RAM', name: 'LoadOnly', core: 'Cortex-M4', processor: 'CM4', ap: 0, jtagDebug: false,
+    coreProfile: {
+      name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24,
+    },
+    ramRegions: [{ start: 0x2000_0000, size: 0x1000 }],
+    banks: [], hasScript: false, hasDfpFlash: false,
+  });
+  const rawBytes = new Uint8Array(256);
+  rawBytes.set([0x00, 0x10, 0x00, 0x20, 0x21, 0x00, 0x00, 0x20]);
+  const pc = 0x0800_1234;
+  const main = {
+    index: 1, name: 'main', value: 0x2000_0041, size: 4, type: 'FUNC' as const,
+    bind: 'GLOBAL' as const, sectionIndex: 1, sectionName: '.text',
+  };
+  const elf: ParsedElfImage = {
+    ...emptyElf, rawBytes, fileName: 'load-only.elf', fileSize: rawBytes.byteLength,
+    header: {
+      ...emptyElf.header, architecture: 'ARM_CORTEX_M', machine: 40,
+      elfClass: 32, endianness: 'little', phNum: 1, phEntSize: 32,
+    },
+    programHeaders: [{
+      index: 0, type: 1, typeName: 'LOAD', flags: 5, offset: 0,
+      paddr: 0x2000_0000, vaddr: 0x2000_0000, filesz: 256, memsz: 256, flagsText: 'R E', align: 4,
+    }],
+  };
+  const oldFirmware = useFirmwareStore.getState();
+  const oldSession = useSessionStore.getState();
+  const oldDebug = useDebugStore.getState();
+  const oldUi = useUiStore.getState();
+  const oldClient = telemetryBus.probexClient;
+  const oldCache = telemetryBus.snapshotCache;
+  let written = new Uint8Array(0);
+  let executionCalls = 0;
+  let halted = true;
+  let writeCalls = 0;
+  try {
+    telemetryBus.probexClient = {
+      isConnected: () => true,
+      getDesktopSessionId: () => 7,
+      getActiveCoreIndex: () => 0,
+      getSession: () => ({ activeTransport: { arch: 'ARM_CORTEX_M' } }),
+      pollTargetHalted: async () => ({ halted, pc }),
+      writeMemory: async (address: number, bytes: Uint8Array) => {
+        assert.equal(address, 0x2000_0000);
+        written = new Uint8Array(bytes);
+        writeCalls++;
+      },
+      readMemory: async (address: number, length: number) =>
+        address === 0x2000_0000 ? written.slice(0, length) : new Uint8Array(length),
+      readCoreRegisters: async () => ({ PC: pc, SP: 0, LR: 0, xPSR: 0x0100_0000 }),
+      runToTemporaryBreakpoint: async () => { executionCalls++; return { pc }; },
+      resume: async () => { executionCalls++; },
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    useSessionStore.setState({ selectedChipId: target.id });
+    for (const symbols of [[main], []]) {
+      const image = { ...elf, symbols };
+      useFirmwareStore.setState({ elf: image, diskElfPending: false, offlineCrashDump: null, importFailed: false, isParsingElf: false });
+      telemetryBus.resetSnapshotCache(image);
+      const loaded = await programCurrentElf(true, true, false, true);
+      assert.ok(loaded && 'verified' in loaded && loaded.verified);
+      assert.equal('started' in loaded && loaded.started, false);
+      assert.deepEqual(written, rawBytes);
+      assert.equal(useSessionStore.getState().flashProgress?.stage, 'done');
+    }
+    halted = false;
+    assert.equal(await programCurrentElf(true, false, false, true), undefined);
+    assert.match(useUiStore.getState().errorBanner ?? '', /requires a confirmed halt/);
+    assert.equal(writeCalls, 2);
+    assert.equal(executionCalls, 0);
+  } finally {
+    cancelTaskRefresh();
+    telemetryBus.probexClient = oldClient;
+    telemetryBus.snapshotCache = oldCache;
+    useFirmwareStore.setState(oldFirmware);
+    useSessionStore.setState(oldSession);
+    useDebugStore.setState(oldDebug);
+    useUiStore.setState(oldUi);
+  }
+});

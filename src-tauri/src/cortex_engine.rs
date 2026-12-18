@@ -238,6 +238,14 @@ fn restore_arm_breakpoint(
     }
 }
 
+fn require_uncached_code_patch(arm: &mut probex_cortex::programmer::Arm<'_>) -> Result<(), String> {
+    // MEM-AP readback alone cannot prove CPU fetch sees the patched instruction.
+    if arm.word(0xe000_ed14)? & ((1 << 16) | (1 << 17)) != 0 {
+        return Err("RAM software breakpoints require disabled Cortex-M caches; use hardware FPB".into());
+    }
+    Ok(())
+}
+
 fn arm_breakpoint_install(
     arm: &mut probex_cortex::programmer::Arm<'_>,
     session: u32,
@@ -275,6 +283,7 @@ fn arm_breakpoint_install(
             if !(0x2000_0000..0x4000_0000).contains(&address) {
                 return Err("No FPB comparator and address is outside Cortex-M SRAM".into());
             }
+            require_uncached_code_patch(arm)?;
             let aligned = address & !3;
             let offset = (address - aligned) as usize;
             let mut original_word = [0u8; 4];
@@ -382,6 +391,7 @@ fn step_over_software(
     {
         return Ok(None);
     }
+    require_uncached_code_patch(arm)?;
     let pc = arm_pc(arm)?;
     for (_, point) in points {
         let ArmBreakpoint::Software {

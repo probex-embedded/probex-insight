@@ -196,6 +196,29 @@ export function cortexTargetAp(profile: TargetProfile, activeCoreIndex?: number)
   return profile.cortexEngine?.ap ?? activeCoreIndex ?? 0;
 }
 
+/** Only grant external writes to RAM declared for this AP. */
+export function cortexGdbRamRanges(profile: TargetProfile, ap: number): Array<[number, number]> {
+  const engine = profile.cortexEngine;
+  if (!engine) {
+    const ram = profile.cortexM?.ram;
+    return ram && ap === 0 ? [[ram.base, ram.base + ram.size]] : [];
+  }
+  if (engine.ap !== ap) return [];
+  return (engine.ramRegions ?? []).flatMap(({ start, size }) => {
+    const end = start + size;
+    if (!Number.isInteger(start) || !Number.isInteger(size) || start < 0 || size <= 0 || end > 0x1_0000_0000)
+      return [];
+    let ranges: Array<[number, number]> = [[start, end]];
+    for (const flash of engine.flashRegions ?? []) {
+      const flashEnd = flash.start + flash.size;
+      ranges = ranges.flatMap(([lo, hi]) =>
+        flash.start >= hi || flashEnd <= lo ? [[lo, hi]]
+          : ([[lo, flash.start], [flashEnd, hi]] as Array<[number, number]>).filter(([a, b]) => a < b));
+    }
+    return ranges;
+  });
+}
+
 // Target trace hardware and the active debug transport must both permit ITM.
 export function supportsSwo(chip: string, connectedArch?: string) {
   return (

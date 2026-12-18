@@ -259,6 +259,8 @@ export const workspaceEnglish = {
   '实验性本机 GDB 服务。请先连接目标并暂停。仅支持调试，Flash 下载请使用工作台。':
     'Experimental local GDB server. Attach and halt first. Use the workbench for Flash programming.',
   停止服务: 'Stop server',
+  重试清理断点: 'Retry breakpoint cleanup',
+  需要恢复断点: 'BREAKPOINT RECOVERY REQUIRED',
   '启动 GDB Server': 'Start GDB server',
   '状态:': 'Status',
   'IDE 已附着': 'IDE attached',

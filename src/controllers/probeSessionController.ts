@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
-import { cortexTargetAp, supportsSwo, targetProfile } from '../engine/targetProfile';
+import { cortexGdbRamRanges, cortexTargetAp, supportsSwo, targetProfile } from '../engine/targetProfile';
 import { memoryProfile } from '../engine/targetRegions';
+import { ramPolicy } from '../engine/targetMemory';
 import { dispatchPopoutRpc } from '../services/windowSync';
 import { ramRange } from '../engine/inspection';
 import { isLiveScalarSymbol, stoppedWatches, scopeLayout, watchSpan, widthOf, readScalar } from '../engine/watchTypes';
@@ -240,6 +241,19 @@ export function requestWebUsbProbe(): void {
 
 export async function disconnectProbeX(): Promise<void> {
   connectionAttempt++;
+  const client = telemetryBus.probexClient;
+  const { running, recoveryRequired } = useSessionStore.getState().gdbServerStatus;
+  if (running || recoveryRequired) {
+    try {
+      const invoke = desktopGdb()?.invoke;
+      if (!invoke) throw Error('无法确认 GDB 已停止，保留当前连接');
+      await invoke('probex_gdb_server_stop');
+    } catch (err) {
+      useUiStore.getState().setErrorBanner(err instanceof Error ? err.message : String(err));
+      return;
+    }
+  }
+  if (client !== telemetryBus.probexClient) return;
   useUiStore.getState().setConfirmDownload(null);
   clearTarget();
   telemetryBus.manualDisconnect = true;
@@ -247,12 +261,11 @@ export async function disconnectProbeX(): Promise<void> {
     window.clearTimeout(telemetryBus.reconnectTimer);
     telemetryBus.reconnectTimer = null;
   }
-  const client = telemetryBus.probexClient;
   telemetryBus.probexClient = null;
   clearTemporaryBreakpoints();
   const closing = client?.close();
   const sess = useSessionStore.getState();
-  sess.setGdbServerStatus(prev => ({ ...prev, running: false, clientConnected: false, threadCount: 0 }));
+  sess.setGdbServerStatus(prev => ({ ...prev, running: false, clientConnected: false, recoveryRequired: false, threadCount: 0 }));
   sess.setProbexSession(null);
   sess.setProbe((prev) => ({
     ...prev,
@@ -596,6 +609,8 @@ export function togglePeriodicStream(enable: boolean, periodUs: number): void {
     }
 
     if (!caps.periodic) throw Error('调试器不支持连续周期采样');
+    if (client.getSession()?.streaming || client.getActiveStreamTag() !== null)
+      throw Error('请等待上一条周期采样结束');
     const {snapshot, liveRunningWatch} = useDebugStore.getState();
     const stopped = stoppedWatches(snapshot.watchVariables, selectedChipId, elf, client.getActiveCoreIndex());
     const scalar = snapshot.watchVariables.filter(w => !stopped.has(w.id) &&
@@ -754,10 +769,26 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       const plan = computeDownloadPlan(
         fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump,
       );
-      if (plan?.kind !== 'ram') {
+      const core = client.getActiveCoreIndex();
+      const usbSession = client.getDesktopSessionId();
+      // The Cortex memory bridge performs word RMW for unaligned ranges.
+      if (core !== engine.ap) {
+        ui.setErrorBanner('请先切换到为该 DFP 镜像配置 RAM 的内核');
+        return;
+      }
+      if (plan?.kind !== 'ram' || !segments.every(({ address, data }) => {
+        const start = (address & ~3) >>> 0;
+        const end = Math.ceil((address + data.byteLength) / 4) * 4;
+        return ramPolicy(sess.selectedChipId, start, end - start, core);
+      })) {
         ui.setErrorBanner('Only RAM downloads authorized');
         return;
       }
+      const checkSession = () => {
+        if (telemetryBus.probexClient !== client || client.getDesktopSessionId() !== usbSession ||
+            client.getActiveCoreIndex() !== core || useSessionStore.getState().selectedChipId !== sess.selectedChipId ||
+            useFirmwareStore.getState().elf !== fw.elf) throw Error('RAM download session changed');
+      };
       const expectedCrc = crc32Segments(segments);
       const started = performance.now();
       const sessionStore = useSessionStore.getState();
@@ -765,11 +796,15 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       telemetryBus.controlPending++;
       try {
         const st = await client.pollTargetHalted();
-        if (!st.halted) await client.halt(false);
+        checkSession();
+        if (!st.halted) throw Error('Cortex-M RAM download requires a confirmed halt');
         let done = 0;
         for (const segment of segments) {
+          checkSession();
           await client.writeMemory(segment.address, segment.data);
+          checkSession();
           const readback = await client.readMemory(segment.address, segment.data.byteLength);
+          checkSession();
           if (readback.byteLength !== segment.data.byteLength) throw Error('Snapshot readback length mismatch');
           for (let i = 0; i < segment.data.byteLength; i++) {
             if (readback[i] !== segment.data[i]) {
@@ -782,24 +817,20 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
             speedKBps: 0, crc32: expectedCrc, message: `Cortex 引擎 RAM 回读校验 ${done}/${total}`,
           });
         }
-        const main = plan.main;
-        let runPc: number | undefined;
-        if (main !== undefined) {
-          if (!(await client.pollTargetHalted()).halted) await client.halt(false);
-          const run = await client.runToTemporaryBreakpoint(main, 97);
-          if (!atMain(run.pc, main, fw.elf.header.architecture)) {
-            throw Error('未停在 main，请检查目标 PC');
-          }
-          runPc = run.pc;
-        }
+        // A RAM image does not establish a reset context. Do not resume from
+        // the old PC, even when this ELF contains a symbol named main.
+        const after = await client.pollTargetHalted();
+        checkSession();
+        if (!after.halted) throw Error('Cortex-M RAM download could not confirm final halt');
         useDebugStore.getState().setStatus('halted');
-        await syncHardwareSnapshotOnHalt(client, runPc);
+        await syncHardwareSnapshotOnHalt(client, after.pc);
+        checkSession();
         useSessionStore.getState().setFlashProgress({
           stage: 'done', percent: 100, bytesDone: total, bytesTotal: total,
           speedKBps: 0, crc32: expectedCrc,
-          message: main !== undefined ? 'Cortex 引擎 RAM 镜像已写入、校验并停在 main' : 'Cortex 引擎 RAM 镜像已写入并回读校验',
+          message: 'Cortex-M RAM 镜像已写入并回读校验；保持暂停，未启动新镜像',
         });
-        return { totalBytes: total, crc32: expectedCrc, durationMs: performance.now() - started, verified: true };
+        return { totalBytes: total, crc32: expectedCrc, durationMs: performance.now() - started, verified: true, started: false as const };
       } catch (error) {
         ui.setErrorBanner(error instanceof Error ? error.message : String(error));
         useSessionStore.getState().setFlashProgress({
@@ -1048,6 +1079,7 @@ export function unlockChipRdp(): void {
 
 async function switchCore(client: ProbeXSessionClient, index: number) {
   const session = useSessionStore.getState();
+  if (client.getSession()?.streaming) throw Error('切换内核前请先停止周期采样');
   if (telemetryBus.backgroundPaused || session.isFlashing || session.gdbServerStatus.clientConnected)
     throw Error('调试操作进行中，请稍后切换内核');
   telemetryBus.switchingCore = true;
@@ -1117,14 +1149,16 @@ export async function selectCore(apOrHart: number): Promise<void> {
   }
 }
 
+function desktopGdb() {
+  return (globalThis as {
+    __TAURI_INTERNALS__?: {
+      invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+  }).__TAURI_INTERNALS__;
+}
+
 export function toggleGdbServer(port: number, allowFlash = false): void {
-  const tauriInternals = (
-    window as unknown as {
-      __TAURI_INTERNALS__?: {
-        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-      };
-    }
-  ).__TAURI_INTERNALS__;
+  const tauriInternals = desktopGdb();
 
   const { gdbServerStatus, setGdbServerStatus } = useSessionStore.getState();
   const activeTransport = telemetryBus.probexClient?.getSession()?.activeTransport;
@@ -1132,7 +1166,9 @@ export function toggleGdbServer(port: number, allowFlash = false): void {
   const state = useSessionStore.getState();
   const memory = memoryProfile(state.selectedChipId);
   const profile = targetProfile(state.selectedChipId);
-  if (!gdbServerStatus.running && (!deviceCapabilities(state.selectedChipId, state.probexSession).gdb ||
+  const ap = cortexTargetAp(profile, telemetryBus.probexClient?.getActiveCoreIndex());
+  const stopping = gdbServerStatus.running || gdbServerStatus.recoveryRequired;
+  if (!stopping && (!deviceCapabilities(state.selectedChipId, state.probexSession).gdb ||
       (arch !== 'RISCV_RV32' && arch !== 'ARM_CORTEX_M') || state.isFlashing ||
       useDebugStore.getState().status !== 'halted')) {
     useUiStore.getState().setErrorBanner('请先通过 Desktop 连接支持 GDB 的目标并暂停');
@@ -1141,7 +1177,7 @@ export function toggleGdbServer(port: number, allowFlash = false): void {
 
   if (tauriInternals?.invoke) {
     const invoke = tauriInternals.invoke;
-    if (gdbServerStatus.running) {
+    if (stopping) {
       void invoke<{
         running: boolean;
         port: number;
@@ -1157,6 +1193,7 @@ export function toggleGdbServer(port: number, allowFlash = false): void {
             packetsHandled: st.packets_handled,
             threadCount: st.thread_count ?? 0,
           });
+          if (gdbServerStatus.recoveryRequired) useUiStore.getState().setErrorBanner(null);
           appendRttInfo('Built-in GDB RSP Server stopped');
         })
         .catch((err) =>
@@ -1180,10 +1217,11 @@ export function toggleGdbServer(port: number, allowFlash = false): void {
         thread_count?: number;
       }>('probex_gdb_server_start', {
         port,
+        flash,
         arch,
         memory,
-        flash,
-        ap: cortexTargetAp(profile, telemetryBus.probexClient!.getActiveCoreIndex()),
+        ap,
+        armRam: arch === 'ARM_CORTEX_M' ? cortexGdbRamRanges(profile, ap) : undefined,
         dwtV2: profile.cortexEngine?.architecture.replaceAll('-', '').startsWith('armv8') ?? false,
         clockHz: activeTransport?.clockHz ?? 1_000_000,
       })

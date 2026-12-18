@@ -279,6 +279,8 @@ struct ArmReplayTarget {
     regs: Mutex<[u32; 17]>,
     running: AtomicBool,
     memory: Mutex<std::collections::HashMap<u32, u8>>,
+    faults: Mutex<std::collections::VecDeque<(u32, u32, bool)>>,
+    recovery: Mutex<Option<ArmRecovery>>,
 }
 
 impl Default for ArmReplayTarget {
@@ -292,6 +294,8 @@ impl Default for ArmReplayTarget {
             regs: Mutex::new(regs),
             running: AtomicBool::new(false),
             memory: Mutex::new(std::collections::HashMap::new()),
+            faults: Default::default(),
+            recovery: Default::default(),
         }
     }
 }
@@ -316,6 +320,9 @@ impl Target for ArmReplayTarget {
         Err("Not an RV32 target".into())
     }
     async fn publish(&self, _: Vec<Point>) {}
+    async fn retain_arm_recovery(&self, recovery: ArmRecovery) {
+        *self.recovery.lock().unwrap() = Some(recovery);
+    }
     fn arm_config(&self) -> Option<ArmGdb> {
         Some(ArmGdb {
             dwt_v2: false,
@@ -380,6 +387,21 @@ impl Target for ArmReplayTarget {
                 assert_eq!(body[10], 3);
                 let address = u32::from_le_bytes(body[4..8].try_into().unwrap());
                 let words = u16::from_le_bytes(body[8..10].try_into().unwrap()) as usize;
+                let failure = {
+                    let mut faults = self.faults.lock().unwrap();
+                    let value = u32::from_le_bytes(body[12..16].try_into().unwrap());
+                    if faults
+                        .front()
+                        .is_some_and(|&(a, v, _)| a == address && v == value)
+                    {
+                        faults.pop_front().map(|(_, _, applied)| applied)
+                    } else {
+                        None
+                    }
+                };
+                if failure == Some(false) {
+                    return Err("Mock write rejected".into());
+                }
                 if address == 0xe000_edf0 {
                     self.running.store(body[12] == 1, Ordering::Relaxed);
                     if body[12] & 4 != 0 {
@@ -391,6 +413,9 @@ impl Target for ArmReplayTarget {
                     for index in 0..words * 4 {
                         memory.insert(address.wrapping_add(index as u32), body[12 + index]);
                     }
+                }
+                if failure == Some(true) {
+                    return Err("Mock write receipt lost".into());
                 }
                 Ok(vec![])
             }
@@ -591,4 +616,172 @@ async fn continue_steps_over_bkpt_and_waits_for_a_real_stop() {
     assert!(!target.control(6).await.unwrap());
     assert!(target.control(3).await.is_err());
     assert!(target.control(1).await.unwrap());
+}
+
+#[tokio::test]
+async fn arm_pending_install_is_not_acknowledged_and_blocks_continue() {
+    let target = ArmReplayTarget::default();
+    let state = server();
+    let (mut client, stream) = tokio::io::duplex(4096);
+    let session = serve_session(stream, &target, &state);
+    let drive = async {
+        use tokio::io::AsyncWriteExt;
+        let addr = 0x2000_0100;
+        target
+            .faults
+            .lock()
+            .unwrap()
+            .extend([(addr, 0xbe00, true), (addr, 0, false)]);
+        let z = "Z0,20000100,2";
+        assert_eq!(send_rsp_command(&mut client, z).await, "E0E");
+        // A new request, not retransmission of the first RSP packet.
+        client.write_all(b"+").await.unwrap();
+        assert_eq!(send_rsp_command(&mut client, z).await, "E0E");
+        assert_eq!(send_rsp_command(&mut client, "c").await, "E0E");
+        assert!(!target.running.load(Ordering::Relaxed));
+        assert_eq!(send_rsp_command(&mut client, "z0,20000100,2").await, "OK");
+        assert_eq!(send_rsp_command(&mut client, z).await, "OK");
+        assert_eq!(send_rsp_command(&mut client, "D").await, "OK");
+        assert_eq!(target.read_memory(addr, 2).await.unwrap(), [0, 0]);
+    };
+    let (clean, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(session, drive)
+    })
+    .await
+    .unwrap();
+    assert!(clean);
+}
+
+#[tokio::test]
+async fn arm_detach_returns_error_until_owned_points_are_restored() {
+    let target = ArmReplayTarget::default();
+    let state = server();
+    let (mut client, stream) = tokio::io::duplex(4096);
+    let session = serve_session(stream, &target, &state);
+    let drive = async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = 0x2000_0100;
+        assert_eq!(send_rsp_command(&mut client, "Z0,20000100,2").await, "OK");
+        target.faults.lock().unwrap().push_back((addr, 0, false));
+        assert_eq!(send_rsp_command(&mut client, "D").await, "E0E");
+        assert_eq!(target.read_memory(addr, 2).await.unwrap(), [0, 0xbe]);
+        client.write_all(b"+").await.unwrap();
+        assert_eq!(send_rsp_command(&mut client, "D").await, "OK");
+        assert_eq!(target.read_memory(addr, 2).await.unwrap(), [0, 0]);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    };
+    let (clean, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(session, drive)
+    })
+    .await
+    .unwrap();
+    assert!(clean);
+}
+
+#[tokio::test]
+async fn arm_disconnect_retains_failed_restore_on_original_ap() {
+    let target = ArmReplayTarget::default();
+    let state = server();
+    let (mut client, stream) = tokio::io::duplex(4096);
+    let session = serve_session(stream, &target, &state);
+    let drive = async {
+        assert_eq!(send_rsp_command(&mut client, "Z0,20000100,2").await, "OK");
+        target
+            .faults
+            .lock()
+            .unwrap()
+            .push_back((0x2000_0100, 0, false));
+        drop(client);
+    };
+    let (clean, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(session, drive)
+    })
+    .await
+    .unwrap();
+    assert!(!clean);
+    let recovery = target.recovery.lock().unwrap().take().unwrap();
+    assert_eq!(recovery.count(), 1);
+    assert_eq!(recovery.ap(), 3);
+    assert_eq!(target.read_memory(0x2000_0100, 2).await.unwrap(), [0, 0xbe]);
+    let mut ctx = GdbSessionContext {
+        arm_points: recovery.points,
+        ..Default::default()
+    };
+    assert!(ctx.clean_points(&target).await);
+    assert_eq!(target.read_memory(0x2000_0100, 2).await.unwrap(), [0, 0]);
+}
+
+#[tokio::test]
+async fn arm_failed_rearm_does_not_resume_and_is_reported_pending() {
+    let target = ArmReplayTarget::default();
+    let mut ctx = GdbSessionContext::default();
+    let addr = 0x2000_0100;
+    target.regs.lock().unwrap()[15] = addr;
+    let z = "Z0,20000100,2";
+    assert_eq!(
+        handle_gdb_command(z, z.as_bytes(), &target, &mut ctx).await,
+        "OK"
+    );
+    target
+        .faults
+        .lock()
+        .unwrap()
+        .push_back((addr, 0xbe00, false));
+    assert_eq!(
+        handle_gdb_command("c", b"c", &target, &mut ctx).await,
+        "E01"
+    );
+    assert_eq!(
+        handle_gdb_command(z, z.as_bytes(), &target, &mut ctx).await,
+        "E0E"
+    );
+    assert!(!target.running.load(Ordering::Relaxed));
+    assert_eq!(target.read_memory(addr, 2).await.unwrap(), [0, 0]);
+    assert!(ctx.clean_points(&target).await);
+}
+
+#[tokio::test]
+async fn arm_software_points_refuse_enabled_caches() {
+    let target = ArmReplayTarget::default();
+    let mut ctx = GdbSessionContext::default();
+    target.memory.lock().unwrap().insert(0xe000_ed16, 2);
+    let install = "Z0,20000100,2";
+    assert_eq!(
+        handle_gdb_command(install, install.as_bytes(), &target, &mut ctx).await,
+        "E0E"
+    );
+    assert!(ctx.arm_points.is_empty());
+    assert_eq!(target.read_memory(0x2000_0100, 2).await.unwrap(), [0, 0]);
+    target.memory.lock().unwrap().insert(0xe000_ed16, 0);
+    assert_eq!(
+        handle_gdb_command(install, install.as_bytes(), &target, &mut ctx).await,
+        "OK"
+    );
+    target.memory.lock().unwrap().insert(0xe000_ed16, 1);
+    assert_eq!(
+        handle_gdb_command("c", b"c", &target, &mut ctx).await,
+        "E0E"
+    );
+    assert!(!target.running.load(Ordering::Relaxed));
+    assert!(ctx.clean_points(&target).await);
+}
+
+#[test]
+fn arm_write_policy_requires_a_single_containing_ram_range_after_alignment() {
+    assert!(!arm_ram_writable(&[], 0x2000_0000, 4));
+    let ram = [(0x2000_0000, 0x2000_0020), (0x2000_0020, 0x2000_0028)];
+    assert!(arm_ram_writable(&ram, 0x2000_001e, 2));
+    assert!(!arm_ram_writable(&ram, 0x2000_001e, 3));
+    assert!(!arm_ram_writable(&ram, 0x4000_0001, 1));
+    assert!(!arm_ram_writable(
+        &[(0x2000_0001, 0x2000_0020)],
+        0x2000_0001,
+        1
+    ));
+    assert!(!arm_ram_writable(
+        &[(0x2000_0000, 0x2000_001f)],
+        0x2000_001e,
+        1
+    ));
+    assert!(!arm_ram_writable(&[(0xffff_fffc, 1 << 32)], u32::MAX, 2));
 }
