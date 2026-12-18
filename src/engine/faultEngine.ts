@@ -1003,3 +1003,25 @@ export function formatFaultReportMarkdown(report: FaultDiagnosticReport): string
   ];
   return lines.join('\n');
 }
+
+export interface SecureFaultSummary {
+  codes: string[];
+  faultAddress?: number;
+  summary: string;
+}
+
+/** Decode ARMv8-M SecureFault status without guessing a fault address. */
+export function summarizeSecureFault(sfsr: number, sfar?: number): SecureFaultSummary {
+  const value = sfsr >>> 0;
+  const names: Array<[number, string]> = [
+    [0, 'INVEP'], [1, 'INVIS'], [2, 'INVER'], [3, 'AUVIOL'],
+    [4, 'INVTRAN'], [5, 'LSPERR'], [6, 'SFARVALID'], [7, 'LSERR'],
+  ];
+  const codes = names.filter(([bit]) => ((value >>> bit) & 1) !== 0).map(([, name]) => name);
+  const faultAddress = (value & (1 << 6)) !== 0 ? (sfar === undefined ? undefined : sfar >>> 0) : undefined;
+  return {
+    codes,
+    faultAddress,
+    summary: codes.length ? `SecureFault: ${codes.join(', ')}` : 'No SecureFault flags set',
+  };
+}
