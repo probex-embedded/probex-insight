@@ -37,6 +37,7 @@ export type CortexEngineProfile = {
   architecture: string;
   supportPath?: string;
   imagePath?: string;
+  swdTargetSel?: number;
 };
 export type TargetProfile = {
   cortexM?: CortexMProfile;
@@ -164,6 +165,7 @@ export function targetProfile(chip = ''): TargetProfile {
         architecture: device.coreProfile.architecture,
         supportPath: imported.supportPath,
         imagePath: imported.imagePath,
+        swdTargetSel: imported.swdTargetSel,
       },
     };
   }

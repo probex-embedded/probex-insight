@@ -26,6 +26,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
   const [security, setSecurity] = useState<'' | CortexSecurityState>('');
   const [supportPath, setSupportPath] = useState('');
   const [imagePath, setImagePath] = useState('');
+  const [targetSel, setTargetSel] = useState('');
   const requestSequence = useRef(0);
 
   const refresh = async (preferred?: string) => {
@@ -77,12 +78,18 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
         : '该核心支持可选 TrustZone，请先选择已禁用、安全态或非安全态。');
       return;
     }
+    const parsedTargetSel = targetSel.trim() ? Number.parseInt(targetSel.replace(/^0x/i, ''), 16) : undefined;
+    if (parsedTargetSel !== undefined && (!Number.isSafeInteger(parsedTargetSel) || parsedTargetSel < 0 || (parsedTargetSel & 1) === 0)) {
+      setError(en ? 'TARGETSEL must be a 32-bit value with bit 0 set.' : 'TARGETSEL 必须是 bit 0 为 1 的 32 位值。');
+      return;
+    }
     const state = device.coreProfile.trustZone === 'optional'
       ? security || undefined
       : 'disabled';
     const target = registerImportedCortexTarget(packId, device, state, {
       supportPath: supportPath || undefined,
       imagePath: imagePath || undefined,
+      swdTargetSel: parsedTargetSel,
     });
     onSelect(target.id);
   };
@@ -134,6 +141,12 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
         })()}>
           {en ? 'Image file…' : '脚本镜像文件…'}
         </Button>
+        <Input
+          className="h-8 w-32 font-mono"
+          placeholder="TARGETSEL"
+          value={targetSel}
+          onChange={(event) => setTargetSel(event.target.value)}
+        />
         <div className="relative flex-1 min-w-[180px]">
           <Search className="w-3.5 h-3.5 text-oz-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <Input
