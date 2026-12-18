@@ -106,6 +106,8 @@ pub fn run() {
             cortex_engine::cortex_catalog_search,
             cortex_engine::cortex_pack_import,
             cortex_engine::cortex_pack_list,
+            cortex_engine::cortex_query_pending,
+            cortex_engine::cortex_query_answer,
             probex_usb::probex_cancel_monitor,
             probex_v2_list_devices,
             probex_v2_open,
