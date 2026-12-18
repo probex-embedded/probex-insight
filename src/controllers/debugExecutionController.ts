@@ -652,8 +652,28 @@ const steps = new StepQueue<ObStepCapture>();
 
 export function hardwareGoalAvailable() {
   const client = telemetryBus.probexClient;
-  return !!client?.nativeSession && client.supportsCapture('runTo') && !client.hasRvTriggers() &&
-    !telemetryBus.backgroundPaused && !steps.busy && useDebugStore.getState().status === 'halted';
+  if (!client) return false;
+  const idle = !telemetryBus.backgroundPaused && !steps.busy &&
+    useDebugStore.getState().status === 'halted' && !client.hasRvTriggers() &&
+    !useSessionStore.getState().gdbServerStatus.running;
+  if (!idle) return false;
+  if (client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M') return true;
+  return !!client.nativeSession && client.supportsCapture('runTo');
+}
+
+let armHardwareGoalToken = 0x7000;
+
+function armGoalCapture(pc: number, revision: number, sessionId: number): ObStepCapture {
+  const registers = Array(42).fill(0);
+  registers[32] = pc >>> 0;
+  // The generic completion check reads the RISC-V trigger cause from [41].
+  registers[41] = 2 << 6;
+  return {
+    registers, session_id: sessionId, revision, serial: 0,
+    continuable: true, intermediate: [], skipped: [], accepted: true,
+    watch_data: [], polls: 0, entered_ms: 0, completed_ms: 0, stack: null, timings: [],
+    source_completed: true, write_completed: true,
+  };
 }
 
 // A temporary run owns one native capture and publishes only its final stop.
@@ -665,6 +685,63 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
   telemetryBus.controlPending++;
   cancelTaskRefresh();
   try {
+    if (client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M') {
+      const token = ++armHardwareGoalToken;
+      const watch = writeSize !== undefined;
+      const timeout = timeoutMs ?? 1200;
+      let slot: number | undefined;
+      try {
+        if (watch) {
+          const engine = targetProfile(useSessionStore.getState().selectedChipId).cortexEngine;
+          const slots = engine?.dataWatchpoints === 'none' ? 0 : engine?.dataWatchpoints === 'limited' ? 2 : 4;
+          if (![1, 2, 4].includes(writeSize) || address % writeSize !== 0)
+            throw Error('Hardware watch requires an aligned 1, 2 or 4 byte RAM local');
+          for (let candidate = 0; candidate < slots; candidate++) {
+            const bytes = await client.readMemory(0xe0001028 + candidate * 16, 4).catch(() => new Uint8Array(4));
+            const functionCode = bytes.length === 4
+              ? new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) & 0xf : 0;
+            if (functionCode === 0) { slot = candidate; break; }
+          }
+          if (slot === undefined) throw Error('No free DWT comparator');
+          await client.installWatchpoint(address, writeSize as 1 | 2 | 4, 'write', slot);
+        } else {
+          await client.installBreakpoint(address, token);
+        }
+        if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch)
+          throw Error('Hardware goal interrupted');
+        await client.resume(() => client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch);
+        const deadline = performance.now() + timeout;
+        let stopped = false;
+        while (performance.now() < deadline && client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch) {
+          const st = await client.pollTargetHalted();
+          if (st.halted) { stopped = true; break; }
+          await new Promise(resolve => setTimeout(resolve, 4));
+        }
+        if (!stopped) {
+          await client.halt(false).catch(() => undefined);
+          await client.pollTargetHalted();
+        }
+      } finally {
+        if (slot !== undefined) await client.removeWatchpoint(slot).catch(() => undefined);
+        else await client.removeBreakpoint(token).catch(() => undefined);
+      }
+      if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch)
+        throw Error('Hardware goal interrupted or unsupported');
+      const firstState = await client.engineState?.();
+      let capture = armGoalCapture(
+        useDebugStore.getState().snapshot.pc,
+        firstState?.revision ?? revision,
+        firstState?.sessionId ?? 0,
+      );
+      await syncHardwareSnapshotOnHalt(client, undefined, capture, 'step');
+      const finalState = await client.engineState?.();
+      capture = armGoalCapture(
+        useDebugStore.getState().snapshot.pc,
+        finalState?.revision ?? firstState?.revision ?? revision,
+        finalState?.sessionId ?? firstState?.sessionId ?? 0,
+      );
+      return capture;
+    }
     const capture = await client.tryObCapture('runTo', address, { goal_revision: revision, write_size: writeSize, goal_timeout_ms: timeoutMs, monitor });
     if (!capture || epoch !== telemetryBus.controlEpoch || client !== telemetryBus.probexClient)
       throw Error('Hardware goal interrupted or unsupported');

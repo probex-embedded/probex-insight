@@ -128,10 +128,7 @@ impl FlashOwnership {
             || lower.contains("(off)")
         {
             Self::Disabled
-        } else if lower.contains("secure")
-            || lower.contains("tz-s")
-            || lower.contains("_s.flm")
-        {
+        } else if lower.contains("secure") || lower.contains("tz-s") || lower.contains("_s.flm") {
             Self::Secure
         } else {
             Self::Unknown

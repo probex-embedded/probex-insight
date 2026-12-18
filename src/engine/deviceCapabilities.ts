@@ -26,8 +26,9 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     ?? (target?.arch === 'ARM_CORTEX_M' && /Cortex-M0(?:\+|plus)?\b/i.test(legacyCore) ? 'none' : 'full');
   const watchpointSlots = dataWatchpoints === 'none' ? 0 : dataWatchpoints === 'limited' ? 2 : 4;
   const loader = target ? (profile.loader ?? (engine ? 'cortex-engine' : undefined)) : undefined;
+  const primaryCore = profile.cores?.[0]?.[0] ?? 0;
   const canDownload = engine
-    ? session?.link === 'tauri-usb' && core === 0 && !session?.streaming
+    ? session?.link === 'tauri-usb' && core === primaryCore && !session?.streaming
     : cortexM
     ? !!profile.cortexM?.loader && core === 0 && !session?.streaming
     : !!target &&
@@ -44,8 +45,8 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     runControl,
     dataWatchpoints,
     watchpointSlots,
-    reset: engine ? false : cortexM ? true : profile.reset === 'ndm' ? !!rv?.resetTransaction : runControl,
-    switchCore: !cortexM && attached && (profile.cores?.length ?? 1) > 1 && !session?.streaming,
+    reset: engine ? attached : cortexM ? true : profile.reset === 'ndm' ? !!rv?.resetTransaction : runControl,
+    switchCore: attached && (profile.cores?.length ?? 1) > 1 && !session?.streaming,
     liveWatch: !!rv?.sba || (attached && active?.arch === 'ARM_CORTEX_M'),
     progbuf: !!rv?.progbuf,
     periodic: !!rv?.periodic || (attached && active?.arch === 'ARM_CORTEX_M'),

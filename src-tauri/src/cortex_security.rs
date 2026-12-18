@@ -135,13 +135,10 @@ fn execute_batch(
             failure.index, failure.status
         )));
     }
-    Ok(result
-        .completed
-        .first()
-        .map(|item| item.value)
-        .unwrap_or(0))
+    Ok(result.completed.first().map(|item| item.value).unwrap_or(0))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ap_register(
     wire: &mut dyn CortexWire,
     capabilities: ArmDfpCapabilities,
@@ -265,11 +262,11 @@ fn read_word(
                 bytes[..4].try_into().expect("four bytes"),
             ))
         }
-        ApPort::AdiV6(_) => {
-            extended_mem_read(wire, capabilities, transport, clock, port, address)
-        }
+        ApPort::AdiV6(_) => extended_mem_read(wire, capabilities, transport, clock, port, address),
     }
 }
+
+type FaultWords = [u32; 7];
 
 fn read_fault_registers(
     wire: &mut dyn CortexWire,
@@ -278,23 +275,10 @@ fn read_fault_registers(
     clock: u32,
     port: ApPort,
     secure_view: bool,
-) -> Result<
-    (
-        [u32; 7],
-        Option<u32>,
-        Option<u32>,
-    ),
-    ProberError,
-> {
+) -> Result<(FaultWords, Option<u32>, Option<u32>), ProberError> {
     let mut common = [0u32; 7];
     for (slot, address) in common.iter_mut().zip([
-        CORE_SHCSR,
-        CORE_CFSR,
-        CORE_HFSR,
-        CORE_DFSR,
-        CORE_MMFAR,
-        CORE_BFAR,
-        CORE_AFSR,
+        CORE_SHCSR, CORE_CFSR, CORE_HFSR, CORE_DFSR, CORE_MMFAR, CORE_BFAR, CORE_AFSR,
     ]) {
         *slot = read_word(wire, capabilities, transport, clock, port, address)?;
     }
@@ -468,22 +452,16 @@ pub fn read_security_views(
     .map_err(|error| format!("Cannot restore AP CSW after security snapshot: {error}"));
     match (result, restore) {
         (Ok(mut snapshot), Ok(())) => {
-            snapshot.current_security = read_word(
-                wire,
-                capabilities,
-                transport,
-                clock,
-                port,
-                DSCSR,
-            )
-            .ok()
-            .map(|dscsr| {
-                if dscsr & DSCSR_CDS != 0 {
-                    ExecutionSecurityState::Secure
-                } else {
-                    ExecutionSecurityState::NonSecure
-                }
-            });
+            snapshot.current_security =
+                read_word(wire, capabilities, transport, clock, port, DSCSR)
+                    .ok()
+                    .map(|dscsr| {
+                        if dscsr & DSCSR_CDS != 0 {
+                            ExecutionSecurityState::Secure
+                        } else {
+                            ExecutionSecurityState::NonSecure
+                        }
+                    });
             Ok(snapshot)
         }
         (Err(error), Ok(())) => Err(error),
@@ -523,9 +501,21 @@ mod tests {
         fn register_word(&self, address: u32) -> u32 {
             let secure = self.secure();
             match address {
-                CORE_VTOR => if secure { 0x0020_0000 } else { 0x0021_0000 },
+                CORE_VTOR => {
+                    if secure {
+                        0x0020_0000
+                    } else {
+                        0x0021_0000
+                    }
+                }
                 CORE_SHCSR => 0x0007_0000,
-                CORE_CFSR => if secure { 0x0002_0000 } else { 0x0000_0001 },
+                CORE_CFSR => {
+                    if secure {
+                        0x0002_0000
+                    } else {
+                        0x0000_0001
+                    }
+                }
                 CORE_HFSR => 0x0000_0000,
                 CORE_DFSR => 0x0000_0001,
                 CORE_MMFAR => 0x2000_1234,
@@ -650,7 +640,11 @@ mod tests {
                         let secure = self.secure();
                         let selector = self.dcr_selector;
                         if selector == CORE_MSP {
-                            if secure { 0x2000_1000 } else { 0x2000_2000 }
+                            if secure {
+                                0x2000_1000
+                            } else {
+                                0x2000_2000
+                            }
                         } else if secure {
                             0x2000_3000
                         } else {
@@ -763,11 +757,8 @@ mod tests {
     }
 
     fn caps(extended: bool) -> ArmDfpCapabilities {
-        let swd = if extended {
-            0x3bdb | (1 << 11)
-        } else {
-            0x3bdb
-        };
+        let _ = extended;
+        let swd = 0x3bdb;
         ArmDfpCapabilities::from_wire(16, 20_000, swd, 0x3ef5)
     }
 

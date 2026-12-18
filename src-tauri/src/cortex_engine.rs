@@ -10,12 +10,12 @@ use crate::probex_usb::ProbeXUsbState;
 use probex_core::ArmDapBatchTransport;
 use probex_cortex::catalog::Catalog;
 use probex_cortex::profile::Profile;
+#[cfg(test)]
+use probex_cortex::programmer::{program, program_sequence};
 use probex_cortex::programmer::{
     program_sequence_with_cancel, program_with_cancel, ArmLink, CortexSecurityState, FlashMethod,
     Progress,
 };
-#[cfg(test)]
-use probex_cortex::programmer::{program, program_sequence};
 use probex_cortex::{Range, Segment};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,6 +31,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 static CATALOG: OnceLock<Result<Catalog, String>> = OnceLock::new();
+type ArmBreakpoints = Mutex<HashMap<(u32, u8, u32), (u32, u32, bool)>>;
+static ARM_BREAKPOINTS: OnceLock<ArmBreakpoints> = OnceLock::new();
 
 fn catalog() -> Result<&'static Catalog, String> {
     CATALOG
@@ -116,7 +118,11 @@ pub async fn cortex_security_snapshot(
         .map_err(|_| "Cortex security snapshot stopped without a result".to_string())?
 }
 
-fn pump_debug(app: AppHandle, session: u32, requests: Receiver<FrameRequest>) -> Result<(), String> {
+fn pump_debug(
+    app: AppHandle,
+    session: u32,
+    requests: Receiver<FrameRequest>,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -138,6 +144,7 @@ fn pump_debug(app: AppHandle, session: u32, requests: Receiver<FrameRequest>) ->
 }
 
 /// Execute one Cortex-M debug operation through the Rust host-tools engine.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn cortex_debug_arm(
     app: AppHandle,
@@ -151,10 +158,16 @@ pub async fn cortex_debug_arm(
     address: Option<u32>,
     length: Option<u32>,
     data: Option<Vec<u8>>,
+    token: Option<u32>,
 ) -> Result<serde_json::Value, String> {
     use probex_core::ArmCoreRegOp;
     use probex_cortex::programmer::Arm;
-    let link = match link.as_deref().unwrap_or("swd").to_ascii_lowercase().as_str() {
+    let link = match link
+        .as_deref()
+        .unwrap_or("swd")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "swd" => ArmLink::Swd,
         "jtag" => ArmLink::Jtag { bypass_ir_bits: 0 },
         other => return Err(format!("Unsupported Cortex link {other}")),
@@ -230,6 +243,82 @@ pub async fn cortex_debug_arm(
                         arm.debug_memory(address, &mut bytes, false)?;
                         (serde_json::json!({}), None)
                     }
+                    "select_ap" => {
+                        arm.select_ap(ap)?;
+                        (serde_json::json!({ "ap": ap }), None)
+                    }
+                    "reset_halt" => {
+                        let demcr = arm.word(0xe000_edfc)?;
+                        arm.write_word(0xe000_edfc, demcr | 1)?; // VC_CORERESET
+                        arm.write_word(0xe000_ed30, 0x1f)?; // clear DFSR
+                        let _ = arm.write_word(0xe000_ed0c, 0x05fa_0004); // AIRCR SYSRESETREQ
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                        let mut saw_reset = false;
+                        let mut reset_error = None;
+                        loop {
+                            match arm.word(0xe000_edf0) {
+                                Ok(dhcsr) => {
+                                    if dhcsr & (1 << 25) != 0 {
+                                        saw_reset = true;
+                                        break;
+                                    }
+                                }
+                                Err(error) => reset_error = Some(error),
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        if !saw_reset {
+                            if let Some(error) = reset_error {
+                                return Err(format!("Cortex reset did not complete: {error}"));
+                            }
+                        }
+                        arm.write_word(0xe000_edfc, demcr)?;
+                        arm.halt()?;
+                        let pc = arm.regs(&[ArmCoreRegOp::Read(15)])?.first().copied().unwrap_or(0) & !1;
+                        (serde_json::json!({ "pc": pc }), Some(Target::Halted))
+                    }
+                    "install_breakpoint" => {
+                        let address = address.ok_or("Missing breakpoint address")?;
+                        let token = token.unwrap_or(1);
+                        let key = (session_id, ap, token);
+                        if let Some((register, original, enabled)) = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().remove(&key) {
+                            arm.write_word(register, original)?;
+                            if enabled {
+                                arm.write_word(0xe000_2000, 2)?;
+                            }
+                        }
+                        let (register, original, enabled) = arm.install_breakpoint(address & !1)?;
+                        ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().insert(key, (register, original, enabled));
+                        (serde_json::json!({ "register": register, "enabled": enabled }), None)
+                    }
+                    "remove_breakpoint" => {
+                        let token = token.unwrap_or(1);
+                        let key = (session_id, ap, token);
+                        let point = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().remove(&key);
+                        if let Some((register, original, enabled)) = point {
+                            arm.write_word(register, original)?;
+                            if enabled {
+                                arm.write_word(0xe000_2000, 2)?;
+                            }
+                        }
+                        (serde_json::json!({}), None)
+                    }
+                    "clear_breakpoints" => {
+                        let points: Vec<_> = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap()
+                            .keys().filter(|(session, _, _)| *session == session_id).copied().collect();
+                        for key in points {
+                            if let Some((register, original, enabled)) = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().remove(&key) {
+                                arm.write_word(register, original)?;
+                                if enabled {
+                                    arm.write_word(0xe000_2000, 2)?;
+                                }
+                            }
+                        }
+                        (serde_json::json!({}), None)
+                    }
                     other => return Err(format!("Unsupported Cortex debug action {other}")),
                 };
                 Ok(value)
@@ -241,7 +330,7 @@ pub async fn cortex_debug_arm(
         .await
         .map_err(|_| "Cortex debug engine stopped without a result".to_string())??;
     app.state::<ProbeXUsbState>()
-        .cortex_debug_update_state(session_id, target)
+        .cortex_debug_update_state(session_id, target, Some(u32::from(ap)))
         .await?;
     Ok(value)
 }
@@ -353,6 +442,11 @@ fn clear_queries() {
     if let Ok(mut queries) = query_registry().lock() {
         queries.clear();
     }
+}
+
+/// Drop every pending DFP question so the engine unblocks on disconnect or cancel.
+pub(crate) fn abort_queries() {
+    clear_queries();
 }
 
 fn epoch_ms() -> u64 {
@@ -763,7 +857,7 @@ fn run_engine(
     // A base address disambiguates multi-bank devices without assuming that
     // the image starts at the bank's first byte.
     let matches_image = |start: u32, size: u32| {
-        let end = start.checked_add(size).unwrap_or(u32::MAX);
+        let end = start.saturating_add(size);
         segments
             .iter()
             .all(|segment| segment.region.start >= start && segment.region.end() <= u64::from(end))
@@ -794,7 +888,7 @@ fn run_engine(
             device
                 .dfp_flash
                 .iter()
-                .filter(|flash| matches_image(flash.region.start, flash.region.size as u32))
+                .filter(|flash| matches_image(flash.region.start, flash.region.size))
                 .map(|flash| flash.region.start)
                 .next()
         });
@@ -926,6 +1020,7 @@ pub fn cortex_program_progress() -> Option<CortexProgramProgress> {
 #[tauri::command]
 pub fn cortex_cancel_program() -> Result<(), String> {
     PROGRAM_CANCEL.store(true, Ordering::Relaxed);
+    clear_queries();
     Ok(())
 }
 
@@ -1040,8 +1135,7 @@ pub async fn cortex_pack_delete(app: AppHandle, id: String) -> Result<(), String
     if !pack_path.is_file() {
         return Err("The selected DFP pack is no longer installed".into());
     }
-    fs::remove_file(&pack_path)
-        .map_err(|error| format!("Unable to remove DFP pack: {error}"))?;
+    fs::remove_file(&pack_path).map_err(|error| format!("Unable to remove DFP pack: {error}"))?;
     let _ = fs::remove_file(&record_path);
     Ok(())
 }
@@ -1092,7 +1186,11 @@ fn catalog_devices_response(
             has_dfp_flash: !device.dfp_flash.is_empty(),
             ap: device.ap,
             core_profile: core_profile(&device.core),
-            support_level: if pack_id.is_some() { "catalog" } else { "model" },
+            support_level: if pack_id.is_some() {
+                "catalog"
+            } else {
+                "model"
+            },
             pack_id: pack_id.clone(),
         })
         .collect()
@@ -1157,6 +1255,7 @@ pub async fn cortex_catalog_search_all(
 mod tests {
     use super::*;
 
+    static QUERY_TEST_LOCK: Mutex<()> = Mutex::new(());
     mod mock_hil;
 
     #[test]
@@ -1220,6 +1319,7 @@ mod tests {
 
     #[test]
     fn dfp_queries_remain_pending_until_a_valid_answer_arrives() {
+        let _guard = QUERY_TEST_LOCK.lock().unwrap();
         clear_queries();
         let (sender, receiver) = std::sync::mpsc::channel();
         let query = CortexPendingQuery {
@@ -1243,13 +1343,73 @@ mod tests {
     }
 
     #[test]
+    fn dfp_queries_support_multiple_pending_cancel_timeout_and_disconnect() {
+        let _guard = QUERY_TEST_LOCK.lock().unwrap();
+        clear_queries();
+        let wait = || std::time::Duration::from_millis(100);
+        let (sender_a, receiver_a) = std::sync::mpsc::channel();
+        let (sender_b, receiver_b) = std::sync::mpsc::channel();
+        let (sender_c, receiver_c) = std::sync::mpsc::channel();
+        let entry = |id, sender, deadline_ms| QueryEntry {
+            sender,
+            query: CortexPendingQuery {
+                id,
+                kind: "choices".into(),
+                message: format!("Query {id}"),
+                choices: vec![1, 2],
+                default_value: None,
+                deadline_ms,
+            },
+        };
+        {
+            let mut queries = query_registry().lock().unwrap();
+            queries.insert(101, entry(101, sender_a, epoch_ms() + 60_000));
+            queries.insert(102, entry(102, sender_b, epoch_ms() + 60_000));
+            queries.insert(103, entry(103, sender_c, epoch_ms().saturating_sub(1)));
+        }
+        // Expired entries are pruned on poll and the waiting engine unblocks.
+        assert_eq!(cortex_query_pending().unwrap().id, 101);
+        assert!(receiver_c.recv_timeout(wait()).is_err());
+        // Invalid answers leave the query pending; cancellation removes it and
+        // drops the wait channel without inventing an answer.
+        assert!(cortex_query_answer(101, Some(9)).is_err());
+        assert_eq!(cortex_query_pending().unwrap().id, 101);
+        cortex_query_answer(101, None).unwrap();
+        assert!(receiver_a.recv_timeout(wait()).is_err());
+        assert_eq!(cortex_query_pending().unwrap().id, 102);
+        cortex_query_answer(102, Some(2)).unwrap();
+        assert_eq!(receiver_b.recv_timeout(wait()).unwrap(), 2);
+        // Disconnect aborts any remaining query.
+        let (sender_d, receiver_d) = std::sync::mpsc::channel();
+        query_registry().lock().unwrap().insert(
+            104,
+            QueryEntry {
+                sender: sender_d,
+                query: CortexPendingQuery {
+                    id: 104,
+                    kind: "value".into(),
+                    message: "Value".into(),
+                    choices: vec![],
+                    default_value: Some(1),
+                    deadline_ms: epoch_ms() + 60_000,
+                },
+            },
+        );
+        abort_queries();
+        assert!(receiver_d.recv_timeout(wait()).is_err());
+        assert!(cortex_query_pending().is_none());
+    }
+
+    #[test]
     fn trust_zone_devices_require_an_explicit_security_state() {
         assert!(validate_security_state("M33", "Cortex-M33", Some(0), None).is_err());
         assert!(validate_security_state("M33", "Cortex-M33", Some(0), Some("secure")).is_ok());
         assert!(validate_security_state("M33", "Cortex-M33", None, Some("secure")).is_err());
         assert!(validate_security_state("M3", "Cortex-M3", Some(0), Some("non-secure")).is_err());
         assert!(validate_security_state("M42", "Cortex-M42", Some(0), Some("disabled")).is_ok());
-        assert!(validate_security_state("Mystery", "MysteryCore", Some(0), Some("disabled")).is_err());
+        assert!(
+            validate_security_state("Mystery", "MysteryCore", Some(0), Some("disabled")).is_err()
+        );
     }
 
     #[test]

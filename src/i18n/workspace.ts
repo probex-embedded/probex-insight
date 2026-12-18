@@ -696,4 +696,6 @@ export const workspaceEnglish = {
   取消烧录: 'Cancel programming',
   '连接目标并暂停 CPU 后，可即时读取异常状态寄存器（ARM CFSR/HFSR/SFSR/SFAR）。':
     'Connect and halt the CPU to read fault status registers (ARM CFSR/HFSR/SFSR/SFAR).',
+  '模型验证 · 待实板': 'Model verified · hardware pending',
+  '仅目录 · 待实板': 'Catalog only · hardware pending',
 } as const;

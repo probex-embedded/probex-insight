@@ -110,7 +110,7 @@ impl MockState {
     }
 
     fn read_memory(&self, address: u32, length: usize) -> Vec<u8> {
-        if address >= DHCSR && address < DHCSR + 4 && length == 4 {
+        if (DHCSR..DHCSR + 4).contains(&address) && length == 4 {
             let mut dhcsr = 0u32;
             if self.debug_enabled {
                 dhcsr |= 1;
@@ -587,6 +587,71 @@ fn mock_hil_runs_dfp_dynamic_sequence_with_selected_algorithm() {
     assert!(state.csw_writes.contains(&0x2300_0052));
     assert_eq!(state.regs[0x21], 0x2000_0000, "FPSCR must be restored");
     assert_eq!(state.regs[0x40], 0x3f80_0000, "S0 must be restored");
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mock_hil_cancel_after_erase_aborts_programming_and_restores_state() {
+    let dir = std::env::temp_dir().join(format!(
+        "probex-mock-cancel-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let record =
+        install_pack_into(&dir, "mock.pack".into(), pack_fixture::mock_pack_bytes()).unwrap();
+    let pack_path = dir.join(format!("{}.pack", record.id));
+    let profile = Profile::load("MOCKM4", Some("Example"), None, Some(&pack_path)).unwrap();
+    let mut settings = profile
+        .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
+        .unwrap();
+    let method = profile
+        .flash_method(&mut settings, Some(FLASH_START))
+        .unwrap();
+    let FlashMethod::Flm(loader, bank) = method else {
+        panic!("mock pack should select the FLM method");
+    };
+    let image = vec![0x5a; 700];
+    let segments = vec![Segment {
+        region: Range::new(FLASH_START, image.len() as u32).unwrap(),
+        bytes: image.clone(),
+    }];
+    let state = Arc::new(Mutex::new(MockState::new(&loader)));
+    state.lock().unwrap().dauthstatus = 0;
+    let check_state = state.clone();
+    let error = program_with_cancel(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: state.clone(),
+        })),
+        &loader,
+        &bank,
+        &segments,
+        settings,
+        |_| {},
+        move || {
+            if check_state.lock().unwrap().erase_calls > 0 {
+                Err("Programming cancelled by user".into())
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    let state = state.lock().unwrap();
+    assert!(state.erase_calls >= 1);
+    assert_eq!(
+        state.program_calls, 0,
+        "cancelled run must not program Flash"
+    );
+    assert!(state.flash.iter().all(|byte| *byte == 0xff));
+    assert_eq!(
+        state.csw, 0x6300_0052,
+        "AP CSW must be restored after cancel"
+    );
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }

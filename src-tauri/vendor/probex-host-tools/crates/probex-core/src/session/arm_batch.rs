@@ -261,7 +261,12 @@ impl ArmDfpCapabilities {
         swd_flags: u16,
         jtag_flags: u16,
     ) -> Self {
-        Self { max_operations, max_batch_us, swd_flags, jtag_flags }
+        Self {
+            max_operations,
+            max_batch_us,
+            swd_flags,
+            jtag_flags,
+        }
     }
 
     pub fn has_jtag_chain(self) -> bool {

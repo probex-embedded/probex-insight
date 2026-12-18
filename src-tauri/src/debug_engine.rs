@@ -84,6 +84,10 @@ impl DebugEngine {
         self.hart
     }
 
+    pub fn set_hart(&mut self, hart: u32) {
+        self.hart = hart;
+    }
+
     pub fn halted(&self) -> bool {
         self.target == Target::Halted
     }

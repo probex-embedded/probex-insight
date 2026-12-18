@@ -40,6 +40,7 @@ export type CortexEngineProfile = {
   supportPath?: string;
   imagePath?: string;
   swdTargetSel?: number;
+  supportLevel?: 'verified' | 'model' | 'catalog';
 };
 export type TargetProfile = {
   cortexM?: CortexMProfile;
@@ -170,7 +171,9 @@ export function targetProfile(chip = ''): TargetProfile {
         supportPath: imported.supportPath,
         imagePath: imported.imagePath,
         swdTargetSel: imported.swdTargetSel,
+        supportLevel: device.supportLevel,
       },
+      cores: [[device.ap, `${device.processor ?? device.core} · ${device.name}`]],
     };
   }
   const id = chip.toLowerCase();

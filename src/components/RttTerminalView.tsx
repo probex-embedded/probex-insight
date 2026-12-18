@@ -36,6 +36,7 @@ interface Props {
   showSwo?: boolean;
   swoPackets?: SwoItmPacket[];
   onClearSwo?: () => void;
+  onSwoBytes?: (bytes: Uint8Array) => void;
 }
 
 export const RttTerminalView: React.FC<Props> = ({
@@ -52,6 +53,7 @@ export const RttTerminalView: React.FC<Props> = ({
   showSwo = false,
   swoPackets = [],
   onClearSwo,
+  onSwoBytes,
 }) => {
   const tr = useWorkspaceText();
   const isCompact = density === 'compact';
@@ -147,6 +149,7 @@ export const RttTerminalView: React.FC<Props> = ({
           selectedNativePort,
           serialBaud,
           (chunk) => {
+            onSwoBytes?.(chunk);
             const textChunk = decoder.decode(chunk, { stream: true });
             const lines = textChunk.replace(/\r\n/g, '\n').split('\n').filter(Boolean);
             if (lines.length > 0) {
@@ -228,6 +231,7 @@ export const RttTerminalView: React.FC<Props> = ({
               const { value, done } = await reader.read();
               if (done) break;
               if (value && value.byteLength > 0) {
+                onSwoBytes?.(value);
                 const chunk = decoder.decode(value, { stream: true });
                 const lines = chunk.replace(/\r\n/g, '\n').split('\n').filter(Boolean);
                 if (lines.length > 0) {

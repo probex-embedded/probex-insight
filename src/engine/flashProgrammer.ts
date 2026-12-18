@@ -401,12 +401,12 @@ export function extractElfFlashSegments(elf: ParsedElfImage, chipId?: string): F
   const loadPhs = elf.programHeaders.filter((ph) => ph.type === 1 && ph.filesz > 0);
   const profile = targetProfile(chipId);
   const physical = profile.memory !== undefined || profile.cortexM !== undefined || profile.cortexEngine !== undefined;
-  const expectedMachine = profile.cortexM ? 40 : 243;
+  const expectedMachine = profile.cortexM || profile.cortexEngine ? 40 : 243;
   if (physical && (elf.header.machine !== expectedMachine || elf.header.elfClass !== 32 ||
       elf.header.endianness !== 'little' || !loadPhs.length ||
       elf.header.phEntSize !== 32 || elf.programHeaders.length !== elf.header.phNum)) {
     throw new Error(
-      profile.cortexM
+      profile.cortexM || profile.cortexEngine
         ? 'Cortex-M 目标需要带完整 PT_LOAD 的小端 ELF32 文件。'
         : '目标需要带完整 PT_LOAD 的小端 RV32 ELF 文件。',
     );

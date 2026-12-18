@@ -450,15 +450,28 @@ impl ProbeXUsbState {
         &self,
         session: u32,
         target: Option<crate::debug_engine::Target>,
+        hart: Option<u32>,
     ) -> Result<(), String> {
-        let Some(target) = target else {
+        if target.is_none() && hart.is_none() {
             return Ok(());
-        };
+        }
         let mut guard = self.active.lock().await;
         self.order()?.verify(session)?;
         let handle = guard.as_mut().ok_or("USB closed")?;
-        if handle.engine.target != target {
-            handle.engine.target = target;
+        let mut changed = false;
+        if let Some(hart) = hart {
+            if handle.engine.selected_hart() != hart {
+                handle.engine.set_hart(hart);
+                changed = true;
+            }
+        }
+        if let Some(target) = target {
+            if handle.engine.target != target {
+                handle.engine.target = target;
+                changed = true;
+            }
+        }
+        if changed {
             handle.engine.revision = handle.engine.revision.wrapping_add(1);
             handle.snapshot = None;
             if let Some(tx) = &handle.external {
@@ -904,8 +917,7 @@ pub async fn probex_v2_send(
     }
     // Refuse WCH and non-RISC-V CONFIGURE before USB I/O. Cortex-M uses the
     // ARM CoreSight tunnel (0x03), including raw attach and RTT operations.
-    if frame[0] == 4
-        || (frame[0] == 0 && frame[6] == 0x21 && !matches!(frame.get(8), Some(1 | 2)))
+    if frame[0] == 4 || (frame[0] == 0 && frame[6] == 0x21 && !matches!(frame.get(8), Some(1 | 2)))
     {
         return Err("Unsupported target transport".into());
     }
@@ -1020,9 +1032,32 @@ pub async fn probex_v2_send(
     } else {
         None
     };
-    if let Some(target) = arm_target {
-        if handle.engine.target != target {
-            handle.engine.target = target;
+    let arm_hart = if frame[0] == 3 && frame[6] == 0x0e {
+        frame.get(9).copied().map(u32::from)
+    } else if frame[0] == 3
+        && frame[6] == 0x02
+        && frame.get(8..10) == Some(&[0x08, 0x01])
+        && frame.len() >= 14
+    {
+        Some(u32::from(frame[13]))
+    } else {
+        None
+    };
+    if arm_target.is_some() || arm_hart.is_some() {
+        let mut changed = false;
+        if let Some(target) = arm_target {
+            if handle.engine.target != target {
+                handle.engine.target = target;
+                changed = true;
+            }
+        }
+        if let Some(hart) = arm_hart {
+            if handle.engine.selected_hart() != hart {
+                handle.engine.set_hart(hart);
+                changed = true;
+            }
+        }
+        if changed {
             handle.engine.revision = handle.engine.revision.wrapping_add(1);
             handle.snapshot = None;
             if let Some(tx) = &handle.external {
@@ -1097,6 +1132,7 @@ pub async fn probex_v2_close(
         .take();
     state.progress.notify_waiters();
     if let Some(mut handle) = guard.take() {
+        crate::cortex_engine::abort_queries();
         let cleanup = session::clear(&state, &mut handle).await;
         let restored = secondary_core::restore(&state, &mut handle).await;
         // Cancel the pending IN transfer even when the probe is completely idle.

@@ -323,10 +323,7 @@ mod tests {
             panic!("expected FLM");
         };
         assert!(bank.name.contains("Non-secure"), "{}", bank.name);
-        assert_eq!(
-            bank.ownership,
-            crate::types::FlashOwnership::NonSecure
-        );
+        assert_eq!(bank.ownership, crate::types::FlashOwnership::NonSecure);
 
         let mut disabled = profile
             .settings("test".into(), 1_000_000, ArmLink::Swd, None, None)
@@ -339,7 +336,9 @@ mod tests {
             panic!("expected FLM");
         };
         assert!(bank.name.contains("TrustZone off"), "{}", bank.name);
-        assert!(profile.flash_method(&mut disabled, Some(GD32_SECURE_BASE)).is_err());
+        assert!(profile
+            .flash_method(&mut disabled, Some(GD32_SECURE_BASE))
+            .is_err());
     }
 
     #[test]

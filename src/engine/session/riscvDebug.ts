@@ -46,11 +46,15 @@ import { ProbeXResponseError, ProbeXTimeout } from './requestQueue';
 export abstract class RiscvDebug extends SessionState {
   protected armAp(): number {
     const profile = targetProfile(this.targetId);
-    if (profile.cores?.length) return this.activeCoreIndex;
+    if (profile.cores?.length) {
+      return profile.cores.some(([id]) => id === this.activeCoreIndex)
+        ? this.activeCoreIndex
+        : profile.cores[0]![0];
+    }
     return profile.cortexEngine?.ap ?? this.activeCoreIndex;
   }
 
-  private desktopCortexDebug<T>(action: string, args: Record<string, unknown> = {}): Promise<T> | undefined {
+  protected desktopCortexDebug<T>(action: string, args: Record<string, unknown> = {}): Promise<T> | undefined {
     if (!(this.transport instanceof ProbeXTauriUsbTransport)) return undefined;
     const sessionId = this.transport.usbSessionId;
     const active = this.session?.activeTransport;
@@ -196,6 +200,8 @@ export abstract class RiscvDebug extends SessionState {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
+      const engine = this.desktopCortexDebug<{ pc: number }>('reset_halt');
+      if (engine) return { pc: (await engine).pc };
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.NATIVE_DEBUG,
@@ -916,6 +922,11 @@ export abstract class RiscvDebug extends SessionState {
     const active = this.session?.activeTransport;
     if (!active) return;
     if (active.arch === 'ARM_CORTEX_M') {
+      const engine = this.desktopCortexDebug<Record<string, unknown>>('install_breakpoint', {
+        address: (addr & ~1) >>> 0,
+        token: id,
+      });
+      if (engine) { await engine; return; }
       await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.NATIVE_DEBUG,
@@ -971,6 +982,8 @@ export abstract class RiscvDebug extends SessionState {
     const active = this.session?.activeTransport;
     if (!active) return;
     if (active.arch === 'ARM_CORTEX_M') {
+      const engine = this.desktopCortexDebug<Record<string, unknown>>('remove_breakpoint', { token: id });
+      if (engine) { await engine; return; }
       await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.NATIVE_DEBUG,
@@ -1012,8 +1025,13 @@ export abstract class RiscvDebug extends SessionState {
         throw new Error('Cortex-M DWT 观察点地址必须按访问宽度对齐');
       }
       const engine = targetProfile(this.targetId).cortexEngine;
-      if (engine?.dataWatchpoints === 'none') {
-        throw new Error('当前 Cortex-M0/M0+ 目标不支持 DWT 数据观察点');
+      const watchpointSlots = engine?.dataWatchpoints === 'none' ? 0 : engine?.dataWatchpoints === 'limited' ? 2 : 4;
+      if (slot >= watchpointSlots) {
+        throw new Error(
+          watchpointSlots === 0
+            ? '当前 Cortex-M0/M0+ 目标不支持 DWT 数据观察点'
+            : `当前 Cortex-M 内核仅提供 ${watchpointSlots} 个 DWT 数据观察点`,
+        );
       }
       const writeWord = async (address: number, value: number) => {
         const bytes = new Uint8Array(4);

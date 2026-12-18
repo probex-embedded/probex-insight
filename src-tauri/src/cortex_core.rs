@@ -21,6 +21,7 @@ pub enum CortexArchitecture {
 pub enum FeatureSupport {
     No,
     Optional,
+    #[allow(dead_code)]
     Yes,
     Unknown,
 }
@@ -51,6 +52,7 @@ pub struct CortexCoreProfile {
     pub cpuid_implementer: Option<u8>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn profile(
     name: &str,
     architecture: CortexArchitecture,
@@ -306,14 +308,8 @@ mod tests {
 
     #[test]
     fn known_cores_have_documented_cpuid_identities() {
-        assert_eq!(
-            cpuid_identity("Cortex-M52"),
-            Some((0x63, 0xd24))
-        );
-        assert_eq!(
-            cpuid_identity("Cortex-M85"),
-            Some((0x41, 0xd23))
-        );
+        assert_eq!(cpuid_identity("Cortex-M52"), Some((0x63, 0xd24)));
+        assert_eq!(cpuid_identity("Cortex-M85"), Some((0x41, 0xd23)));
         assert_eq!(cpuid_identity("Cortex-M42"), Some((0x63, 0xd25)));
         assert_eq!(cpuid_identity("STAR-MC1"), Some((0x63, 0x132)));
         assert_eq!(cpuid_identity("STAR-MC2"), Some((0x63, 0xd24)));
