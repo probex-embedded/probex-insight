@@ -14,12 +14,15 @@ use probex_cortex::programmer::{
 use probex_cortex::{Range, Segment};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 static CATALOG: OnceLock<Result<Catalog, String>> = OnceLock::new();
@@ -62,6 +65,42 @@ pub struct CortexProgramRequest {
     segments: Vec<CortexSegmentInput>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CortexPendingQuery {
+    id: u64,
+    kind: String,
+    message: String,
+    choices: Vec<u64>,
+    default_value: Option<u64>,
+    deadline_ms: u64,
+}
+
+struct QueryEntry {
+    sender: Sender<u64>,
+    query: CortexPendingQuery,
+}
+
+static NEXT_QUERY: AtomicU64 = AtomicU64::new(1);
+static QUERIES: OnceLock<Mutex<HashMap<u64, QueryEntry>>> = OnceLock::new();
+
+fn query_registry() -> &'static Mutex<HashMap<u64, QueryEntry>> {
+    QUERIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn clear_queries() {
+    if let Ok(mut queries) = query_registry().lock() {
+        queries.clear();
+    }
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn report_progress(app: &AppHandle, progress: Progress) {
     let payload = match progress {
         Progress::Stage(stage, current, total) => serde_json::json!({
@@ -74,13 +113,38 @@ fn report_progress(app: &AppHandle, progress: Progress) {
             "kind": "message", "message": message
         }),
         Progress::Query(query) => {
-            // Let the engine fail closed instead of choosing a clock, voltage
-            // or core on the user's behalf. Interactive query answers need an
-            // explicit UI round-trip in a later command version.
-            let kind = format!("{:?}", query.kind);
-            drop(query.answer);
+            let id = NEXT_QUERY.fetch_add(1, Ordering::Relaxed);
+            let remaining = query
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            let deadline_ms = epoch_ms().saturating_add(remaining.as_millis() as u64);
+            let (kind, choices, default_value) = match query.kind {
+                probex_cortex::programmer::QueryKind::Choices(values) => {
+                    ("choices".to_string(), values.to_vec(), None)
+                }
+                probex_cortex::programmer::QueryKind::Value(default) => {
+                    ("value".to_string(), Vec::new(), Some(default))
+                }
+            };
+            let pending = CortexPendingQuery {
+                id,
+                kind,
+                message: query.message.clone(),
+                choices,
+                default_value,
+                deadline_ms,
+            };
+            if let Ok(mut queries) = query_registry().lock() {
+                queries.insert(
+                    id,
+                    QueryEntry {
+                        sender: query.answer,
+                        query: pending.clone(),
+                    },
+                );
+            }
             serde_json::json!({
-                "kind": "query", "unsupported": kind, "message": query.message
+                "kind": "query", "query": pending
             })
         }
     };
@@ -524,6 +588,7 @@ fn pump(app: AppHandle, session: u32, requests: Receiver<FrameRequest>) -> Resul
 #[tauri::command]
 pub async fn cortex_program(app: AppHandle, request: CortexProgramRequest) -> Result<(), String> {
     let session = request.session_id;
+    clear_queries();
     let (exchange, requests) = exchange_channel();
     let transport_app = app.clone();
     std::thread::Builder::new()
@@ -544,9 +609,43 @@ pub async fn cortex_program(app: AppHandle, request: CortexProgramRequest) -> Re
         })
         .map_err(|error| format!("Unable to start Cortex engine: {error}"))?;
 
-    done_rx
+    let result = done_rx
         .await
-        .map_err(|_| "Cortex engine stopped without a result".to_string())?
+        .map_err(|_| "Cortex engine stopped without a result".to_string())?;
+    clear_queries();
+    result
+}
+
+#[tauri::command]
+pub fn cortex_query_pending() -> Option<CortexPendingQuery> {
+    let now = epoch_ms();
+    let mut queries = query_registry().lock().ok()?;
+    queries.retain(|_, entry| entry.query.deadline_ms > now);
+    queries
+        .values()
+        .map(|entry| entry.query.clone())
+        .min_by_key(|query| query.id)
+}
+
+#[tauri::command]
+pub fn cortex_query_answer(id: u64, value: Option<u64>) -> Result<(), String> {
+    let mut queries = query_registry()
+        .lock()
+        .map_err(|_| "DFP query registry is unavailable")?;
+    if let Some(value) = value {
+        let query = queries.get(&id).ok_or("DFP query has already ended")?;
+        if query.query.kind == "choices" && !query.query.choices.contains(&value) {
+            return Err("DFP query answer is not one of the offered choices".into());
+        }
+    }
+    let entry = queries.remove(&id).ok_or("DFP query has already ended")?;
+    if let Some(value) = value {
+        entry
+            .sender
+            .send(value)
+            .map_err(|_| "DFP query is no longer waiting")?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -729,6 +828,30 @@ mod tests {
         let catalog = Catalog::open(&dir.join(format!("{}.pack", record.id))).unwrap();
         assert!(catalog.devices.iter().any(|device| device.name == "MOCKM4"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dfp_queries_remain_pending_until_a_valid_answer_arrives() {
+        clear_queries();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let query = CortexPendingQuery {
+            id: 77,
+            kind: "choices".into(),
+            message: "Select clock".into(),
+            choices: vec![1, 2],
+            default_value: None,
+            deadline_ms: epoch_ms() + 60_000,
+        };
+        query_registry()
+            .lock()
+            .unwrap()
+            .insert(77, QueryEntry { sender, query });
+        assert_eq!(cortex_query_pending().unwrap().id, 77);
+        assert!(cortex_query_answer(77, Some(3)).is_err());
+        assert_eq!(cortex_query_pending().unwrap().id, 77);
+        cortex_query_answer(77, Some(2)).unwrap();
+        assert_eq!(receiver.recv().unwrap(), 2);
+        assert!(cortex_query_pending().is_none());
     }
 
     #[test]

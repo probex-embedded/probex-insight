@@ -41,6 +41,15 @@ export interface CortexPackRecord {
   vendors: string[];
 }
 
+export interface CortexPendingQuery {
+  id: number;
+  kind: 'choices' | 'value';
+  message: string;
+  choices: number[];
+  defaultValue: number | null;
+  deadlineMs: number;
+}
+
 export interface CortexProgramRequest {
   sessionId: number;
   deviceName: string;
@@ -83,7 +92,60 @@ export function listCortexPacks() {
   return invoke<CortexPackRecord[]>('cortex_pack_list', {});
 }
 
-/** The caller must hold the programming lease and release its old transport first. */
-export function programWithCortexEngine(request: CortexProgramRequest) {
-  return invoke<void>('cortex_program', { request });
+export function pendingCortexQuery() {
+  return invoke<CortexPendingQuery | null>('cortex_query_pending', {});
+}
+
+export function answerCortexQuery(id: number, value: number | null) {
+  return invoke<void>('cortex_query_answer', { id, value });
+}
+
+function parseQueryNumber(raw: string): number | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const value = /^0x[0-9a-f]+$/i.test(text) ? Number.parseInt(text.slice(2), 16) : Number(text);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+async function askUserForQuery(query: CortexPendingQuery): Promise<number | null> {
+  const options = query.kind === 'choices'
+    ? `\n\n${query.choices.join(' / ')}`
+    : '';
+  const initial = query.defaultValue ?? query.choices[0] ?? 0;
+  for (;;) {
+    const raw = globalThis.prompt(`${query.message}${options}`, String(initial));
+    if (raw === null) return null;
+    const value = parseQueryNumber(raw);
+    if (value !== null) return value;
+  }
+}
+
+/**
+ * The caller must hold the programming lease and release its old transport.
+ * DFP scripts may pause inside the engine waiting for a user choice; poll those
+ * queries while the engine command is pending.
+ */
+export async function programWithCortexEngine(request: CortexProgramRequest) {
+  let stopped = false;
+  let asking = false;
+  const timer = globalThis.setInterval(() => {
+    if (stopped || asking) return;
+    asking = true;
+    void pendingCortexQuery()
+      .then(async (query) => {
+        if (!query || stopped) return;
+        const value = await askUserForQuery(query);
+        await answerCortexQuery(query.id, value).catch(() => undefined);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        asking = false;
+      });
+  }, 200);
+  try {
+    return await invoke<void>('cortex_program', { request });
+  } finally {
+    stopped = true;
+    globalThis.clearInterval(timer);
+  }
 }
