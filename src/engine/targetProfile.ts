@@ -36,6 +36,7 @@ export type CortexEngineProfile = {
   trustZone: 'no' | 'optional' | 'yes' | 'unknown';
   architecture: string;
   dataWatchpoints: 'none' | 'limited' | 'full' | 'unknown';
+  ramRegions?: Array<{ start: number; size: number }>;
   supportPath?: string;
   imagePath?: string;
   swdTargetSel?: number;
@@ -165,6 +166,7 @@ export function targetProfile(chip = ''): TargetProfile {
         trustZone: device.coreProfile.trustZone,
         architecture: device.coreProfile.architecture,
         dataWatchpoints: device.coreProfile.dataWatchpoints,
+        ramRegions: device.ramRegions,
         supportPath: imported.supportPath,
         imagePath: imported.imagePath,
         swdTargetSel: imported.swdTargetSel,

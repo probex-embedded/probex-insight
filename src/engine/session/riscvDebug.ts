@@ -798,11 +798,16 @@ export abstract class RiscvDebug extends SessionState {
           return undefined;
         }
       };
-      const [sfsr, sfar, dscsr] = await Promise.all([
-        optionalWord(0xe000ede4),
-        optionalWord(0xe000ede8),
-        optionalWord(0xe000ee08),
-      ]);
+      const trustZone = ['optional', 'yes'].includes(
+        targetProfile(this.targetId).cortexEngine?.trustZone ?? '',
+      );
+      const [sfsr, sfar, dscsr] = trustZone
+        ? await Promise.all([
+            optionalWord(0xe000ede4),
+            optionalWord(0xe000ede8),
+            optionalWord(0xe000ee08),
+          ])
+        : [undefined, undefined, undefined];
       return {
         arch: 'ARM_CORTEX_M',
         shcsr: dv.getUint32(0, true),

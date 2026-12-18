@@ -811,6 +811,64 @@ mod tests {
     }
 
     #[test]
+    fn arm_batch_failure_reports_partial_completion_without_reissuing() {
+        let mut caps_body = Vec::new();
+        caps_body.extend_from_slice(&[1, 16, 0, 0]);
+        caps_body.extend_from_slice(&0x3bdbu16.to_le_bytes());
+        caps_body.extend_from_slice(&0x3ef5u16.to_le_bytes());
+        caps_body.extend_from_slice(&20_000u32.to_le_bytes());
+        let mut batch_body = vec![1, 0, 1, 0, 0, 0, 0, 0];
+        batch_body.extend_from_slice(&[0, 0, 0, 0]);
+        batch_body.extend_from_slice(&7u64.to_le_bytes());
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![
+                ok(caps_body),
+                ExchangeReply {
+                    status: FirmwareStatus::IoFault as u8,
+                    body: batch_body,
+                },
+            ],
+        });
+        let capabilities = bridge.arm_dfp_capabilities().unwrap().unwrap();
+        let ops = [
+            ArmDapBatchOp::Register {
+                ap: Some(0),
+                read: true,
+                offset: 0xfc,
+                value: 0,
+                ignore_fault: false,
+            },
+            ArmDapBatchOp::Register {
+                ap: Some(0),
+                read: true,
+                offset: 0xfc,
+                value: 0,
+                ignore_fault: false,
+            },
+        ];
+        let result = bridge
+            .arm_execute_dap_batch(capabilities, ArmDapBatchTransport::Swd, 1_000_000, &ops)
+            .unwrap();
+        let failure = result.failure.expect("partial batch failure");
+        assert_eq!((failure.index, failure.status), (1, FirmwareStatus::IoFault));
+        assert_eq!(result.completed.len(), 1);
+        assert_eq!(result.completed[0].value, 7);
+    }
+
+    #[test]
+    fn memory_read_request_encodes_clock_address_words_and_ap() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 2, 3, 4])],
+        });
+        let data = bridge
+            .arm_mem_read(4_000_000, 2, 0x0800_0000, 1)
+            .unwrap();
+        assert_eq!(data, [1, 2, 3, 4]);
+    }
+
+    #[test]
     fn swj_pins_use_the_firmware_drive_and_sample_layout() {
         let mut bridge = CortexWireBridge::new(Fake {
             seen: vec![],

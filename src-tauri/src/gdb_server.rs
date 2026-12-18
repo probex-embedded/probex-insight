@@ -511,10 +511,7 @@ impl Target for GdbUsb<'_> {
                             arm_write_u32(self, comp, encoded).await?;
                             return Ok(());
                         }
-                    } else if current & 1 != 0
-                        && (((current & 0x1fff_fffc) | 1) == (encoded & !0x4000_0000)
-                            || ((current & 0x1fff_fffc) | 1) == (encoded & !0x8000_0000))
-                    {
+                    } else if current & 1 != 0 && current == encoded {
                         arm_write_u32(self, comp, 0).await?;
                         return Ok(());
                     }

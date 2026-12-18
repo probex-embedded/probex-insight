@@ -29,6 +29,7 @@ export interface CortexCatalogDevice {
     cpuidPart: number | null;
   };
   banks: CortexCatalogBank[];
+  ramRegions?: Array<{ start: number; size: number }>;
   hasScript: boolean;
   hasDfpFlash: boolean;
   supportLevel?: 'verified' | 'model' | 'catalog';
@@ -41,6 +42,7 @@ export interface CortexPackRecord {
   size: number;
   deviceCount: number;
   vendors: string[];
+  version?: string;
 }
 
 export interface CortexPendingQuery {
@@ -150,7 +152,7 @@ export function readCortexSecurityViews(
   apBase?: number,
 ) {
   return invoke<CortexSecurityViewSnapshot>('cortex_security_snapshot', {
-    sessionId, clockHz, ap, apBase, transport,
+    sessionId, clockHz, ap, apBase: apBase ?? null, transport,
   });
 }
 

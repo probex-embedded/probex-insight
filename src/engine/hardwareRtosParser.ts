@@ -2,6 +2,7 @@
 import { freeRtosAbi, savedFrameAbi, sdkThreads, ucosAbi, ucosTcb } from './rtosAbi';
 import { ramPolicy } from './targetMemory';
 import { hardwareFrameBatch, type FrameContext } from './nativeDebug';
+import { targetProfile } from './targetProfile';
 /**
  * Real Hardware RTOS Kernel Memory Awareness Reader
  *
@@ -361,7 +362,7 @@ export async function readHardwareRtosSnapshot(
     colorIdx: idx % 5,
   }));
 
-  return {
+  const snapshot: RtosSnapshot = {
     kernel,
     kernelVersion,
     kernelSymbol,
@@ -381,6 +382,109 @@ export async function readHardwareRtosSnapshot(
       idlePercent: 0,
     },
   };
+  await annotateArmSecurityState(client, elf, snapshot);
+  return snapshot;
+}
+
+async function readArmSecurityState(client: HaltedTaskReader): Promise<'secure' | 'non-secure' | 'unknown'> {
+  const trustZone = targetProfile(client.chip).cortexEngine?.trustZone;
+  if (trustZone !== 'optional' && trustZone !== 'yes') return 'unknown';
+  try {
+    const bytes = await client.readMemory(0xe000ee08, 4);
+    if (bytes.byteLength < 4) return 'unknown';
+    const dscsr = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
+    return (dscsr & (1 << 16)) !== 0 ? 'secure' : 'non-secure';
+  } catch {
+    return 'unknown';
+  }
+}
+
+async function annotateArmSecurityState(
+  client: HaltedTaskReader,
+  elf: ParsedElfImage,
+  snapshot: RtosSnapshot,
+) {
+  if (elf.header.architecture !== 'ARM_CORTEX_M') return;
+  const state = await readArmSecurityState(client);
+  for (const task of snapshot.tasks) task.securityState = 'unknown';
+  const active = snapshot.tasks.find((t) => t.state === 'Running');
+  if (active) active.securityState = state;
+}
+
+async function readArmCortexMContexts(
+  client: HaltedTaskReader,
+  elf: ParsedElfImage,
+  snapshot: RtosSnapshot,
+  regs: Record<string, number>,
+  pc: number,
+) {
+  const state = await readArmSecurityState(client);
+  for (const task of snapshot.tasks) task.securityState = 'unknown';
+  const active = snapshot.tasks.find((t) => t.state === 'Running');
+  if (active) {
+    active.securityState = state;
+    active.pc = pc & ~1;
+    active.sp = (regs.SP ?? 0) >>> 0;
+    active.savedContext = { frameSp: active.sp, ra: (regs.LR ?? 0) >>> 0 };
+  }
+  const hasPort = ['vPortPendSVHandler', 'xPortPendSVHandler', 'PendSV_Handler']
+    .some((name) => elf.symbols.some((s) => s.name === name && s.sectionIndex !== 0));
+  if (hasPort) {
+    const inCode = (address: number) => elf.sections.some(
+      (section) => (section.flags & 4) !== 0 && address >= section.addr && address < section.addr + section.size,
+    );
+    for (const task of snapshot.tasks) {
+      if (task === active || !task.sp || !taskRam(client, task.sp, 0x40)) continue;
+      try {
+        const frame = await client.readMemory(task.sp, 0x40);
+        if (frame.byteLength < 0x40) continue;
+        const word = (offset: number) => readU32LE(frame, offset);
+        const savedPc = word(0x38);
+        if (!inCode(savedPc & ~1)) continue;
+        task.pc = savedPc & ~1;
+        task.savedContext = { frameSp: task.sp, ra: word(0x34) };
+        task.sp = task.sp + 0x40;
+        if (task.stackSize && task.sp >= task.stackBase && task.sp <= task.stackBase + task.stackSize) {
+          task.stackUsed = task.stackBase + task.stackSize - task.sp;
+        }
+      } catch {
+        // Leave an unreadable saved frame as register-only evidence.
+      }
+    }
+  }
+  const contexts: (FrameContext & { task: RtosTaskInfo })[] = [];
+  for (const task of snapshot.tasks) {
+    if (!task.pc || !task.sp) continue;
+    const length = task.stackSize && task.stackSize > 0
+      ? Math.min(256, task.stackBase + task.stackSize - task.sp)
+      : 256;
+    const bytes = length > 0 && taskRam(client, task.sp, Math.max(4, length))
+      ? await client.readMemory(task.sp, length).catch(() => new Uint8Array())
+      : new Uint8Array();
+    const registers: Record<string, number> = task === active
+      ? { ...regs, PC: task.pc, SP: task.sp }
+      : {
+          PC: task.pc,
+          SP: task.sp,
+          LR: task.savedContext?.ra ?? 0,
+          xPSR: 0x01000000,
+        };
+    contexts.push({ task, registers, sp: task.sp, bytes });
+  }
+  if (!contexts.length) return;
+  const stacks = await hardwareFrameBatch(elf, contexts);
+  for (const [index, { task }] of contexts.entries()) {
+    task.stackFrames = (stacks[index] ?? []).filter(
+      (frame) =>
+        !frame.argsSummary?.startsWith('SP+') ||
+        elf.symbols.some(
+          (symbol) =>
+            symbol.type === 'FUNC' && symbol.size > 0 &&
+            frame.address >= symbol.value && frame.address < symbol.value + symbol.size,
+        ),
+    );
+    task.stackFrames.forEach((frame, level) => { frame.level = level; });
+  }
 }
 
 // RV32 SDK layouts. Check object sizes and the selected target RAM before following links.
@@ -497,6 +601,10 @@ export async function readPausedContexts(
   regs: Record<string, number>,
   pc: number,
 ) {
+  if (elf.header.architecture === 'ARM_CORTEX_M') {
+    await readArmCortexMContexts(client, elf, snapshot, regs, pc);
+    return;
+  }
   const port = savedFrameAbi(client.chip, snapshot.kernel, elf);
   if (!port) {
     if (snapshot.kernel !== 'zephyr' && snapshot.kernel !== 'nuttx') return;
