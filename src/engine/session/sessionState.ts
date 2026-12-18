@@ -166,6 +166,7 @@ export abstract class SessionState extends RequestQueue {
       (raw) => this.handleIncomingBytes(raw),
       (reason) => {
         this.rejectAllPending(new Error(reason || 'Transport disconnected'));
+        this.resetPeriodicStream();
         this.session = null;
         this.callbacks.onSessionUpdate(null);
         this.callbacks.onDisconnected(reason);
@@ -255,6 +256,7 @@ export abstract class SessionState extends RequestQueue {
       if (this.session?.activeTransport && !this.session.reconnectRequired) await this.releaseTransport();
     } finally {
       this.rejectAllPending(new Error('Client closed'));
+      this.resetPeriodicStream();
       this.session = null;
       this.rvTriggers.clear();
       try {

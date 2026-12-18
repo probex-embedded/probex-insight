@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
-import { cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
+import { cortexGdbRamRanges, cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
 import type { CortexCatalogDevice } from '../src/engine/cortexEngine';
 import { useSessionStore } from '../src/stores/useSessionStore';
 import { deviceCapabilities } from '../src/engine/deviceCapabilities';
@@ -153,6 +153,8 @@ test('imported DFP sibling processors are grouped into switchable AP cores', () 
   };
   const sibling: CortexCatalogDevice = {
     ...base, core: 'Cortex-M4', processor: 'CM4', ap: 3,
+    ramRegions: [{ start: 0x20000000, size: 256 }],
+    flashRegions: [{ start: 0x20000020, size: 32 }],
     coreProfile: {
       name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
       dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24,
@@ -167,6 +169,9 @@ test('imported DFP sibling processors are grouped into switchable AP cores', () 
   assert.equal(cortexTargetAp(profile), 3);
   assert.equal(cortexTargetAp(profile, 0), 0);
   assert.equal(cortexTargetAp(profile, 99), 3);
+  assert.deepEqual(cortexGdbRamRanges(profile, 3), [[0x20000000, 0x20000020], [0x20000040, 0x20000100]]);
+  assert.deepEqual(cortexGdbRamRanges(profile, 0), []);
+  assert.deepEqual(cortexGdbRamRanges(targetProfile('stm32f103zet6'), 0), [[0x20000000, 0x20010000]]);
 });
 
 

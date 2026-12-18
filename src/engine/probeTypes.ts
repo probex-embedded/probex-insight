@@ -165,6 +165,7 @@ export interface EngineState {
   hart: number;
   temporary?: boolean;
   gdbPoints: [number, number, number][];
+  gdbRecovery?: string | null;
   target: 'uncertain' | 'running' | 'halted';
   revision: number;
   gdb: boolean;

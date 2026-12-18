@@ -4,8 +4,10 @@ import { supportsTransport } from './platform';
 import { cortexTargetAp, supportsSwo, targetProfile } from './targetProfile';
 import {
   buildArmAttachJtagPayload,
+  buildArmDpSelectPayload,
   buildArmProbeSwdPayload,
   buildConfigurePayload,
+  checkArmDpWriteReceipt,
   parseArmAttachJtagResponse,
   parseArmProbeSwdResponse,
   parseConfigureResponse,
@@ -61,6 +63,11 @@ export class ProbeXSessionClient extends RiscvDebug {
       new Uint8Array([0x02, preset])
     );
     const parsed = parseElectricalSetResponse(res.payload);
+    if (parsed.sessionReset && this.session) {
+      this.resetPeriodicStream();
+      this.session = { ...this.session, activeTransport: null, streaming: false };
+      this.callbacks.onSessionUpdate(this.session);
+    }
     const stRes = await this.request(
       ProbeXTunnel.Control,
       ProbeXControlOp.ELECTRICAL,
@@ -71,7 +78,6 @@ export class ProbeXSessionClient extends RiscvDebug {
       this.session = {
         ...this.session,
         electricalStatus: status,
-        activeTransport: parsed.sessionReset ? null : this.session.activeTransport,
       };
       this.callbacks.onSessionUpdate(this.session);
     }
@@ -332,6 +338,10 @@ export class ProbeXSessionClient extends RiscvDebug {
     this.capture.handleStreamFrame(frame, raw);
   }
 
+  protected resetPeriodicStream() {
+    this.capture.resetStream();
+  }
+
   protected samplingFailed(message: string) {
     this.capture.samplingFailed(message);
   }
@@ -394,18 +404,15 @@ export class ProbeXSessionClient extends RiscvDebug {
     let state: ReturnType<typeof parseRiscvHartStatusResponse> | undefined;
 
     if (active.arch === 'ARM_CORTEX_M') {
+      if (this.session?.streaming) throw Error('切换内核前请先停止周期采样');
       if (idx !== this.armAp()) await this.clearArmWatches();
       const engine = this.desktopCortexDebug<Record<string, unknown>>('select_ap', { ap: idx });
       if (engine) {
         await engine;
       } else {
-        // ARM DP SELECT register (0x08): bits [31:24] = APSEL via TRANSFER_SWD (0x02)
-        const payload = new Uint8Array(6);
-        const dv = new DataView(payload.buffer);
-        payload[0] = 0x08; // DP SELECT
-        payload[1] = 0x01; // write
-        dv.setUint32(2, (idx << 24) >>> 0, true);
-        await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, payload);
+        const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD,
+          buildArmDpSelectPayload(active.clockHz, idx));
+        checkArmDpWriteReceipt(reply.payload);
       }
     } else {
       if (this.session?.streaming) throw new Error('切换 hart 前请先停止周期采样');

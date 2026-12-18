@@ -488,15 +488,18 @@ export function reflectExternalExecution(client: ProbeXSessionClient, state: Eng
   useDebugStore.setState({gdbPoints: state.gdbPoints});
   // Comparator notifications must not cancel a pending RTOS walk or resample the CPU.
   if (previous?.sessionId === state.sessionId && previous.revision === state.revision &&
-      previous.gdb === state.gdb && previous.target === state.target) return;
-  session.setGdbServerStatus(prev => ({ ...prev, clientConnected: state.gdb }));
+      previous.gdb === state.gdb && previous.target === state.target &&
+      previous.gdbRecovery === state.gdbRecovery) return;
+  session.setGdbServerStatus(prev => ({
+    ...prev, clientConnected: state.gdb, recoveryRequired: !!state.gdbRecovery,
+  }));
   if (state.programming || session.isFlashing || useFirmwareStore.getState().offlineCrashDump) return;
   steps.cancel();
   cancelTaskRefresh();
   telemetryBus.controlEpoch++;
   if (state.target === 'uncertain') {
     useDebugStore.getState().setStatus('uncertain');
-    useUiStore.getState().setErrorBanner('GDB 目标状态未知，请重新暂停确认');
+    useUiStore.getState().setErrorBanner(state.gdbRecovery || 'GDB 目标状态未知，请重新暂停确认');
     return;
   }
   useDebugStore.getState().setStatus(state.target);

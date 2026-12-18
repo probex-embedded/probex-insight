@@ -8,6 +8,7 @@ import { inspectStop } from '../engine/stopDiagnostics';
 import { sourcePlan } from '../engine/nativeDebug';
 import { goalAddresses, localSample, selectGoalMethod } from '../engine/mcpGoal';
 import { regionsFor } from '../engine/targetRegions';
+import { targetProfile } from '../engine/targetProfile';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { telemetryBus } from '../services/telemetryBus';
 import { dockController } from '../workbench/dockController';
@@ -111,6 +112,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
   if (!enabled()) throw Error(text('服务已关闭', 'Service stopped'));
   const auth = useMcp.getState();
   const ramAllowed = !!(auth.control && auth.ram && !command.lan);
+  const cortexRamLoadOnly = !!targetProfile(before.target).cortexEngine;
   if (info) {
     const client = telemetryBus.probexClient;
     const link = client?.getSession?.();
@@ -128,6 +130,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       approvedImages: ramAllowed ? approvedImages(before.target) : [],
       permissions: {
         ram: ramAllowed,
+        ramRestart: ramAllowed && !cortexRamLoadOnly,
         step: command.lan ? auth.lanControl : auth.control,
         hardware: auth.hardware && (command.lan ? auth.lanControl : auth.control),
       },
@@ -139,6 +142,8 @@ export async function performMcp(command: Command, enabled: () => boolean) {
   if (restore) {
     if (!ramAllowed || before.stopId !== args.stopId)
       throw Error('Local RAM permission and current stop required');
+    if (name === 'insight_restart' && cortexRamLoadOnly)
+      throw Error('Cortex-M RAM restart is unavailable without a verified startup context; insight_download loads without running');
     const result = await restoreRam(
       before.target,
       before.stopId,
@@ -160,7 +165,9 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       ...after,
       ...result,
       image: fingerprint(useFirmwareStore.getState().elf),
-      summary: 'RAM ✓ · ' + after.elf + ' · ' + after.pc,
+      summary: result.started === false
+        ? text('RAM 已校验，仍暂停，未启动镜像', 'RAM verified; target still halted, image not started')
+        : 'RAM ✓ · ' + after.elf + ' · ' + after.pc,
     };
   }
   if (name === 'insight_compare' && args.fromEvidence && args.toEvidence) {

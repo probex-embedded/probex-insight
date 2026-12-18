@@ -30,6 +30,22 @@ export function parseArmAttachJtagResponse(payload: Uint8Array): { idcode: numbe
   return { idcode: dv.getUint32(0, true) };
 }
 
+// Raw DAP DP SELECT write, shared by the SWD and active JTAG paths.
+export function buildArmDpSelectPayload(clockHz: number, ap: number): Uint8Array {
+  const payload = new Uint8Array(12);
+  const view = new DataView(payload.buffer);
+  view.setUint32(0, clockHz, true);
+  payload[4] = 0x08; // A[3:2] = SELECT, DP, write
+  payload[11] = ap; // SELECT.APSEL[31:24]
+  return payload;
+}
+
+export function checkArmDpWriteReceipt(payload: Uint8Array): void {
+  if (payload.length !== 4 || payload[0] !== 1) {
+    throw Error('Cortex-M DP SELECT not acknowledged');
+  }
+}
+
 export function buildArmMemReadPayload(clockHz: number, addr: number, words: number, ap = 0): Uint8Array {
   const clampedWords = Math.max(1, Math.min(2042, words));
   const buf = new Uint8Array(12);
