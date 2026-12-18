@@ -96,10 +96,38 @@ export interface ArmRtosTaskFrameLayout {
 export function parseArmRtosTaskFrame(
   frame: Uint8Array,
   trustZone: boolean,
+  isExecutable?: (address: number) => boolean,
 ): ArmRtosTaskFrameLayout | null {
   if (frame.byteLength < 0x40) return null;
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
   const word = (offset: number) => view.getUint32(offset, true) >>> 0;
+
+  const build = (exceptionBase: number, fpSaved: boolean): ArmRtosTaskFrameLayout | null => {
+    let basicBase = exceptionBase;
+    let securityState: ArmRtosTaskFrameLayout['securityState'];
+    if (trustZone && frame.byteLength >= exceptionBase + 0x24) {
+      const signature = word(exceptionBase + 0x20);
+      if (isArmIntegritySignature(signature)) {
+        basicBase = exceptionBase + 0x28;
+        securityState = signature === ARM_SECURE_INTEGRITY_SIGNATURE ? 'secure' : 'non-secure';
+      }
+    }
+    if (frame.byteLength < basicBase + 0x20) return null;
+    const registers: Record<string, number> = {};
+    for (let index = 4; index <= 11; index++) registers[`r${index}`] = word((index - 4) * 4);
+    for (let index = 0; index <= 3; index++) registers[`r${index}`] = word(basicBase + index * 4);
+    registers.r12 = word(basicBase + 0x10);
+    registers.xpsr = word(basicBase + 0x1c);
+    const alignmentPadding = (registers.xpsr & (1 << 9)) !== 0 ? 4 : 0;
+    return {
+      lr: word(basicBase + 0x14),
+      pc: word(basicBase + 0x18),
+      nextSpOffset: basicBase + 0x20 + (fpSaved ? 0x48 : 0) + alignmentPadding,
+      securityState,
+      registers,
+    };
+  };
+
   // ARM_CM3 ports save R4-R11 (0x20 bytes). ARM_CM4F/ARMv8-M ports also
   // save R14 (EXC_RETURN) and, for an extended frame, S16-S31 below the
   // hardware exception frame. Detect that saved EXC_RETURN at offset 0x20.
@@ -110,30 +138,29 @@ export function parseArmRtosTaskFrame(
   });
   const hasSavedLr = returnKind === 'basic' || returnKind === 'extended-fpu';
   const fpSaved = returnKind === 'extended-fpu';
-  const exceptionBase = (hasSavedLr ? 0x24 : 0x20) + (fpSaved ? 0x40 : 0);
-  let basicBase = exceptionBase;
-  let securityState: ArmRtosTaskFrameLayout['securityState'];
-  if (trustZone && frame.byteLength >= exceptionBase + 0x24) {
-    const signature = word(exceptionBase + 0x20);
-    if (isArmIntegritySignature(signature)) {
-      basicBase = exceptionBase + 0x28;
-      securityState = signature === ARM_SECURE_INTEGRITY_SIGNATURE ? 'secure' : 'non-secure';
-    }
-  }
-  if (frame.byteLength < basicBase + 0x20) return null;
-  const registers: Record<string, number> = {};
-  for (let index = 4; index <= 11; index++) registers[`r${index}`] = word((index - 4) * 4);
-  for (let index = 0; index <= 3; index++) registers[`r${index}`] = word(basicBase + index * 4);
-  registers.r12 = word(basicBase + 0x10);
-  registers.xpsr = word(basicBase + 0x1c);
-  const alignmentPadding = (registers.xpsr & (1 << 9)) !== 0 ? 4 : 0;
-  return {
-    lr: word(basicBase + 0x14),
-    pc: word(basicBase + 0x18),
-    nextSpOffset: basicBase + 0x20 + (fpSaved ? 0x48 : 0) + alignmentPadding,
-    securityState,
-    registers,
+  const primaryBase = (hasSavedLr ? 0x24 : 0x20) + (fpSaved ? 0x40 : 0);
+  const candidates: ArmRtosTaskFrameLayout[] = [];
+  const seen = new Set<string>();
+  const add = (exceptionBase: number, fp: boolean) => {
+    const key = `${exceptionBase}:${fp}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const layout = build(exceptionBase, fp);
+    if (layout) candidates.push(layout);
   };
+  add(primaryBase, fpSaved);
+  // Fall back to common custom/older port layouts when the PC heuristic is
+  // not executable (for example when R0 happens to resemble EXC_RETURN).
+  add(0x20, false);
+  add(0x24, false);
+  add(0x20 + 0x40, true);
+  add(0x24 + 0x40, true);
+  if (!candidates.length) return null;
+  if (isExecutable) {
+    const valid = candidates.find((layout) => isExecutable(layout.pc & ~1));
+    if (valid) return valid;
+  }
+  return candidates[0] ?? null;
 }
 
 export function armExceptionFrameLayout(

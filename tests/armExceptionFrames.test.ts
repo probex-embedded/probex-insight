@@ -4,6 +4,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { unwindHardwareCallStack } from '../src/engine/stackUnwinder';
 import { goalAddresses } from '../src/engine/mcpGoal';
+import { findArmStoreWriter } from '../src/engine/armStoreEvidence';
 import type { ParsedElfImage } from '../src/types/debugger';
 import {
   ARM_NONSECURE_INTEGRITY_SIGNATURE,
@@ -159,4 +160,40 @@ test('parses FreeRTOS ARM_CM4F saved R14 and extended FP task frames', () => {
   assert.equal(parsed.lr, 0x08000011);
   assert.equal(parsed.pc, 0x08000022);
   assert.equal(parsed.nextSpOffset, 0x64 + 0x20 + 0x48);
+});
+
+
+test('RTOS frame parser falls back to another port layout when EXC_RETURN-like R0 is not executable', () => {
+  const frame = new Uint8Array(0x80);
+  const view = new DataView(frame.buffer);
+  // Baseline R4-R11 layout: R0 at 0x20 coincidentally resembles EXC_RETURN.
+  view.setUint32(0x20, 0xfffffffd, true);
+  view.setUint32(0x38, 0x0800_2222, true);
+  const parsed = parseArmRtosTaskFrame(frame, false, (address) => address === 0x0800_2222);
+  assert.ok(parsed);
+  assert.equal(parsed.pc, 0x0800_2222);
+  assert.equal(parsed.nextSpOffset, 0x40);
+});
+
+
+test('ARM store evidence matches the preceding store instruction and watched address', () => {
+  const elf = {
+    instructions: [
+      { address: 0x0800_0100, size: 4, mnemonic: 'str.w', operands: 'r0, [r1, #4]', bytes: Uint8Array.of(0x41, 0xf8, 0x04, 0x00), bytesHex: '41f80400' },
+      { address: 0x0800_0200, size: 2, mnemonic: 'strb', operands: 'r0, [r1]', bytes: Uint8Array.of(0x08, 0x70), bytesHex: '0870' },
+      { address: 0x0800_0300, size: 2, mnemonic: 'push', operands: '{r4-r7, lr}', bytes: Uint8Array.of(0xf4, 0xb5), bytesHex: 'f4b5' },
+    ],
+  } as unknown as Parameters<typeof findArmStoreWriter>[0];
+  const registers = { R0: 0x11, R1: 0x2000_0000, SP: 0x2000_1000 };
+  const str = findArmStoreWriter(elf, registers, 0x0800_0104, 0x2000_0004, 4);
+  assert.equal(str?.pc, 0x0800_0100);
+  assert.equal(str?.width, 4);
+  assert.equal(str?.opcode, 0x0004_f841);
+  assert.equal(findArmStoreWriter(elf, registers, 0x0800_0104, 0x2000_0000, 4), undefined);
+  const strb = findArmStoreWriter(elf, registers, 0x0800_0202, 0x2000_0000, 1);
+  assert.equal(strb?.pc, 0x0800_0200);
+  assert.equal(strb?.width, 1);
+  const push = findArmStoreWriter(elf, registers, 0x0800_0302, 0x2000_0fec, 4);
+  assert.equal(push?.pc, 0x0800_0300);
+  assert.equal(push?.width, 4);
 });

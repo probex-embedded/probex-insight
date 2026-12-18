@@ -31,6 +31,7 @@ class TelemetryBus {
   pcSampleCounts: Map<string, PcSampleBucket> = new Map();
 
   bpHwSlotMap: Map<string, number> = new Map();
+  bpExtraSlots: Map<string, number[]> = new Map();
   bpHwSlotCounter = 1;
 
   packetIdSeq = 1;

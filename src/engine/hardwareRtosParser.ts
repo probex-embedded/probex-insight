@@ -442,7 +442,7 @@ async function readArmCortexMContexts(
       try {
         const length = taskRam(client, task.sp, 0x70) ? 0x70 : 0x40;
         const frame = await client.readMemory(task.sp, length);
-        const parsed = parseArmRtosTaskFrame(frame, trustZone);
+        const parsed = parseArmRtosTaskFrame(frame, trustZone, inCode);
         if (!parsed || !inCode(parsed.pc & ~1)) continue;
         task.pc = parsed.pc & ~1;
         task.savedContext = { frameSp: task.sp, ra: parsed.lr, registers: parsed.registers };
