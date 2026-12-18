@@ -116,6 +116,136 @@ pub async fn cortex_security_snapshot(
         .map_err(|_| "Cortex security snapshot stopped without a result".to_string())?
 }
 
+fn pump_debug(app: AppHandle, session: u32, requests: Receiver<FrameRequest>) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Unable to start Cortex debug transport: {error}"))?;
+    while let Ok(request) = requests.recv() {
+        let state = app.state::<ProbeXUsbState>();
+        let result = runtime.block_on(state.cortex_debug_exchange(
+            session,
+            request.tunnel,
+            request.opcode,
+            &request.body,
+            request.timeout_ms,
+        ));
+        let _ = request
+            .reply
+            .send(result.map(|(status, body)| ExchangeReply { status, body }));
+    }
+    Ok(())
+}
+
+/// Execute one Cortex-M debug operation through the Rust host-tools engine.
+#[tauri::command]
+pub async fn cortex_debug_arm(
+    app: AppHandle,
+    session_id: u32,
+    clock_hz: u32,
+    ap: u8,
+    link: Option<String>,
+    action: String,
+    selector: Option<u8>,
+    value: Option<u32>,
+    address: Option<u32>,
+    length: Option<u32>,
+    data: Option<Vec<u8>>,
+) -> Result<serde_json::Value, String> {
+    use probex_core::ArmCoreRegOp;
+    use probex_cortex::programmer::Arm;
+    let link = match link.as_deref().unwrap_or("swd").to_ascii_lowercase().as_str() {
+        "swd" => ArmLink::Swd,
+        "jtag" => ArmLink::Jtag { bypass_ir_bits: 0 },
+        other => return Err(format!("Unsupported Cortex link {other}")),
+    };
+    if clock_hz == 0 {
+        return Err("Cortex debug clock must be nonzero".into());
+    }
+    let (exchange, requests) = exchange_channel();
+    let transport_app = app.clone();
+    std::thread::Builder::new()
+        .name("cortex-debug-transport".into())
+        .spawn(move || {
+            if let Err(error) = pump_debug(transport_app, session_id, requests) {
+                eprintln!("cortex debug transport: {error}");
+            }
+        })
+        .map_err(|error| format!("Unable to start Cortex debug transport: {error}"))?;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("cortex-debug-engine".into())
+        .spawn(move || {
+            let result = (|| -> Result<(serde_json::Value, Option<crate::debug_engine::Target>), String> {
+                use crate::debug_engine::Target;
+                let wire = Box::new(CortexWireBridge::new(exchange));
+                let mut arm = Arm::from_wire(wire, clock_hz, link, ap, None);
+                let value = match action.as_str() {
+                    "halt" => {
+                        arm.halt()?;
+                        let pc = arm.regs(&[ArmCoreRegOp::Read(15)])?.first().copied().unwrap_or(0) & !1;
+                        (serde_json::json!({ "pc": pc }), Some(Target::Halted))
+                    }
+                    "resume" => {
+                        arm.resume()?;
+                        (serde_json::json!({}), Some(Target::Running))
+                    }
+                    "step" => {
+                        let dfsr = arm.step_with_dfsr()?;
+                        let pc = arm.regs(&[ArmCoreRegOp::Read(15)])?.first().copied().unwrap_or(0) & !1;
+                        (serde_json::json!({ "pc": pc, "dfsr": dfsr }), Some(Target::Halted))
+                    }
+                    "status" => {
+                        let dhcsr = arm.word(0xe000_edf0)?;
+                        let dfsr = arm.word(0xe000_ed30)?;
+                        let halted = dhcsr & (1 << 17) != 0;
+                        let pc = if halted {
+                            arm.regs(&[ArmCoreRegOp::Read(15)])?.first().copied().unwrap_or(0) & !1
+                        } else {
+                            0
+                        };
+                        (serde_json::json!({ "halted": halted, "dhcsr": dhcsr, "dfsr": dfsr, "pc": pc }),
+                         Some(if halted { Target::Halted } else { Target::Running }))
+                    }
+                    "registers" => {
+                        let selectors = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x11, 0x12, 0x14];
+                        let ops: Vec<_> = selectors.iter().map(|selector| ArmCoreRegOp::Read(*selector)).collect();
+                        (serde_json::json!(arm.regs(&ops)?), None)
+                    }
+                    "write_register" => {
+                        let selector = selector.ok_or("Missing register selector")?;
+                        arm.regs(&[ArmCoreRegOp::Write(selector, value.ok_or("Missing register value")?)])?;
+                        (serde_json::json!({}), None)
+                    }
+                    "read_memory" => {
+                        let address = address.ok_or("Missing memory address")?;
+                        let length = length.ok_or("Missing memory length")?;
+                        let mut bytes = vec![0u8; length as usize];
+                        arm.debug_memory(address, &mut bytes, true)?;
+                        (serde_json::json!(bytes), None)
+                    }
+                    "write_memory" => {
+                        let address = address.ok_or("Missing memory address")?;
+                        let mut bytes = data.ok_or("Missing memory data")?;
+                        arm.debug_memory(address, &mut bytes, false)?;
+                        (serde_json::json!({}), None)
+                    }
+                    other => return Err(format!("Unsupported Cortex debug action {other}")),
+                };
+                Ok(value)
+            })();
+            let _ = done_tx.send(result);
+        })
+        .map_err(|error| format!("Unable to start Cortex debug engine: {error}"))?;
+    let (value, target) = done_rx
+        .await
+        .map_err(|_| "Cortex debug engine stopped without a result".to_string())??;
+    app.state::<ProbeXUsbState>()
+        .cortex_debug_update_state(session_id, target)
+        .await?;
+    Ok(value)
+}
+
 #[tauri::command]
 pub async fn cortex_pick_support_directory() -> Option<String> {
     rfd::AsyncFileDialog::new()

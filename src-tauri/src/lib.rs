@@ -114,6 +114,7 @@ pub fn run() {
             cortex_engine::cortex_query_pending,
             cortex_engine::cortex_query_answer,
             cortex_engine::cortex_security_snapshot,
+            cortex_engine::cortex_debug_arm,
             cortex_engine::cortex_pick_support_directory,
             cortex_engine::cortex_pick_image_file,
             probex_usb::probex_cancel_monitor,

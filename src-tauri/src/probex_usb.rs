@@ -445,6 +445,60 @@ impl ProbeXUsbState {
         Ok((status, packet[8..].to_vec()))
     }
 
+    /// Publish the Cortex-M halt state so MCP/GDB gates see the actual target.
+    pub async fn cortex_debug_update_state(
+        &self,
+        session: u32,
+        target: Option<crate::debug_engine::Target>,
+    ) -> Result<(), String> {
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if handle.engine.target != target {
+            handle.engine.target = target;
+            handle.engine.revision = handle.engine.revision.wrapping_add(1);
+            handle.snapshot = None;
+            if let Some(tx) = &handle.external {
+                let _ = tx.send_replace((handle.engine.revision, handle.engine.target, true));
+            }
+        }
+        Ok(())
+    }
+
+    /// Exchange one raw frame for the Cortex-M debug service while the normal
+    /// workbench owns the session (no programming or GDB lease).
+    pub async fn cortex_debug_exchange(
+        &self,
+        session: u32,
+        tunnel_id: u8,
+        opcode: u8,
+        body: &[u8],
+        timeout_ms: u64,
+    ) -> Result<(u8, Vec<u8>), String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if handle.engine.programming || handle.engine.gdb_active() || handle.trace.is_some() {
+            return Err("Debug session busy".into());
+        }
+        let result = self
+            .exchange_packet(handle, tunnel_id, opcode, 0, body, timeout_ms)
+            .await;
+        handle.snapshot = None;
+        let packet = result?;
+        let status = if packet[7] != 0 {
+            packet[7]
+        } else if packet[1] & 4 != 0 {
+            0x0f
+        } else {
+            0
+        };
+        Ok((status, packet[8..].to_vec()))
+    }
+
     async fn exchange(
         &self,
         handle: &mut ActiveUsbHandle,
@@ -848,8 +902,9 @@ pub async fn probex_v2_send(
     {
         return Err("Invalid USB request".into());
     }
-    // HPMicro release: refuse ARM, WCH and non-RISC-V CONFIGURE before USB I/O.
-    if matches!(frame[0], 3 | 4)
+    // Refuse WCH and non-RISC-V CONFIGURE before USB I/O. Cortex-M uses the
+    // ARM CoreSight tunnel (0x03), including raw attach and RTT operations.
+    if frame[0] == 4
         || (frame[0] == 0 && frame[6] == 0x21 && !matches!(frame.get(8), Some(1 | 2)))
     {
         return Err("Unsupported target transport".into());
@@ -955,6 +1010,25 @@ pub async fn probex_v2_send(
             return Err("Debug session busy".into());
         }
         handle.engine.interrupt();
+    }
+    let arm_target = if frame[0] == 3 && frame[6] == 0x0e {
+        match frame.get(8).copied() {
+            Some(1 | 3 | 4) => Some(crate::debug_engine::Target::Halted),
+            Some(2 | 5) => Some(crate::debug_engine::Target::Running),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(target) = arm_target {
+        if handle.engine.target != target {
+            handle.engine.target = target;
+            handle.engine.revision = handle.engine.revision.wrapping_add(1);
+            handle.snapshot = None;
+            if let Some(tx) = &handle.external {
+                let _ = tx.send_replace((handle.engine.revision, handle.engine.target, true));
+            }
+        }
     }
     // Writes can change registers or memory without changing the halt state.
     if !read_only {
