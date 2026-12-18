@@ -2761,8 +2761,21 @@ fn applies(node: Node<'_, '_>, processor: Option<&str>) -> bool {
 }
 
 fn memory_is_ram(id: &str, access: &str) -> bool {
-    id.starts_with("IRAM")
-        || (access.contains('r') && access.contains('w') && !access.contains('p'))
+    let id = id.to_ascii_uppercase();
+    let access = access.to_ascii_lowercase();
+    if access.contains('p')
+        || id.contains("FLASH")
+        || id.contains("ROM")
+        || id.contains("PERIPH")
+        || id
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part.starts_with("MRAM"))
+    {
+        return false;
+    }
+    let writable = access.contains('r') && access.contains('w');
+    writable
+        || (access.is_empty() && (id.starts_with("IRAM") || id.starts_with("SRAM") || id == "RAM"))
 }
 
 fn common_variant_ram(device: Node<'_, '_>, processor: Option<&str>) -> Option<Range> {
@@ -3314,6 +3327,25 @@ mod tests {
                 .devices
                 .iter()
                 .any(|device| device.name == "LPC55S69"));
+        }
+    }
+
+    #[test]
+    fn ram_classification_respects_nonvolatile_and_read_only_regions() {
+        assert!(memory_is_ram("IRAM1", ""));
+        assert!(memory_is_ram("DTCM", "rwx"));
+        assert!(memory_is_ram("DTCMRAM", "rwx"));
+        assert!(memory_is_ram("CCMRAM", "rw"));
+        for (id, access) in [
+            ("MRAM1", "rw"),
+            ("Code MRAM", "rwx"),
+            ("IRAM1", "rx"),
+            ("IRAM2", "rwp"),
+            ("Flash", "rw"),
+            ("IROM1", "rwx"),
+            ("Peripherals", "rw"),
+        ] {
+            assert!(!memory_is_ram(id, access));
         }
     }
 

@@ -28,6 +28,7 @@ import { canReadSvdRegister, canWriteSvdRegister, extractFieldValue } from '../e
 import { decodeArmFault, decodeRiscvFault } from '../engine/faultEngine';
 import { stopLabel } from '../engine/codeNavigation';
 import { hardwareFrames } from '../engine/nativeDebug';
+import { classifyArmExceptionReturn } from '../engine/stackUnwinder';
 import { findArmStoreWriter } from '../engine/armStoreEvidence';
 import { targetProfile } from '../engine/targetProfile';
 import { readHardwareRtosSnapshot, readPausedContexts, type HaltedTaskReader, type RtosWalkEvidence } from '../engine/hardwareRtosParser';
@@ -226,6 +227,28 @@ export function watchedSpans(live = false) {
   return spans.slice(0,10);
 }
 
+function armUnwindContext(chip: string) {
+  const profile = targetProfile(chip).cortexEngine;
+  return profile && {
+    armv8m: profile.architecture.replaceAll('-', '').startsWith('armv8'),
+    trustZone: profile.trustZone === 'optional' || profile.trustZone === 'yes',
+  };
+}
+
+async function armFrameStack(
+  client: ProbeXSessionClient, regs: Record<string, number>, context: ReturnType<typeof armUnwindContext>,
+) {
+  const sp = (regs.SP ?? regs.sp ?? 0) >>> 0;
+  const excReturn = (regs.LR ?? regs.lr ?? 0) >>> 0;
+  const frame = classifyArmExceptionReturn(excReturn, context);
+  if (frame !== 'basic' && frame !== 'extended-fpu') return sp;
+  const process = !!(excReturn & 4);
+  if (context?.armv8m && context.trustZone) {
+    return client.armStackBank(!!(excReturn & 0x40), process).catch(() => 0);
+  }
+  return process ? regs.PSP ?? 0 : regs.MSP ?? sp;
+}
+
 export async function syncHardwareSnapshotOnHalt(
   client: ProbeXSessionClient,
   hintedPc?: number,
@@ -265,13 +288,11 @@ export async function syncHardwareSnapshotOnHalt(
     let lastSnap = cache.capture(effectivePc, view.rows, 1 + intermediate.length);
     let stack: typeof dbg.hardwareCallStack = null;
 
-    let sp = elf.header.architecture === 'RISCV_RV32' ? (regs.x2 ?? 0) : (regs.SP ?? 0);
-    if (elf.header.architecture === 'ARM_CORTEX_M') {
-      const excReturn = (regs.LR ?? 0) >>> 0;
-      // EXC_RETURN.SPSEL=1 means the exception frame lives on PSP, while the
-      // handler stack register points at MSP. Read the frame from PSP instead.
-      if ((excReturn >>> 24) === 0xff && ((excReturn >>> 2) & 1) === 1 && regs.PSP) sp = regs.PSP;
-    }
+    const chip = useSessionStore.getState().selectedChipId;
+    const unwindContext = armUnwindContext(chip);
+    const sp = elf.header.architecture === 'RISCV_RV32'
+      ? regs.x2 ?? 0 : await armFrameStack(client, regs, unwindContext);
+    if (!currentStillHalted()) return;
     if (capture?.session && capture.session.generation === client.nativeSession?.generation) {
       cache.applyNative(capture.values ?? []);
     }
@@ -282,19 +303,14 @@ export async function syncHardwareSnapshotOnHalt(
     const current = () => epoch === taskEpoch && cache === telemetryBus.snapshotCache && client === telemetryBus.probexClient;
     // Never include MMIO, unaligned reads or unknown memory maps in a CPU RAM batch.
     const data = new Map<typeof spans[number], Uint8Array>();
-    if (capture?.stack && sp) data.set(spans[0]!, Uint8Array.from(capture.stack));
+    const nativeStack = sp && (elf.header.architecture !== 'ARM_CORTEX_M' || regs.SP === sp) ? capture?.stack : null;
+    if (nativeStack) data.set(spans[0]!, Uint8Array.from(nativeStack));
     let offset = 0;
     for (const [address, length] of capture?.watches ?? []) {
       const span = watches.find(w => w.address === address && w.length === length);
       if (span) data.set(span, Uint8Array.from(capture!.watch_data.slice(offset, offset + length)));
       offset += length;
     }
-    const chip = useSessionStore.getState().selectedChipId;
-    const engineTarget = targetProfile(chip).cortexEngine;
-    const unwindContext = engineTarget ? {
-      armv8m: engineTarget.architecture.startsWith('armv8'),
-      trustZone: engineTarget.trustZone === 'optional' || engineTarget.trustZone === 'yes',
-    } : undefined;
     const hart = client.getActiveCoreIndex();
     const batch = spans.filter(span => {
       const { address, length } = span;
@@ -320,7 +336,7 @@ export async function syncHardwareSnapshotOnHalt(
         if (!current()) return;
         if (!bytes.length) continue;
         if (sp && span === spans[0]) {
-          const frames = await hardwareFrames(elf, regs, sp >>> 0, bytes, capture?.stack ? capture.debug : null, unwindContext);
+          const frames = await hardwareFrames(elf, regs, sp >>> 0, bytes, nativeStack ? capture?.debug : null, unwindContext);
           if (frames?.length) stack = frames;
         } else {
           cache.cache(span.address, bytes);
@@ -721,8 +737,8 @@ async function armReadPointValue(
   address: number,
   width: number,
 ): Promise<number | undefined> {
-  const aligned = address & ~3;
-  const offset = address - aligned;
+  const aligned = (address & ~3) >>> 0;
+  const offset = address & 3;
   if (offset + width > 4) return undefined;
   const bytes = await client.readMemory(aligned, 4).catch(() => undefined);
   if (!bytes || bytes.length < 4) return undefined;
@@ -780,6 +796,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
       const engine = targetProfile(useSessionStore.getState().selectedChipId).cortexEngine;
       const slots = engine?.dataWatchpoints === 'none' ? 0 : engine?.dataWatchpoints === 'limited' ? 2 : 4;
       const installed: ArmGoalPoint[] = [];
+      const failures: unknown[] = [];
       const beforeValues = new Map<ArmGoalPoint, number | undefined>();
       const afterValues = new Map<ArmGoalPoint, number | undefined>();
       const rawEvents: ArmRawEvent[] = [];
@@ -794,9 +811,9 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
               throw Error('Hardware watch requires an aligned 1, 2 or 4 byte RAM local');
             let slot: number | undefined;
             for (let candidate = 0; candidate < slots; candidate++) {
-              const bytes = await client.readMemory(0xe0001028 + candidate * 16, 4).catch(() => new Uint8Array(4));
+              const bytes = await client.readMemory(0xe0001028 + candidate * 16, 4);
               const functionCode = bytes.length === 4
-                ? new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) & 0xf : 0;
+                ? new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) & 0xf : undefined;
               if (functionCode === 0) { slot = candidate; break; }
             }
             if (slot === undefined) throw Error('No free DWT comparator');
@@ -814,8 +831,6 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
         while (performance.now() < deadline) {
           if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch)
             throw Error('Hardware goal interrupted');
-          const beforeRegs = await client.readCoreRegisters().catch(() => undefined);
-          const spBefore = (beforeRegs?.SP ?? 0) >>> 0;
           for (const point of points) {
             if (point.writeSize !== undefined) {
               beforeValues.set(point, await armReadPointValue(client, point.address, point.writeSize));
@@ -845,20 +860,17 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
           }
           const atUs = Math.round((performance.now() - startedAt) * 1000);
           const stopCore = await client.readCoreRegisters().catch(() => undefined);
-          const stopSp = ((stopCore?.SP ?? stopCore?.sp ?? spBefore) >>> 0);
+          const unwindContext = armUnwindContext(useSessionStore.getState().selectedChipId);
+          const stopSp = (stopCore?.SP ?? stopCore?.sp ?? 0) >>> 0;
+          const frameSp = stopCore ? await armFrameStack(client, stopCore, unwindContext) : 0;
           const stopRa = ((stopCore?.LR ?? stopCore?.lr ?? 0) >>> 0);
           let stopFrames: ArmRawEvent['frames'] = [];
-          if (stopCore && stopSp) {
-            const stack = await client.readMemory(stopSp, 256).catch(() => new Uint8Array());
+          if (stopCore && frameSp) {
+            const stack = await client.readMemory(frameSp, 256).catch(() => new Uint8Array());
             if (stack.length) {
               const elf = useFirmwareStore.getState().elf;
-              const profile = targetProfile(useSessionStore.getState().selectedChipId).cortexEngine;
-              const unwindContext = profile ? {
-                armv8m: profile.architecture.startsWith('armv8'),
-                trustZone: profile.trustZone === 'optional' || profile.trustZone === 'yes',
-              } : undefined;
               const unwindRegs = { ...stopCore, pc: (stopCore.PC ?? stopCore.pc ?? haltPc) & ~1 };
-              const frames = await hardwareFrames(elf, unwindRegs, stopSp, stack, null, unwindContext)
+              const frames = await hardwareFrames(elf, unwindRegs, frameSp, stack, null, unwindContext)
                 .catch(() => null);
               stopFrames = (frames ?? []).slice(0, 8).map((frame) => ({
                 function: frame.functionName,
@@ -873,20 +885,22 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
           );
           if (bpHit) {
             rawEvents.push({
-              point: bpHit, pc: haltPc, sp: spBefore, ra: stopRa,
+              point: bpHit, pc: haltPc, sp: stopSp, ra: stopRa,
               before: 0, after: 0, matched: true, atUs, frames: stopFrames,
             });
             break;
           }
           const watchPoints = points.filter((point) => point.writeSize !== undefined);
           if (!watchPoints.length) break;
-          const changed = watchPoints.filter((point) => {
-            const before = beforeValues.get(point);
-            const after = afterValues.get(point);
-            return before !== undefined && after !== undefined && before !== after;
-          });
-          const triggered = changed.length ? changed
-            : ((lastDfsr & 0x4) !== 0 ? [watchPoints[0]!] : []);
+          // Value changes alone do not identify a DWT hit. MATCHED is read-to-clear.
+          if (!(lastDfsr & 4)) break;
+          const triggered: ArmGoalPoint[] = [];
+          for (const point of watchPoints) {
+            if (point.slot === undefined) continue;
+            const bytes = await client.readMemory(0xe0001028 + point.slot * 16, 4);
+            if (bytes.length === 4 && (new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) & (1 << 24)))
+              triggered.push(point);
+          }
           if (!triggered.length) break;
           let stopNow = false;
           for (const point of triggered) {
@@ -909,7 +923,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
               ? undefined
               : await armReadPointValue(client, monitor.current_tcb, 4);
             const taskOk = monitor?.task === undefined || tcb === monitor.task;
-            const spOk = monitor?.sp_below === undefined || spBefore < monitor.sp_below;
+            const spOk = monitor?.sp_below === undefined || (stopSp !== 0 && stopSp < monitor.sp_below);
             const matched = conditionOk && valueOk && taskOk && spOk;
             const store = stopCore && point.writeSize !== undefined
               ? findArmStoreWriter(
@@ -921,7 +935,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
                 )
               : undefined;
             rawEvents.push({
-              point, pc: haltPc, sp: spBefore, ra: stopRa,
+              point, pc: haltPc, sp: stopSp, ra: stopRa,
               before, after, matched, atUs, tcb, frames: stopFrames,
               writer: store ? [store.pc, store.opcode, store.width] : undefined,
             });
@@ -937,12 +951,18 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
           await client.halt(false).catch(() => undefined);
           await client.pollTargetHalted().catch(() => undefined);
         }
+      } catch (error) {
+        failures.push(error);
       } finally {
         for (const point of installed.reverse()) {
-          if (point.slot !== undefined) await client.removeWatchpoint(point.slot).catch(() => undefined);
-          else if (point.token !== undefined) await client.removeBreakpoint(point.token).catch(() => undefined);
+          try {
+            if (point.slot !== undefined) await client.removeWatchpoint(point.slot);
+            else if (point.token !== undefined) await client.removeBreakpoint(point.token);
+          } catch (error) { failures.push(error); }
         }
       }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length) throw new AggregateError(failures, 'Cortex-M hardware goal and cleanup failed');
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch)
         throw Error('Hardware goal interrupted or unsupported');
       const elapsedMs = performance.now() - startedAt;
@@ -988,7 +1008,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
           completed: stopped && !timedOut && rawEvents.length > 0,
           elapsedMs,
           events: events.length ? events : undefined,
-          writer: [...rawEvents].reverse().find((event) => event.writer)?.writer ?? undefined,
+          writer: rawEvents.at(-1)?.writer,
         },
       );
       return capture;

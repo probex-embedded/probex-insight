@@ -2351,6 +2351,7 @@ test('ARM hardware goal installs extra points and reports watchpoint events', as
       },
       resume: async () => {
         resumes++;
+        setWord(0xe000_1028, (1 << 24) | 6);
         if (resumes === 1) setWord(0x2000_0000, 0x10);
         else {
           setWord(0x2000_0000, 0x30);
@@ -2491,4 +2492,11 @@ test('ARM multi-address source breakpoints install and remove every slot', async
     useFirmwareStore.setState(prevFirmware, true);
     useSessionStore.setState(prevSession, true);
   }
+});
+
+test('run to main preserves unsigned RV32 addresses and only strips the Thumb flag for ARM', async () => {
+  const { atMain } = await import('../src/controllers/probeSessionController');
+  assert.ok(atMain(0x80001000, 0x80001000, 'RISCV_RV32'));
+  assert.ok(!atMain(0x80001001, 0x80001000, 'RISCV_RV32'));
+  assert.ok(atMain(0x80001000, 0x80001001, 'ARM_CORTEX_M'));
 });

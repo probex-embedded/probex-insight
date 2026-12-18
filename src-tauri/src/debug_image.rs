@@ -926,27 +926,18 @@ pub struct ArmUnwindContext {
     pub trust_zone: bool,
 }
 
-const ARM_SECURE_INTEGRITY_SIGNATURE: u32 = 0xfefa_125a;
-const ARM_NONSECURE_INTEGRITY_SIGNATURE: u32 = 0xfefa_125b;
-
-fn arm_integrity_signature_valid(value: u32) -> bool {
-    value == ARM_SECURE_INTEGRITY_SIGNATURE || value == ARM_NONSECURE_INTEGRITY_SIGNATURE
-}
+const ARM_EXTENDED_INTEGRITY_SIGNATURE: u32 = 0xfefa_125a;
+const ARM_BASIC_INTEGRITY_SIGNATURE: u32 = 0xfefa_125b;
 
 fn arm_exception_kind(lr: u32, context: ArmUnwindContext) -> Option<(bool, u32)> {
     if context.armv8m {
-        if lr >> 24 == 0xfe {
-            // FNC_RETURN marks a secure-to-non-secure function return, not an
-            // exception frame; do not interpret its stack as an exception frame.
+        if lr & 0xffff_ff82 != 0xffff_ff80
+            || lr & 0xc == 4
+            || (lr & 0x20 == 0 && (!context.trust_zone || lr & 0x40 == 0))
+        {
             return None;
         }
-        if lr >> 24 != 0xff {
-            return None;
-        }
-        let additional = if lr & (1 << 5) == 0 {
-            if !context.trust_zone {
-                return None;
-            }
+        let additional = if context.trust_zone && lr & 0x40 != 0 && lr & 0x21 != 0x21 {
             0x28
         } else {
             0
@@ -1627,10 +1618,16 @@ impl Image {
                     break;
                 };
                 if additional > 0 {
-                    let Some(signature) = frame.checked_add(0x20).and_then(word) else {
+                    let Some(signature) = word(frame) else {
                         break;
                     };
-                    if !arm_integrity_signature_valid(signature) {
+                    if signature
+                        != (if extended_fp {
+                            ARM_EXTENDED_INTEGRITY_SIGNATURE
+                        } else {
+                            ARM_BASIC_INTEGRITY_SIGNATURE
+                        })
+                    {
                         break;
                     }
                 }
@@ -1641,6 +1638,9 @@ impl Image {
                     + 0x20
                     + if extended_fp { 0x48 } else { 0 }
                     + if xpsr & (1 << 9) != 0 { 4 } else { 0 };
+                if frame.checked_add(frame_size - 4).and_then(word).is_none() {
+                    break;
+                }
                 let Some(saved) = frame.checked_add(additional + 0x18).and_then(word) else {
                     break;
                 };
@@ -2179,13 +2179,11 @@ mod tests {
         assert_eq!(arm_exception_kind(0xffff_ffdd, no_security), None);
         // FNC_RETURN is not an exception frame and must stop unwinding.
         assert_eq!(arm_exception_kind(0xfefe_fffd, secured), None);
-        assert!(arm_integrity_signature_valid(
-            ARM_SECURE_INTEGRITY_SIGNATURE
-        ));
-        assert!(arm_integrity_signature_valid(
-            ARM_NONSECURE_INTEGRITY_SIGNATURE
-        ));
-        assert!(!arm_integrity_signature_valid(0));
+        assert_eq!(
+            arm_exception_kind(0xffff_fffc, secured),
+            Some((false, 0x28))
+        );
+        assert_eq!(arm_exception_kind(0xffff_ffff, secured), None);
     }
 
     #[test]

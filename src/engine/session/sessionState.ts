@@ -257,8 +257,11 @@ export abstract class SessionState extends RequestQueue {
       this.rejectAllPending(new Error('Client closed'));
       this.session = null;
       this.rvTriggers.clear();
-      await this.transport.close();
-      this.callbacks.onSessionUpdate(null);
+      try {
+        await this.transport.close();
+      } finally {
+        this.callbacks.onSessionUpdate(null);
+      }
     }
   }
 

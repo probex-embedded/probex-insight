@@ -340,11 +340,30 @@ test('End-to-End Virtual ProbeX V2.0 session handshake, attach, memory R/W, brea
   assert.equal(afterUnaligned[2], 0xbb);
   assert.equal(afterUnaligned[3], beforeUnaligned[3]);
 
-  // PRIMASK is packed in DCRSR special-register bits [31:24].
+  // PRIMASK is bit 0 of CFBP.
   await client.writeCoreRegister('PRIMASK', 1);
   assert.equal((await client.readCoreRegisters()).PRIMASK, 1);
   await client.writeCoreRegister('PRIMASK', 0);
   assert.equal((await client.readCoreRegisters()).PRIMASK, 0);
+
+  // Only acquire free DWT slots and preserve the prior comparator configuration.
+  const dwt = await client.readMemory(0xe0001020, 12);
+  await assert.rejects(client.installWatchpoint(0x20000100, 4, 'write', 2), /unavailable/);
+  await assert.rejects(client.installWatchpoint(0x20000100, 4, 'write', 1), /already in use/);
+  await client.removeWatchpoint(1);
+  assert.equal((await client.readMemory(0xe0001038, 4))[0], 5);
+  await client.installWatchpoint(0x20000100, 4, 'write', 0);
+  assert.equal((await client.readMemory(0xe0001028, 4))[0], 6);
+  const owned = await client.readMemory(0xe0001020, 4);
+  const foreign = Uint8Array.of(0, 3, 0, 0x20);
+  await client.writeMemory(0xe0001020, foreign);
+  await assert.rejects(client.removeWatchpoint(0), /ownership/);
+  await client.writeMemory(0xe0001028, new Uint8Array(4));
+  await assert.rejects(client.removeWatchpoint(0), /ownership/);
+  assert.deepEqual(await client.readMemory(0xe0001020, 4), foreign);
+  await client.writeMemory(0xe0001020, owned);
+  await client.removeWatchpoint(0);
+  assert.deepEqual(await client.readMemory(0xe0001020, 12), dwt);
 
   // Hardware breakpoint install/remove + native Mass Erase sequence
   await client.installBreakpoint(elf.header.entryPoint >>> 0, 1);

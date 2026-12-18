@@ -275,13 +275,7 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
     await this.drainTemporaryRuns();
     this.openFlag = false;
     this.unregister();
-    if (this.internals) {
-      try {
-        await this.internals.invoke('probex_v2_close', { sessionId: this.sessionId });
-      } catch {
-        // ignore
-      }
-    }
+    if (this.internals) await this.internals.invoke('probex_v2_close', { sessionId: this.sessionId });
   }
 
   public isOpen(): boolean {

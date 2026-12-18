@@ -172,7 +172,7 @@ impl MockState {
 
     fn write_memory(&mut self, address: u32, data: &[u8]) {
         if address == DFSR && data.len() == 4 {
-            self.dfsr = le32(data, 0);
+            self.dfsr &= !le32(data, 0);
             return;
         }
         if address == DHCSR && data.len() == 4 {
@@ -182,6 +182,9 @@ impl MockState {
             }
             if value & 2 != 0 {
                 self.halted = true;
+            } else if value & 4 != 0 && self.halted {
+                self.regs[15] += 2;
+                self.dfsr = 1;
             } else if self.debug_enabled {
                 self.run_loader();
             }
@@ -833,6 +836,26 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         state.lock().unwrap().read_ram(0x2000_0100, 2),
         vec![0x00, 0xbe]
     );
+    {
+        let mut state = state.lock().unwrap();
+        state.regs[15] = 0x2000_0100;
+        state.halted = true;
+    }
+    assert_eq!(step_over_software(&mut arm, 9, 0).unwrap(), Some(1));
+    assert_eq!(state.lock().unwrap().regs[15], 0x2000_0102);
+    assert_eq!(
+        state.lock().unwrap().read_ram(0x2000_0100, 2),
+        vec![0, 0xbe]
+    );
+    state.lock().unwrap().write_ram(0x2000_0100, &[0x55, 0xaa]);
+    arm_breakpoint_install(&mut arm, 9, 0, 12, 0x2000_0102, 1_000_000).unwrap();
+    assert!(arm_breakpoints_clear(&mut arm, 9, 0).is_err());
+    assert_eq!(arm_points(9).len(), 1);
+    assert_eq!(
+        state.lock().unwrap().read_ram(0x2000_0100, 4),
+        vec![0x55, 0xaa, 0, 0]
+    );
+    state.lock().unwrap().write_ram(0x2000_0100, &[0, 0xbe]);
     // The token lookup is session-scoped, so removal works after switching AP.
     arm_breakpoint_remove(&mut arm, 9, 1, 7).unwrap();
     assert_eq!(
@@ -882,4 +905,7 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         1,
         "FPB enable must stay set while another point is active"
     );
+    drop(state);
+    arm_breakpoints_clear(&mut arm, 9, 0).unwrap();
+    assert!(arm_points(9).is_empty());
 }

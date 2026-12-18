@@ -8,6 +8,7 @@ import type { CortexCatalogDevice } from '../src/engine/cortexEngine';
 import { useSessionStore } from '../src/stores/useSessionStore';
 import { deviceCapabilities } from '../src/engine/deviceCapabilities';
 import { extractElfFlashSegments } from '../src/engine/flashProgrammer';
+import { inspectFirmware } from '../src/engine/hardwareSession';
 import { emptyElf } from '../src/engine/workbenchSnapshot';
 import { ProbeXDebugTransportKind as Link } from '../src/engine/protocol/frame';
 
@@ -82,6 +83,7 @@ test('imported Cortex devices expose their default AP and accept ARM ELF segment
     vendor: 'Example',
     family: 'Dual',
     name: 'DUAL_AP2',
+    ramRegions: [{ start: 0x20000000, size: 0x100 }, { start: 0x08000000, size: 0x100 }],
     core: 'Cortex-M7',
     processor: 'CM7',
     jtagDebug: false,
@@ -120,7 +122,7 @@ test('imported Cortex devices expose their default AP and accept ARM ELF segment
     header: { ...emptyElf.header, architecture: 'ARM_CORTEX_M' as const, machine: 40, elfClass: 32 as const, endianness: 'little' as const },
     rawBytes: Uint8Array.of(1, 2, 3, 4),
     programHeaders: [{
-      index: 0, type: 1, flags: 5, offset: 0, vaddr: 0x0800_0000, paddr: 0x0800_0000,
+      index: 0, type: 1, typeName: 'LOAD', flags: 5, offset: 0, vaddr: 0x0800_0000, paddr: 0x0800_0000,
       filesz: 4, memsz: 4, flagsText: 'R E', align: 4,
     }],
     headerWithProgramHeaders: undefined,
@@ -130,6 +132,11 @@ test('imported Cortex devices expose their default AP and accept ARM ELF segment
   assert.equal(segments.length, 1);
   assert.equal(segments[0]!.address, 0x0800_0000);
   assert.deepEqual(Array.from(segments[0]!.data), [1, 2, 3, 4]);
+  assert.equal(inspectFirmware(elf, target.id).kind, 'flash');
+  elf.programHeaders[0]!.paddr = 0x200000fc;
+  assert.equal(inspectFirmware(elf, target.id).kind, 'ram');
+  elf.programHeaders[0]!.paddr = 0x200000fe;
+  assert.equal(inspectFirmware(elf, target.id).kind, 'flash');
 });
 
 
@@ -157,6 +164,7 @@ test('imported DFP sibling processors are grouped into switchable AP cores', () 
   const target = registerImportedCortexTarget('e'.repeat(64), sibling, 'disabled', {}, cores);
   const profile = targetProfile(target.id);
   assert.deepEqual(profile.cores?.map(([ap]) => ap), [3, 0]);
+  assert.equal(cortexTargetAp(profile), 3);
   assert.equal(cortexTargetAp(profile, 0), 0);
   assert.equal(cortexTargetAp(profile, 99), 3);
 });

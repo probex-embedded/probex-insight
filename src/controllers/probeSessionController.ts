@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
-import { supportsSwo, targetProfile } from '../engine/targetProfile';
+import { cortexTargetAp, supportsSwo, targetProfile } from '../engine/targetProfile';
 import { memoryProfile } from '../engine/targetRegions';
 import { dispatchPopoutRpc } from '../services/windowSync';
 import { ramRange } from '../engine/inspection';
@@ -720,6 +720,11 @@ export function flashCurrentElf(verify: boolean, resetAfter: boolean, confirmed 
   void programCurrentElf(verify,resetAfter,confirmed);
 }
 
+export function atMain(pc: number | undefined, main: number, arch: string) {
+  if (pc === undefined) return false;
+  return arch === 'ARM_CORTEX_M' ? (pc & ~1) === (main & ~1) : (pc >>> 0) === (main >>> 0);
+}
+
 export async function programCurrentElf(verify: boolean, resetAfter: boolean, confirmed = false, ramOnly = false) {
   const client = telemetryBus.probexClient;
   const ui = useUiStore.getState();
@@ -792,8 +797,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
         if (main !== undefined) {
           if (!(await client.pollTargetHalted()).halted) await client.halt(false);
           const run = await client.runToTemporaryBreakpoint(main, 97);
-          const expected = fw.elf.header.architecture === 'ARM_CORTEX_M' ? main & ~1 : main;
-          if (run.pc === undefined || (run.pc & ~1) !== (expected & ~1)) {
+          if (!atMain(run.pc, main, fw.elf.header.architecture)) {
             throw Error('未停在 main，请检查目标 PC');
           }
           runPc = run.pc;
@@ -890,8 +894,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       if (st.halted || main !== undefined) await restoreHardwareDebugResources(client);
       if (main !== undefined) {
         const run = await client.runToTemporaryBreakpoint(main, 97);
-        const expected = fw.elf.header.architecture === 'ARM_CORTEX_M' ? main & ~1 : main;
-        if (run.pc === undefined || (run.pc & ~1) !== expected) {
+        if (!atMain(run.pc, main, fw.elf.header.architecture)) {
           throw Error('未停在 main，请检查目标 PC');
         }
         useDebugStore.getState().setStatus('halted');
@@ -968,8 +971,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       throw Error('下载期间目标或 ELF 已切换，已取消运行到 main');
     if (managedDownload && main !== undefined && res.verified) {
       const st = await client.runToTemporaryBreakpoint(main, 97);
-      const expected = targetElf.header.architecture === 'ARM_CORTEX_M' ? main & ~1 : main;
-      if (st.pc === undefined || (st.pc & ~1) !== expected) throw Error('未停在 main，请检查目标 PC');
+      if (!atMain(st.pc, main, targetElf.header.architecture)) throw Error('未停在 main，请检查目标 PC');
     }
 
     appendRttInfo(
@@ -1139,7 +1141,7 @@ export function toggleGdbServer(port: number): void {
   const arch = activeTransport?.arch;
   const state = useSessionStore.getState();
   const memory = memoryProfile(state.selectedChipId);
-  const engine = targetProfile(state.selectedChipId).cortexEngine;
+  const profile = targetProfile(state.selectedChipId);
   if (!gdbServerStatus.running && (!deviceCapabilities(state.selectedChipId, state.probexSession).gdb ||
       (arch !== 'RISCV_RV32' && arch !== 'ARM_CORTEX_M') || state.isFlashing ||
       useDebugStore.getState().status !== 'halted')) {
@@ -1181,7 +1183,8 @@ export function toggleGdbServer(port: number): void {
         port,
         arch,
         memory,
-        ap: engine?.ap ?? 0,
+        ap: cortexTargetAp(profile, telemetryBus.probexClient!.getActiveCoreIndex()),
+        dwtV2: profile.cortexEngine?.architecture.replaceAll('-', '').startsWith('armv8') ?? false,
         clockHz: activeTransport?.clockHz ?? 1_000_000,
       })
         .then((st) => {

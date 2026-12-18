@@ -44,6 +44,10 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
   private rttOffset = 0;
   private virtualHalted = true;
   private virtualFlash = new Map<number, number>();
+  private readonly debugWords = new Map<number, number>([
+    [0xe0001000, 2 << 28], [0xe000edfc, 0], [0xe0001020, 0x20000200],
+    [0xe0001024, 1], [0xe0001028, 0], [0xe0001038, 5],
+  ]);
 
   constructor(getSim: () => McuSimulator) {
     this.getSim = getSim;
@@ -395,7 +399,7 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
           const wordAddr = (addr + i * 4) >>> 0;
           const val = this.virtualFlash.has(wordAddr)
             ? this.virtualFlash.get(wordAddr)!
-            : sim.readU32(wordAddr);
+            : this.debugWords.get(wordAddr) ?? sim.readU32(wordAddr);
           dvOut.setUint32(i * 4, val >>> 0, true);
         }
       }
@@ -410,7 +414,9 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
       for (let i = 0; i < words; i++) {
         const off = 12 + i * 4;
         if (off + 4 <= req.payload.byteLength) {
-          sim.writeU32(addr + i * 4, dvIn.getUint32(off, true));
+          const word = addr + i * 4;
+          if (this.debugWords.has(word)) this.debugWords.set(word, dvIn.getUint32(off, true));
+          else sim.writeU32(word, dvIn.getUint32(off, true));
         }
       }
       this.ok(req);
@@ -440,14 +446,15 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
         const writeVal = dvIn.getUint32(offIn + 2, true);
         const regName = selMap[sel];
         if (kind === 1 && regName) {
-          // DCRSR selector 0x14 packs PRIMASK in bits [31:24].
-          sim.editRegister(regName, sel === 0x14 ? ((writeVal >>> 24) & 1) : writeVal);
+          // DCRSR selector 0x14 packs PRIMASK in bit 0.
+          if (sel === 0x14 && (writeVal & ~1) !== 0x03008000) throw Error('CFBP fields were overwritten');
+          sim.editRegister(regName, sel === 0x14 ? (writeVal & 1) : writeVal);
         }
         const latestSnap = sim.getSnapshot();
         const cur = latestSnap.registers.find((r) => r.name === regName);
         const val = sel === 15
           ? latestSnap.pc
-          : sel === 0x14 ? (((cur?.value ?? 0) & 1) << 24) : cur?.value ?? 0;
+          : sel === 0x14 ? (0x03008000 | ((cur?.value ?? 0) & 1)) : cur?.value ?? 0;
         dvOut.setUint8(1 + i * 5, ProbeXStatus.OK);
         dvOut.setUint32(2 + i * 5, val >>> 0, true);
       }

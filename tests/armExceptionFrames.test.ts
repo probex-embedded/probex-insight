@@ -7,8 +7,8 @@ import { goalAddresses } from '../src/engine/mcpGoal';
 import { findArmStoreWriter } from '../src/engine/armStoreEvidence';
 import type { ParsedElfImage } from '../src/types/debugger';
 import {
-  ARM_NONSECURE_INTEGRITY_SIGNATURE,
-  ARM_SECURE_INTEGRITY_SIGNATURE,
+  ARM_EXTENDED_INTEGRITY_SIGNATURE,
+  ARM_BASIC_INTEGRITY_SIGNATURE,
   armExceptionFrameLayout,
   classifyArmExceptionReturn,
   parseArmRtosTaskFrame,
@@ -41,7 +41,7 @@ test('extended FP frames keep the standard context at the base and add 0x48 byte
 test('TrustZone additional state shifts basic context and honors stack realignment', () => {
   const stack = new Uint8Array(0x60);
   const view = new DataView(stack.buffer);
-  view.setUint32(0x20, ARM_SECURE_INTEGRITY_SIGNATURE, true);
+  view.setUint32(0, ARM_BASIC_INTEGRITY_SIGNATURE, true);
   const xpsr = 0x28 + 0x1c;
   view.setUint32(xpsr, 1 << 9, true);
   const layout = armExceptionFrameLayout(0xffffffdd, secured, stack);
@@ -49,7 +49,7 @@ test('TrustZone additional state shifts basic context and honors stack realignme
   assert.equal(layout.stateOffset, 0x28);
   assert.equal(layout.pcOffset, 0x40);
   assert.equal(layout.frameSize, 0x4c);
-  assert.equal(layout.integritySignature, ARM_SECURE_INTEGRITY_SIGNATURE);
+  assert.equal(layout.integritySignature, ARM_BASIC_INTEGRITY_SIGNATURE);
 
   const corrupted = new Uint8Array(0x60);
   new DataView(corrupted.buffer).setUint32(0x20, 0xdeadbeef, true);
@@ -121,7 +121,7 @@ test('parses FreeRTOS Cortex-M task frames including TrustZone security state', 
 
   const secured = new Uint8Array(0x70);
   const securedView = new DataView(secured.buffer);
-  securedView.setUint32(0x40, ARM_SECURE_INTEGRITY_SIGNATURE, true);
+  securedView.setUint32(0x20, ARM_BASIC_INTEGRITY_SIGNATURE, true);
   securedView.setUint32(0x5c, 0x0800_3333, true);
   securedView.setUint32(0x60, 0x0800_4444, true);
   const secureFrame = parseArmRtosTaskFrame(secured, true);
@@ -131,8 +131,8 @@ test('parses FreeRTOS Cortex-M task frames including TrustZone security state', 
   assert.equal(secureFrame.nextSpOffset, 0x68);
   assert.equal(secureFrame.securityState, 'secure');
 
-  securedView.setUint32(0x40, ARM_NONSECURE_INTEGRITY_SIGNATURE, true);
-  assert.equal(parseArmRtosTaskFrame(secured, true)?.securityState, 'non-secure');
+  securedView.setUint32(0x20, ARM_EXTENDED_INTEGRITY_SIGNATURE, true);
+  assert.notEqual(parseArmRtosTaskFrame(secured, true)?.securityState, 'non-secure');
 });
 
 
@@ -154,6 +154,9 @@ test('parses FreeRTOS ARM_CM4F saved R14 and extended FP task frames', () => {
   view.setUint32(0x64 + 0x00, 0x00000001, true); // R0
   view.setUint32(0x64 + 0x14, 0x08000011, true); // LR
   view.setUint32(0x64 + 0x18, 0x08000022, true); // PC
+  view.setUint32(0x38, 0x08000044, true); // S-register bits coinciding with executable memory
+  assert.equal(parseArmRtosTaskFrame(frame.subarray(0, 0x70), false), null);
+  assert.equal(parseArmRtosTaskFrame(frame.subarray(0, 0x70), false, pc => pc === 0x08000044), null);
   const parsed = parseArmRtosTaskFrame(frame, false);
   assert.ok(parsed);
   assert.equal(parsed.registers.r0, 1);
@@ -184,7 +187,7 @@ test('ARM store evidence matches the preceding store instruction and watched add
       { address: 0x0800_0300, size: 2, mnemonic: 'push', operands: '{r4-r7, lr}', bytes: Uint8Array.of(0xf4, 0xb5), bytesHex: 'f4b5' },
     ],
   } as unknown as Parameters<typeof findArmStoreWriter>[0];
-  const registers = { R0: 0x11, R1: 0x2000_0000, SP: 0x2000_1000 };
+  const registers = { R0: 0x11, R1: 0x2000_0000, SP: 0x2000_0fec };
   const str = findArmStoreWriter(elf, registers, 0x0800_0104, 0x2000_0004, 4);
   assert.equal(str?.pc, 0x0800_0100);
   assert.equal(str?.width, 4);
@@ -196,4 +199,29 @@ test('ARM store evidence matches the preceding store instruction and watched add
   const push = findArmStoreWriter(elf, registers, 0x0800_0302, 0x2000_0fec, 4);
   assert.equal(push?.pc, 0x0800_0300);
   assert.equal(push?.width, 4);
+});
+
+test('rejects invalid EXC_RETURN and incomplete or mismatched frame state', () => {
+  assert.equal(classifyArmExceptionReturn(0xffffffff, secured), 'unsupported');
+  assert.equal(armExceptionFrameLayout(0xffffffed, classic, new Uint8Array(32)), null);
+  const stack = new Uint8Array(0x90);
+  const view = new DataView(stack.buffer);
+  view.setUint32(0, ARM_BASIC_INTEGRITY_SIGNATURE, true);
+  assert.equal(armExceptionFrameLayout(0xfffffffc, secured, stack)?.pcOffset, 0x40);
+  assert.equal(armExceptionFrameLayout(0xffffffcd, secured, stack), null);
+  view.setUint32(0, ARM_EXTENDED_INTEGRITY_SIGNATURE, true);
+  assert.equal(armExceptionFrameLayout(0xffffffcd, secured, stack)?.frameSize, 0x90);
+});
+
+test('writer evidence uses post-store registers and rejects ambiguous predecessors', () => {
+  const regs = { R1: 0x20000010, R2: 4 };
+  const writer = (operands: string, address: number, copies = 1, pc = 0x104) => {
+    const inst = { address: 0x100, size: 4, mnemonic: 'str.w', operands, bytes: new Uint8Array(4) };
+    return findArmStoreWriter({ instructions: Array(copies).fill(inst) } as ParsedElfImage, regs, pc, address, 4);
+  };
+  assert.equal(writer('r0, [r1, #4]!', 0x20000010)?.address, 0x20000010);
+  assert.equal(writer('r0, [r1], #4', 0x2000000c)?.address, 0x2000000c);
+  assert.equal(writer('r0, [r1, r2, lsl #2]', 0x20000020)?.address, 0x20000020);
+  assert.equal(writer('r0, [r1]', 0x20000010, 2), undefined);
+  assert.equal(writer('r0, [r1]', 0x20000010, 1, 0x100), undefined);
 });

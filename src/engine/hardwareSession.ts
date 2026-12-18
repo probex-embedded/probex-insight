@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { ParsedElfImage, ProbeXUsbDeviceInfo } from '../types/debugger';
+import { ramPolicy } from './targetMemory';
 import { targetProfile } from './targetProfile';
 import { extractElfFlashSegments } from './flashProgrammer';
 import { hpmImageKind } from './hpmXpiLoader';
@@ -18,7 +19,8 @@ export function inspectFirmware(elf: ParsedElfImage, chip: string) {
   const segments = extractElfFlashSegments(elf, chip);
   let kind: string;
   if (profile.cortexEngine) {
-    kind = 'flash';
+    kind = segments.length && segments.every(({ address, data }) =>
+      ramPolicy(chip, address, data.byteLength)) ? 'ram' : 'flash';
   } else if (profile.cortexM) {
     const plan = planStm32F1Program(profile.cortexM, segments);
     kind = plan.pages.length ? 'flash' : 'ram';
