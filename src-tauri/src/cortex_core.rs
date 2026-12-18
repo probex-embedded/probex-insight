@@ -47,6 +47,8 @@ pub struct CortexCoreProfile {
     pub data_watchpoints: WatchpointSupport,
     /// ARM CPUID part number verified by the engine, when it is documented.
     pub cpuid_part: Option<u16>,
+    /// ARM CPUID implementer code associated with the documented part.
+    pub cpuid_implementer: Option<u8>,
 }
 
 fn profile(
@@ -69,24 +71,37 @@ fn profile(
         cache,
         data_watchpoints,
         cpuid_part: None,
+        cpuid_implementer: None,
+    }
+}
+
+pub fn cpuid_identity(core: &str) -> Option<(u8, u16)> {
+    match core.trim().to_ascii_uppercase().as_str() {
+        "CORTEX-M0" => Some((0x41, 0xc20)),
+        "CORTEX-M0+" | "CORTEX-M0PLUS" => Some((0x41, 0xc60)),
+        "CORTEX-M1" => Some((0x41, 0xc21)),
+        "CORTEX-M3" => Some((0x41, 0xc23)),
+        "CORTEX-M4" => Some((0x41, 0xc24)),
+        "CORTEX-M7" => Some((0x41, 0xc27)),
+        "CORTEX-M23" => Some((0x41, 0xd20)),
+        "CORTEX-M33" => Some((0x41, 0xd21)),
+        "CORTEX-M35P" => Some((0x41, 0xd31)),
+        "CORTEX-M55" => Some((0x41, 0xd22)),
+        "CORTEX-M85" => Some((0x41, 0xd23)),
+        "CORTEX-M52" | "STAR-MC2" => Some((0x63, 0xd24)),
+        "STAR-MC1" => Some((0x63, 0x132)),
+        // Cortex-M42 is documented as the STAR-MC3 design; no distinct CPUID is published.
+        "CORTEX-M42" | "STAR-MC3" => Some((0x63, 0xd25)),
+        _ => None,
     }
 }
 
 pub fn cpuid_part(core: &str) -> Option<u16> {
-    match core.trim().to_ascii_uppercase().as_str() {
-        "CORTEX-M0" => Some(0xc20),
-        "CORTEX-M0+" | "CORTEX-M0PLUS" => Some(0xc60),
-        "CORTEX-M3" => Some(0xc23),
-        "CORTEX-M4" => Some(0xc24),
-        "CORTEX-M7" => Some(0xc27),
-        "CORTEX-M23" => Some(0xd20),
-        "CORTEX-M33" => Some(0xd21),
-        "CORTEX-M35P" => Some(0xd31),
-        "CORTEX-M55" => Some(0xd22),
-        "CORTEX-M85" => Some(0xd23),
-        "CORTEX-M52" => Some(0xd24),
-        _ => None,
-    }
+    cpuid_identity(core).map(|(_, part)| part)
+}
+
+pub fn cpuid_implementer(core: &str) -> Option<u8> {
+    cpuid_identity(core).map(|(implementer, _)| implementer)
 }
 
 /// Resolve only documented Arm core names. Vendor cores with similar names are
@@ -203,6 +218,36 @@ pub fn core_profile(core: &str) -> CortexCoreProfile {
             FeatureSupport::Optional,
             WatchpointSupport::Limited,
         ),
+        "CORTEX-M42" => profile(
+            "Cortex-M42",
+            CortexArchitecture::ArmV81M,
+            FeatureSupport::Optional,
+            FeatureSupport::Optional,
+            FeatureSupport::Optional,
+            FeatureSupport::Optional,
+            FeatureSupport::Optional,
+            WatchpointSupport::Limited,
+        ),
+        "STAR-MC1" => profile(
+            "STAR-MC1",
+            CortexArchitecture::ArmV8MMainline,
+            FeatureSupport::Optional,
+            FeatureSupport::Optional,
+            FeatureSupport::Optional,
+            FeatureSupport::No,
+            FeatureSupport::Optional,
+            WatchpointSupport::Limited,
+        ),
+        "STAR-MC2" | "STAR-MC3" => profile(
+            "STAR-MC",
+            CortexArchitecture::ArmV81M,
+            FeatureSupport::Optional,
+            FeatureSupport::Optional,
+            FeatureSupport::Optional,
+            FeatureSupport::Optional,
+            FeatureSupport::Optional,
+            WatchpointSupport::Limited,
+        ),
         other => profile(
             other,
             CortexArchitecture::Unknown,
@@ -215,6 +260,7 @@ pub fn core_profile(core: &str) -> CortexCoreProfile {
         ),
     };
     result.cpuid_part = cpuid_part(core);
+    result.cpuid_implementer = cpuid_implementer(core);
     result
 }
 
@@ -259,18 +305,35 @@ mod tests {
     }
 
     #[test]
-    fn known_cores_have_documented_cpuid_parts_and_vendor_cores_do_not() {
-        assert_eq!(core_profile("Cortex-M52").cpuid_part, Some(0xd24));
-        assert_eq!(core_profile("Cortex-M85").cpuid_part, Some(0xd23));
-        assert_eq!(core_profile("Cortex-M42").cpuid_part, None);
-        assert_eq!(core_profile("STAR-MC1").cpuid_part, None);
+    fn known_cores_have_documented_cpuid_identities() {
+        assert_eq!(
+            cpuid_identity("Cortex-M52"),
+            Some((0x63, 0xd24))
+        );
+        assert_eq!(
+            cpuid_identity("Cortex-M85"),
+            Some((0x41, 0xd23))
+        );
+        assert_eq!(cpuid_identity("Cortex-M42"), Some((0x63, 0xd25)));
+        assert_eq!(cpuid_identity("STAR-MC1"), Some((0x63, 0x132)));
+        assert_eq!(cpuid_identity("STAR-MC2"), Some((0x63, 0xd24)));
+        assert_eq!(cpuid_identity("STAR-MC3"), Some((0x63, 0xd25)));
+        assert_eq!(cpuid_identity("MysteryCore"), None);
     }
 
     #[test]
     fn unknown_vendor_cores_are_not_misclassified_as_cortex_m() {
-        for core in ["STAR-MC1", "Cortex-M42", "MysteryCore"] {
+        for core in ["MysteryCore", "SomeVendorCore"] {
             assert_eq!(core_profile(core).architecture, CortexArchitecture::Unknown);
             assert_eq!(core_profile(core).trust_zone, FeatureSupport::Unknown);
         }
+        assert_eq!(
+            core_profile("STAR-MC1").architecture,
+            CortexArchitecture::ArmV8MMainline
+        );
+        assert_eq!(
+            core_profile("Cortex-M42").architecture,
+            CortexArchitecture::ArmV81M
+        );
     }
 }

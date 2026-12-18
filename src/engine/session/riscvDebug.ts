@@ -43,6 +43,12 @@ import { SessionState } from './sessionState';
 import { ProbeXResponseError, ProbeXTimeout } from './requestQueue';
 
 export abstract class RiscvDebug extends SessionState {
+  protected armAp(): number {
+    const profile = targetProfile(this.targetId);
+    if (profile.cores?.length) return this.activeCoreIndex;
+    return profile.cortexEngine?.ap ?? this.activeCoreIndex;
+  }
+
   public async removeTemporaryBreakpoint(id: number) {
     const session = this.session;
     try {
@@ -60,7 +66,7 @@ export abstract class RiscvDebug extends SessionState {
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 1, clockHz: active.clockHz })
+        buildArmNativeDebugPayload({ action: 1, ap: this.armAp(), clockHz: active.clockHz })
       );
       const receipt = parseArmNativeDebugResponse(res.payload);
       return { pc: receipt.pc };
@@ -122,7 +128,7 @@ export abstract class RiscvDebug extends SessionState {
       await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 2, clockHz: active.clockHz })
+        buildArmNativeDebugPayload({ action: 2, ap: this.armAp(), clockHz: active.clockHz })
       );
       return;
     }
@@ -138,7 +144,7 @@ export abstract class RiscvDebug extends SessionState {
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 3, clockHz: active.clockHz })
+        buildArmNativeDebugPayload({ action: 3, ap: this.armAp(), clockHz: active.clockHz })
       );
       return { pc: parseArmNativeDebugResponse(res.payload).pc };
     }
@@ -168,7 +174,7 @@ export abstract class RiscvDebug extends SessionState {
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 4, clockHz: active.clockHz })
+        buildArmNativeDebugPayload({ action: 4, ap: this.armAp(), clockHz: active.clockHz })
       );
       return { pc: parseArmNativeDebugResponse(res.payload).pc };
     }
@@ -266,7 +272,8 @@ export abstract class RiscvDebug extends SessionState {
         ProbeXArmOp.CORE_REGISTER_BATCH,
         buildArmCoreRegBatchPayload(
           active.clockHz,
-          batch1Names.map((_, sel) => ({ kind: 0 as const, selector: sel }))
+          batch1Names.map((_, sel) => ({ kind: 0 as const, selector: sel })),
+          this.armAp()
         )
       );
       const vals1 = parseArmCoreRegBatchResponse(res1.payload);
@@ -283,7 +290,7 @@ export abstract class RiscvDebug extends SessionState {
           { kind: 0, selector: 0x11 }, // MSP
           { kind: 0, selector: 0x12 }, // PSP
           { kind: 0, selector: 0x14 }, // SPECIAL/PRIMASK
-        ])
+        ], this.armAp())
       );
       const vals2 = parseArmCoreRegBatchResponse(res2.payload);
       const special = ['xPSR', 'MSP', 'PSP', 'PRIMASK'];
@@ -323,7 +330,7 @@ export abstract class RiscvDebug extends SessionState {
         ProbeXArmOp.CORE_REGISTER_BATCH,
         buildArmCoreRegBatchPayload(active.clockHz, [
           { kind: 1, selector: sel, value: cleanVal },
-        ])
+        ], this.armAp())
       );
       return;
     }
@@ -374,7 +381,7 @@ export abstract class RiscvDebug extends SessionState {
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 6, clockHz: active.clockHz }),
+        buildArmNativeDebugPayload({ action: 6, ap: this.armAp(), clockHz: active.clockHz }),
         0,
         1500
       );
@@ -696,7 +703,7 @@ export abstract class RiscvDebug extends SessionState {
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.MEM_READ,
-        buildArmMemReadPayload(active.clockHz, addr, words)
+        buildArmMemReadPayload(active.clockHz, addr, words, this.armAp())
       );
       return res.payload.subarray(0, byteLen);
     }
@@ -762,7 +769,7 @@ export abstract class RiscvDebug extends SessionState {
       await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.MEM_WRITE,
-        buildArmMemWritePayload(active.clockHz, addr, data)
+        buildArmMemWritePayload(active.clockHz, addr, data, this.armAp())
       );
       return;
     }
@@ -858,6 +865,7 @@ export abstract class RiscvDebug extends SessionState {
         ProbeXArmOp.NATIVE_DEBUG,
         buildArmNativeDebugPayload({
           action: 7,
+          ap: this.armAp(),
           clockHz: active.clockHz,
           token: id,
           argument: (addr & ~1) >>> 0,
@@ -910,7 +918,7 @@ export abstract class RiscvDebug extends SessionState {
       await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 8, clockHz: active.clockHz, token: id })
+        buildArmNativeDebugPayload({ action: 8, ap: this.armAp(), clockHz: active.clockHz, token: id })
       );
       return;
     }

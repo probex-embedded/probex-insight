@@ -2,6 +2,7 @@
 import { matchesPoint, makeSourceAnchor, statementLocations } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
+import { packetsFromSwoBytes, semihostingPacketsForHalt } from '../engine/swoCapture';
 import { useI18nStore, workspaceNotice } from '../i18n';
 import { ramPolicy } from '../engine/targetMemory';
 import { dockController } from '../workbench/dockController';
@@ -224,7 +225,21 @@ export async function syncHardwareSnapshotOnHalt(
     if (effectivePc === undefined) throw Error('未读到 PC');
 
     if (epoch !== taskEpoch || telemetryBus.probexClient !== client || telemetryBus.snapshotCache !== cache) return;
+    const currentStillHalted = () =>
+      epoch === taskEpoch && telemetryBus.probexClient === client &&
+      telemetryBus.snapshotCache === cache && client.getSession()?.activeTransport !== null;
 
+    if (elf.header.architecture === 'ARM_CORTEX_M') {
+      const semihost = await semihostingPacketsForHalt(
+        elf,
+        regs,
+        effectivePc,
+        (address, length) => client.readMemory(address, length),
+      );
+      if (semihost.length && currentStillHalted()) {
+        useDebugStore.getState().setSwoPackets((prev) => [...prev, ...semihost].slice(-500));
+      }
+    }
     const intermediate = capture?.intermediate ?? [];
     let lastSnap = cache.capture(effectivePc, view.rows, 1 + intermediate.length);
     let stack: typeof dbg.hardwareCallStack = null;
@@ -1568,5 +1583,14 @@ export function jumpToAddress(addr: number, isData = false): void {
   } else {
     dbg.setFocusAddress(addr >>> 0);
     ui.setActiveView('workbench');
+  }
+}
+
+/** Feed SWO/ITM bytes from a transport into the RTT terminal SWO view. */
+export function feedSwoTrace(bytes: Uint8Array) {
+  if (!bytes.byteLength) return;
+  const packets = packetsFromSwoBytes(bytes);
+  if (packets.length) {
+    useDebugStore.getState().setSwoPackets((prev) => [...prev, ...packets].slice(-500));
   }
 }
