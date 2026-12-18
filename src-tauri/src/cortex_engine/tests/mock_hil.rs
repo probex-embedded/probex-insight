@@ -655,3 +655,55 @@ fn mock_hil_cancel_after_erase_aborts_programming_and_restores_state() {
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mock_hil_accepts_m42_and_star_cpuid_identities() {
+    let dir = std::env::temp_dir().join(format!(
+        "probex-mock-star-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let record =
+        install_pack_into(&dir, "mock.pack".into(), pack_fixture::mock_pack_bytes()).unwrap();
+    let pack_path = dir.join(format!("{}.pack", record.id));
+    let profile = Profile::load("MOCKM4", Some("Example"), None, Some(&pack_path)).unwrap();
+    for (core, cpuid) in [("CORTEX-M42", 0x630f_d250u32), ("STAR-MC2", 0x630f_d240u32)] {
+        let mut settings = profile
+            .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
+            .unwrap();
+        settings.core = core.into();
+        settings.security_state = Some(CortexSecurityState::Disabled);
+        let method = profile
+            .flash_method(&mut settings, Some(FLASH_START))
+            .unwrap();
+        let FlashMethod::Flm(loader, bank) = method else {
+            panic!("mock pack should select the FLM method");
+        };
+        let image = vec![0x3c; 700];
+        let segments = vec![Segment {
+            region: Range::new(FLASH_START, image.len() as u32).unwrap(),
+            bytes: image.clone(),
+        }];
+        let state = Arc::new(Mutex::new(MockState::new(&loader)));
+        state.lock().unwrap().cpuid = cpuid;
+        program(
+            Box::new(CortexWireBridge::new(MockFirmware {
+                state: state.clone(),
+            })),
+            &loader,
+            &bank,
+            &segments,
+            settings,
+            |_| {},
+        )
+        .unwrap_or_else(|error| panic!("{core} programming failed: {error}"));
+        assert_eq!(
+            &state.lock().unwrap().flash[..image.len()],
+            image.as_slice()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

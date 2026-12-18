@@ -99,7 +99,13 @@ fn core_has_trust_zone(core: &str) -> bool {
     let upper = core.trim().to_ascii_uppercase();
     matches!(
         upper.as_str(),
-        "CORTEX-M23" | "CORTEX-M33" | "CORTEX-M35P" | "CORTEX-M52" | "CORTEX-M55" | "CORTEX-M85"
+        "CORTEX-M23"
+            | "CORTEX-M33"
+            | "CORTEX-M35P"
+            | "CORTEX-M42"
+            | "CORTEX-M52"
+            | "CORTEX-M55"
+            | "CORTEX-M85"
     ) || upper.starts_with("STAR-MC")
 }
 
@@ -474,16 +480,24 @@ fn core_may_have_fpu(core: &str) -> bool {
             | "CORTEX-M7"
             | "CORTEX-M33"
             | "CORTEX-M35P"
+            | "CORTEX-M42"
             | "CORTEX-M52"
             | "CORTEX-M55"
             | "CORTEX-M85"
-    )
+    ) || core.trim().to_ascii_uppercase().starts_with("STAR-MC")
 }
 
 fn core_has_cache(core: &str) -> bool {
     matches!(
         core.trim().to_ascii_uppercase().as_str(),
-        "CORTEX-M7" | "CORTEX-M52" | "CORTEX-M55" | "CORTEX-M85"
+        "CORTEX-M7"
+            | "CORTEX-M42"
+            | "CORTEX-M52"
+            | "CORTEX-M55"
+            | "CORTEX-M85"
+            | "STAR-MC1"
+            | "STAR-MC2"
+            | "STAR-MC3"
     )
 }
 
@@ -1878,6 +1892,8 @@ impl<'a> Arm<'a> {
     ) -> Result<(), String> {
         let registers: Vec<_> = (0..=18).chain(std::iter::once(20)).map(Reg::Read).collect();
         let saved = self.regs(&registers)?;
+        // Armv8.1-M MVE Q0-Q7 alias S0-S31, so saving FPSCR and S0-S31 also
+        // preserves Helium vector state on M52/M55/M85/M42/STAR targets.
         let fpu_reads: Vec<_> = std::iter::once(Reg::Read(0x21))
             .chain((0..32).map(|index| Reg::Read(0x40 + index)))
             .collect();
