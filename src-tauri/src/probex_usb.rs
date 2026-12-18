@@ -1186,13 +1186,10 @@ pub async fn probex_v2_close(
         for (ap, point) in crate::cortex_engine::take_arm_software_breakpoints(session_id) {
             restore_arm_software_breakpoint(&state, &mut handle, ap, point).await;
         }
-        for (ap, register, original, enabled, clock_hz) in
+        for (ap, register, original, clock_hz) in
             crate::cortex_engine::take_arm_fpb_breakpoints(session_id)
         {
             arm_raw_write_word(&state, &mut handle, ap, clock_hz, register, original).await;
-            if enabled {
-                arm_raw_write_word(&state, &mut handle, ap, clock_hz, 0xe000_2000, 2).await;
-            }
         }
         crate::cortex_engine::clear_arm_breakpoints(session_id);
         let cleanup = session::clear(&state, &mut handle).await;

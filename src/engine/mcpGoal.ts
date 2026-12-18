@@ -8,7 +8,8 @@ export function goalAddresses(elf: ParsedElfImage, kind: Exclude<GoalKind, 'chan
   if (kind === 'function') {
     const matches = elf.symbols.filter((s) => s.type === 'FUNC' && s.sectionIndex && s.name === target);
     if (matches.length !== 1) return;
-    return new Set([matches[0]!.value]);
+    const value = matches[0]!.value;
+    return new Set([elf.header?.architecture === 'ARM_CORTEX_M' ? value & ~1 : value]);
   }
   const match = /^(.+):([1-9][0-9]*)$/.exec(target.replaceAll('\\', '/'));
   if (!match) return;

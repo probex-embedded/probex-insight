@@ -257,9 +257,14 @@ export async function programWithCortexEngine(
         handledQueryId = query.id;
         answering = true;
         try {
-          const value = options.resolveQuery
-            ? await options.resolveQuery(query)
-            : await askUserForQuery(query);
+          let value: number | null = null;
+          try {
+            value = options.resolveQuery
+              ? await options.resolveQuery(query)
+              : await askUserForQuery(query);
+          } catch {
+            value = null;
+          }
           if (!stopped) await answerCortexQuery(query.id, value).catch(() => undefined);
         } finally {
           answering = false;

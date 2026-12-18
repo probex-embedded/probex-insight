@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { unwindHardwareCallStack } from '../src/engine/stackUnwinder';
+import { goalAddresses } from '../src/engine/mcpGoal';
 import type { ParsedElfImage } from '../src/types/debugger';
 import {
   ARM_NONSECURE_INTEGRITY_SIGNATURE,
@@ -104,13 +105,14 @@ test('parses FreeRTOS Cortex-M task frames including TrustZone security state', 
   classicView.setUint32(0x00, 0x0404_0404, true);
   classicView.setUint32(0x1c, 0x0b0b_0b0b, true);
   classicView.setUint32(0x20, 0x0000_0007, true);
+  classicView.setUint32(0x3c, 1 << 9, true);
   classicView.setUint32(0x34, 0x0800_1111, true);
   classicView.setUint32(0x38, 0x0800_2222, true);
   const plain = parseArmRtosTaskFrame(classic, false);
   assert.ok(plain);
   assert.equal(plain.pc, 0x0800_2222);
   assert.equal(plain.lr, 0x0800_1111);
-  assert.equal(plain.nextSpOffset, 0x40);
+  assert.equal(plain.nextSpOffset, 0x44);
   assert.equal(plain.securityState, undefined);
   assert.equal(plain.registers.r0, 7);
   assert.equal(plain.registers.r4, 0x0404_0404);
@@ -130,4 +132,31 @@ test('parses FreeRTOS Cortex-M task frames including TrustZone security state', 
 
   securedView.setUint32(0x40, ARM_NONSECURE_INTEGRITY_SIGNATURE, true);
   assert.equal(parseArmRtosTaskFrame(secured, true)?.securityState, 'non-secure');
+});
+
+
+test('ARM MCP function goals normalize the Thumb bit from ELF symbol values', () => {
+  const elf = {
+    header: { architecture: 'ARM_CORTEX_M' },
+    symbols: [{ name: 'main', type: 'FUNC', sectionIndex: 1, value: 0x0800_0101 }],
+  } as unknown as Parameters<typeof goalAddresses>[0];
+  assert.deepEqual([...goalAddresses(elf, 'function', 'main') ?? []], [0x0800_0100]);
+});
+
+
+test('parses FreeRTOS ARM_CM4F saved R14 and extended FP task frames', () => {
+  // 0x24-byte saved register block (R4-R11 + EXC_RETURN) + 0x40 S16-S31
+  // + hardware extended frame at 0x64; basic context remains at frame base.
+  const frame = new Uint8Array(0x120);
+  const view = new DataView(frame.buffer);
+  view.setUint32(0x20, 0xffffffed, true); // EXC_RETURN: extended FP frame
+  view.setUint32(0x64 + 0x00, 0x00000001, true); // R0
+  view.setUint32(0x64 + 0x14, 0x08000011, true); // LR
+  view.setUint32(0x64 + 0x18, 0x08000022, true); // PC
+  const parsed = parseArmRtosTaskFrame(frame, false);
+  assert.ok(parsed);
+  assert.equal(parsed.registers.r0, 1);
+  assert.equal(parsed.lr, 0x08000011);
+  assert.equal(parsed.pc, 0x08000022);
+  assert.equal(parsed.nextSpOffset, 0x64 + 0x20 + 0x48);
 });

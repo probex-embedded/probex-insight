@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { ParsedElfImage, SwoItmPacket } from '../types/debugger';
-import { decodeArmSemihostingCall, decodeSwoItmStream } from './swoItmDecoder';
+import { decodeArmSemihostingCall, decodeSwoItmStreamPartial, type DecodedSwoResult } from './swoItmDecoder';
 import { instructionAt } from './instructionIndex';
 
 let nextPacketId = 1;
@@ -9,10 +9,7 @@ function packet(kind: SwoItmPacket['kind'], port: number, text: string, timestam
   return { id: nextPacketId++, timestampMs, port, kind, text };
 }
 
-/** Decode one SWO/ITM byte chunk into console packets. */
-export function packetsFromSwoBytes(bytes: Uint8Array, timestampMs = Date.now()): SwoItmPacket[] {
-  if (!bytes.byteLength) return [];
-  const decoded = decodeSwoItmStream(bytes);
+function packetsFromDecoded(decoded: DecodedSwoResult, timestampMs: number): SwoItmPacket[] {
   const packets: SwoItmPacket[] = [];
   for (const message of decoded.portMessages) {
     packets.push(packet('itm', message.port, message.text, timestampMs));
@@ -24,6 +21,31 @@ export function packetsFromSwoBytes(bytes: Uint8Array, timestampMs = Date.now())
     packets.push(packet('itm', 0, '[ITM overflow]', timestampMs));
   }
   return packets;
+}
+
+/** Stateful SWO/ITM decoder that preserves packets split across byte chunks. */
+export class SwoItmStreamDecoder {
+  private pending = new Uint8Array(0);
+
+  push(bytes: Uint8Array, timestampMs = Date.now()): SwoItmPacket[] {
+    if (!bytes.byteLength) return [];
+    const merged = new Uint8Array(this.pending.byteLength + bytes.byteLength);
+    merged.set(this.pending, 0);
+    merged.set(bytes, this.pending.byteLength);
+    const { result, rest } = decodeSwoItmStreamPartial(merged);
+    this.pending = new Uint8Array(rest);
+    return packetsFromDecoded(result, timestampMs);
+  }
+
+  reset(): void {
+    this.pending = new Uint8Array(0);
+  }
+}
+
+/** Decode one SWO/ITM byte chunk into console packets (stateless convenience). */
+export function packetsFromSwoBytes(bytes: Uint8Array, timestampMs = Date.now()): SwoItmPacket[] {
+  if (!bytes.byteLength) return [];
+  return new SwoItmStreamDecoder().push(bytes, timestampMs);
 }
 
 /**

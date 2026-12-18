@@ -2,7 +2,7 @@
 import { matchesPoint, makeSourceAnchor, statementLocations } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
-import { packetsFromSwoBytes, semihostingPacketsForHalt } from '../engine/swoCapture';
+import { SwoItmStreamDecoder, semihostingPacketsForHalt } from '../engine/swoCapture';
 import { useI18nStore, workspaceNotice } from '../i18n';
 import { ramPolicy } from '../engine/targetMemory';
 import { dockController } from '../workbench/dockController';
@@ -862,7 +862,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
             return before !== undefined && after !== undefined && before !== after;
           });
           const triggered = changed.length ? changed
-            : ((lastDfsr & 0x4) !== 0 || lastDfsr === 0 ? [watchPoints[0]!] : []);
+            : ((lastDfsr & 0x4) !== 0 ? [watchPoints[0]!] : []);
           if (!triggered.length) break;
           let stopNow = false;
           for (const point of triggered) {
@@ -1878,10 +1878,12 @@ export function jumpToAddress(addr: number, isData = false): void {
   }
 }
 
+const swoStreamDecoder = new SwoItmStreamDecoder();
+
 /** Feed SWO/ITM bytes from a transport into the RTT terminal SWO view. */
 export function feedSwoTrace(bytes: Uint8Array) {
   if (!bytes.byteLength) return;
-  const packets = packetsFromSwoBytes(bytes);
+  const packets = swoStreamDecoder.push(bytes);
   if (packets.length) {
     useDebugStore.getState().setSwoPackets((prev) => [...prev, ...packets].slice(-500));
   }

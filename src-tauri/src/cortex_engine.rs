@@ -34,19 +34,28 @@ static CATALOG: OnceLock<Result<Catalog, String>> = OnceLock::new();
 #[derive(Clone, Copy)]
 enum ArmBreakpoint {
     Fpb {
+        ap: u8,
         register: u32,
         original: u32,
-        enabled: bool,
         clock_hz: u32,
     },
     Software {
+        ap: u8,
         address: u32,
         original: u16,
         clock_hz: u32,
     },
 }
 
-type ArmBreakpoints = Mutex<HashMap<(u32, u8, u32), ArmBreakpoint>>;
+impl ArmBreakpoint {
+    fn ap(self) -> u8 {
+        match self {
+            Self::Fpb { ap, .. } | Self::Software { ap, .. } => ap,
+        }
+    }
+}
+
+type ArmBreakpoints = Mutex<HashMap<(u32, u32), ArmBreakpoint>>;
 static ARM_BREAKPOINTS: OnceLock<ArmBreakpoints> = OnceLock::new();
 
 #[derive(Clone, Copy)]
@@ -173,16 +182,10 @@ fn restore_arm_breakpoint(
 ) -> Result<(), String> {
     match point {
         ArmBreakpoint::Fpb {
-            register,
-            original,
-            enabled,
-            ..
+            register, original, ..
         } => {
-            arm.write_word(register, original)?;
-            if enabled {
-                arm.write_word(0xe000_2000, 2)?;
-            }
-            Ok(())
+            // Leave FP_CTRL enabled so another active comparator is not disabled.
+            arm.write_word(register, original)
         }
         ArmBreakpoint::Software {
             address, original, ..
@@ -192,7 +195,9 @@ fn restore_arm_breakpoint(
             let mut word = [0u8; 4];
             arm.debug_memory(aligned, &mut word, true)?;
             word[offset..offset + 2].copy_from_slice(&original.to_le_bytes());
-            arm.debug_memory(aligned, &mut word, false)
+            arm.debug_memory(aligned, &mut word, false)?;
+            let _ = arm.write_word(0xe000_ef50, 0); // best-effort ICIALLU after code patch
+            Ok(())
         }
     }
 }
@@ -205,11 +210,25 @@ fn arm_breakpoint_install(
     address: u32,
     clock_hz: u32,
 ) -> Result<serde_json::Value, String> {
-    let key = (session, ap, token);
+    let key = (session, token);
     let registry = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new()));
     let existing = registry.lock().unwrap().remove(&key);
     if let Some(point) = existing {
-        restore_arm_breakpoint(arm, point)?;
+        let point_ap = point.ap();
+        let restored = (|| -> Result<(), String> {
+            if point_ap != ap {
+                arm.select_ap(point_ap)?;
+            }
+            let result = restore_arm_breakpoint(arm, point);
+            if point_ap != ap {
+                let _ = arm.select_ap(ap);
+            }
+            result
+        })();
+        if let Err(error) = restored {
+            registry.lock().unwrap().insert(key, point);
+            return Err(error);
+        }
     }
     let address = address & !1;
     match arm.install_breakpoint(address) {
@@ -217,9 +236,9 @@ fn arm_breakpoint_install(
             registry.lock().unwrap().insert(
                 key,
                 ArmBreakpoint::Fpb {
+                    ap,
                     register,
                     original,
-                    enabled,
                     clock_hz,
                 },
             );
@@ -259,9 +278,11 @@ fn arm_breakpoint_install(
                     "Cortex breakpoint at {address:#010x} failed: FPB unavailable ({fpb_error}) and BKPT readback mismatch"
                 ));
             }
+            let _ = arm.write_word(0xe000_ef50, 0); // best-effort ICIALLU after code patch
             registry.lock().unwrap().insert(
                 key,
                 ArmBreakpoint::Software {
+                    ap,
                     address,
                     original: u16::from_le_bytes(original),
                     clock_hz,
@@ -280,14 +301,22 @@ fn arm_breakpoint_remove(
     ap: u8,
     token: u32,
 ) -> Result<(), String> {
-    let key = (session, ap, token);
+    let key = (session, token);
     let point = ARM_BREAKPOINTS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap()
         .remove(&key);
     if let Some(point) = point {
-        restore_arm_breakpoint(arm, point)?;
+        let point_ap = point.ap();
+        if point_ap != ap {
+            arm.select_ap(point_ap)?;
+        }
+        let restored = restore_arm_breakpoint(arm, point);
+        if point_ap != ap {
+            let _ = arm.select_ap(ap);
+        }
+        restored?;
     }
     Ok(())
 }
@@ -302,20 +331,36 @@ fn arm_breakpoints_clear(
         .lock()
         .unwrap()
         .keys()
-        .filter(|key| key.0 == session && key.1 == ap)
+        .filter(|key| key.0 == session)
         .copied()
         .collect();
+    let mut result = Ok(());
     for key in keys {
         if let Some(point) = registry.lock().unwrap().remove(&key) {
-            restore_arm_breakpoint(arm, point)?;
+            let point_ap = point.ap();
+            if point_ap != ap {
+                if let Err(error) = arm.select_ap(point_ap) {
+                    result = Err(error);
+                    break;
+                }
+            }
+            if let Err(error) = restore_arm_breakpoint(arm, point) {
+                result = Err(error);
+                break;
+            }
         }
     }
-    Ok(())
+    if let Err(error) = arm.select_ap(ap) {
+        if result.is_ok() {
+            result = Err(error);
+        }
+    }
+    result
 }
 
 /// Remove FPB breakpoint records for a closed session so their comparators
 /// can be restored before releasing the transport.
-pub(crate) fn take_arm_fpb_breakpoints(session: u32) -> Vec<(u8, u32, u32, bool, u32)> {
+pub(crate) fn take_arm_fpb_breakpoints(session: u32) -> Vec<(u8, u32, u32, u32)> {
     let Some(points) = ARM_BREAKPOINTS.get() else {
         return Vec::new();
     };
@@ -332,11 +377,11 @@ pub(crate) fn take_arm_fpb_breakpoints(session: u32) -> Vec<(u8, u32, u32, bool,
         .filter_map(|key| {
             points.remove(&key).and_then(|point| match point {
                 ArmBreakpoint::Fpb {
+                    ap,
                     register,
                     original,
-                    enabled,
                     clock_hz,
-                } => Some((key.1, register, original, enabled, clock_hz)),
+                } => Some((ap, register, original, clock_hz)),
                 ArmBreakpoint::Software { .. } => None,
             })
         })
@@ -352,6 +397,7 @@ fn arm_reset_halt(
     let demcr = arm.word(0xe000_edfc)?;
     arm.write_word(0xe000_edfc, demcr | 1)?; // VC_CORERESET
     arm.write_word(0xe000_ed30, 0x1f)?; // clear DFSR
+    let _ = arm.word(0xe000_edf0); // read clears sticky S_RESET_ST
     let reset_write = arm.write_word(0xe000_ed0c, 0x05fa_0004); // AIRCR SYSRESETREQ
     let deadline = std::time::Instant::now() + timeout;
     let mut saw_reset = false;
@@ -656,7 +702,7 @@ pub(crate) fn abort_queries() {
 pub(crate) fn clear_arm_breakpoints(session: u32) {
     if let Some(points) = ARM_BREAKPOINTS.get() {
         if let Ok(mut points) = points.lock() {
-            points.retain(|(owner, _, _), _| *owner != session);
+            points.retain(|(owner, _), _| *owner != session);
         }
     }
 }
@@ -673,20 +719,19 @@ pub(crate) fn take_arm_software_breakpoints(session: u32) -> Vec<(u8, ArmSoftwar
     let keys: Vec<_> = points
         .iter()
         .filter_map(|(key, point)| {
-            matches!(point, ArmBreakpoint::Software { .. })
-                .then_some((key.0 == session).then_some(*key))
-                .flatten()
+            (matches!(point, ArmBreakpoint::Software { .. }) && key.0 == session).then_some(*key)
         })
         .collect();
     keys.into_iter()
         .filter_map(|key| {
             points.remove(&key).and_then(|point| match point {
                 ArmBreakpoint::Software {
+                    ap,
                     address,
                     original,
                     clock_hz,
                 } => Some((
-                    key.1,
+                    ap,
                     ArmSoftwareBreakpoint {
                         address,
                         original,

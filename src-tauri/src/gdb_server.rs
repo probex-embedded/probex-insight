@@ -1078,7 +1078,9 @@ async fn serve_session(
     // If a client disappears with owned points, recover them before releasing
     // execution. Never resume an ambiguous stop on the client's behalf.
     let mut clean = true;
-    if ctx.rv_points.values().any(|r| !r.is_empty()) && !matches!(usb.control(6).await, Ok(true)) {
+    if (ctx.rv_points.values().any(|r| !r.is_empty()) || !ctx.arm_sw_points.is_empty())
+        && !matches!(usb.control(6).await, Ok(true))
+    {
         clean = matches!(usb.control(1).await, Ok(true));
     }
     if usb.arm_config().is_some() {

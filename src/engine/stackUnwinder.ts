@@ -100,12 +100,23 @@ export function parseArmRtosTaskFrame(
   if (frame.byteLength < 0x40) return null;
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
   const word = (offset: number) => view.getUint32(offset, true) >>> 0;
-  let basicBase = 0x20;
+  // ARM_CM3 ports save R4-R11 (0x20 bytes). ARM_CM4F/ARMv8-M ports also
+  // save R14 (EXC_RETURN) and, for an extended frame, S16-S31 below the
+  // hardware exception frame. Detect that saved EXC_RETURN at offset 0x20.
+  const savedReturn = word(0x20);
+  const returnKind = classifyArmExceptionReturn(savedReturn, {
+    armv8m: true,
+    trustZone: true,
+  });
+  const hasSavedLr = returnKind === 'basic' || returnKind === 'extended-fpu';
+  const fpSaved = returnKind === 'extended-fpu';
+  const exceptionBase = (hasSavedLr ? 0x24 : 0x20) + (fpSaved ? 0x40 : 0);
+  let basicBase = exceptionBase;
   let securityState: ArmRtosTaskFrameLayout['securityState'];
-  if (trustZone && frame.byteLength >= 0x44) {
-    const signature = word(0x40);
+  if (trustZone && frame.byteLength >= exceptionBase + 0x24) {
+    const signature = word(exceptionBase + 0x20);
     if (isArmIntegritySignature(signature)) {
-      basicBase = 0x48;
+      basicBase = exceptionBase + 0x28;
       securityState = signature === ARM_SECURE_INTEGRITY_SIGNATURE ? 'secure' : 'non-secure';
     }
   }
@@ -115,10 +126,11 @@ export function parseArmRtosTaskFrame(
   for (let index = 0; index <= 3; index++) registers[`r${index}`] = word(basicBase + index * 4);
   registers.r12 = word(basicBase + 0x10);
   registers.xpsr = word(basicBase + 0x1c);
+  const alignmentPadding = (registers.xpsr & (1 << 9)) !== 0 ? 4 : 0;
   return {
     lr: word(basicBase + 0x14),
     pc: word(basicBase + 0x18),
-    nextSpOffset: basicBase + 0x20,
+    nextSpOffset: basicBase + 0x20 + (fpSaved ? 0x48 : 0) + alignmentPadding,
     securityState,
     registers,
   };

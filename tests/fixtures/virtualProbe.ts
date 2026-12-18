@@ -440,11 +440,14 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
         const writeVal = dvIn.getUint32(offIn + 2, true);
         const regName = selMap[sel];
         if (kind === 1 && regName) {
-          sim.editRegister(regName, writeVal);
+          // DCRSR selector 0x14 packs PRIMASK in bits [31:24].
+          sim.editRegister(regName, sel === 0x14 ? ((writeVal >>> 24) & 1) : writeVal);
         }
         const latestSnap = sim.getSnapshot();
         const cur = latestSnap.registers.find((r) => r.name === regName);
-        const val = sel === 15 ? latestSnap.pc : cur?.value ?? 0;
+        const val = sel === 15
+          ? latestSnap.pc
+          : sel === 0x14 ? (((cur?.value ?? 0) & 1) << 24) : cur?.value ?? 0;
         dvOut.setUint8(1 + i * 5, ProbeXStatus.OK);
         dvOut.setUint32(2 + i * 5, val >>> 0, true);
       }

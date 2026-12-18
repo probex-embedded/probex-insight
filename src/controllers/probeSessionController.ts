@@ -787,11 +787,23 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
             speedKBps: 0, crc32: expectedCrc, message: `Cortex 引擎 RAM 回读校验 ${done}/${total}`,
           });
         }
+        const main = plan.main;
+        let runPc: number | undefined;
+        if (main !== undefined) {
+          if (!(await client.pollTargetHalted()).halted) await client.halt(false);
+          const run = await client.runToTemporaryBreakpoint(main, 97);
+          const expected = fw.elf.header.architecture === 'ARM_CORTEX_M' ? main & ~1 : main;
+          if (run.pc === undefined || (run.pc & ~1) !== (expected & ~1)) {
+            throw Error('未停在 main，请检查目标 PC');
+          }
+          runPc = run.pc;
+        }
         useDebugStore.getState().setStatus('halted');
-        await syncHardwareSnapshotOnHalt(client);
+        await syncHardwareSnapshotOnHalt(client, runPc);
         useSessionStore.getState().setFlashProgress({
           stage: 'done', percent: 100, bytesDone: total, bytesTotal: total,
-          speedKBps: 0, crc32: expectedCrc, message: 'Cortex 引擎 RAM 镜像已写入并回读校验',
+          speedKBps: 0, crc32: expectedCrc,
+          message: main !== undefined ? 'Cortex 引擎 RAM 镜像已写入、校验并停在 main' : 'Cortex 引擎 RAM 镜像已写入并回读校验',
         });
         return { totalBytes: total, crc32: expectedCrc, durationMs: performance.now() - started, verified: true };
       } catch (error) {
@@ -811,6 +823,9 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       return;
     }
     ui.setConfirmDownload(null);
+    // Restore target-side breakpoints while the normal session still owns the
+    // USB handle; the programming lease rejects debug exchanges.
+    await client.clearCortexDebugPoints();
     return withProgrammingLease(client, async () => {
       const active = client.getSession()?.activeTransport;
       const sessionId = client.getDesktopSessionId();
@@ -822,7 +837,6 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
         stage: 'halt', percent: 0, bytesDone: 0, bytesTotal: total,
         speedKBps: 0, crc32: 0, message: 'Cortex 引擎正在接管目标…',
       });
-      await client.clearCortexDebugPoints();
       if (active) await client.releaseTransport();
       try {
         await programWithCortexEngine({
@@ -866,15 +880,15 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       const primaryCore = targetProfile(sess.selectedChipId).cores?.[0]?.[0] ?? 0;
       if (primaryCore !== client.getActiveCoreIndex()) await client.selectTargetCore(primaryCore);
       useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
-      await restoreHardwareDebugResources(client);
       const st = await client.pollTargetHalted();
       useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
       const plan = computeDownloadPlan(
         fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump,
       );
       const main = plan?.main;
+      if (main !== undefined && !st.halted) await client.halt();
+      if (st.halted || main !== undefined) await restoreHardwareDebugResources(client);
       if (main !== undefined) {
-        if (!st.halted) await client.halt();
         const run = await client.runToTemporaryBreakpoint(main, 97);
         const expected = fw.elf.header.architecture === 'ARM_CORTEX_M' ? main & ~1 : main;
         if (run.pc === undefined || (run.pc & ~1) !== expected) {
@@ -1057,6 +1071,12 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
     }
     let state: { halted: boolean } | undefined;
     if (arm) {
+      // Debug points belong to the previously active core. Remove them while
+      // that AP is selected, then reinstall on the new core after halting it.
+      for (const watch of useDebugStore.getState().watchpoints) {
+        if (watch.enabled) await client.removeWatchpoint(watch.slot).catch(() => undefined);
+      }
+      await client.clearCortexDebugPoints();
       await client.selectTargetCore(index);
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
       state = await client.halt(false).then(
@@ -1066,6 +1086,8 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
           catch { return { halted: false }; }
         },
       );
+      if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
+      if (state.halted) await restoreHardwareDebugResources(client);
     } else {
       state = await client.selectTargetCore(index);
     }

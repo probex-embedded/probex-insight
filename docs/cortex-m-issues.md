@@ -83,6 +83,16 @@
 | P3-24 | TrustZone 挂起 RTOS 任务安全态未知且附加状态帧偏移固定 | Fixed | `parseArmRtosTaskFrame` 识别 0xFEFA125A/B 完整性签名、设置安全态并修正 0x28 附加状态偏移 |
 | P3-25 | GDB ARM 保存线程仅暴露 SP/LR/PC/xPSR，R0–R12 为 x | Fixed | FreeRTOS 保存帧解析 R0–R12/R4–R11/xPSR 并经 `Thread.registers` 传入 `saved_arm` |
 | P3-26 | 引擎烧录前未释放 ARM 断点/重挂接后未恢复用户断点 | Fixed | 烧录前 `clearCortexDebugPoints` 恢复目标状态，重挂接后 `restoreHardwareDebugResources` |
+| P3-27 | 切核/跨 AP 移除断点遗漏、FPB 移除一个断点会关闭其他比较器 | Fixed | 断点表按 session+token 存储并记录 AP、跨 AP 选择/恢复、FPB 删除保留使能；mock HIL 测试 |
+| P3-28 | ARM 监测把无关停机或 DFSR=0 伪造为写事件 | Fixed | 仅在写入值变化或 DWTTRAP 置位时生成写事件 |
+| P3-29 | GDB 断开时未先停核即恢复 ARM 软件断点 | Fixed | 清理阶段对 ARM 软件断点先 halt 再写回原指令 |
+| P3-30 | PRIMASK 读写把 DCRSR 特殊寄存器原始打包值误当 PRIMASK | Fixed | 按 bits[31:24] 解包/打包并写回，虚拟探针同步模拟 |
+| P3-31 | 串口分块字节流按块独立解码 SWO，跨块包丢失 | Fixed | `decodeSwoItmStreamPartial` + `SwoItmStreamDecoder` 保留未完包，新增分块测试 |
+| P3-32 | DFP 查询解析回调异常时未取消等待导致引擎挂起 | Fixed | resolver 抛错时回答 null 取消，避免等待至超时 |
+| P3-33 | FreeRTOS ARM_CM4F R14/S16–S31 帧与栈对齐未解析 | Fixed | 识别保存的 EXC_RETURN/扩展 FP 帧、加入 xPSR 对齐填充，新增测试 |
+| P3-34 | ARM MCP 表达式求值走 RV32 Rust 批量求值，Thumb 目标地址未规范化 | Fixed | TS ARM 本地表达式求值（两阶段目标内存读取）、goal/symbol 地址去除 Thumb 位并测试 |
+| P3-35 | RAM 恢复未运行到 main；原始 ARM 非对齐读写未 RMW | Fixed | 引擎 RAM 恢复完整性校验后运行到 main；raw ARM 读对齐/写 RMW 并增加测试 |
+| P3-36 | 多核切核未迁移断点/观察点；烧录前断点清理在编程租约内被拒 | Fixed | 切核前移除旧 AP 断点/观察点并在新核停驻后重建；清理移至租约获取前 |
 
 ## P4 — 清理与健壮性
 
@@ -94,6 +104,12 @@
 | P4-4 | DFP 查询全局注册表测试并行竞争 | Fixed | `QUERY_TEST_LOCK` 串行化查询生命周期测试 |
 | P4-5 | 文档与代码能力不一致（Cortex-M 旧“未启用”描述） | Fixed | 更新 `docs/targets.md`、`docs/architecture.md`、`docs/hardware-verification.md` |
 | P4-6 | TrustZone 快照注释仍称无法读取当前安全态，与 DSCSR.CDS 实现不符 | Fixed | 更新 `trustZoneSnapshot.ts` 注释 |
+
+## 审阅后已知的剩余模型限制
+
+- 源行对应多个语句的多地址断点在兼容 ARM 路径仍被禁用（仅单地址断点）；需要扩展前端令牌表为每地址槽位。
+- FreeRTOS 帧解析覆盖常见 R4–R11、保存 R14 与扩展 FP 布局；自定义汇编端口/其他 RTOS 保存帧仍需按目标 ABI 扩展。
+- ARM 数据观察点仍无法提供唯一指令级 `writer` 证据（硬件自动暂停未提供退休证据时仅记录停机 PC、前后值和栈帧）。
 
 ## 无法在无硬件环境修复/验证的剩余项（保持“待实板”标注）
 

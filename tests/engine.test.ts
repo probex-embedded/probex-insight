@@ -331,6 +331,21 @@ test('End-to-End Virtual ProbeX V2.0 session handshake, attach, memory R/W, brea
   const readBack = await client.readMemory(0x20000100, 8);
   assert.deepEqual(Array.from(readBack), Array.from(testPattern));
 
+  // Unaligned raw ARM write uses aligned RMW so neighboring bytes survive.
+  const beforeUnaligned = await client.readMemory(0x20000100, 4);
+  await client.writeMemory(0x20000101, Uint8Array.of(0xaa, 0xbb));
+  const afterUnaligned = await client.readMemory(0x20000100, 4);
+  assert.equal(afterUnaligned[0], beforeUnaligned[0]);
+  assert.equal(afterUnaligned[1], 0xaa);
+  assert.equal(afterUnaligned[2], 0xbb);
+  assert.equal(afterUnaligned[3], beforeUnaligned[3]);
+
+  // PRIMASK is packed in DCRSR special-register bits [31:24].
+  await client.writeCoreRegister('PRIMASK', 1);
+  assert.equal((await client.readCoreRegisters()).PRIMASK, 1);
+  await client.writeCoreRegister('PRIMASK', 0);
+  assert.equal((await client.readCoreRegisters()).PRIMASK, 0);
+
   // Hardware breakpoint install/remove + native Mass Erase sequence
   await client.installBreakpoint(elf.header.entryPoint >>> 0, 1);
   await client.removeBreakpoint(1);
