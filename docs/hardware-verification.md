@@ -30,8 +30,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib \
 
 `cargo test` 与 `npm test` 覆盖以下 Cortex-M 行为，结果仅标记为**模型/Mock HIL 验证**：
 
-- Rust `probex-cortex`：AP 安全视图映射与恢复（AHB/APB/APv2）、Secure Flash 归属与 TrustZone 双视图、DFP 动态算法序列与查询（多项并发/取消/超时/断开）、FLM/DFP 编程取消后状态还原、M7 缓存维护调用、CPUID 身份（含 M42/STAR 系列）。
-- 统一调试路径：`cortex_debug_arm`/桥接层的 Halt/Resume/Step/Reset-Halt、寄存器/内存、FPB 断点、DWT 观察点、AP/核状态更新；GDB ARM 寄存器包与目标描述 XML；ARM 回调/异常帧与完整栈回溯共享向量。
+- Rust `probex-cortex`：AP 安全视图映射与恢复（AHB/APB/APv2）、Secure Flash 归属与 TrustZone 双视图、DFP 动态算法序列与查询（多项并发/取消/超时/断开）、FLM/DFP 编程取消后状态还原、FPU/Helium 与 MSPLIM/PSPLIM 上下文恢复、M7 缓存维护调用、CPUID 身份（含 M42/STAR 系列）。
+- 统一调试路径：`cortex_debug_arm`/桥接层的 Halt/Resume/Step/Reset-Halt、寄存器/内存、FPB 断点、DWT 观察点、AP/核状态更新；GDB ARM 寄存器包、目标描述 XML、RTOS saved-thread 布局与恢复测试；ARM 回调/异常帧与完整栈回溯共享向量；MCP ARM 多点硬件目标/超时与事件验证。
 - TS/Rust 协议向量一致（`tests/fixtures/arm-protocol-vectors.json`）、ARM 异常帧共享向量（`tests/fixtures/arm-unwind-vectors.json`）、Secure Fault/TrustZone 解码、SWO/ITM 与 Semihosting 解码、DFP 包管理与目标注册支持级别标记。
 
 **上述结果不等同于实板通过**。真实 ProbeX 固件、真实 Cortex-M 板卡与厂商 DFP 包上的 SWO 硬件线采集、TrustZone 安全调试解锁与 Secure Flash 烧录仍需按第 3 节手工回归并在 `docs/targets.md` 记录为“已验证”。

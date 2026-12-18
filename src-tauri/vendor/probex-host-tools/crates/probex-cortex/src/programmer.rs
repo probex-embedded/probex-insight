@@ -1902,6 +1902,16 @@ impl<'a> Arm<'a> {
         } else {
             None
         };
+        // Armv8-M stack limits (secure and non-secure selectors; best effort
+        // on cores where a selector is unavailable).
+        let saved_limits: Vec<(u8, u32)> = [0x1Cu8, 0x1D, 0x1E, 0x1F]
+            .into_iter()
+            .filter_map(|selector| {
+                self.regs(&[Reg::Read(selector)])
+                    .ok()
+                    .and_then(|values| values.first().copied().map(|value| (selector, value)))
+            })
+            .collect();
         if invalidate_cache {
             let _ = self.cache_clean_invalidate();
         }
@@ -1968,6 +1978,13 @@ impl<'a> Arm<'a> {
                     .map(|(i, &value)| Reg::Write(i as u8, value)),
             );
             self.regs(&registers)?;
+            if !saved_limits.is_empty() {
+                let operations: Vec<_> = saved_limits
+                    .iter()
+                    .map(|&(selector, value)| Reg::Write(selector, value))
+                    .collect();
+                self.regs(&operations)?;
+            }
             if let Some(saved_fpu) = saved_fpu {
                 let mut operations = Vec::with_capacity(saved_fpu.len());
                 for (index, value) in saved_fpu.into_iter().enumerate() {

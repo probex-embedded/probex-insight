@@ -436,7 +436,14 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
     }];
     settings.security_state = Some(CortexSecurityState::Secure);
     let state = Arc::new(Mutex::new(MockState::new(&loader)));
-    state.lock().unwrap().dauthstatus = (1 << 4) | (1 << 5);
+    {
+        let mut mock = state.lock().unwrap();
+        mock.dauthstatus = (1 << 4) | (1 << 5);
+        mock.regs[0x1C] = 0x2000_0100;
+        mock.regs[0x1D] = 0x2000_0200;
+        mock.regs[0x1E] = 0x2000_0300;
+        mock.regs[0x1F] = 0x2000_0400;
+    }
     let bridge = CortexWireBridge::new(MockFirmware {
         state: state.clone(),
     });
@@ -460,6 +467,10 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
         .iter()
         .all(|byte| *byte == 0xff));
     assert_eq!(state.csw, 0x6300_0052, "original AP CSW must be restored");
+    assert_eq!(state.regs[0x1C], 0x2000_0100, "MSPLIM_S must be restored");
+    assert_eq!(state.regs[0x1D], 0x2000_0200, "PSPLIM_S must be restored");
+    assert_eq!(state.regs[0x1E], 0x2000_0300, "MSPLIM_NS must be restored");
+    assert_eq!(state.regs[0x1F], 0x2000_0400, "PSPLIM_NS must be restored");
     assert!(
         state.csw_writes.contains(&0x2300_0052),
         "secure view must clear CSW.HNONSEC: {:?}",

@@ -728,7 +728,12 @@ async fn handle_gdb_command(
                 _ => return "E01".into(),
             }
         };
-        if let Some(saved) = threads.saved(ctx.selected_thread, idx) {
+        let saved = if usb.arm_config().is_some() {
+            threads.saved_arm(ctx.selected_thread, idx)
+        } else {
+            threads.saved(ctx.selected_thread, idx)
+        };
+        if let Some(saved) = saved {
             return saved;
         }
         let Some(regs) = usb.registers().await else {

@@ -173,7 +173,9 @@ export function targetProfile(chip = ''): TargetProfile {
         swdTargetSel: imported.swdTargetSel,
         supportLevel: device.supportLevel,
       },
-      cores: [[device.ap, `${device.processor ?? device.core} · ${device.name}`]],
+      cores: imported.cores?.length
+        ? imported.cores
+        : [[device.ap, `${device.processor ?? device.core} · ${device.name}`]],
     };
   }
   const id = chip.toLowerCase();

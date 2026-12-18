@@ -13,6 +13,7 @@ import {
   type CortexPackRecord,
 } from '../engine/cortexEngine';
 import {
+  buildImportedCores,
   pruneImportedCortexTargets,
   registerImportedCortexTarget,
   type CortexSecurityState,
@@ -78,7 +79,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
       });
   }, [packId, query]);
 
-  const choose = (device: CortexCatalogDevice) => {
+  const choose = async (device: CortexCatalogDevice) => {
     const targetPackId = device.packId ?? (packId === '*' ? '' : packId);
     if (!targetPackId) return;
     if (device.coreProfile.trustZone === 'optional' && !security) {
@@ -101,11 +102,18 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     const state = device.coreProfile.trustZone === 'optional'
       ? security || undefined
       : 'disabled';
+    let cores;
+    try {
+      const siblings = await searchCortexCatalog(device.name, 500, targetPackId);
+      cores = buildImportedCores(device, siblings);
+    } catch {
+      cores = buildImportedCores(device, []);
+    }
     const target = registerImportedCortexTarget(targetPackId, device, state, {
       supportPath: supportPath || undefined,
       imagePath: imagePath || undefined,
       swdTargetSel: parsedTargetSel,
-    });
+    }, cores);
     onSelect(target.id);
   };
 
@@ -266,7 +274,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
               <button
                 key={`${device.packId ?? packId}:${device.vendor}:${device.name}:${device.core}:${device.processor ?? ''}:${device.ap}`}
                 type="button"
-                onClick={() => choose(device)}
+                onClick={() => void choose(device)}
                 className="w-full rounded px-2.5 py-1.5 text-left transition-colors text-oz-text hover:bg-oz-hover"
               >
                 <div className="flex items-center justify-between gap-2">

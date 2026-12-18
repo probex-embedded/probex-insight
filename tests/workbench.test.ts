@@ -2255,3 +2255,130 @@ test('MCP Cortex-M session and step use the ARM debug state and complete', async
     useSessionStore.setState(prevSession, true);
   }
 });
+
+test('ARM hardware goal installs extra points and reports watchpoint events', async () => {
+  const { cancelTaskRefresh, runHardwareGoal } = await import('../src/controllers/debugExecutionController');
+  const oldCache = telemetryBus.snapshotCache;
+  const epoch = telemetryBus.controlEpoch;
+  const armElf = {
+    ...emptyElf,
+    fileName: 'arm.elf',
+    header: {
+      ...emptyElf.header,
+      architecture: 'ARM_CORTEX_M' as const,
+      machine: 40,
+      elfClass: 32 as const,
+      endianness: 'little' as const,
+    },
+    nativeImageId: 56,
+  };
+  telemetryBus.resetSnapshotCache(armElf);
+  const { useDebugStore, useFirmwareStore, useSessionStore } = await import('../src/stores');
+  const prevDebug = useDebugStore.getState();
+  const prevFirmware = useFirmwareStore.getState();
+  const prevSession = useSessionStore.getState();
+  const original = telemetryBus.probexClient;
+  let pc = 0x0800_0100;
+  let revision = 7;
+  const bytes = new Map<number, number>();
+  const setWord = (address: number, value: number) => {
+    for (let i = 0; i < 4; i++) bytes.set(address + i, (value >>> (8 * i)) & 0xff);
+  };
+  setWord(0x2000_0000, 0x1111_1111);
+  const installedBreakpoints: number[] = [];
+  const removedBreakpoints: number[] = [];
+  const installedWatchpoints: number[] = [];
+  const removedWatchpoints: number[] = [];
+  const registers = () => ({
+    R0: 0, R1: 0, R2: 0, R3: 0, R4: 0, R5: 0, R6: 0, R7: 0,
+    R8: 0, R9: 0, R10: 0, R11: 0, R12: 0, SP: 0x2000_1000, LR: 0xffff_ffff,
+    PC: pc, xPSR: 0x0100_0000, MSP: 0x2000_1000, PSP: 0, PRIMASK: 0,
+  });
+  const armSession = {
+    link: 'tauri-usb',
+    streaming: false,
+    activeTransport: { arch: 'ARM_CORTEX_M', kind: 0, clockHz: 1_000_000, name: 'SWD' },
+  };
+  try {
+    telemetryBus.probexClient = {
+      getLinkKind: () => 'tauri-usb',
+      isConnected: () => true,
+      getSession: () => armSession,
+      engineState: async () => ({ sessionId: 8, hart: 0, revision, target: 'halted' }),
+      supportsCapture: () => false,
+      canPipelineSteps: () => false,
+      hasRvTriggers: () => false,
+      getActiveCoreIndex: () => 0,
+      readCoreRegisters: async () => registers(),
+      readMemory: async (address: number, length: number) => {
+        const out = new Uint8Array(length);
+        for (let i = 0; i < length; i++) out[i] = bytes.get(address + i) ?? 0;
+        return out;
+      },
+      installBreakpoint: async (address: number, token: number) => {
+        installedBreakpoints.push(address, token);
+      },
+      removeBreakpoint: async (token: number) => {
+        removedBreakpoints.push(token);
+      },
+      installWatchpoint: async (address: number, size: number, _access: string, slot: number) => {
+        installedWatchpoints.push(address, size, slot);
+      },
+      removeWatchpoint: async (slot: number) => {
+        removedWatchpoints.push(slot);
+      },
+      resume: async () => {
+        setWord(0x2000_0000, 0x1234_5678);
+        pc = 0x0800_0200;
+        revision++;
+      },
+      pollTargetHalted: async () => ({ halted: true, pc, dfsr: 2 }),
+      halt: async () => ({ pc }),
+      readHaltedRam: async () => undefined,
+      removeTemporaryBreakpoint: async () => undefined,
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    useFirmwareStore.setState({
+      ...prevFirmware, elf: armElf as never, diskElfPending: false,
+      importFailed: false, isParsingElf: false, offlineCrashDump: null,
+    });
+    useSessionStore.setState({
+      ...prevSession, selectedChipId: 'stm32f103zet6', isFlashing: false,
+      gdbServerStatus: { running: false, clientConnected: false, port: 3333, threadCount: 0, packetsHandled: 0 },
+    });
+    const snapshot = telemetryBus.snapshotCache.getSnapshot();
+    useDebugStore.setState({
+      ...prevDebug, status: 'halted', disconnectedSnapshot: null,
+      snapshot: {
+        ...snapshot,
+        pc: 0x0800_0100,
+        registers: [
+          { name: 'PC', value: 0x0800_0100, prevValue: 0x0800_0100, changed: false, group: 'core' },
+          { name: 'SP', value: 0x2000_1000, prevValue: 0x2000_1000, changed: false, group: 'core' },
+        ],
+      },
+    });
+    const capture = await runHardwareGoal(0x0800_0200, revision, undefined, 100, {
+      extra: [[0x2000_0000, 4]],
+      limit: 1,
+      condition: 'any',
+    });
+    assert.deepEqual(installedBreakpoints[0], 0x0800_0200);
+    assert.deepEqual(installedWatchpoints, [0x2000_0000, 4, 0]);
+    assert.equal(removedBreakpoints.length, 1);
+    assert.deepEqual(removedWatchpoints, [0]);
+    assert.equal(capture.timed_out, false);
+    assert.equal(capture.write_completed, true);
+    assert.equal(capture.events?.length, 1);
+    assert.equal(capture.events?.[0]?.address, 0x2000_0000);
+    assert.equal(capture.events?.[0]?.before, 0x1111_1111);
+    assert.equal(capture.events?.[0]?.after, 0x1234_5678);
+  } finally {
+    cancelTaskRefresh();
+    telemetryBus.controlEpoch = epoch;
+    telemetryBus.snapshotCache = oldCache;
+    telemetryBus.probexClient = original;
+    useDebugStore.setState(prevDebug, true);
+    useFirmwareStore.setState(prevFirmware, true);
+    useSessionStore.setState(prevSession, true);
+  }
+});

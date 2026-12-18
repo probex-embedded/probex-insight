@@ -274,3 +274,204 @@ r +$OK#9a",
     assert_eq!(actions.len(), 2);
     assert_eq!(actions[1], (false, vec![4, 0xaa]));
 }
+
+struct ArmReplayTarget {
+    regs: Mutex<[u32; 17]>,
+    points: Mutex<Vec<(bool, u8, u32, u32)>>,
+    cleared: AtomicBool,
+}
+
+impl Default for ArmReplayTarget {
+    fn default() -> Self {
+        let mut regs = [0u32; 17];
+        regs[13] = 0x2000_1000;
+        regs[14] = 0xffff_ffff;
+        regs[15] = 0x0800_0100;
+        regs[16] = 0x0100_0000;
+        Self {
+            regs: Mutex::new(regs),
+            points: Mutex::new(Vec::new()),
+            cleared: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Target for ArmReplayTarget {
+    async fn current(&self) -> bool {
+        true
+    }
+    async fn threads(&self) -> Option<Arc<Threads>> {
+        Some(Arc::new(Threads {
+            tasks: serde_json::from_str(
+                r#"[{"id":48,"name":"Worker","state":"Blocked","pc":512,"sp":4096,"ra":511},{"id":32,"name":"Main","state":"Running"}]"#,
+            )
+            .unwrap(),
+            ..Default::default()
+        }))
+    }
+    async fn writable(&self, _: u32, _: usize) -> bool {
+        true
+    }
+    async fn trigger(&self, _: bool, _: &[u8]) -> Result<Vec<u8>, String> {
+        Err("Not an RV32 target".into())
+    }
+    async fn publish(&self, _: Vec<Point>) {}
+    fn arm_config(&self) -> Option<ArmGdb> {
+        Some(ArmGdb {
+            ap: 0,
+            clock_hz: 1_000_000,
+        })
+    }
+    async fn arm_point(&self, install: bool, kind: u8, addr: u32, size: u32) -> Result<(), String> {
+        if install {
+            self.points.lock().unwrap().push((true, kind, addr, size));
+            Ok(())
+        } else {
+            let mut points = self.points.lock().unwrap();
+            let index = points
+                .iter()
+                .position(|point| point.1 == kind && point.2 == addr && point.3 == size)
+                .ok_or("Point not found")?;
+            points.remove(index);
+            Ok(())
+        }
+    }
+    async fn arm_clear_points(&self) {
+        self.cleared.store(true, Ordering::Relaxed);
+        self.points.lock().unwrap().clear();
+    }
+    async fn transact_v2_frame(
+        &self,
+        tunnel: u8,
+        op: u8,
+        aux: u8,
+        body: &[u8],
+        _: u64,
+    ) -> Result<Vec<u8>, String> {
+        assert_eq!((tunnel, aux), (3, 0));
+        match op {
+            0x09 => {
+                let count = body[5] as usize;
+                let mut reply = vec![count as u8];
+                for index in 0..count {
+                    let at = 6 + index * 6;
+                    let write = body[at] != 0;
+                    let selector = body[at + 1];
+                    let value = u32::from_le_bytes(body[at + 2..at + 6].try_into().unwrap());
+                    if selector >= 17 {
+                        return Err("Invalid ARM register".into());
+                    }
+                    let mut regs = self.regs.lock().unwrap();
+                    if write {
+                        regs[selector as usize] = value;
+                    }
+                    let read = regs[selector as usize];
+                    reply.push(0);
+                    reply.extend_from_slice(&read.to_le_bytes());
+                }
+                Ok(reply)
+            }
+            0x03 => {
+                let address = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                let words = u16::from_le_bytes(body[8..10].try_into().unwrap()) as usize;
+                let mut reply = vec![0u8; words * 4];
+                if (0xe000_edf0..0xe000_edf4).contains(&address) && words == 1 {
+                    reply[..4].copy_from_slice(&((1u32 << 17) | (1u32 << 16)).to_le_bytes());
+                }
+                Ok(reply)
+            }
+            0x04 => {
+                let address = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                if address == 0xe000_edf0 {
+                    self.regs.lock().unwrap()[15] = self.regs.lock().unwrap()[15].wrapping_add(2);
+                }
+                Ok(vec![])
+            }
+            _ => Err(format!("Unexpected ARM replay opcode 0x{op:02x}")),
+        }
+    }
+}
+
+fn rsp_frame(command: &str) -> String {
+    let checksum = command
+        .bytes()
+        .fold(0u8, |sum, byte| sum.wrapping_add(byte));
+    format!("${command}#{checksum:02x}")
+}
+
+async fn send_rsp_command(stream: &mut tokio::io::DuplexStream, command: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream
+        .write_all(rsp_frame(command).as_bytes())
+        .await
+        .unwrap();
+    let mut ack = [0u8; 1];
+    stream.read_exact(&mut ack).await.unwrap();
+    assert_eq!(&ack, b"+");
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte).await.unwrap();
+        if byte[0] == b'$' {
+            break;
+        }
+    }
+    let mut body = Vec::new();
+    loop {
+        stream.read_exact(&mut byte).await.unwrap();
+        if byte[0] == b'#' {
+            break;
+        }
+        body.push(byte[0]);
+    }
+    let mut checksum = [0u8; 2];
+    stream.read_exact(&mut checksum).await.unwrap();
+    let expected = body.iter().fold(0u8, |sum, value| sum.wrapping_add(*value));
+    assert_eq!(
+        String::from_utf8_lossy(&checksum).to_ascii_lowercase(),
+        format!("{expected:02x}")
+    );
+    String::from_utf8(body).unwrap()
+}
+
+#[tokio::test]
+async fn arm_gdb_exposes_threads_registers_points_and_saved_contexts() {
+    let target = ArmReplayTarget::default();
+    let state = server();
+    let (mut client, stream) = tokio::io::duplex(4096);
+    let session = serve_session(stream, &target, &state);
+    let drive = async {
+        assert_eq!(
+            send_rsp_command(&mut client, "qfThreadInfo").await,
+            "m20,30"
+        );
+        assert_eq!(send_rsp_command(&mut client, "qC").await, "QC20");
+        assert_eq!(send_rsp_command(&mut client, "T30").await, "OK");
+        assert_eq!(send_rsp_command(&mut client, "Hg30").await, "OK");
+        let saved = send_rsp_command(&mut client, "g").await;
+        assert_eq!(saved.len(), 17 * 8);
+        assert_eq!(&saved[15 * 8..16 * 8], "00020000");
+        assert_eq!(&saved[13 * 8..14 * 8], "00100000");
+        assert_eq!(send_rsp_command(&mut client, "P0=01000000").await, "E01");
+        assert_eq!(send_rsp_command(&mut client, "Hg0").await, "OK");
+        let live = send_rsp_command(&mut client, "g").await;
+        assert_eq!(live.len(), 17 * 8);
+        assert_eq!(&live[15 * 8..16 * 8], "00010008");
+        assert_eq!(
+            send_rsp_command(&mut client, "m8000000,4").await,
+            "00000000"
+        );
+        assert_eq!(send_rsp_command(&mut client, "Z0,8000100,4").await, "OK");
+        assert_eq!(send_rsp_command(&mut client, "z0,8000100,4").await, "OK");
+        assert_eq!(send_rsp_command(&mut client, "D").await, "OK");
+        let mut done = [0u8; 1];
+        assert_eq!(client.read(&mut done).await.unwrap(), 0);
+    };
+    let (clean, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(session, drive)
+    })
+    .await
+    .unwrap();
+    assert!(clean);
+    assert!(target.cleared.load(Ordering::Relaxed));
+    assert!(target.points.lock().unwrap().is_empty());
+}
