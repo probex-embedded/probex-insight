@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { TauriInternalsLike } from './probeTypes';
+import type { FlashProgress } from './flashProgrammer';
 
 export interface CortexCatalogBank {
   name: string;
@@ -30,6 +31,7 @@ export interface CortexCatalogDevice {
   banks: CortexCatalogBank[];
   hasScript: boolean;
   hasDfpFlash: boolean;
+  supportLevel?: 'verified' | 'model' | 'catalog';
   packId?: string;
 }
 
@@ -92,16 +94,63 @@ export function listCortexPacks() {
   return invoke<CortexPackRecord[]>('cortex_pack_list', {});
 }
 
+export function deleteCortexPack(id: string) {
+  return invoke<void>('cortex_pack_delete', { id });
+}
+
+export function searchAllCortexCatalog(query: string, limit = 100) {
+  return invoke<CortexCatalogDevice[]>('cortex_catalog_search_all', { query, limit });
+}
+
+export interface CortexProgramProgress {
+  kind: 'stage' | 'bytes' | 'message' | 'done' | 'error';
+  stage?: string;
+  current: number;
+  total: number;
+  bytesDone: number;
+  message?: string;
+}
+
+export function cortexProgramProgress() {
+  return invoke<CortexProgramProgress | null>('cortex_program_progress', {});
+}
+
+export function cancelCortexProgram() {
+  return invoke<void>('cortex_cancel_program', {});
+}
+
+export interface CortexSecurityViewRegisters {
+  msp: number;
+  psp: number;
+  vtor: number;
+  shcsr: number;
+  cfsr: number;
+  hfsr: number;
+  dfsr: number;
+  mmfar: number;
+  bfar: number;
+  afsr: number;
+  sfsr?: number;
+  sfar?: number;
+}
+
 export interface CortexSecurityViewSnapshot {
   cswBefore: number;
-  secure: { msp: number; psp: number; vtor: number };
-  nonSecure: { msp: number; psp: number; vtor: number };
+  secure: CortexSecurityViewRegisters;
+  nonSecure: CortexSecurityViewRegisters;
+  currentSecurity?: 'secure' | 'non-secure';
 }
 
 /** The caller holds the programming lease, has halted the core and chose the AP. */
-export function readCortexSecurityViews(sessionId: number, clockHz: number, ap: number, transport: 'swd' | 'jtag' = 'swd') {
+export function readCortexSecurityViews(
+  sessionId: number,
+  clockHz: number,
+  ap: number,
+  transport: 'swd' | 'jtag' = 'swd',
+  apBase?: number,
+) {
   return invoke<CortexSecurityViewSnapshot>('cortex_security_snapshot', {
-    sessionId, clockHz, ap, transport,
+    sessionId, clockHz, ap, apBase, transport,
   });
 }
 
@@ -141,32 +190,102 @@ async function askUserForQuery(query: CortexPendingQuery): Promise<number | null
   }
 }
 
+export interface CortexProgramOptions {
+  onProgress?: (progress: FlashProgress) => void;
+  resolveQuery?: (query: CortexPendingQuery) => Promise<number | null>;
+}
+
+function toFlashProgress(progress: CortexProgramProgress, bytesTotal: number): FlashProgress {
+  const stageName = progress.stage?.toLowerCase() ?? '';
+  let stage: FlashProgress['stage'] = 'halt';
+  if (progress.kind === 'error') stage = 'error';
+  else if (progress.kind === 'done') stage = 'done';
+  else if (stageName === 'erase') stage = 'erase';
+  else if (stageName === 'program') stage = 'program';
+  else if (stageName === 'verify') stage = 'verify';
+  const stagePercent = progress.total > 0
+    ? Math.min(100, Math.round((progress.current / progress.total) * 100))
+    : 0;
+  const bytePercent = bytesTotal > 0
+    ? Math.min(100, Math.round((progress.bytesDone / bytesTotal) * 100))
+    : 0;
+  const percent = stage === 'done'
+    ? 100
+    : stage === 'error'
+      ? 0
+      : stage === 'program' || stage === 'verify'
+        ? Math.max(stagePercent, bytePercent)
+        : stagePercent;
+  const stageMessage =
+    progress.message ??
+    (progress.kind === 'bytes'
+      ? `${stage || 'program'} · ${progress.bytesDone} B`
+      : progress.stage ?? 'Preparing');
+  return {
+    stage,
+    percent,
+    bytesDone: progress.bytesDone,
+    bytesTotal: Math.max(bytesTotal, progress.bytesDone),
+    speedKBps: 0,
+    crc32: 0,
+    message: stageMessage,
+  };
+}
+
 /**
  * The caller must hold the programming lease and release its old transport.
  * DFP scripts may pause inside the engine waiting for a user choice; poll those
- * queries while the engine command is pending.
+ * queries and programming progress while the engine command is pending.
  */
-export async function programWithCortexEngine(request: CortexProgramRequest) {
+export async function programWithCortexEngine(
+  request: CortexProgramRequest,
+  options: CortexProgramOptions = {},
+) {
   let stopped = false;
-  let asking = false;
-  const timer = globalThis.setInterval(() => {
-    if (stopped || asking) return;
-    asking = true;
+  let answering = false;
+  let handledQueryId: number | undefined;
+  const totalBytes = request.segments.reduce((sum, segment) => sum + segment.data.length, 0);
+
+  const queryTimer = globalThis.setInterval(() => {
+    if (stopped || answering) return;
     void pendingCortexQuery()
       .then(async (query) => {
-        if (!query || stopped) return;
-        const value = await askUserForQuery(query);
-        await answerCortexQuery(query.id, value).catch(() => undefined);
+        if (!query || stopped || query.id === handledQueryId) return;
+        handledQueryId = query.id;
+        answering = true;
+        try {
+          const value = options.resolveQuery
+            ? await options.resolveQuery(query)
+            : await askUserForQuery(query);
+          if (!stopped) await answerCortexQuery(query.id, value).catch(() => undefined);
+        } finally {
+          answering = false;
+        }
       })
-      .catch(() => undefined)
-      .finally(() => {
-        asking = false;
+      .catch(() => {
+        answering = false;
       });
-  }, 200);
+  }, 150);
+
+  let lastProgress = '';
+  const progressTimer = globalThis.setInterval(() => {
+    if (stopped) return;
+    void cortexProgramProgress()
+      .then((progress) => {
+        if (!progress || stopped) return;
+        const key = JSON.stringify(progress);
+        if (key === lastProgress) return;
+        lastProgress = key;
+        options.onProgress?.(toFlashProgress(progress, totalBytes));
+      })
+      .catch(() => undefined);
+  }, 150);
+
   try {
     return await invoke<void>('cortex_program', { request });
   } finally {
     stopped = true;
-    globalThis.clearInterval(timer);
+    globalThis.clearInterval(queryTimer);
+    globalThis.clearInterval(progressTimer);
   }
 }

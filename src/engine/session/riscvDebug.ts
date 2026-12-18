@@ -770,7 +770,19 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async readFaultRegisters(): Promise<
-    | { arch: 'ARM_CORTEX_M'; shcsr: number; cfsr: number; hfsr: number; dfsr: number; mmfar: number; bfar: number; afsr: number }
+    | {
+        arch: 'ARM_CORTEX_M';
+        shcsr: number;
+        cfsr: number;
+        hfsr: number;
+        dfsr: number;
+        mmfar: number;
+        bfar: number;
+        afsr: number;
+        sfsr?: number;
+        sfar?: number;
+        currentSecurity?: 'secure' | 'non-secure' | 'unknown';
+      }
     | { arch: 'RISCV_RV32'; mcause: number; mepc: number; mtval: number; mstatus: number; mtvec: number; mie: number; mip: number }
   > {
     const active = this.session?.activeTransport;
@@ -778,6 +790,19 @@ export abstract class RiscvDebug extends SessionState {
     if (active.arch === 'ARM_CORTEX_M') {
       const bytes = await this.readMemory(0xe000ed24, 28);
       const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const optionalWord = async (address: number): Promise<number | undefined> => {
+        try {
+          const raw = await this.readMemory(address, 4);
+          return new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, true);
+        } catch {
+          return undefined;
+        }
+      };
+      const [sfsr, sfar, dscsr] = await Promise.all([
+        optionalWord(0xe000ede4),
+        optionalWord(0xe000ede8),
+        optionalWord(0xe000ee08),
+      ]);
       return {
         arch: 'ARM_CORTEX_M',
         shcsr: dv.getUint32(0, true),
@@ -787,6 +812,10 @@ export abstract class RiscvDebug extends SessionState {
         mmfar: dv.getUint32(16, true),
         bfar: dv.getUint32(20, true),
         afsr: dv.getUint32(24, true),
+        sfsr,
+        sfar,
+        currentSecurity:
+          dscsr === undefined ? undefined : ((dscsr >>> 16) & 1) !== 0 ? 'secure' : 'non-secure',
       };
     }
     const res = await this.request(
@@ -904,7 +933,40 @@ export abstract class RiscvDebug extends SessionState {
     const active = this.session?.activeTransport;
     if (!active) return;
     if (active.arch === 'ARM_CORTEX_M') {
-      throw new Error('Cortex-M 硬件观察点尚未通过调试服务实现，不能通过普通内存写入配置 DWT');
+      if (!Number.isInteger(slot) || slot < 0 || slot > 3) {
+        throw new Error('Cortex-M 硬件观察点槽位必须在 0–3 之间');
+      }
+      if (size !== 1 && size !== 2 && size !== 4) {
+        throw new Error('Cortex-M DWT 观察点仅支持 1/2/4 字节');
+      }
+      if ((addr & (size - 1)) !== 0) {
+        throw new Error('Cortex-M DWT 观察点地址必须按访问宽度对齐');
+      }
+      const engine = targetProfile(this.targetId).cortexEngine;
+      if (engine?.dataWatchpoints === 'none') {
+        throw new Error('当前 Cortex-M0/M0+ 目标不支持 DWT 数据观察点');
+      }
+      const writeWord = async (address: number, value: number) => {
+        const bytes = new Uint8Array(4);
+        new DataView(bytes.buffer).setUint32(0, value >>> 0, true);
+        await this.writeMemory(address, bytes);
+      };
+      const demcrBytes = await this.readMemory(0xe000edfc, 4);
+      const demcr = new DataView(
+        demcrBytes.buffer,
+        demcrBytes.byteOffset,
+        4,
+      ).getUint32(0, true);
+      if ((demcr & (1 << 24)) === 0) {
+        await writeWord(0xe000edfc, (demcr | (1 << 24)) >>> 0);
+      }
+      const comparator = 0xe0001020 + slot * 16;
+      const mask = size === 1 ? 0 : size === 2 ? 1 : 2;
+      const functionCode = access === 'read' ? 5 : access === 'write' ? 6 : 7;
+      await writeWord(comparator + 4, mask >>> 0);
+      await writeWord(comparator, addr >>> 0);
+      await writeWord(comparator + 8, functionCode >>> 0);
+      return;
     }
 
     // Breakpoints and watchpoints use the same physical trigger bank.
@@ -916,7 +978,10 @@ export abstract class RiscvDebug extends SessionState {
     const active = this.session?.activeTransport;
     if (!active) return;
     if (active.arch === 'ARM_CORTEX_M') {
-      // Install is refused, so there is no memory-mapped state to undo.
+      if (!Number.isInteger(slot) || slot < 0 || slot > 3) return;
+      const comparator = 0xe0001020 + slot * 16;
+      const bytes = new Uint8Array(4);
+      await this.writeMemory(comparator + 8, bytes).catch(() => undefined);
       return;
     }
 

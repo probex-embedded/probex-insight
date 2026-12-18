@@ -14,6 +14,7 @@ export type ArmExceptionFrameKind =
   | 'not-exception'
   | 'basic'
   | 'extended-fpu'
+  | 'fnc-return'
   | 'unsupported';
 
 export interface ArmUnwindContext {
@@ -32,6 +33,15 @@ export interface ArmExceptionFrameLayout {
   pcOffset: number;
   lrOffset: number;
   xpsrOffset: number;
+  integritySignature?: number;
+}
+
+export const ARM_SECURE_INTEGRITY_SIGNATURE = 0xfefa125a;
+export const ARM_NONSECURE_INTEGRITY_SIGNATURE = 0xfefa125b;
+
+export function isArmIntegritySignature(value: number): boolean {
+  const word = value >>> 0;
+  return word === ARM_SECURE_INTEGRITY_SIGNATURE || word === ARM_NONSECURE_INTEGRITY_SIGNATURE;
 }
 
 export function classifyArmExceptionReturn(
@@ -41,9 +51,9 @@ export function classifyArmExceptionReturn(
   const value = lr >>> 0;
   if (context.armv8m) {
     // FNC_RETURN is the secure-to-non-secure call return marker. Its stack
-    // contract is not the exception frame layout, so stop rather than scan it
-    // as a normal LR.
-    if ((value >>> 24) === 0xfe) return 'unsupported';
+    // contract is not the exception frame layout, so report it explicitly and
+    // stop rather than scan it as a normal LR.
+    if ((value >>> 24) === 0xfe) return 'fnc-return';
     if ((value >>> 24) !== 0xff) return 'not-exception';
     if (((value >>> 5) & 1) === 0 && !context.trustZone) return 'unsupported';
     return ((value >>> 4) & 1) === 1 ? 'basic' : 'extended-fpu';
@@ -78,6 +88,11 @@ export function armExceptionFrameLayout(
   const additionalState = context.armv8m && ((lr >>> 5) & 1) === 0 ? 0x28 : 0;
   if (stackBytes.byteLength < additionalState + 0x20) return null;
   const view = new DataView(stackBytes.buffer, stackBytes.byteOffset, stackBytes.byteLength);
+  let integritySignature: number | undefined;
+  if (additionalState > 0) {
+    integritySignature = view.getUint32(0x20, true) >>> 0;
+    if (!isArmIntegritySignature(integritySignature)) return null;
+  }
   const xpsrOffset = additionalState + 0x1c;
   const xpsr = view.getUint32(xpsrOffset, true);
   const fpContext = kind === 'extended-fpu' ? 0x48 : 0;
@@ -89,6 +104,7 @@ export function armExceptionFrameLayout(
     pcOffset: additionalState + 0x18,
     lrOffset: additionalState + 0x14,
     xpsrOffset,
+    integritySignature,
   };
 }
 
@@ -300,7 +316,7 @@ export function unwindHardwareCallStack(
   const exceptionKind = isArm
     ? classifyArmExceptionReturn(lr, unwindContext)
     : 'not-exception';
-  if (exceptionKind === 'unsupported') return frames;
+  if (exceptionKind === 'unsupported' || exceptionKind === 'fnc-return') return frames;
   const exceptionFrame = isArm && stackDv
     ? armExceptionFrameLayout(lr, unwindContext, stackBytes)
     : null;

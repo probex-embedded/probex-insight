@@ -691,4 +691,12 @@ export const workspaceEnglish = {
   '请先停止当前采集，再新增波形通道': 'Stop active capture before adding another signal channel',
   垂直分轨: 'Split',
   叠加显示: 'Overlay',
+  'DFP 烧录脚本查询': 'DFP programming script query',
+  剩余: 'Remaining',
+  已过期: 'Expired',
+  查询数值: 'Query value',
+  确认: 'Confirm',
+  取消烧录: 'Cancel programming',
+  '连接目标并暂停 CPU 后，可即时读取异常状态寄存器（ARM CFSR/HFSR/SFSR/SFAR）。':
+    'Connect and halt the CPU to read fault status registers (ARM CFSR/HFSR/SFSR/SFAR).',
 } as const;

@@ -24,6 +24,10 @@ fn put32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+fn put64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
 #[derive(Default)]
 struct LoaderShape {
     init: u32,
@@ -39,13 +43,17 @@ struct LoaderShape {
 struct MockState {
     flash: Vec<u8>,
     ram: HashMap<u32, u8>,
-    regs: [u32; 21],
+    regs: [u32; 128],
     primask: u32,
     halted: bool,
     debug_enabled: bool,
     dfsr: u32,
     code_base: Option<u32>,
     dauthstatus: u32,
+    ap_idr: u32,
+    cpuid: u32,
+    csw: u32,
+    csw_writes: Vec<u32>,
     loader: LoaderShape,
     init_calls: usize,
     erase_calls: usize,
@@ -57,13 +65,17 @@ impl MockState {
         Self {
             flash: vec![0xff; FLASH_SIZE],
             ram: HashMap::new(),
-            regs: [0; 21],
+            regs: [0; 128],
             primask: 0,
             halted: false,
             debug_enabled: false,
             dfsr: 0,
             code_base: None,
             dauthstatus: 0,
+            ap_idr: 0x0477_0035,
+            cpuid: CPUID_M4,
+            csw: 0x6300_0052,
+            csw_writes: Vec::new(),
             loader: LoaderShape {
                 init: loader.init,
                 uninit: loader.uninit,
@@ -112,7 +124,7 @@ impl MockState {
             return self.dfsr.to_le_bytes().to_vec();
         }
         if address == CPUID && length == 4 {
-            return CPUID_M4.to_le_bytes().to_vec();
+            return self.cpuid.to_le_bytes().to_vec();
         }
         if address == 0xe000_efb8 && length == 4 {
             return self.dauthstatus.to_le_bytes().to_vec();
@@ -328,7 +340,57 @@ impl ArmExchange for MockFirmware {
                     put32(&mut out, value);
                 }
             }
-            0x0a => status = 1,
+            0x0a => {
+                out.extend_from_slice(&[1, 16, 0, 0]);
+                out.extend_from_slice(&0x3bdbu16.to_le_bytes());
+                out.extend_from_slice(&0x3ef5u16.to_le_bytes());
+                put32(&mut out, 20_000);
+            }
+            0x0b => {
+                let count = u16::from_le_bytes(body[6..8].try_into().unwrap()) as usize;
+                let mut at = 8;
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let kind = body[at] & 0x7f;
+                    let length = body[at + 1] as usize;
+                    let record = &body[at + 2..at + 2 + length];
+                    at += 2 + length;
+                    match kind {
+                        6 => {
+                            let flags = record[0];
+                            let ap = record[1];
+                            let offset = record[2];
+                            let read = flags & 2 != 0;
+                            let value = u32::from_le_bytes(record[4..8].try_into().unwrap());
+                            let observed = match (ap, offset, read) {
+                                (0, 0xfc, _) => state.ap_idr,
+                                (0, 0, true) => state.csw,
+                                (0, 0, false) => {
+                                    state.csw = value;
+                                    state.csw_writes.push(value);
+                                    0
+                                }
+                                _ => {
+                                    status = 1;
+                                    0
+                                }
+                            };
+                            items.push((observed as u64, 0u8));
+                        }
+                        _ => {
+                            status = 1;
+                            items.push((0, 1));
+                        }
+                    }
+                }
+                out.extend_from_slice(&(items.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0xffffu16.to_le_bytes());
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                for (value, item_status) in items {
+                    out.extend_from_slice(&[0, item_status, 0, 0]);
+                    put64(&mut out, value);
+                }
+            }
             0x0d => {
                 if body.is_empty() {
                     out.extend_from_slice(&[0x0f, 0x0f, 0x07, 0x0f]);
@@ -397,6 +459,12 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
     assert!(state.flash[image.len()..2048]
         .iter()
         .all(|byte| *byte == 0xff));
+    assert_eq!(state.csw, 0x6300_0052, "original AP CSW must be restored");
+    assert!(
+        state.csw_writes.contains(&0x2300_0052),
+        "secure view must clear CSW.HNONSEC: {:?}",
+        state.csw_writes
+    );
     drop(state);
 
     let mut denied = profile
@@ -434,6 +502,7 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
     nonsecure.security_state = Some(CortexSecurityState::NonSecure);
     let nonsecure_state = Arc::new(Mutex::new(MockState::new(&loader)));
     nonsecure_state.lock().unwrap().dauthstatus = 3;
+    nonsecure_state.lock().unwrap().csw = 0x2300_0052;
     program(
         Box::new(CortexWireBridge::new(MockFirmware {
             state: nonsecure_state.clone(),
@@ -445,6 +514,79 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
         |_| {},
     )
     .unwrap();
-    assert!(nonsecure_state.lock().unwrap().erase_calls > 0);
+    let nonsecure_state = nonsecure_state.lock().unwrap();
+    assert!(nonsecure_state.erase_calls > 0);
+    assert_eq!(nonsecure_state.csw, 0x2300_0052);
+    assert!(
+        nonsecure_state.csw_writes.contains(&0x6300_0052),
+        "non-secure view must set CSW.HNONSEC: {:?}",
+        nonsecure_state.csw_writes
+    );
+    drop(nonsecure_state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mock_hil_runs_dfp_dynamic_sequence_with_selected_algorithm() {
+    let dir = std::env::temp_dir().join(format!(
+        "probex-mock-dfp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let record = install_pack_into(
+        &dir,
+        "sequence.pack".into(),
+        pack_fixture::mock_dfp_sequence_pack_bytes(),
+    )
+    .unwrap();
+    let pack_path = dir.join(format!("{}.pack", record.id));
+    let profile = Profile::load("MOCKSEQUENCE", Some("Example"), None, Some(&pack_path)).unwrap();
+    let catalog = Catalog::open(&pack_path).unwrap();
+    let loader = catalog.loader(&profile.device().banks[0]).unwrap();
+    let mut settings = profile
+        .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
+        .unwrap();
+    settings.security_state = Some(CortexSecurityState::Secure);
+    let method = profile
+        .flash_method(&mut settings, Some(FLASH_START))
+        .unwrap();
+    let FlashMethod::Sequence(flash) = method else {
+        panic!("expected a DFP sequence method");
+    };
+    assert_eq!(flash.name, "Secure Flash");
+    assert_eq!(flash.ownership, probex_cortex::FlashOwnership::Secure);
+    let image: Vec<u8> = (0..700u32).map(|index| (index * 5 + 1) as u8).collect();
+    let segments = vec![Segment {
+        region: Range::new(FLASH_START, image.len() as u32).unwrap(),
+        bytes: image.clone(),
+    }];
+    let state = Arc::new(Mutex::new(MockState::new(&loader)));
+    {
+        let mut state = state.lock().unwrap();
+        state.dauthstatus = (1 << 4) | (1 << 5);
+        state.cpuid = 0x410f_d210;
+        state.regs[0x21] = 0x2000_0000;
+        state.regs[0x40] = 0x3f80_0000;
+    }
+    program_sequence(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: state.clone(),
+        })),
+        &flash,
+        &segments,
+        settings,
+        |_| {},
+    )
+    .unwrap();
+    let state = state.lock().unwrap();
+    assert_eq!(&state.flash[..image.len()], image.as_slice());
+    assert_eq!(state.csw, 0x6300_0052, "AP CSW must be restored");
+    assert!(state.csw_writes.contains(&0x2300_0052));
+    assert_eq!(state.regs[0x21], 0x2000_0000, "FPSCR must be restored");
+    assert_eq!(state.regs[0x40], 0x3f80_0000, "S0 must be restored");
+    drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }

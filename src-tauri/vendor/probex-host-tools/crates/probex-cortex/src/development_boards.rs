@@ -2957,6 +2957,7 @@ mod tests {
                     if family == "N32G003" { 0xc00 } else { 0x1000 }
                 );
                 let settings = Settings {
+                    security_state: None,
                     debugger: String::new(),
                     core: device.core.clone(),
                     clock_hz: 1_000_000,

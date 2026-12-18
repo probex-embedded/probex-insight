@@ -719,6 +719,9 @@ export interface ArmFaultRegisters {
   shcsr: number;
   dfsr: number;
   afsr: number;
+  sfsr?: number;
+  sfar?: number;
+  currentSecurity?: 'secure' | 'non-secure' | 'unknown';
   excReturn: number;
   stackedFrame: {
     r0: number;
@@ -808,6 +811,7 @@ export interface FaultDiagnosticReport {
   excReturnDecoded?: string;
   armRegs?: ArmFaultRegisters;
   riscvRegs?: RiscvFaultRegisters;
+  secureFault?: { codes: string[]; faultAddress?: number; summary: string };
   flags: DecodedFaultFlag[];
   rootCauses: FaultRootCause[];
 }

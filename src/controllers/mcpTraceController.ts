@@ -74,7 +74,11 @@ export async function performTrace(
     const walk = await inspectStoppedTasks();
     if (!active() || useDebugStore.getState().snapshot !== snapshot || client !== telemetryBus.probexClient)
       throw Error('Inspection interrupted');
-    const word = watch ? await client!.readProgbuf(watch.address - (watch.address % 4), 4) : undefined;
+    const word = watch
+      ? await (elf.header.architecture === 'ARM_CORTEX_M' && !client!.features.progbuf
+          ? client!.readMemory(watch.address - (watch.address % 4), 4)
+          : client!.readProgbuf(watch.address - (watch.address % 4), 4))
+      : undefined;
     const current = await session(true);
     const dbg = useDebugStore.getState(),
       fw = useFirmwareStore.getState();
@@ -148,9 +152,10 @@ export async function performTrace(
   if (!allowed || !hardwareGoalAvailable() || !client.features.triggers)
     throw Error('Hardware run unavailable, unauthorized or points already armed');
   const target = args.target!;
+  const armMemory = elf.header.architecture === 'ARM_CORTEX_M';
   if (name === 'insight_watchpoint') {
     history.plan = undefined;
-    if (!client.features.progbuf) throw Error('Program Buffer reads required for write evidence');
+    if (!client.features.progbuf && !armMemory) throw Error('Program Buffer reads required for write evidence');
     const watch = writeTarget(elf, useDebugStore.getState().hardwareCallStack?.[0], target, chip, hart);
     if (!watch) throw Error('Expected a unique aligned RAM scalar or 0xADDRESS:SIZE');
     const token = crypto.randomUUID();
@@ -175,7 +180,7 @@ export async function performTrace(
     throw Error('Invalid timeout');
   let watch: Watch | undefined, address: number;
   if (monitoring && kind === 'write') {
-    if (!client.features.progbuf) throw Error('Program Buffer required');
+    if (!client.features.progbuf && !armMemory) throw Error('Program Buffer required');
     watch =
       writeTarget(elf, useDebugStore.getState().hardwareCallStack?.[0], target, chip, hart) ?? undefined;
     if (!watch) throw Error('Expected a stable aligned RAM scalar or 0xADDRESS:SIZE');
@@ -215,7 +220,7 @@ export async function performTrace(
   }
   if (new Set(points.map((p) => p.address)).size !== points.length) throw Error('Duplicate trigger address');
   const counter = health ? writeTarget(elf, undefined, args.counter!, chip, hart) : undefined;
-  if (health && !client.features.progbuf) throw Error('Program Buffer required');
+  if (health && !client.features.progbuf && !armMemory) throw Error('Program Buffer required');
   if (health && !counter) throw Error('Expected a global RAM counter');
   history.plan = undefined;
   const initial = await record(stopId, watch ?? counter);
