@@ -4,6 +4,8 @@ import test from 'node:test';
 import { importedCortexTargets, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
 import { targetProfile } from '../src/engine/targetProfile';
+import type { CortexCatalogDevice } from '../src/engine/cortexEngine';
+import { useSessionStore } from '../src/stores/useSessionStore';
 import { ProbeXDebugTransportKind as Link } from '../src/engine/protocol/frame';
 
 test('a selected DFP device participates in target lookup and engine routing', () => {
@@ -31,7 +33,7 @@ test('a selected DFP device participates in target lookup and engine routing', (
 });
 
 test('stale imported targets are pruned when a DFP pack is removed', () => {
-  const device = {
+  const device: CortexCatalogDevice = {
     vendor: 'Example',
     family: 'Demo',
     name: 'PRUNE_ME',
@@ -50,4 +52,23 @@ test('stale imported targets are pruned when a DFP pack is removed', () => {
   const target = registerImportedCortexTarget('b'.repeat(64), device);
   assert.equal(pruneImportedCortexTargets(['c'.repeat(64)]), true);
   assert.equal(importedCortexTargets().some((entry) => entry.id === target.id), false);
+});
+
+test('cortex query dialog resolves a cancellation once and clears state', () => {
+  const resolved: Array<number | null> = [];
+  useSessionStore.getState().setCortexQuery({
+    query: {
+      id: 9,
+      kind: 'choices',
+      message: 'Choose clock',
+      choices: [1, 2],
+      defaultValue: 1,
+      deadlineMs: Date.now() + 1000,
+    },
+    resolve: (value) => resolved.push(value),
+  });
+  useSessionStore.getState().answerCortexQueryDialog(null);
+  useSessionStore.getState().answerCortexQueryDialog(2);
+  assert.deepEqual(resolved, [null]);
+  assert.equal(useSessionStore.getState().cortexQuery, null);
 });

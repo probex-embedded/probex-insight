@@ -11,9 +11,11 @@ use probex_core::ArmDapBatchTransport;
 use probex_cortex::catalog::Catalog;
 use probex_cortex::profile::Profile;
 use probex_cortex::programmer::{
-    program, program_sequence, program_sequence_with_cancel, program_with_cancel, ArmLink,
-    CortexSecurityState, FlashMethod, Progress,
+    program_sequence_with_cancel, program_with_cancel, ArmLink, CortexSecurityState, FlashMethod,
+    Progress,
 };
+#[cfg(test)]
+use probex_cortex::programmer::{program, program_sequence};
 use probex_cortex::{Range, Segment};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 static CATALOG: OnceLock<Result<Catalog, String>> = OnceLock::new();
@@ -291,6 +293,8 @@ pub struct CortexPackRecord {
     size: u64,
     device_count: usize,
     vendors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
 }
 
 fn packs_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -345,6 +349,7 @@ fn pack_record(id: &str, file_name: String, size: u64, catalog: &Catalog) -> Cor
         size,
         device_count: catalog.devices.len(),
         vendors,
+        version: catalog.version.clone(),
     }
 }
 
@@ -838,6 +843,7 @@ pub struct CortexCatalogDevice {
     banks: Vec<CortexCatalogBank>,
     has_script: bool,
     has_dfp_flash: bool,
+    ram_regions: Vec<CortexCatalogRange>,
     ap: u8,
     core_profile: CortexCoreProfile,
     support_level: &'static str,
@@ -852,6 +858,13 @@ pub struct CortexCatalogBank {
     start: u32,
     size: Option<u32>,
     default: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CortexCatalogRange {
+    start: u32,
+    size: u32,
 }
 
 #[tauri::command]
@@ -935,6 +948,14 @@ fn catalog_devices_response(
                     start: bank.start,
                     size: bank.size,
                     default: bank.default,
+                })
+                .collect(),
+            ram_regions: device
+                .ram_regions
+                .iter()
+                .map(|range| CortexCatalogRange {
+                    start: range.start,
+                    size: range.size,
                 })
                 .collect(),
             has_script: device.script.is_some(),

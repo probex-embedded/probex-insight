@@ -139,6 +139,9 @@ pub fn program_sequence_with_cancel<'a>(
     let result = (|| {
         arm.attach(script, &mut globals, &mut report)?;
         arm.check_debug_authentication(settings.security_state)?;
+        if let Some(audit) = secure_debug_audit(settings.security_state, script) {
+            report(Progress::Message(audit));
+        }
         program_attached(
             &mut arm,
             flash,
@@ -373,6 +376,7 @@ fn run_selected_loader(
         loader,
         &layout,
         core_may_have_fpu(&settings.core),
+        core_has_cache(&settings.core),
         |arm| {
         arm.upload_loader(loader, &layout)?;
         arm.phase(loader, &layout, settings.cpu_hz, mode as u32, |arm| {

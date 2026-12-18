@@ -732,6 +732,8 @@ pub struct Device {
     pub source_url: Option<String>,
     pub flash_regions: Vec<Range>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ram_regions: Vec<Range>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dfp_flash: Vec<DfpFlashRegion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dfp_flash_error: Option<String>,
@@ -1172,6 +1174,7 @@ struct LocalPack {
 #[derive(Clone, Debug)]
 pub struct Catalog {
     local_packs: Vec<LocalPack>,
+    pub version: Option<String>,
     pub devices: Vec<Device>,
 }
 
@@ -1207,11 +1210,11 @@ impl Catalog {
             .extension()
             .and_then(|value| value.to_str())
             .unwrap_or("");
-        let devices = match kind.to_ascii_lowercase().as_str() {
+        let (devices, version) = match kind.to_ascii_lowercase().as_str() {
             "flm" | "elf" => {
                 let bytes = read_file(path, MAX_LOADER)?;
                 let loader = super::flm::Loader::parse(&bytes)?;
-                vec![Device {
+                let devices = vec![Device {
                     vendor: "External".into(),
                     family: "CMSIS Flashloader".into(),
                     name: loader.name.clone(),
@@ -1224,6 +1227,7 @@ impl Catalog {
                     pack_url: None,
                     source_url: None,
                     flash_regions: Vec::new(),
+                    ram_regions: Vec::new(),
                     dfp_flash: Vec::new(),
                     dfp_flash_error: None,
                     ap: 0,
@@ -1240,15 +1244,21 @@ impl Catalog {
                         ownership: FlashOwnership::Unknown,
                         origin: Origin::External(0),
                     }],
-                }]
+                }];
+                (devices, None)
             }
             "pack" | "zip" => {
                 let mut catalog = Self {
                     local_packs: Vec::new(),
+                    version: None,
                     devices: Vec::new(),
                 };
                 for (descriptor, nested, xml) in pack_descriptors(path)? {
-                    let mut devices = parse_pdsc(&parse_xml(&xml)?, false, true)?;
+                    let document = parse_xml(&xml)?;
+                    if catalog.version.is_none() {
+                        catalog.version = pdsc_version(&document);
+                    }
+                    let mut devices = parse_pdsc(&document, false, true)?;
                     if devices.is_empty() {
                         continue;
                     }
@@ -1271,9 +1281,9 @@ impl Catalog {
                 let xml = read_file(path, MAX_DESCRIPTION)?;
                 let doc = parse_xml(&xml)?;
                 if kind.eq_ignore_ascii_case("pdsc") || doc.root_element().has_tag_name("package") {
-                    parse_pdsc(&doc, false, true)?
+                    (parse_pdsc(&doc, false, true)?, pdsc_version(&doc))
                 } else {
-                    parse_jlink(&doc)?
+                    (parse_jlink(&doc)?, None)
                 }
             }
             _ => {
@@ -1294,6 +1304,7 @@ impl Catalog {
                 descriptor: None,
                 nested: None,
             }],
+            version,
             devices,
         })
     }
@@ -1314,6 +1325,7 @@ impl Catalog {
             pack_url: None,
             source_url: None,
             flash_regions: vec![loader.flash],
+            ram_regions: Vec::new(),
             dfp_flash: Vec::new(),
             dfp_flash_error: None,
             ap: 1,
@@ -1343,6 +1355,7 @@ impl Catalog {
         };
         Self {
             local_packs: Vec::new(),
+            version: None,
             devices: vec![cm0, cm4],
         }
     }
@@ -2528,6 +2541,7 @@ impl PinnedDevice {
             pack_url: None,
             source_url: None,
             flash_regions: Vec::new(),
+            ram_regions: Vec::new(),
             dfp_flash: Vec::new(),
             dfp_flash_error: None,
             ap: 0,
@@ -2883,6 +2897,16 @@ fn dfp_flash_regions(
     Ok(regions)
 }
 
+fn pdsc_version(doc: &Document<'_>) -> Option<String> {
+    doc.root_element()
+        .children()
+        .find(|node| node.has_tag_name("release"))
+        .and_then(|node| node.attribute("version"))
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .map(str::to_owned)
+}
+
 fn parse_pdsc(
     doc: &Document<'_>,
     inventory: bool,
@@ -3123,6 +3147,11 @@ fn parse_pdsc(
                         .values()
                         .filter_map(|(range, _, flash, _)| flash.then_some(*range))
                         .collect(),
+                    ram_regions: memory
+                        .values()
+                        .filter_map(|(range, ram, _, _)| ram.then_some(*range))
+                        .chain(ram)
+                        .collect(),
                     dfp_flash,
                     dfp_flash_error,
                     ap: inherited("debug", "__ap")
@@ -3229,6 +3258,7 @@ fn parse_jlink(doc: &Document<'_>) -> Result<Vec<Device>, String> {
                 pack_url: None,
                 source_url: None,
                 flash_regions: Vec::new(),
+                ram_regions: Vec::new(),
                 dfp_flash: Vec::new(),
                 dfp_flash_error: None,
                 ap: 0,

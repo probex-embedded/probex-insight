@@ -444,6 +444,9 @@ pub fn program_with_cancel<'a>(
     let result = (|| {
         let dpidr = arm.attach(script, &mut globals, &mut report)?;
         arm.check_debug_authentication(settings.security_state)?;
+        if let Some(audit) = secure_debug_audit(settings.security_state, script) {
+            report(Progress::Message(audit));
+        }
         arm.program_attached_flm(
             loader,
             &plan,
@@ -473,6 +476,45 @@ fn core_may_have_fpu(core: &str) -> bool {
         core.trim().to_ascii_uppercase().as_str(),
         "CORTEX-M4" | "CORTEX-M7" | "CORTEX-M33" | "CORTEX-M35P" | "CORTEX-M52" | "CORTEX-M55" | "CORTEX-M85"
     )
+}
+
+fn core_has_cache(core: &str) -> bool {
+    matches!(
+        core.trim().to_ascii_uppercase().as_str(),
+        "CORTEX-M7" | "CORTEX-M52" | "CORTEX-M55" | "CORTEX-M85"
+    )
+}
+
+fn secure_debug_audit(
+    state: Option<CortexSecurityState>,
+    script: Option<&Script>,
+) -> Option<String> {
+    if state != Some(CortexSecurityState::Secure) {
+        return None;
+    }
+    let script = script?;
+    let markers = [
+        "DFP_DebugDeviceUnlock",
+        "DfpDebugPortSetup",
+        "DebugDeviceUnlock",
+        "DfpDebugPortStart",
+    ];
+    let present: Vec<_> = markers
+        .iter()
+        .filter(|marker| script.has(marker) || script.source.contains(**marker))
+        .copied()
+        .collect();
+    if present.is_empty() {
+        Some(
+            "Secure debug unlock audit: script declares no DebugDeviceUnlock or debug-port unlock step; relying on already-enabled SPIDEN authentication"
+                .into(),
+        )
+    } else {
+        Some(format!(
+            "Secure debug unlock audit: script provides {}",
+            present.join(", ")
+        ))
+    }
 }
 
 fn combine(
@@ -660,6 +702,7 @@ impl<'a> Arm<'a> {
                 loader,
                 &plan.layout,
                 core_may_have_fpu(&settings.core),
+                core_has_cache(&settings.core),
                 |arm| {
                 arm.run_loader(
                     loader,
@@ -1791,6 +1834,7 @@ impl<'a> Arm<'a> {
         loader: &Loader,
         layout: &Layout,
         preserve_fpu: bool,
+        invalidate_cache: bool,
         execute: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         let registers: Vec<_> = (0..=18).chain(std::iter::once(20)).map(Reg::Read).collect();
@@ -1877,6 +1921,11 @@ impl<'a> Arm<'a> {
                     operations.push(Reg::Write(selector, value));
                 }
                 self.regs(&operations)?;
+            }
+            if invalidate_cache {
+                // Invalidate the instruction cache after the loader wrote Flash
+                // so the restored application executes the new image.
+                let _ = self.write_word(0xe000_ef50, 0);
             }
             if let Some(fixed) = loader.fixed.filter(|_| resume_secondary) {
                 self.wire

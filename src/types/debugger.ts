@@ -608,6 +608,7 @@ export type RtosKernelType = 'freertos' | 'zephyr' | 'rt-thread';
 export type RtosTaskState = 'Running' | 'Interrupted' | 'Ready' | 'Blocked' | 'Suspended';
 
 export interface RtosTaskInfo {
+  securityState?: 'secure' | 'non-secure' | 'unknown';
   savedContext?: {frameSp:number; fp?:number; ra?:number};
   id: string;
   name: string;

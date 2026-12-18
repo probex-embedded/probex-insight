@@ -224,7 +224,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
                   >
                     <div className="truncate text-xs font-medium" title={pack.fileName}>{pack.fileName}</div>
                     <div className="truncate text-[10px] text-oz-muted">
-                      {pack.deviceCount} {en ? 'devices' : '个器件'} · {pack.id.slice(0, 10)}
+                      {pack.version ? `v${pack.version} · ` : ''}{pack.deviceCount} {en ? 'devices' : '个器件'} · {pack.id.slice(0, 10)}
                     </div>
                   </button>
                   <button
