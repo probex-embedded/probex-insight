@@ -263,7 +263,7 @@ export async function performTrace(
   const trigger = ((capture.registers[41]! >>> 6) & 7) === 2;
   const { kernel, diagnosis, fault } = final.facts;
   const last = capture.events?.at(-1);
-  const hit = trigger && points.find((p) => !p.size && p.address === capture.registers[32]);
+  const hit = trigger && points.find((p) => !p.size && (p.address & ~1) === (capture.registers[32]! & ~1));
   const watchHit = points.find(
     (p) => !!p.size && capture.events?.some((event) => event.address === p.address),
   );

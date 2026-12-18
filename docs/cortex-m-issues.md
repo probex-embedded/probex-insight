@@ -44,11 +44,11 @@
 | ID | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- |
 | P2-1 | 普通调试统一到 Rust Cortex 引擎 | Fixed | `cortex_debug_arm`、`cortex_bridge.rs`、`desktopCortexDebug` 路由 |
-| P2-2 | GDB RSP Cortex-M 支持（含 RTOS 保存线程上下文） | Fixed | ARM 寄存器/内存/控制/FPB/DWT、17 寄存器 saved-thread 布局、`p` 寄存器边界与 `m` 零长度保护、`arm_gdb_exposes_threads_registers_points_and_saved_contexts` 回放测试 |
+| P2-2 | GDB RSP Cortex-M 支持（含 RTOS 保存线程上下文） | Fixed | ARM 寄存器/内存/控制/FPB/DWT（含 BKPT 软件断点回退）、17 寄存器 saved-thread 布局及 FreeRTOS 保存寄存器、`p`/`m` 边界保护、`arm_gdb_exposes_threads_registers_points_and_saved_contexts` 回放测试 |
 | P2-3 | MCP Cortex-M 调试与控制权限接入 | Fixed | 引擎 halt/hart/revision 状态、`mcpActions` ARM 单步、`runHardwareGoal` ARM 多点/超时/事件循环及 condition/mask/value/task/spBelow 过滤、RAM 恢复 |
 | P2-4 | Live Watch / 周期采样 / SignalWave Cortex-M | Fixed | `capture.ts` ARM STRICT_DUMP、`riscvDebug.ts` ARM 内存读写 |
 | P2-5 | ARMv8-M RTOS 安全任务上下文 | Fixed | `hardwareRtosParser.ts` DSCSR/安全态与 FreeRTOS ARM 解析 |
-| P2-6 | 多核 Cortex AP 选择、切核与停驻/恢复 | Fixed | `cortexTargetAp`、`select_ap`、`switchCore` 停驻状态回读、导入 DFP 同器件处理器分组 `buildImportedCores`、重连显式恢复核 0 |
+| P2-6 | 多核 Cortex AP 选择、切核与停驻/恢复 | Fixed | `cortexTargetAp`、`select_ap`、`switchCore` 停驻状态回读、导入 DFP 同器件处理器分组 `buildImportedCores`、手动 AP 列表覆盖、重连显式恢复核 0 |
 | P2-7 | SWO/ITM 采集链路 | Fixed（硬件线采集 Hardware pending） | `configureSwo`、串口字节解码开关、Semihosting 捕获、`swoCapture.ts` 测试 |
 | P2-8 | 协议向量、半包/部分批处理、Flash 中断、栈回溯对照测试 | Fixed | `arm-protocol-vectors.json`、`truncated_arm_replies_fail_closed_without_retrying`、`arm_batch_failure_reports_partial_completion_without_reissuing`、`mock_hil_cancel_after_erase_aborts_programming_and_restores_state`、`arm-unwind-vectors.json` |
 | P2-9 | UI 支持级别标记（model/catalog/待实板） | Fixed | `CortexPackPicker.tsx`、`ProbeBridgeView.tsx`、`docs/targets.md` |
@@ -77,6 +77,22 @@
 | P3-18 | 导入/ARM 目标的 RTOS 能力标记未显示 | Fixed | `deviceCapabilities.rtos` 对 ARM 架构启用 |
 | P3-19 | reset-halt 未观察到 S_RESET_ST 时仍返回成功 | Fixed | `arm_reset_halt` 强制复位证据、恢复 DEMCR，mock HIL 成功/失败测试 |
 | P3-20 | DFP 包选择异步竞态与删除后陈旧目标清理顺序 | Fixed | `choosing` 互斥、设备按钮禁用、删除后先清理目标再刷新 |
+| P3-21 | ARM 断点仅支持 FPB，RAM/高地址代码或无 FPB 内核无法下断点 | Fixed | `arm_breakpoint_install` BKPT 回退与对齐 RMW 还原、GDB `Z0` 回退、mock HIL 与 ARM GDB 回放测试、断开会话恢复 |
+| P3-22 | ARM MCP 事件列表中间事件缺少栈帧回溯 | Fixed | 每次停机读取寄存器/栈并独立执行 `hardwareFrames`，写入事件 `frames` |
+| P3-23 | `swdTargetSel` 前端字段与 Rust serde 字段不匹配导致 TARGETSEL 静默丢失；DFP 查询超时固定 120s | Fixed | serde `swdTargetSel` 映射、`queryTimeoutMs` 透传到 `DfpInputs.query_timeout`、请求反序列化测试 |
+| P3-24 | TrustZone 挂起 RTOS 任务安全态未知且附加状态帧偏移固定 | Fixed | `parseArmRtosTaskFrame` 识别 0xFEFA125A/B 完整性签名、设置安全态并修正 0x28 附加状态偏移 |
+| P3-25 | GDB ARM 保存线程仅暴露 SP/LR/PC/xPSR，R0–R12 为 x | Fixed | FreeRTOS 保存帧解析 R0–R12/R4–R11/xPSR 并经 `Thread.registers` 传入 `saved_arm` |
+| P3-26 | 引擎烧录前未释放 ARM 断点/重挂接后未恢复用户断点 | Fixed | 烧录前 `clearCortexDebugPoints` 恢复目标状态，重挂接后 `restoreHardwareDebugResources` |
+| P3-27 | 切核/跨 AP 移除断点遗漏、FPB 移除一个断点会关闭其他比较器 | Fixed | 断点表按 session+token 存储并记录 AP、跨 AP 选择/恢复、FPB 删除保留使能；mock HIL 测试 |
+| P3-28 | ARM 监测把无关停机或 DFSR=0 伪造为写事件 | Fixed | 仅在写入值变化或 DWTTRAP 置位时生成写事件 |
+| P3-29 | GDB 断开时未先停核即恢复 ARM 软件断点 | Fixed | 清理阶段对 ARM 软件断点先 halt 再写回原指令 |
+| P3-30 | PRIMASK 读写把 DCRSR 特殊寄存器原始打包值误当 PRIMASK | Fixed | 按 bits[31:24] 解包/打包并写回，虚拟探针同步模拟 |
+| P3-31 | 串口分块字节流按块独立解码 SWO，跨块包丢失 | Fixed | `decodeSwoItmStreamPartial` + `SwoItmStreamDecoder` 保留未完包，新增分块测试 |
+| P3-32 | DFP 查询解析回调异常时未取消等待导致引擎挂起 | Fixed | resolver 抛错时回答 null 取消，避免等待至超时 |
+| P3-33 | FreeRTOS ARM_CM4F R14/S16–S31 帧与栈对齐未解析 | Fixed | 识别保存的 EXC_RETURN/扩展 FP 帧、加入 xPSR 对齐填充，新增测试 |
+| P3-34 | ARM MCP 表达式求值走 RV32 Rust 批量求值，Thumb 目标地址未规范化 | Fixed | TS ARM 本地表达式求值（两阶段目标内存读取）、goal/symbol 地址去除 Thumb 位并测试 |
+| P3-35 | RAM 恢复未运行到 main；原始 ARM 非对齐读写未 RMW | Fixed | 引擎 RAM 恢复完整性校验后运行到 main；raw ARM 读对齐/写 RMW 并增加测试 |
+| P3-36 | 多核切核未迁移断点/观察点；烧录前断点清理在编程租约内被拒 | Fixed | 切核前移除旧 AP 断点/观察点并在新核停驻后重建；清理移至租约获取前 |
 
 ## P4 — 清理与健壮性
 
@@ -89,6 +105,12 @@
 | P4-5 | 文档与代码能力不一致（Cortex-M 旧“未启用”描述） | Fixed | 更新 `docs/targets.md`、`docs/architecture.md`、`docs/hardware-verification.md` |
 | P4-6 | TrustZone 快照注释仍称无法读取当前安全态，与 DSCSR.CDS 实现不符 | Fixed | 更新 `trustZoneSnapshot.ts` 注释 |
 
+## 审阅后已知的剩余模型限制
+
+- 源行对应多个语句的多地址断点在兼容 ARM 路径仍被禁用（仅单地址断点）；需要扩展前端令牌表为每地址槽位。
+- FreeRTOS 帧解析覆盖常见 R4–R11、保存 R14 与扩展 FP 布局；自定义汇编端口/其他 RTOS 保存帧仍需按目标 ABI 扩展。
+- ARM 数据观察点仍无法提供唯一指令级 `writer` 证据（硬件自动暂停未提供退休证据时仅记录停机 PC、前后值和栈帧）。
+
 ## 无法在无硬件环境修复/验证的剩余项（保持“待实板”标注）
 
 - 真实 ProbeX 固件上的 Cortex-M SWO 硬件引脚/TPIU 采集（固件协议无 SWO 流式 opcode；当前提供目标初始化、Semihosting 与串口桥接解码链路）。
@@ -96,5 +118,6 @@
 - 厂商 DFP 包中真实 FLM/DFP 算法序列与目标复位/重新运行流程。
 - 真实 Cortex-M7/M55 等内核上 FLM 写缓冲 `DSB` 语义与缓存维护效果验证（调试器无法代替 CPU 执行 `DSB` 指令）。
 - 真实目标上的 Reset-Halt `DHCSR.S_RESET_ST` 时序与多 AP 切换后的外设状态恢复。
+- ARM 数据观察点触发的指令级 `writer` 证据（无跨指令/退休证据时只能记录停机 PC、写入前后值与栈帧，不能唯一证明写入指令）。
 
 这些项目缺少硬件、固件与厂商包，按 P2 要求保留 `model` / `catalog` / “待实板”标记，未写入已验证记录。

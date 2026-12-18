@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildImportedCores, importedCortexTargets, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
 import { cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
 import type { CortexCatalogDevice } from '../src/engine/cortexEngine';
@@ -159,4 +159,21 @@ test('imported DFP sibling processors are grouped into switchable AP cores', () 
   assert.deepEqual(profile.cores?.map(([ap]) => ap), [3, 0]);
   assert.equal(cortexTargetAp(profile, 0), 0);
   assert.equal(cortexTargetAp(profile, 99), 3);
+});
+
+
+test('manual AP override keeps the selected processor first and rejects bad values', () => {
+  const device: CortexCatalogDevice = {
+    vendor: 'Example', family: 'Dual', name: 'MANUAL_AP', core: 'Cortex-M7', processor: 'CM7',
+    jtagDebug: false, ap: 2,
+    coreProfile: {
+      name: 'Cortex-M7', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'optional', dataWatchpoints: 'full', cpuidPart: 0xc27,
+    },
+    banks: [], hasScript: false, hasDfpFlash: false,
+  };
+  assert.deepEqual(manualImportedCores(device, [0, 3]).map(([ap]) => ap), [2, 0, 3]);
+  assert.match(manualImportedCores(device, [0, 3])[1]![1], /AP0/);
+  assert.deepEqual(manualImportedCores(device, [2]), [[2, 'CM7 · MANUAL_AP (AP2)']]);
+  assert.deepEqual(manualImportedCores(device, [256]), []);
 });

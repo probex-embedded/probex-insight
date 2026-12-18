@@ -609,7 +609,7 @@ export type RtosTaskState = 'Running' | 'Interrupted' | 'Ready' | 'Blocked' | 'S
 
 export interface RtosTaskInfo {
   securityState?: 'secure' | 'non-secure' | 'unknown';
-  savedContext?: {frameSp:number; fp?:number; ra?:number};
+  savedContext?: {frameSp:number; fp?:number; ra?:number; registers?: Record<string, number>};
   id: string;
   name: string;
   tcbAddr: number;

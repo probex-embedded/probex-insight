@@ -193,6 +193,13 @@ impl MockState {
             }
             return;
         }
+        if address == 0xe000_2000 && data.len() == 4 {
+            // FP_CTRL.ENABLE/KEY are writable; NUM_CODE/NUM_LIT are read-only.
+            let mut next = self.read_ram(0xe000_2000, 4);
+            next[0] = (next[0] & !3) | (le32(data, 0) as u8 & 3);
+            self.write_ram(0xe000_2000, &next);
+            return;
+        }
         if address >= FLASH_START
             && address.wrapping_add(data.len() as u32) <= FLASH_START + self.flash.len() as u32
         {
@@ -804,5 +811,75 @@ fn mock_hil_reset_halt_requires_reset_evidence_and_restores_demcr() {
         state.read_ram(0xe000_edfc, 4),
         vec![0, 0, 0, 0],
         "DEMCR must be restored"
+    );
+}
+
+#[test]
+fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    state.lock().unwrap().write_ram(0x2000_0100, &[0x34, 0x12]);
+    let mut arm = probex_cortex::programmer::Arm::from_wire(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: state.clone(),
+        })),
+        1_000_000,
+        ArmLink::Swd,
+        0,
+        None,
+    );
+    let installed = arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000).unwrap();
+    assert_eq!(installed["software"], true);
+    assert_eq!(
+        state.lock().unwrap().read_ram(0x2000_0100, 2),
+        vec![0x00, 0xbe]
+    );
+    // The token lookup is session-scoped, so removal works after switching AP.
+    arm_breakpoint_remove(&mut arm, 9, 1, 7).unwrap();
+    assert_eq!(
+        state.lock().unwrap().read_ram(0x2000_0100, 2),
+        vec![0x34, 0x12]
+    );
+
+    // FPB path still takes precedence when a comparator is available.
+    {
+        let mut state = state.lock().unwrap();
+        state.write_ram(0xe000_2000, &0x10u32.to_le_bytes());
+        state.write_ram(0xe000_2008, &0u32.to_le_bytes());
+    }
+    let installed = arm_breakpoint_install(&mut arm, 9, 0, 8, 0x0800_0100, 1_000_000).unwrap();
+    assert_eq!(installed["software"], false);
+    let encoded = u32::from_le_bytes(
+        state
+            .lock()
+            .unwrap()
+            .read_ram(0xe000_2008, 4)
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(encoded & 1, 1);
+    arm_breakpoint_remove(&mut arm, 9, 0, 8).unwrap();
+    assert_eq!(
+        state.lock().unwrap().read_ram(0xe000_2008, 4),
+        vec![0, 0, 0, 0]
+    );
+
+    // Removing one of two FPB points must not disable the remaining comparator.
+    {
+        let mut state = state.lock().unwrap();
+        state.write_ram(0xe000_2000, &0x20u32.to_le_bytes());
+        state.write_ram(0xe000_2008, &0u32.to_le_bytes());
+        state.write_ram(0xe000_200c, &0u32.to_le_bytes());
+    }
+    arm_breakpoint_install(&mut arm, 9, 0, 10, 0x0800_0100, 1_000_000).unwrap();
+    arm_breakpoint_install(&mut arm, 9, 0, 11, 0x0800_0200, 1_000_000).unwrap();
+    arm_breakpoint_remove(&mut arm, 9, 0, 10).unwrap();
+    let state = state.lock().unwrap();
+    assert_eq!(state.read_ram(0xe000_2008, 4), vec![0, 0, 0, 0]);
+    assert_ne!(state.read_ram(0xe000_200c, 4), vec![0, 0, 0, 0]);
+    let ctrl = u32::from_le_bytes(state.read_ram(0xe000_2000, 4).try_into().unwrap());
+    assert_eq!(
+        ctrl & 1,
+        1,
+        "FPB enable must stay set while another point is active"
     );
 }

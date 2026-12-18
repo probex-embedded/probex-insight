@@ -130,6 +130,7 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
       // A raw TCB stack pointer may still point at a context switch frame.
       pc: t.savedContext ? t.pc : undefined, sp: t.savedContext ? t.sp : undefined,
       fp: t.savedContext?.fp, ra: t.savedContext?.ra,
+      registers: t.savedContext?.registers,
     }));
     return this.internals!.invoke<number>('probex_gdb_update_threads', {
       sessionId: stop.sessionId, revision: stop.revision, hart: stop.hart, threads,

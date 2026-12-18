@@ -32,7 +32,10 @@ export function symbolAddress(elf: ParsedElfImage, target: string, pc: number) {
     (s) => s.sectionIndex && s.name === target && ['FUNC', 'OBJECT'].includes(s.type),
   );
   if (matches.length !== 1) throw Error('Unknown or ambiguous ELF target: ' + target);
-  return matches[0]!.value;
+  const symbol = matches[0]!;
+  return elf.header?.architecture === 'ARM_CORTEX_M' && symbol.type === 'FUNC'
+    ? symbol.value & ~1
+    : symbol.value;
 }
 
 export function layout(elf: ParsedElfImage, v: DwarfVariableDef, address: number, at?: number) {

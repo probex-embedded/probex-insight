@@ -14,6 +14,21 @@ export interface ImportedCortexTarget {
   swdTargetSel?: number;
 }
 
+/** Manual AP list: selected processor first, then the requested extra APs. */
+export function manualImportedCores(
+  selected: CortexCatalogDevice,
+  aps: number[],
+): [number, string][] {
+  const ordered = [selected.ap, ...aps.filter((ap) => ap !== selected.ap)];
+  if (!ordered.every((ap) => Number.isInteger(ap) && ap >= 0 && ap <= 255)) return [];
+  return ordered.map((ap): [number, string] => [
+    ap,
+    ap === selected.ap
+      ? `${selected.processor ?? selected.core} · ${selected.name} (AP${ap})`
+      : `AP${ap} · ${selected.name}`,
+  ]);
+}
+
 /** Put the selected processor first, then expose sibling processors by AP. */
 export function buildImportedCores(
   selected: CortexCatalogDevice,

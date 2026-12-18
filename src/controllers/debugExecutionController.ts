@@ -2,7 +2,7 @@
 import { matchesPoint, makeSourceAnchor, statementLocations } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
-import { packetsFromSwoBytes, semihostingPacketsForHalt } from '../engine/swoCapture';
+import { SwoItmStreamDecoder, semihostingPacketsForHalt } from '../engine/swoCapture';
 import { useI18nStore, workspaceNotice } from '../i18n';
 import { ramPolicy } from '../engine/targetMemory';
 import { dockController } from '../workbench/dockController';
@@ -728,11 +728,13 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
         point: ArmGoalPoint;
         pc: number;
         sp: number;
+        ra: number;
         before: number;
         after: number;
         matched: boolean;
         atUs: number;
         tcb?: number;
+        frames: NonNullable<ObStepCapture['events']>[number]['frames'];
       };
       const timeout = timeoutMs ?? 1200;
       const points: ArmGoalPoint[] = [{ address, writeSize }];
@@ -818,12 +820,37 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
             }
           }
           const atUs = Math.round((performance.now() - startedAt) * 1000);
+          const stopCore = await client.readCoreRegisters().catch(() => undefined);
+          const stopSp = ((stopCore?.SP ?? stopCore?.sp ?? spBefore) >>> 0);
+          const stopRa = ((stopCore?.LR ?? stopCore?.lr ?? 0) >>> 0);
+          let stopFrames: ArmRawEvent['frames'] = [];
+          if (stopCore && stopSp) {
+            const stack = await client.readMemory(stopSp, 256).catch(() => new Uint8Array());
+            if (stack.length) {
+              const elf = useFirmwareStore.getState().elf;
+              const profile = targetProfile(useSessionStore.getState().selectedChipId).cortexEngine;
+              const unwindContext = profile ? {
+                armv8m: profile.architecture.startsWith('armv8'),
+                trustZone: profile.trustZone === 'optional' || profile.trustZone === 'yes',
+              } : undefined;
+              const unwindRegs = { ...stopCore, pc: (stopCore.PC ?? stopCore.pc ?? haltPc) & ~1 };
+              const frames = await hardwareFrames(elf, unwindRegs, stopSp, stack, null, unwindContext)
+                .catch(() => null);
+              stopFrames = (frames ?? []).slice(0, 8).map((frame) => ({
+                function: frame.functionName,
+                pc: frame.address,
+                file: frame.sourceFile,
+                line: frame.sourceLine,
+              }));
+            }
+          }
           const bpHit = points.find(
             (point) => point.writeSize === undefined && (point.address & ~1) === (haltPc & ~1),
           );
           if (bpHit) {
             rawEvents.push({
-              point: bpHit, pc: haltPc, sp: spBefore, before: 0, after: 0, matched: true, atUs,
+              point: bpHit, pc: haltPc, sp: spBefore, ra: stopRa,
+              before: 0, after: 0, matched: true, atUs, frames: stopFrames,
             });
             break;
           }
@@ -835,7 +862,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
             return before !== undefined && after !== undefined && before !== after;
           });
           const triggered = changed.length ? changed
-            : ((lastDfsr & 0x4) !== 0 || lastDfsr === 0 ? [watchPoints[0]!] : []);
+            : ((lastDfsr & 0x4) !== 0 ? [watchPoints[0]!] : []);
           if (!triggered.length) break;
           let stopNow = false;
           for (const point of triggered) {
@@ -861,7 +888,8 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
             const spOk = monitor?.sp_below === undefined || spBefore < monitor.sp_below;
             const matched = conditionOk && valueOk && taskOk && spOk;
             rawEvents.push({
-              point, pc: haltPc, sp: spBefore, before, after, matched, atUs, tcb,
+              point, pc: haltPc, sp: spBefore, ra: stopRa,
+              before, after, matched, atUs, tcb, frames: stopFrames,
             });
             if (matched || rawEvents.length >= (monitor?.limit ?? 1)) {
               stopNow = true;
@@ -905,8 +933,10 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
       const events: NonNullable<ObStepCapture['events']> = rawEvents.map((event, index) => ({
         address: event.point.address,
         at_us: event.atUs,
-        ra: lr,
-        frames: index === rawEvents.length - 1 && event.pc === snapshot.pc ? frames : [],
+        ra: event.ra || lr,
+        frames: event.frames.length
+          ? event.frames
+          : (index === rawEvents.length - 1 && event.pc === snapshot.pc ? frames : []),
         pc: event.pc,
         sp: event.sp,
         tcb: event.tcb,
@@ -1848,10 +1878,12 @@ export function jumpToAddress(addr: number, isData = false): void {
   }
 }
 
+const swoStreamDecoder = new SwoItmStreamDecoder();
+
 /** Feed SWO/ITM bytes from a transport into the RTT terminal SWO view. */
 export function feedSwoTrace(bytes: Uint8Array) {
   if (!bytes.byteLength) return;
-  const packets = packetsFromSwoBytes(bytes);
+  const packets = swoStreamDecoder.push(bytes);
   if (packets.length) {
     useDebugStore.getState().setSwoPackets((prev) => [...prev, ...packets].slice(-500));
   }

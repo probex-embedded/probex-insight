@@ -48,6 +48,11 @@ export abstract class RiscvDebug extends SessionState {
     return cortexTargetAp(targetProfile(this.targetId), this.activeCoreIndex);
   }
 
+  public async clearCortexDebugPoints(): Promise<void> {
+    const engine = this.desktopCortexDebug<Record<string, unknown>>('clear_breakpoints');
+    if (engine) await engine.catch(() => undefined);
+  }
+
   protected desktopCortexDebug<T>(action: string, args: Record<string, unknown> = {}): Promise<T> | undefined {
     if (!(this.transport instanceof ProbeXTauriUsbTransport)) return undefined;
     const sessionId = this.transport.usbSessionId;
@@ -333,7 +338,10 @@ export abstract class RiscvDebug extends SessionState {
       if (vals2.length !== special.length) throw new Error('Incomplete Cortex-M special register reply');
       special.forEach((name, i) => {
         if (vals2[i]!.status !== ProbeXStatus.OK) throw new Error(`Cortex-M register ${name} read failed`);
-        out[name] = vals2[i]!.value >>> 0;
+        // DCRSR selector 0x14 packs PRIMASK in bits [31:24] and CONTROL in [7:0].
+        out[name] = name === 'PRIMASK'
+          ? (vals2[i]!.value >>> 24) & 0xff
+          : vals2[i]!.value >>> 0;
       });
       return out;
     }
@@ -361,16 +369,33 @@ export abstract class RiscvDebug extends SessionState {
       };
       const sel = armSelMap[regName];
       if (sel === undefined) return;
+      let writeValue = cleanVal;
+      if (sel === 0x14) {
+        // Preserve CONTROL/BASEPRI/FAULTMASK while updating PRIMASK bit 24.
+        let packed: number;
+        const engineRead = this.desktopCortexDebug<number[]>('registers');
+        if (engineRead) {
+          packed = (await engineRead)[19] ?? 0;
+        } else {
+          const res = await this.request(
+            ProbeXTunnel.ArmCoreSight,
+            ProbeXArmOp.CORE_REGISTER_BATCH,
+            buildArmCoreRegBatchPayload(active.clockHz, [{ kind: 0, selector: 0x14 }], this.armAp())
+          );
+          packed = parseArmCoreRegBatchResponse(res.payload)[0]?.value ?? 0;
+        }
+        writeValue = ((packed & ~0xff00_0000) | ((cleanVal & 0xff) << 24)) >>> 0;
+      }
       const engine = this.desktopCortexDebug<Record<string, never>>('write_register', {
         selector: sel,
-        value: cleanVal,
+        value: writeValue,
       });
       if (engine) { await engine; return; }
       await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.CORE_REGISTER_BATCH,
         buildArmCoreRegBatchPayload(active.clockHz, [
-          { kind: 1, selector: sel, value: cleanVal },
+          { kind: 1, selector: sel, value: writeValue },
         ], this.armAp())
       );
       return;
@@ -750,13 +775,15 @@ export abstract class RiscvDebug extends SessionState {
         length: byteLen,
       });
       if (engine) return Uint8Array.from(await engine).subarray(0, byteLen);
-      const words = Math.max(1, Math.ceil(byteLen / 4));
+      const aligned = addr & ~3;
+      const offset = addr - aligned;
+      const words = Math.max(1, Math.ceil((offset + byteLen) / 4));
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.MEM_READ,
-        buildArmMemReadPayload(active.clockHz, addr, words, this.armAp())
+        buildArmMemReadPayload(active.clockHz, aligned, words, this.armAp())
       );
-      return res.payload.subarray(0, byteLen);
+      return res.payload.subarray(offset, offset + byteLen);
     }
     return this.readRvMemory(addr, byteLen, ProbeXRiscvOp.READ_MEMORY);
   }
@@ -822,10 +849,24 @@ export abstract class RiscvDebug extends SessionState {
         data: Array.from(data),
       });
       if (engine) { await engine; return; }
+      const aligned = addr & ~3;
+      const offset = addr - aligned;
+      const words = Math.max(1, Math.ceil((offset + data.byteLength) / 4));
+      let bytes = new Uint8Array(words * 4);
+      if (offset !== 0 || data.byteLength % 4 !== 0) {
+        const current = await this.request(
+          ProbeXTunnel.ArmCoreSight,
+          ProbeXArmOp.MEM_READ,
+          buildArmMemReadPayload(active.clockHz, aligned, words, this.armAp())
+        );
+        if (current.payload.byteLength < words * 4) throw new Error('Short ARM read-modify-write reply');
+        bytes.set(current.payload.subarray(0, words * 4));
+      }
+      bytes.set(data, offset);
       await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.MEM_WRITE,
-        buildArmMemWritePayload(active.clockHz, addr, data, this.armAp())
+        buildArmMemWritePayload(active.clockHz, aligned, bytes, this.armAp())
       );
       return;
     }

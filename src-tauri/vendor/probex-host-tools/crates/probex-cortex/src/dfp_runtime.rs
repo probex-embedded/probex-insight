@@ -246,7 +246,12 @@ impl ScriptHost<'_, '_> {
         }
         let (answer, response) = mpsc::channel();
         let started = Instant::now();
-        let wait = Duration::from_secs(120);
+        let wait = self
+            .arm
+            .dfp_files
+            .inputs
+            .query_timeout
+            .unwrap_or(Duration::from_secs(120));
         (self.report)(Progress::Query(DfpQuery {
             kind,
             message: message.to_owned(),

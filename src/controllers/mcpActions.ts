@@ -80,7 +80,8 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     );
     if (fw.isParsingElf || fw.importFailed || matches.length !== 1)
       throw Error(text('当前 ELF 中找不到唯一函数', 'No unique function in the current ELF'));
-    const address = matches[0]!.value;
+    const rawAddress = matches[0]!.value;
+    const address = fw.elf.header.architecture === 'ARM_CORTEX_M' ? rawAddress & ~1 : rawAddress;
     useDebugStore.getState().setFocusAddress(address);
     reveal('code-disasm');
     return { summary: args.symbol + ' @ ' + hex(address), address };

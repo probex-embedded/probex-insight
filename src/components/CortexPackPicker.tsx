@@ -14,6 +14,7 @@ import {
 } from '../engine/cortexEngine';
 import {
   buildImportedCores,
+  manualImportedCores,
   pruneImportedCortexTargets,
   registerImportedCortexTarget,
   type CortexSecurityState,
@@ -34,6 +35,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
   const [supportPath, setSupportPath] = useState('');
   const [imagePath, setImagePath] = useState('');
   const [targetSel, setTargetSel] = useState('');
+  const [apOverride, setApOverride] = useState('');
   const requestSequence = useRef(0);
   const choosing = useRef(false);
 
@@ -103,15 +105,32 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     const state = device.coreProfile.trustZone === 'optional'
       ? security || undefined
       : 'disabled';
+    let manualAps: number[] = [];
+    if (apOverride.trim()) {
+      const parts = apOverride.trim().split(/[,\s]+/).filter(Boolean);
+      const invalid = !parts.length || parts.some((part) => !/^(?:0x[0-9a-f]+|\d+)$/i.test(part));
+      manualAps = invalid ? [] : parts.map((part) => Number(part));
+      if (invalid || manualAps.some((ap) => !Number.isInteger(ap) || ap < 0 || ap > 255)
+          || new Set(manualAps).size !== manualAps.length) {
+        setError(en
+          ? 'AP override must be a comma-separated list of unique APs 0–255 (hex or decimal).'
+          : 'AP 列表必须是 0–255 的唯一整数（支持十六进制/十进制，逗号分隔）。');
+        return;
+      }
+    }
     if (choosing.current) return;
     choosing.current = true;
     try {
       let cores;
-      try {
-        const siblings = await searchCortexCatalog(device.name, 500, targetPackId);
-        cores = buildImportedCores(device, siblings);
-      } catch {
-        cores = buildImportedCores(device, []);
+      if (manualAps.length) {
+        cores = manualImportedCores(device, manualAps);
+      } else {
+        try {
+          const siblings = await searchCortexCatalog(device.name, 500, targetPackId);
+          cores = buildImportedCores(device, siblings);
+        } catch {
+          cores = buildImportedCores(device, []);
+        }
       }
       const target = registerImportedCortexTarget(targetPackId, device, state, {
         supportPath: supportPath || undefined,
@@ -190,6 +209,13 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
           placeholder="TARGETSEL"
           value={targetSel}
           onChange={(event) => setTargetSel(event.target.value)}
+        />
+        <Input
+          className="h-8 w-24 font-mono"
+          title={en ? 'Optional comma-separated AP list (0,1,2)' : '可选 AP 列表（0,1,2）'}
+          placeholder="APs 0,1"
+          value={apOverride}
+          onChange={(event) => setApOverride(event.target.value)}
         />
         <div className="relative flex-1 min-w-[180px]">
           <Search className="w-3.5 h-3.5 text-oz-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />

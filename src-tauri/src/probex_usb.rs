@@ -1158,6 +1158,56 @@ pub async fn probex_debug_state(
     Ok(snapshot)
 }
 
+async fn arm_raw_write_word(
+    state: &ProbeXUsbState,
+    handle: &mut ActiveUsbHandle,
+    ap: u8,
+    clock_hz: u32,
+    address: u32,
+    word: u32,
+) {
+    let mut body = Vec::with_capacity(16);
+    body.extend_from_slice(&clock_hz.to_le_bytes());
+    body.extend_from_slice(&address.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&[ap, 0]);
+    body.extend_from_slice(&word.to_le_bytes());
+    let _ = state.exchange_packet(handle, 3, 0x04, 0, &body, 3000).await;
+}
+
+async fn restore_arm_software_breakpoint(
+    state: &ProbeXUsbState,
+    handle: &mut ActiveUsbHandle,
+    ap: u8,
+    point: crate::cortex_engine::ArmSoftwareBreakpoint,
+) {
+    let aligned = point.address & !3;
+    let offset = (point.address - aligned) as usize;
+    let mut read = Vec::with_capacity(12);
+    read.extend_from_slice(&point.clock_hz.to_le_bytes());
+    read.extend_from_slice(&aligned.to_le_bytes());
+    read.extend_from_slice(&1u16.to_le_bytes());
+    read.extend_from_slice(&[ap, 0]);
+    let Ok(packet) = state.exchange_packet(handle, 3, 0x03, 0, &read, 3000).await else {
+        return;
+    };
+    if packet.len() != 12 || packet[7] != 0 {
+        return;
+    }
+    let mut word = u32::from_le_bytes(packet[8..12].try_into().expect("four bytes"));
+    let mask = 0xffffu32 << (offset * 8);
+    word = (word & !mask) | (u32::from(point.original) << (offset * 8));
+    let mut write = Vec::with_capacity(16);
+    write.extend_from_slice(&point.clock_hz.to_le_bytes());
+    write.extend_from_slice(&aligned.to_le_bytes());
+    write.extend_from_slice(&1u16.to_le_bytes());
+    write.extend_from_slice(&[ap, 0]);
+    write.extend_from_slice(&word.to_le_bytes());
+    let _ = state
+        .exchange_packet(handle, 3, 0x04, 0, &write, 3000)
+        .await;
+}
+
 #[tauri::command]
 pub async fn probex_v2_close(
     session_id: u32,
@@ -1173,6 +1223,14 @@ pub async fn probex_v2_close(
     state.progress.notify_waiters();
     if let Some(mut handle) = guard.take() {
         crate::cortex_engine::abort_queries();
+        for (ap, point) in crate::cortex_engine::take_arm_software_breakpoints(session_id) {
+            restore_arm_software_breakpoint(&state, &mut handle, ap, point).await;
+        }
+        for (ap, register, original, clock_hz) in
+            crate::cortex_engine::take_arm_fpb_breakpoints(session_id)
+        {
+            arm_raw_write_word(&state, &mut handle, ap, clock_hz, register, original).await;
+        }
         crate::cortex_engine::clear_arm_breakpoints(session_id);
         let cleanup = session::clear(&state, &mut handle).await;
         let restored = secondary_core::restore(&state, &mut handle).await;

@@ -2335,6 +2335,19 @@ test('MCP Cortex-M session and step use the ARM debug state and complete', async
     assert.ok('pc' in result && result.pc === '0x08000102');
     assert.ok('stepCompleted' in result && result.stepCompleted);
     assert.ok('registers' in result && result.registers.PC === '0x08000102');
+    const afterStep = await performMcp({ ...request, name: 'insight_session' }, active);
+    assert.ok('stopId' in afterStep && afterStep.stopId);
+    const evaluate = await performMcp({
+      ...request,
+      name: 'insight_evaluate',
+      args: { ...request.args, stopId: afterStep.stopId, expressions: ['$sp', '*0x20000000'] },
+    }, active);
+    const evaluated = (evaluate as { items?: Array<{ ok?: boolean; value?: number }> }).items;
+    assert.equal(evaluated?.length, 2);
+    assert.equal(evaluated?.[0]?.ok, true);
+    assert.equal(evaluated?.[0]?.value, 0x2000_1000);
+    assert.equal(evaluated?.[1]?.ok, true);
+    assert.equal(evaluated?.[1]?.value, 0);
   } finally {
     cancelTaskRefresh();
     telemetryBus.controlEpoch = epoch;

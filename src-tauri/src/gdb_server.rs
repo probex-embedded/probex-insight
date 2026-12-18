@@ -624,6 +624,7 @@ impl Target for GdbUsb<'_> {
 #[derive(Default)]
 struct GdbSessionContext {
     rv_points: HashMap<(u8, u32, u32), Vec<u8>>,
+    arm_sw_points: HashMap<(u8, u32), u16>,
     awaiting_stop: bool,
     thread_aware: bool,
     selected_thread: u32,
@@ -924,16 +925,49 @@ async fn handle_gdb_command(
             if kind > 4 {
                 return "E01".into();
             }
-            if install && ctx.rv_points.contains_key(&key) {
-                return "OK".into();
+            if install {
+                if ctx.rv_points.contains_key(&key)
+                    || (kind == 0 && ctx.arm_sw_points.contains_key(&(kind, addr & !1)))
+                {
+                    return "OK".into();
+                }
+                return match usb.arm_point(install, kind, addr, size).await {
+                    Ok(()) => {
+                        ctx.rv_points.insert(key, Vec::new());
+                        "OK".into()
+                    }
+                    Err(_) if kind == 0 => {
+                        let address = addr & !1;
+                        let Ok(original) = usb.read_memory(address, 2).await else {
+                            return "E0E".into();
+                        };
+                        if original.len() != 2
+                            || usb.write_memory(address, &[0x00, 0xbe]).await.is_err()
+                        {
+                            return "E0E".into();
+                        }
+                        ctx.arm_sw_points.insert(
+                            (kind, address),
+                            u16::from_le_bytes([original[0], original[1]]),
+                        );
+                        "OK".into()
+                    }
+                    Err(_) => "E0E".into(),
+                };
+            }
+            let software_key = (kind, addr & !1);
+            if let Some(original) = ctx.arm_sw_points.remove(&software_key) {
+                return match usb
+                    .write_memory(software_key.1, &original.to_le_bytes())
+                    .await
+                {
+                    Ok(()) => "OK".into(),
+                    Err(_) => "E0E".into(),
+                };
             }
             return match usb.arm_point(install, kind, addr, size).await {
                 Ok(()) => {
-                    if install {
-                        ctx.rv_points.insert(key, Vec::new());
-                    } else {
-                        ctx.rv_points.remove(&key);
-                    }
+                    ctx.rv_points.remove(&key);
                     "OK".into()
                 }
                 Err(_) => "E0E".into(),
@@ -1173,11 +1207,16 @@ async fn serve_session(
     // If a client disappears with owned points, recover them before releasing
     // execution. Never resume an ambiguous stop on the client's behalf.
     let mut clean = true;
-    if ctx.rv_points.values().any(|r| !r.is_empty()) && !matches!(usb.control(6).await, Ok(true)) {
+    if (ctx.rv_points.values().any(|r| !r.is_empty()) || !ctx.arm_sw_points.is_empty())
+        && !matches!(usb.control(6).await, Ok(true))
+    {
         clean = matches!(usb.control(1).await, Ok(true));
     }
     if usb.arm_config().is_some() {
         usb.arm_clear_points().await;
+        for ((_, address), original) in &ctx.arm_sw_points {
+            let _ = usb.write_memory(*address, &original.to_le_bytes()).await;
+        }
     }
     for remove in ctx.rv_points.values() {
         if remove.is_empty() {
