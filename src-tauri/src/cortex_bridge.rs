@@ -868,6 +868,77 @@ mod tests {
         assert_eq!(data, [1, 2, 3, 4]);
     }
 
+    fn decode_hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&text[index..index + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn arm_memory_and_register_payloads_match_shared_firmware_vectors() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/arm-protocol-vectors.json"
+        ))
+        .unwrap();
+        let read = &fixture["memRead"];
+        let clock = read["clockHz"].as_u64().unwrap() as u32;
+        let address = read["address"].as_u64().unwrap() as u32;
+        let ap = read["ap"].as_u64().unwrap() as u8;
+        let words = read["words"].as_u64().unwrap() as u32;
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 2, 3, 4, 5, 6, 7, 8])],
+        });
+        bridge.arm_mem_read(clock, ap, address, words).unwrap();
+        assert_eq!(
+            bridge.exchange.seen[0].2,
+            decode_hex(read["hex"].as_str().unwrap())
+        );
+
+        let write = &fixture["memWrite"];
+        let data: Vec<u8> = write["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_u64().unwrap() as u8)
+            .collect();
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![])],
+        });
+        bridge
+            .arm_mem_write(
+                write["clockHz"].as_u64().unwrap() as u32,
+                write["ap"].as_u64().unwrap() as u8,
+                write["address"].as_u64().unwrap() as u32,
+                &data,
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.exchange.seen[0].2,
+            decode_hex(write["hex"].as_str().unwrap())
+        );
+
+        let core = &fixture["coreRegRead"];
+        let selector = core["selector"].as_u64().unwrap() as u8;
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 0, 4, 0, 0, 0])],
+        });
+        bridge
+            .arm_core_registers_batch(
+                core["clockHz"].as_u64().unwrap() as u32,
+                core["ap"].as_u64().unwrap() as u8,
+                &[ArmCoreRegOp::Read(selector)],
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.exchange.seen[0].2,
+            decode_hex(core["hex"].as_str().unwrap())
+        );
+    }
+
     #[test]
     fn swj_pins_use_the_firmware_drive_and_sample_layout() {
         let mut bridge = CortexWireBridge::new(Fake {

@@ -1118,7 +1118,8 @@ mod tests {
         assert!(validate_security_state("M33", "Cortex-M33", Some(0), Some("secure")).is_ok());
         assert!(validate_security_state("M33", "Cortex-M33", None, Some("secure")).is_err());
         assert!(validate_security_state("M3", "Cortex-M3", Some(0), Some("non-secure")).is_err());
-        assert!(validate_security_state("Star", "STAR-MC1", Some(0), Some("disabled")).is_err());
+        assert!(validate_security_state("M42", "Cortex-M42", Some(0), Some("disabled")).is_ok());
+        assert!(validate_security_state("Mystery", "MysteryCore", Some(0), Some("disabled")).is_err());
     }
 
     #[test]

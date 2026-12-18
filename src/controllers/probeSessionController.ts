@@ -988,9 +988,16 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
   cancelTaskRefresh();
   client.cancelMonitor();
   try {
-    const state = await client.selectTargetCore(index);
-    if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
+    const arm = client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M';
     const dbg = useDebugStore.getState();
+    if (arm) {
+      if (dbg.status === 'running') await client.halt(false);
+      await client.selectTargetCore(index);
+      if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
+      await client.halt(false).catch(() => undefined);
+    }
+    const state = arm ? { halted: true } : await client.selectTargetCore(index);
+    if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
     if (state) {
       // The same local address can refer to entirely different bytes on another hart.
       const cache = telemetryBus.resetSnapshotCache(useFirmwareStore.getState().elf);

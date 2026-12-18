@@ -1238,35 +1238,43 @@ impl<'a> Arm<'a> {
     }
 
     pub fn check_core(&mut self, name: &str) -> Result<(), String> {
-        let part = (self.word(CPUID)? >> 4) & 0xfff;
+        let cpuid = self.word(CPUID)?;
+        let implementer = (cpuid >> 24) as u8;
+        let part = ((cpuid >> 4) & 0xfff) as u16;
         let name = name.to_ascii_uppercase();
         let expected = [
-            ("M0+", 0xc60),
-            ("M0", 0xc20),
-            ("M1", 0xc21),
-            ("M3", 0xc23),
-            ("M4", 0xc24),
-            ("M7", 0xc27),
-            ("M23", 0xd20),
-            ("M33", 0xd21),
-            ("M35P", 0xd31),
-            ("M55", 0xd22),
-            ("M85", 0xd23),
-            ("M52", 0xd24),
+            ("M0+", (0x41, 0xc60)),
+            ("M0", (0x41, 0xc20)),
+            ("M1", (0x41, 0xc21)),
+            ("M3", (0x41, 0xc23)),
+            ("M4", (0x41, 0xc24)),
+            ("M7", (0x41, 0xc27)),
+            ("M23", (0x41, 0xd20)),
+            ("M33", (0x41, 0xd21)),
+            ("M35P", (0x41, 0xd31)),
+            ("M55", (0x41, 0xd22)),
+            ("M85", (0x41, 0xd23)),
+            ("M52", (0x63, 0xd24)),
+            ("M42", (0x63, 0xd25)),
+            ("STAR-MC1", (0x63, 0x132)),
+            ("STAR-MC2", (0x63, 0xd24)),
+            ("STAR-MC3", (0x63, 0xd25)),
         ];
         let family = name
             .strip_prefix("CORTEX-")
             .or_else(|| name.strip_prefix("JLINK_CORE_CORTEX_"))
-            .unwrap_or("");
-        if let Some((_, id)) = expected.iter().find(|(model, _)| family == *model) {
-            if part != *id {
+            .unwrap_or(&name);
+        if let Some((_, (impl_expected, part_expected))) =
+            expected.iter().find(|(model, _)| family == *model)
+        {
+            if implementer != *impl_expected || part != *part_expected {
                 return Err(format!(
-                    "Cortex core mismatch: {name}, CPUID part {part:#05x}"
+                    "Cortex core mismatch: {name}, CPUID implementer {implementer:#04x} part {part:#05x}"
                 ));
             }
         } else if name.starts_with("CORTEX-M") || name.starts_with("STAR-MC") {
             return Err(format!(
-                "Core identity for {name} is not verified by this engine (CPUID part {part:#05x}); refusing to program"
+                "Core identity for {name} is not verified by this engine (CPUID implementer {implementer:#04x} part {part:#05x}); refusing to program"
             ));
         }
         Ok(())

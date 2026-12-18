@@ -1,0 +1,33 @@
+{
+  "classic": {
+    "lr": 4294967289,
+    "armv8m": false,
+    "trustZone": false,
+    "frameSize": 32,
+    "pcOffset": 24,
+    "lrOffset": 20,
+    "xpsrOffset": 28,
+    "stackPc": 134217985,
+    "stackLr": 134218241,
+    "expectedPc": 134217984,
+    "expectedLr": 134218240,
+    "expectedSp": 536870944
+  },
+  "trustZone": {
+    "lr": 4294967261,
+    "armv8m": true,
+    "trustZone": true,
+    "additionalState": 40,
+    "frameSize": 72,
+    "pcOffset": 64,
+    "lrOffset": 60,
+    "xpsrOffset": 68,
+    "signatureOffset": 32,
+    "signature": 4277801562,
+    "stackPc": 134217985,
+    "stackLr": 134218241,
+    "expectedPc": 134217984,
+    "expectedLr": 134218240,
+    "expectedSp": 536870984
+  }
+}

@@ -2183,6 +2183,49 @@ mod tests {
         assert!(arm_integrity_signature_valid(ARM_NONSECURE_INTEGRITY_SIGNATURE));
         assert!(!arm_integrity_signature_valid(0));
     }
+
+    #[test]
+    fn native_arm_unwind_matches_shared_ts_frame_vectors() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/arm-unwind-vectors.json"))
+                .unwrap();
+        for key in ["classic", "trustZone"] {
+            let vector = &fixture[key];
+            let lr = vector["lr"].as_u64().unwrap() as u32;
+            let context = ArmUnwindContext {
+                armv8m: vector["armv8m"].as_bool().unwrap(),
+                trust_zone: vector["trustZone"].as_bool().unwrap(),
+            };
+            let frame_size = vector["frameSize"].as_u64().unwrap() as u32;
+            let pc_offset = vector["pcOffset"].as_u64().unwrap() as u32;
+            let lr_offset = vector["lrOffset"].as_u64().unwrap() as u32;
+            let xpsr_offset = vector["xpsrOffset"].as_u64().unwrap() as u32;
+            let mut stack = vec![0u8; frame_size as usize];
+            if let Some(signature) = vector.get("signature") {
+                let offset = vector["signatureOffset"].as_u64().unwrap() as usize;
+                stack[offset..offset + 4]
+                    .copy_from_slice(&(signature.as_u64().unwrap() as u32).to_le_bytes());
+            }
+            stack[pc_offset as usize..pc_offset as usize + 4]
+                .copy_from_slice(&(vector["stackPc"].as_u64().unwrap() as u32).to_le_bytes());
+            stack[lr_offset as usize..lr_offset as usize + 4]
+                .copy_from_slice(&(vector["stackLr"].as_u64().unwrap() as u32).to_le_bytes());
+            stack[xpsr_offset as usize..xpsr_offset as usize + 4].copy_from_slice(&0u32.to_le_bytes());
+            let mut image = Image {
+                arm: true,
+                ..Default::default()
+            };
+            image.code.insert(0x0800_0000, vec![0x00, 0xbf, 0x00, 0xbf]);
+            image.code.insert(0x0800_1000, vec![0x00, 0xbf, 0x00, 0xbf]);
+            let mut regs = [None; 32];
+            regs[13] = Some(0x2000_0000);
+            regs[14] = Some(lr);
+            let stop = image.stop_with_context(0x0800_0000, regs, &stack, context);
+            assert!(stop.frames.len() >= 2, "{key}: {:?}", stop.frames);
+            assert_eq!(stop.frames[1].address, vector["expectedPc"].as_u64().unwrap() as u32);
+            assert_eq!(stop.frames[1].sp, vector["expectedSp"].as_u64().unwrap() as u32);
+        }
+    }
 }
 
 #[cfg(test)]
