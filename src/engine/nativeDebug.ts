@@ -62,7 +62,11 @@ export async function hardwareFrameBatch(
     if (arm) regs[14] = registers.LR ?? null;
     return { pc: pc >>> 0, regs, stack: Array.from(bytes) };
   });
-  const stops = await host()!.invoke<NativeStop[]>('probex_debug_stops', { id, contexts });
+  const stops = await host()!.invoke<NativeStop[]>('probex_debug_stops', {
+    id,
+    contexts,
+    context: unwindContext,
+  });
   if (stops.length !== contexts.length || stops.some((s, i) => s.id !== id || s.pc !== contexts[i]!.pc))
     throw Error('Unwind context mismatch');
   return stops.map(stop => stop.frames);
