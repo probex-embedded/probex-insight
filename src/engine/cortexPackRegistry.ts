@@ -7,10 +7,35 @@ export interface ImportedCortexTarget {
   id: string;
   packId: string;
   device: CortexCatalogDevice;
+  cores?: readonly [number, string][];
   securityState?: CortexSecurityState;
   supportPath?: string;
   imagePath?: string;
   swdTargetSel?: number;
+}
+
+/** Put the selected processor first, then expose sibling processors by AP. */
+export function buildImportedCores(
+  selected: CortexCatalogDevice,
+  siblings: CortexCatalogDevice[],
+): [number, string][] {
+  const group = siblings.filter(
+    (device) => device.vendor === selected.vendor && device.name === selected.name,
+  );
+  if (!group.some((device) => device.ap === selected.ap && device.core === selected.core)) {
+    group.push(selected);
+  }
+  const byAp = new Map<number, CortexCatalogDevice>();
+  for (const device of [selected, ...group]) {
+    if (!byAp.has(device.ap)) byAp.set(device.ap, device);
+  }
+  const label = (device: CortexCatalogDevice) =>
+    `${device.processor ? `${device.processor} (${device.core})` : device.core} · ${device.name} (AP${device.ap})`;
+  return [selected, ...group]
+    .filter((device, index, list) =>
+      byAp.get(device.ap) === device && list.findIndex((item) => item.ap === device.ap) === index,
+    )
+    .map((device): [number, string] => [device.ap, label(device)]);
 }
 
 const STORAGE_KEY = 'probex-cortex-pack-targets';
@@ -64,11 +89,12 @@ export function registerImportedCortexTarget(
   device: CortexCatalogDevice,
   securityState?: CortexSecurityState,
   paths: { supportPath?: string; imagePath?: string; swdTargetSel?: number } = {},
+  cores?: readonly [number, string][],
 ) {
   load();
   const id = targetId(packId, device, securityState);
   const target: ImportedCortexTarget = {
-    id, packId, device: { ...device, packId }, securityState,
+    id, packId, device: { ...device, packId }, cores, securityState,
     supportPath: paths.supportPath, imagePath: paths.imagePath, swdTargetSel: paths.swdTargetSel,
   };
   targets.set(id, target);

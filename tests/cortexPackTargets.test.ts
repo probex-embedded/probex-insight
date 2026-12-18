@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { importedCortexTargets, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { buildImportedCores, importedCortexTargets, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
 import { cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
 import type { CortexCatalogDevice } from '../src/engine/cortexEngine';
@@ -130,4 +130,33 @@ test('imported Cortex devices expose their default AP and accept ARM ELF segment
   assert.equal(segments.length, 1);
   assert.equal(segments[0]!.address, 0x0800_0000);
   assert.deepEqual(Array.from(segments[0]!.data), [1, 2, 3, 4]);
+});
+
+
+test('imported DFP sibling processors are grouped into switchable AP cores', () => {
+  const base: CortexCatalogDevice = {
+    vendor: 'Example', family: 'Dual', name: 'MULTI', core: 'Cortex-M7', processor: 'CM7',
+    jtagDebug: false, ap: 0,
+    coreProfile: {
+      name: 'Cortex-M7', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'optional', dataWatchpoints: 'full', cpuidPart: 0xc27,
+    },
+    banks: [{ name: 'Main', start: 0x0800_0000, size: 262144, default: true }],
+    hasScript: false, hasDfpFlash: false, packId: 'e'.repeat(64),
+  };
+  const sibling: CortexCatalogDevice = {
+    ...base, core: 'Cortex-M4', processor: 'CM4', ap: 3,
+    coreProfile: {
+      name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24,
+    },
+  };
+  const cores = buildImportedCores(sibling, [base, sibling]);
+  assert.deepEqual(cores.map(([ap]) => ap), [3, 0]);
+  assert.match(cores[0]![1], /CM4.*AP3/);
+  const target = registerImportedCortexTarget('e'.repeat(64), sibling, 'disabled', {}, cores);
+  const profile = targetProfile(target.id);
+  assert.deepEqual(profile.cores?.map(([ap]) => ap), [3, 0]);
+  assert.equal(cortexTargetAp(profile, 0), 0);
+  assert.equal(cortexTargetAp(profile, 99), 3);
 });

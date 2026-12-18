@@ -269,7 +269,7 @@ export async function disconnectProbeX(): Promise<void> {
   await closing?.catch((err) => useUiStore.getState().setErrorBanner(String(err)));
 }
 
-export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void {
+export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): void {
   if (link === 'virtual-v2') return requireHardware();
   if (useFirmwareStore.getState().isParsingElf) return;
   const sessState = useSessionStore.getState();

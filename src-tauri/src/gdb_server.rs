@@ -334,6 +334,9 @@ async fn arm_read_memory(
     addr: u32,
     len: usize,
 ) -> Result<Vec<u8>, String> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
     let config = usb.arm_config().ok_or("Not an ARM target")?;
     let start = addr & !3;
     let extra = (addr - start) as usize;
@@ -839,12 +842,18 @@ async fn handle_gdb_command(
             let Some(n) = rsp::number(&cmd[1..]) else {
                 return "E01".into();
             };
+            let limit = if usb.arm_config().is_some() { 16 } else { 32 };
             match n {
-                0..=32 => Some(n as usize),
+                0..=32 if n <= limit => Some(n as usize),
                 _ => return "E01".into(),
             }
         };
-        if let Some(saved) = threads.saved(ctx.selected_thread, idx) {
+        let saved = if usb.arm_config().is_some() {
+            threads.saved_arm(ctx.selected_thread, idx)
+        } else {
+            threads.saved(ctx.selected_thread, idx)
+        };
+        if let Some(saved) = saved {
             return saved;
         }
         let Some(regs) = usb.registers().await else {

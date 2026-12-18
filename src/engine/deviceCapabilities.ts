@@ -68,6 +68,6 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     // Newly added catalog profiles remain experimental until hardware qualification.
     gdbFlashExperimental: gdbFlash && id !== 'hpm5100evk',
     gdb: attached && session?.link === 'tauri-usb' && (!!profile.memory || !!engine) && runControl,
-    rtos: attached && !!profile.rtosAbi,
+    rtos: attached && (!!profile.rtosAbi || active?.arch === 'ARM_CORTEX_M'),
   };
 }

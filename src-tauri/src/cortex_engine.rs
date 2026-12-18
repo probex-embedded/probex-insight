@@ -143,6 +143,53 @@ fn pump_debug(
     Ok(())
 }
 
+/// Reset the Cortex-M core via SYSRESETREQ, require S_RESET_ST evidence and
+/// halt at the reset vector. The DEMCR bit is restored on both paths.
+fn arm_reset_halt(
+    arm: &mut probex_cortex::programmer::Arm<'_>,
+    timeout: std::time::Duration,
+) -> Result<u32, String> {
+    let demcr = arm.word(0xe000_edfc)?;
+    arm.write_word(0xe000_edfc, demcr | 1)?; // VC_CORERESET
+    arm.write_word(0xe000_ed30, 0x1f)?; // clear DFSR
+    let reset_write = arm.write_word(0xe000_ed0c, 0x05fa_0004); // AIRCR SYSRESETREQ
+    let deadline = std::time::Instant::now() + timeout;
+    let mut saw_reset = false;
+    let mut reset_error = None;
+    loop {
+        match arm.word(0xe000_edf0) {
+            Ok(dhcsr) => {
+                if dhcsr & (1 << 25) != 0 {
+                    saw_reset = true;
+                    break;
+                }
+            }
+            Err(error) => reset_error = Some(error),
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let restored = arm.write_word(0xe000_edfc, demcr);
+    if !saw_reset {
+        let _ = restored;
+        let detail = reset_write
+            .err()
+            .or(reset_error)
+            .unwrap_or_else(|| "DHCSR.S_RESET_ST did not assert".into());
+        return Err(format!("Cortex reset did not complete: {detail}"));
+    }
+    restored?;
+    arm.halt()?;
+    Ok(arm
+        .regs(&[probex_core::ArmCoreRegOp::Read(15)])?
+        .first()
+        .copied()
+        .unwrap_or(0)
+        & !1)
+}
+
 /// Execute one Cortex-M debug operation through the Rust host-tools engine.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -248,36 +295,7 @@ pub async fn cortex_debug_arm(
                         (serde_json::json!({ "ap": ap }), None)
                     }
                     "reset_halt" => {
-                        let demcr = arm.word(0xe000_edfc)?;
-                        arm.write_word(0xe000_edfc, demcr | 1)?; // VC_CORERESET
-                        arm.write_word(0xe000_ed30, 0x1f)?; // clear DFSR
-                        let _ = arm.write_word(0xe000_ed0c, 0x05fa_0004); // AIRCR SYSRESETREQ
-                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                        let mut saw_reset = false;
-                        let mut reset_error = None;
-                        loop {
-                            match arm.word(0xe000_edf0) {
-                                Ok(dhcsr) => {
-                                    if dhcsr & (1 << 25) != 0 {
-                                        saw_reset = true;
-                                        break;
-                                    }
-                                }
-                                Err(error) => reset_error = Some(error),
-                            }
-                            if std::time::Instant::now() >= deadline {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(5));
-                        }
-                        if !saw_reset {
-                            if let Some(error) = reset_error {
-                                return Err(format!("Cortex reset did not complete: {error}"));
-                            }
-                        }
-                        arm.write_word(0xe000_edfc, demcr)?;
-                        arm.halt()?;
-                        let pc = arm.regs(&[ArmCoreRegOp::Read(15)])?.first().copied().unwrap_or(0) & !1;
+                        let pc = arm_reset_halt(&mut arm, std::time::Duration::from_secs(3))?;
                         (serde_json::json!({ "pc": pc }), Some(Target::Halted))
                     }
                     "install_breakpoint" => {

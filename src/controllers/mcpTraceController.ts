@@ -220,8 +220,6 @@ export async function performTrace(
     }
   }
   if (new Set(points.map((p) => p.address)).size !== points.length) throw Error('Duplicate trigger address');
-  if (armMemory && points.length > 1)
-    throw Error('Cortex-M monitor currently supports one primary breakpoint or watchpoint');
   const counter = health ? writeTarget(elf, undefined, args.counter!, chip, hart) : undefined;
   if (health && !client.features.progbuf && !armMemory) throw Error('Program Buffer required');
   if (health && !counter) throw Error('Expected a global RAM counter');
@@ -241,7 +239,7 @@ export async function performTrace(
         current_tcb: watch ? rtos?.currentTaskPointerAddress : undefined,
       }
     : undefined;
-  const running = runHardwareGoal(address, Number(stopId.split('/')[2]), watch?.size, timeoutMs, armMemory ? undefined : plan);
+  const running = runHardwareGoal(address, Number(stopId.split('/')[2]), watch?.size, timeoutMs, plan);
   const cancel = () => client.cancelMonitor();
   setCancel(cancel);
   const capture = await running.finally(() => setCancel());
@@ -266,6 +264,12 @@ export async function performTrace(
   const { kernel, diagnosis, fault } = final.facts;
   const last = capture.events?.at(-1);
   const hit = trigger && points.find((p) => !p.size && p.address === capture.registers[32]);
+  const watchHit = points.find(
+    (p) => !!p.size && capture.events?.some((event) => event.address === p.address),
+  );
+  const effectiveWatch = watch ?? (
+    watchHit ? { target: watchHit.target, address: watchHit.address, size: watchHit.size! } : undefined
+  );
   const reason = capture.timed_out
     ? 'timeout'
     : hit
@@ -274,7 +278,7 @@ export async function performTrace(
           ? 'exception'
           : 'unconfirmed_handler'
         : 'breakpoint'
-      : watch
+      : effectiveWatch
         ? capture.write_completed
           ? last && !last.matched
             ? 'event_limit'

@@ -143,6 +143,33 @@ impl Threads {
             None => (0..33).map(word).collect(),
         })
     }
+
+    /// Saved thread context in the 17 ARM Cortex-M register order.
+    pub fn saved_arm(&self, id: u32, index: Option<usize>) -> Option<String> {
+        if self.can_run(id) {
+            return None;
+        }
+        let Some(t) = self.tasks.iter().find(|t| t.id == id) else {
+            return Some("E01".into());
+        };
+        if index.is_some_and(|i| i >= 17) {
+            return Some("E01".into());
+        }
+        let word = |i| {
+            match i {
+                13 => t.sp,
+                14 => t.ra,
+                15 => t.pc.map(|pc| pc & !1),
+                16 => Some(0x0100_0000),
+                _ => None,
+            }
+            .map_or_else(|| "xxxxxxxx".into(), |v| bytes_to_hex(&v.to_le_bytes()))
+        };
+        Some(match index {
+            Some(i) => word(i),
+            None => (0..17).map(word).collect(),
+        })
+    }
 }
 
 #[test]
@@ -173,4 +200,22 @@ fn saved_thread_is_not_current_hart() {
     assert!(t.validate().is_err());
     t.tasks.clear();
     assert_eq!(t.saved(sel, None).unwrap(), "E01");
+}
+
+#[test]
+fn saved_arm_thread_uses_cortex_m_register_order() {
+    let t = Threads {
+        tasks: serde_json::from_str(
+            r#"[{"id":48,"name":"Worker","state":"Blocked","pc":512,"sp":4096,"ra":511}]"#,
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+    assert_eq!(t.saved_arm(48, Some(15)).unwrap(), "00020000");
+    assert_eq!(t.saved_arm(48, Some(13)).unwrap(), "00100000");
+    assert_eq!(t.saved_arm(48, Some(14)).unwrap(), "ff010000");
+    assert_eq!(t.saved_arm(48, Some(16)).unwrap(), "00000001");
+    assert_eq!(t.saved_arm(48, Some(17)).unwrap(), "E01");
+    assert_eq!(t.saved_arm(48, None).unwrap().len(), 17 * 8);
+    assert_eq!(t.saved_arm(1, None), None);
 }

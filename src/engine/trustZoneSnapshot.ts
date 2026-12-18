@@ -34,10 +34,9 @@ function row(name: string, value: number, bitFields?: RegisterBitField[]): Regis
 }
 
 /**
- * Decode only registers that are observable through the selected halted view.
- * The current execution security state is deliberately not guessed: ARMv8-M
- * has no single generic register that reports it, and banked registers depend
- * on the security view used by the debug access port.
+ * Decode only registers observable through the selected halted view. The
+ * current execution security state comes from DSCSR.CDS; banked registers
+ * depend on the security view used by the debug access port.
  */
 export function decodeTrustZoneSnapshot(reads: TrustZoneReads): RegisterInfo[] {
   const rows: RegisterInfo[] = [];
