@@ -456,10 +456,14 @@ async fn arm_gdb_exposes_threads_registers_points_and_saved_contexts() {
         let live = send_rsp_command(&mut client, "g").await;
         assert_eq!(live.len(), 17 * 8);
         assert_eq!(&live[15 * 8..16 * 8], "00010008");
+        assert_eq!(send_rsp_command(&mut client, "pf").await, "00010008");
+        assert_eq!(send_rsp_command(&mut client, "p10").await, "00000001");
+        assert_eq!(send_rsp_command(&mut client, "p11").await, "E01");
         assert_eq!(
             send_rsp_command(&mut client, "m8000000,4").await,
             "00000000"
         );
+        assert_eq!(send_rsp_command(&mut client, "m8000000,0").await, "E01");
         assert_eq!(send_rsp_command(&mut client, "Z0,8000100,4").await, "OK");
         assert_eq!(send_rsp_command(&mut client, "z0,8000100,4").await, "OK");
         assert_eq!(send_rsp_command(&mut client, "D").await, "OK");

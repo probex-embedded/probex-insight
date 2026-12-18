@@ -261,7 +261,7 @@ export async function disconnectProbeX(): Promise<void> {
   await closing?.catch((err) => useUiStore.getState().setErrorBanner(String(err)));
 }
 
-export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void {
+export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): void {
   if (link === 'virtual-v2') return requireHardware();
   if (useFirmwareStore.getState().isParsingElf) return;
   const sessState = useSessionStore.getState();
@@ -459,8 +459,8 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void 
         await client.attachTransport(attach.kind, clockHz);
         const coreIds = targetProfile(chipId).cores?.map(([id]) => id);
         const desiredCore = coreIds?.length
-          ? (resumeCore && coreIds.includes(resumeCore) ? resumeCore : coreIds[0]!)
-          : resumeCore;
+          ? (resumeCore !== undefined && coreIds.includes(resumeCore) ? resumeCore : coreIds[0]!)
+          : (resumeCore ?? 0);
         if (desiredCore !== client.getActiveCoreIndex()) await client.selectTargetCore(desiredCore);
         useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
         await restoreHardwareDebugResources(client);

@@ -54,10 +54,38 @@ struct MockState {
     cpuid: u32,
     csw: u32,
     csw_writes: Vec<u32>,
+    reset_st: bool,
+    ignore_reset: bool,
     loader: LoaderShape,
     init_calls: usize,
     erase_calls: usize,
     program_calls: usize,
+}
+
+impl Default for MockState {
+    fn default() -> Self {
+        Self {
+            flash: vec![0xff; FLASH_SIZE],
+            ram: HashMap::new(),
+            regs: [0; 128],
+            primask: 0,
+            halted: false,
+            debug_enabled: false,
+            dfsr: 0,
+            code_base: None,
+            dauthstatus: 0,
+            ap_idr: 0x0477_0035,
+            cpuid: CPUID_M4,
+            csw: 0x6300_0052,
+            csw_writes: Vec::new(),
+            reset_st: false,
+            ignore_reset: false,
+            loader: LoaderShape::default(),
+            init_calls: 0,
+            erase_calls: 0,
+            program_calls: 0,
+        }
+    }
 }
 
 impl MockState {
@@ -76,6 +104,8 @@ impl MockState {
             cpuid: CPUID_M4,
             csw: 0x6300_0052,
             csw_writes: Vec::new(),
+            reset_st: false,
+            ignore_reset: false,
             loader: LoaderShape {
                 init: loader.init,
                 uninit: loader.uninit,
@@ -118,6 +148,9 @@ impl MockState {
             if self.halted {
                 dhcsr |= (1 << 17) | (1 << 16);
             }
+            if self.reset_st {
+                dhcsr |= 1 << 25;
+            }
             return dhcsr.to_le_bytes().to_vec();
         }
         if address == DFSR && length == 4 {
@@ -151,6 +184,12 @@ impl MockState {
                 self.halted = true;
             } else if self.debug_enabled {
                 self.run_loader();
+            }
+            return;
+        }
+        if address == 0xe000_ed0c && data.len() == 4 {
+            if le32(data, 0) & 4 != 0 && !self.ignore_reset {
+                self.reset_st = true;
             }
             return;
         }
@@ -717,4 +756,53 @@ fn mock_hil_accepts_m42_and_star_cpuid_identities() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mock_hil_reset_halt_requires_reset_evidence_and_restores_demcr() {
+    let bind_state = || {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        state.lock().unwrap().regs[15] = 0x0800_0101;
+        state
+    };
+    let state = bind_state();
+    let mut arm = probex_cortex::programmer::Arm::from_wire(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: state.clone(),
+        })),
+        1_000_000,
+        ArmLink::Swd,
+        0,
+        None,
+    );
+    let pc = arm_reset_halt(&mut arm, std::time::Duration::from_millis(50)).unwrap();
+    assert_eq!(pc, 0x0800_0100);
+    {
+        let state = state.lock().unwrap();
+        assert!(state.reset_st);
+        assert!(state.halted);
+        assert_eq!(state.read_ram(0xe000_edfc, 4), vec![0, 0, 0, 0]);
+    }
+    drop(arm);
+
+    let state = bind_state();
+    state.lock().unwrap().ignore_reset = true;
+    let mut arm = probex_cortex::programmer::Arm::from_wire(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: state.clone(),
+        })),
+        1_000_000,
+        ArmLink::Swd,
+        0,
+        None,
+    );
+    let error = arm_reset_halt(&mut arm, std::time::Duration::from_millis(20)).unwrap_err();
+    assert!(error.contains("reset did not complete"), "{error}");
+    let state = state.lock().unwrap();
+    assert!(!state.reset_st);
+    assert_eq!(
+        state.read_ram(0xe000_edfc, 4),
+        vec![0, 0, 0, 0],
+        "DEMCR must be restored"
+    );
 }

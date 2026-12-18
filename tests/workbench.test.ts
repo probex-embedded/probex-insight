@@ -2284,11 +2284,14 @@ test('ARM hardware goal installs extra points and reports watchpoint events', as
   const setWord = (address: number, value: number) => {
     for (let i = 0; i < 4; i++) bytes.set(address + i, (value >>> (8 * i)) & 0xff);
   };
-  setWord(0x2000_0000, 0x1111_1111);
+  setWord(0x2000_0000, 0x20);
+  setWord(0x2000_0010, 0x100);
+  setWord(0x2000_0020, 0x2000_0100);
   const installedBreakpoints: number[] = [];
   const removedBreakpoints: number[] = [];
   const installedWatchpoints: number[] = [];
   const removedWatchpoints: number[] = [];
+  let resumes = 0;
   const registers = () => ({
     R0: 0, R1: 0, R2: 0, R3: 0, R4: 0, R5: 0, R6: 0, R7: 0,
     R8: 0, R9: 0, R10: 0, R11: 0, R12: 0, SP: 0x2000_1000, LR: 0xffff_ffff,
@@ -2323,16 +2326,23 @@ test('ARM hardware goal installs extra points and reports watchpoint events', as
       },
       installWatchpoint: async (address: number, size: number, _access: string, slot: number) => {
         installedWatchpoints.push(address, size, slot);
+        setWord(0xe000_1028 + slot * 16, 6);
       },
       removeWatchpoint: async (slot: number) => {
         removedWatchpoints.push(slot);
+        setWord(0xe000_1028 + slot * 16, 0);
       },
       resume: async () => {
-        setWord(0x2000_0000, 0x1234_5678);
-        pc = 0x0800_0200;
+        resumes++;
+        if (resumes === 1) setWord(0x2000_0000, 0x10);
+        else {
+          setWord(0x2000_0000, 0x30);
+          setWord(0x2000_0010, 0x200);
+        }
+        pc = 0x0800_0100 + resumes * 2;
         revision++;
       },
-      pollTargetHalted: async () => ({ halted: true, pc, dfsr: 2 }),
+      pollTargetHalted: async () => ({ halted: true, pc, dfsr: 4 }),
       halt: async () => ({ pc }),
       readHaltedRam: async () => undefined,
       removeTemporaryBreakpoint: async () => undefined,
@@ -2357,21 +2367,33 @@ test('ARM hardware goal installs extra points and reports watchpoint events', as
         ],
       },
     });
-    const capture = await runHardwareGoal(0x0800_0200, revision, undefined, 100, {
-      extra: [[0x2000_0000, 4]],
-      limit: 1,
-      condition: 'any',
+    const capture = await runHardwareGoal(0x2000_0000, revision, 4, 100, {
+      extra: [[0x2000_0010, 4]],
+      limit: 3,
+      condition: 'after > before',
+      mask: 0xffff_ffff,
+      value: 0x30,
+      task: 0x2000_0100,
+      current_tcb: 0x2000_0020,
+      sp_below: 0x2000_2000,
     });
-    assert.deepEqual(installedBreakpoints[0], 0x0800_0200);
-    assert.deepEqual(installedWatchpoints, [0x2000_0000, 4, 0]);
-    assert.equal(removedBreakpoints.length, 1);
-    assert.deepEqual(removedWatchpoints, [0]);
+    assert.deepEqual(installedWatchpoints, [0x2000_0000, 4, 0, 0x2000_0010, 4, 1]);
+    assert.equal(installedBreakpoints.length, 0);
+    assert.deepEqual(removedWatchpoints, [1, 0]);
+    assert.equal(resumes, 2);
     assert.equal(capture.timed_out, false);
     assert.equal(capture.write_completed, true);
-    assert.equal(capture.events?.length, 1);
+    assert.equal(capture.events?.length, 2);
     assert.equal(capture.events?.[0]?.address, 0x2000_0000);
-    assert.equal(capture.events?.[0]?.before, 0x1111_1111);
-    assert.equal(capture.events?.[0]?.after, 0x1234_5678);
+    assert.equal(capture.events?.[0]?.matched, false);
+    assert.equal(capture.events?.[0]?.before, 0x20);
+    assert.equal(capture.events?.[0]?.after, 0x10);
+    assert.equal(capture.events?.[1]?.address, 0x2000_0000);
+    assert.equal(capture.events?.[1]?.matched, true);
+    assert.equal(capture.events?.[1]?.before, 0x10);
+    assert.equal(capture.events?.[1]?.after, 0x30);
+    assert.equal(capture.events?.[1]?.tcb, 0x2000_0100);
+    assert.equal(capture.events?.[1]?.sp, 0x2000_1000);
   } finally {
     cancelTaskRefresh();
     telemetryBus.controlEpoch = epoch;

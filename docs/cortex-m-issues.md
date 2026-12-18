@@ -44,11 +44,11 @@
 | ID | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- |
 | P2-1 | 普通调试统一到 Rust Cortex 引擎 | Fixed | `cortex_debug_arm`、`cortex_bridge.rs`、`desktopCortexDebug` 路由 |
-| P2-2 | GDB RSP Cortex-M 支持（含 RTOS 保存线程上下文） | Fixed | ARM 寄存器/内存/控制/FPB/DWT、17 寄存器 saved-thread 布局、`arm_gdb_exposes_threads_registers_points_and_saved_contexts` 回放测试 |
-| P2-3 | MCP Cortex-M 调试与控制权限接入 | Fixed | 引擎 halt/hart/revision 状态、`mcpActions` ARM 单步、`runHardwareGoal` ARM 多点/超时/事件、RAM 恢复 |
+| P2-2 | GDB RSP Cortex-M 支持（含 RTOS 保存线程上下文） | Fixed | ARM 寄存器/内存/控制/FPB/DWT、17 寄存器 saved-thread 布局、`p` 寄存器边界与 `m` 零长度保护、`arm_gdb_exposes_threads_registers_points_and_saved_contexts` 回放测试 |
+| P2-3 | MCP Cortex-M 调试与控制权限接入 | Fixed | 引擎 halt/hart/revision 状态、`mcpActions` ARM 单步、`runHardwareGoal` ARM 多点/超时/事件循环及 condition/mask/value/task/spBelow 过滤、RAM 恢复 |
 | P2-4 | Live Watch / 周期采样 / SignalWave Cortex-M | Fixed | `capture.ts` ARM STRICT_DUMP、`riscvDebug.ts` ARM 内存读写 |
 | P2-5 | ARMv8-M RTOS 安全任务上下文 | Fixed | `hardwareRtosParser.ts` DSCSR/安全态与 FreeRTOS ARM 解析 |
-| P2-6 | 多核 Cortex AP 选择、切核与停驻/恢复 | Fixed | `cortexTargetAp`、`select_ap`、`switchCore` 停驻状态回读、导入 DFP 同器件处理器分组 `buildImportedCores` |
+| P2-6 | 多核 Cortex AP 选择、切核与停驻/恢复 | Fixed | `cortexTargetAp`、`select_ap`、`switchCore` 停驻状态回读、导入 DFP 同器件处理器分组 `buildImportedCores`、重连显式恢复核 0 |
 | P2-7 | SWO/ITM 采集链路 | Fixed（硬件线采集 Hardware pending） | `configureSwo`、串口字节解码开关、Semihosting 捕获、`swoCapture.ts` 测试 |
 | P2-8 | 协议向量、半包/部分批处理、Flash 中断、栈回溯对照测试 | Fixed | `arm-protocol-vectors.json`、`truncated_arm_replies_fail_closed_without_retrying`、`arm_batch_failure_reports_partial_completion_without_reissuing`、`mock_hil_cancel_after_erase_aborts_programming_and_restores_state`、`arm-unwind-vectors.json` |
 | P2-9 | UI 支持级别标记（model/catalog/待实板） | Fixed | `CortexPackPicker.tsx`、`ProbeBridgeView.tsx`、`docs/targets.md` |
@@ -71,6 +71,12 @@
 | P3-12 | 导入 DFP 多核处理器未合并为可切换 AP 列表 | Fixed | `buildImportedCores`、`CortexPackPicker` 同器件处理器查询、目标 profile `cores` |
 | P3-13 | ARM MCP trace 仅支持单点，超时被当命中且无事件记录 | Fixed | `runHardwareGoal` 多点安装/清理、`timed_out`、watchpoint 前后值事件、`runHardwareGoal` 单测 |
 | P3-14 | M7/M55 等 FLM 上下文未保存 MSPLIM/PSPLIM | Fixed | `with_flash_work_area` 保存/恢复 0x1C–0x1F，mock HIL 断言 |
+| P3-15 | ARM MCP 事件监测忽略 maxEvents/condition/mask/value/task/spBelow，且只停在首写 | Fixed | `runHardwareGoal` ARM 监测循环与条件过滤、多事件记录、mock 测试 |
+| P3-16 | GDB ARM `p` 允许 17–32 号寄存器导致切片越界；零长度 `arm_read_memory` 切片风险 | Fixed | ARM `p` 限制 0–16、空读保护、ARM GDB 回放测试 |
+| P3-17 | 导入多核目标重连时显式核 0 被覆盖为选中核 | Fixed | `connectProbeX` 区分未指定与显式 `resumeCore=0` |
+| P3-18 | 导入/ARM 目标的 RTOS 能力标记未显示 | Fixed | `deviceCapabilities.rtos` 对 ARM 架构启用 |
+| P3-19 | reset-halt 未观察到 S_RESET_ST 时仍返回成功 | Fixed | `arm_reset_halt` 强制复位证据、恢复 DEMCR，mock HIL 成功/失败测试 |
+| P3-20 | DFP 包选择异步竞态与删除后陈旧目标清理顺序 | Fixed | `choosing` 互斥、设备按钮禁用、删除后先清理目标再刷新 |
 
 ## P4 — 清理与健壮性
 
@@ -81,6 +87,7 @@
 | P4-3 | 新增 Rust 代码格式与 clippy 告警 | Fixed | `cargo fmt --all -- --check`、`cargo clippy --all-targets` 通过 |
 | P4-4 | DFP 查询全局注册表测试并行竞争 | Fixed | `QUERY_TEST_LOCK` 串行化查询生命周期测试 |
 | P4-5 | 文档与代码能力不一致（Cortex-M 旧“未启用”描述） | Fixed | 更新 `docs/targets.md`、`docs/architecture.md`、`docs/hardware-verification.md` |
+| P4-6 | TrustZone 快照注释仍称无法读取当前安全态，与 DSCSR.CDS 实现不符 | Fixed | 更新 `trustZoneSnapshot.ts` 注释 |
 
 ## 无法在无硬件环境修复/验证的剩余项（保持“待实板”标注）
 

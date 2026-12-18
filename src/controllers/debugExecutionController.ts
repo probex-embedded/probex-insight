@@ -669,14 +669,16 @@ function armGoalCapture(
   sessionId: number,
   extra: {
     timedOut?: boolean;
+    completed?: boolean;
     elapsedMs?: number;
     events?: NonNullable<ObStepCapture['events']>;
   } = {},
 ): ObStepCapture {
   const registers = Array(42).fill(0);
   registers[32] = pc >>> 0;
+  const completed = extra.completed ?? !extra.timedOut;
   // The generic completion check reads the RISC-V trigger cause from [41].
-  registers[41] = extra.timedOut ? 0 : 2 << 6;
+  registers[41] = completed ? 2 << 6 : 0;
   const elapsed = extra.elapsedMs ?? 0;
   return {
     registers, session_id: sessionId, revision, serial: 0,
@@ -684,7 +686,7 @@ function armGoalCapture(
     watch_data: [], polls: 0, entered_ms: 0, completed_ms: Math.round(elapsed),
     stack: null, timings: [],
     source_completed: true,
-    write_completed: !extra.timedOut,
+    write_completed: completed,
     timed_out: extra.timedOut,
     running_us: Math.round(elapsed * 1000),
     events: extra.events,
@@ -722,6 +724,16 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
         token?: number;
         slot?: number;
       };
+      type ArmRawEvent = {
+        point: ArmGoalPoint;
+        pc: number;
+        sp: number;
+        before: number;
+        after: number;
+        matched: boolean;
+        atUs: number;
+        tcb?: number;
+      };
       const timeout = timeoutMs ?? 1200;
       const points: ArmGoalPoint[] = [{ address, writeSize }];
       for (const [extraAddress, extraSize] of monitor?.extra ?? []) {
@@ -729,11 +741,22 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
       }
       if (new Set(points.map((point) => point.address)).size !== points.length)
         throw Error('Duplicate trigger address');
+      if (monitor) {
+        if (!Number.isInteger(monitor.limit) || monitor.limit < 1 || monitor.limit > 1000)
+          throw Error('Invalid event monitor plan');
+        if (writeSize === undefined && monitor.limit !== 1)
+          throw Error('Invalid event monitor plan');
+        if ((monitor.extra ?? []).some(([, size]) => size !== null && writeSize === undefined))
+          throw Error('Invalid event monitor plan');
+        if (monitor.task !== undefined && monitor.current_tcb === undefined)
+          throw Error('Invalid event monitor plan');
+      }
       const engine = targetProfile(useSessionStore.getState().selectedChipId).cortexEngine;
       const slots = engine?.dataWatchpoints === 'none' ? 0 : engine?.dataWatchpoints === 'limited' ? 2 : 4;
       const installed: ArmGoalPoint[] = [];
       const beforeValues = new Map<ArmGoalPoint, number | undefined>();
       const afterValues = new Map<ArmGoalPoint, number | undefined>();
+      const rawEvents: ArmRawEvent[] = [];
       let stopped = false;
       let timedOut = false;
       const startedAt = performance.now();
@@ -760,29 +783,97 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
           }
           installed.push(point);
         }
-        for (const point of installed) {
-          if (point.writeSize !== undefined) {
-            beforeValues.set(point, await armReadPointValue(client, point.address, point.writeSize));
+        const deadline = startedAt + timeout;
+        let lastDfsr = 0;
+        while (performance.now() < deadline) {
+          if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch)
+            throw Error('Hardware goal interrupted');
+          const beforeRegs = await client.readCoreRegisters().catch(() => undefined);
+          const spBefore = (beforeRegs?.SP ?? 0) >>> 0;
+          for (const point of points) {
+            if (point.writeSize !== undefined) {
+              beforeValues.set(point, await armReadPointValue(client, point.address, point.writeSize));
+            }
           }
+          await client.resume(() => client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch);
+          let haltInfo: { halted: boolean; pc?: number; dfsr?: number } = { halted: false };
+          let frameStopped = false;
+          while (performance.now() < deadline && client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch) {
+            const st = await client.pollTargetHalted();
+            if (st.halted) { haltInfo = st; frameStopped = true; break; }
+            await new Promise(resolve => setTimeout(resolve, 4));
+          }
+          if (!frameStopped) {
+            timedOut = true;
+            await client.halt(false).catch(() => undefined);
+            await client.pollTargetHalted().catch(() => undefined);
+            break;
+          }
+          stopped = true;
+          lastDfsr = haltInfo.dfsr ?? 0;
+          const haltPc = (haltInfo.pc ?? 0) >>> 0;
+          for (const point of points) {
+            if (point.writeSize !== undefined) {
+              afterValues.set(point, await armReadPointValue(client, point.address, point.writeSize));
+            }
+          }
+          const atUs = Math.round((performance.now() - startedAt) * 1000);
+          const bpHit = points.find(
+            (point) => point.writeSize === undefined && (point.address & ~1) === (haltPc & ~1),
+          );
+          if (bpHit) {
+            rawEvents.push({
+              point: bpHit, pc: haltPc, sp: spBefore, before: 0, after: 0, matched: true, atUs,
+            });
+            break;
+          }
+          const watchPoints = points.filter((point) => point.writeSize !== undefined);
+          if (!watchPoints.length) break;
+          const changed = watchPoints.filter((point) => {
+            const before = beforeValues.get(point);
+            const after = afterValues.get(point);
+            return before !== undefined && after !== undefined && before !== after;
+          });
+          const triggered = changed.length ? changed
+            : ((lastDfsr & 0x4) !== 0 || lastDfsr === 0 ? [watchPoints[0]!] : []);
+          if (!triggered.length) break;
+          let stopNow = false;
+          for (const point of triggered) {
+            const before = beforeValues.get(point);
+            const after = afterValues.get(point);
+            if (before === undefined || after === undefined) continue;
+            const mask = monitor?.mask ?? 0xffff_ffff;
+            const condition = monitor?.condition ?? 'any';
+            const conditionOk =
+              condition === 'any' ? true
+                : condition === 'count' ? false
+                  : condition === 'after < before' ? (after & mask) >>> 0 < (before & mask) >>> 0
+                    : condition === 'after > before' ? (after & mask) >>> 0 > (before & mask) >>> 0
+                      : condition === 'after != before' ? (after & mask) >>> 0 !== (before & mask) >>> 0
+                        : condition === 'after == before' ? (after & mask) >>> 0 === (before & mask) >>> 0
+                          : false;
+            const valueOk =
+              monitor?.value === undefined || ((monitor.value & mask) >>> 0) === ((after & mask) >>> 0);
+            const tcb = monitor?.current_tcb === undefined
+              ? undefined
+              : await armReadPointValue(client, monitor.current_tcb, 4);
+            const taskOk = monitor?.task === undefined || tcb === monitor.task;
+            const spOk = monitor?.sp_below === undefined || spBefore < monitor.sp_below;
+            const matched = conditionOk && valueOk && taskOk && spOk;
+            rawEvents.push({
+              point, pc: haltPc, sp: spBefore, before, after, matched, atUs, tcb,
+            });
+            if (matched || rawEvents.length >= (monitor?.limit ?? 1)) {
+              stopNow = true;
+              break;
+            }
+          }
+          if (stopNow || !monitor || rawEvents.length >= monitor.limit) break;
         }
-        if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch)
-          throw Error('Hardware goal interrupted');
-        await client.resume(() => client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch);
-        const deadline = performance.now() + timeout;
-        while (performance.now() < deadline && client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch) {
-          const st = await client.pollTargetHalted();
-          if (st.halted) { stopped = true; break; }
-          await new Promise(resolve => setTimeout(resolve, 4));
-        }
-        if (!stopped) {
-          timedOut = true;
+        if (!stopped && !timedOut) timedOut = true;
+        if (timedOut) {
           await client.halt(false).catch(() => undefined);
           await client.pollTargetHalted().catch(() => undefined);
-        }
-        for (const point of installed) {
-          if (point.writeSize !== undefined) {
-            afterValues.set(point, await armReadPointValue(client, point.address, point.writeSize));
-          }
         }
       } finally {
         for (const point of installed.reverse()) {
@@ -798,7 +889,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
         useDebugStore.getState().snapshot.pc,
         firstState?.revision ?? revision,
         firstState?.sessionId ?? 0,
-        { timedOut, elapsedMs },
+        { timedOut, completed: stopped && !timedOut && rawEvents.length > 0, elapsedMs },
       );
       await syncHardwareSnapshotOnHalt(client, undefined, capture, 'step');
       const finalState = await client.engineState?.();
@@ -810,52 +901,29 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
         file: frame.sourceFile,
         line: frame.sourceLine,
       }));
-      const sp = snapshot.registers.find((row) => row.name === 'SP')?.value ?? 0;
       const lr = snapshot.registers.find((row) => row.name === 'LR')?.value ?? 0;
-      const events: NonNullable<ObStepCapture['events']> = [];
-      if (stopped && !timedOut) {
-        for (const point of points) {
-          if (point.writeSize === undefined) continue;
-          const before = beforeValues.get(point);
-          const after = afterValues.get(point);
-          if (before !== undefined && after !== undefined && before !== after) {
-            events.push({
-              address: point.address,
-              at_us: Math.round(elapsedMs * 1000),
-              ra: lr,
-              frames,
-              pc: snapshot.pc,
-              sp,
-              before,
-              after,
-              matched: true,
-            });
-          }
-        }
-        if (!events.length) {
-          const hit = points.find(
-            (point) => point.writeSize === undefined && (point.address & ~1) === (snapshot.pc & ~1),
-          );
-          if (hit) {
-            events.push({
-              address: hit.address,
-              at_us: Math.round(elapsedMs * 1000),
-              ra: lr,
-              frames,
-              pc: snapshot.pc,
-              sp,
-              before: 0,
-              after: 0,
-              matched: true,
-            });
-          }
-        }
-      }
+      const events: NonNullable<ObStepCapture['events']> = rawEvents.map((event, index) => ({
+        address: event.point.address,
+        at_us: event.atUs,
+        ra: lr,
+        frames: index === rawEvents.length - 1 && event.pc === snapshot.pc ? frames : [],
+        pc: event.pc,
+        sp: event.sp,
+        tcb: event.tcb,
+        before: event.before,
+        after: event.after,
+        matched: event.matched,
+      }));
       capture = armGoalCapture(
         snapshot.pc,
         finalState?.revision ?? firstState?.revision ?? revision,
         finalState?.sessionId ?? firstState?.sessionId ?? 0,
-        { timedOut, elapsedMs, events: events.length ? events : undefined },
+        {
+          timedOut,
+          completed: stopped && !timedOut && rawEvents.length > 0,
+          elapsedMs,
+          events: events.length ? events : undefined,
+        },
       );
       return capture;
     }

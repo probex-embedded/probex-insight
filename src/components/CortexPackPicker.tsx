@@ -35,6 +35,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
   const [imagePath, setImagePath] = useState('');
   const [targetSel, setTargetSel] = useState('');
   const requestSequence = useRef(0);
+  const choosing = useRef(false);
 
   const refresh = async (preferred?: string) => {
     setError(null);
@@ -102,19 +103,25 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     const state = device.coreProfile.trustZone === 'optional'
       ? security || undefined
       : 'disabled';
-    let cores;
+    if (choosing.current) return;
+    choosing.current = true;
     try {
-      const siblings = await searchCortexCatalog(device.name, 500, targetPackId);
-      cores = buildImportedCores(device, siblings);
-    } catch {
-      cores = buildImportedCores(device, []);
+      let cores;
+      try {
+        const siblings = await searchCortexCatalog(device.name, 500, targetPackId);
+        cores = buildImportedCores(device, siblings);
+      } catch {
+        cores = buildImportedCores(device, []);
+      }
+      const target = registerImportedCortexTarget(targetPackId, device, state, {
+        supportPath: supportPath || undefined,
+        imagePath: imagePath || undefined,
+        swdTargetSel: parsedTargetSel,
+      }, cores);
+      onSelect(target.id);
+    } finally {
+      choosing.current = false;
     }
-    const target = registerImportedCortexTarget(targetPackId, device, state, {
-      supportPath: supportPath || undefined,
-      imagePath: imagePath || undefined,
-      swdTargetSel: parsedTargetSel,
-    }, cores);
-    onSelect(target.id);
   };
 
   const removePack = async (id: string) => {
@@ -122,8 +129,8 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     setError(null);
     try {
       await deleteCortexPack(id);
-      await refresh();
       pruneImportedCortexTargets(packs.filter((pack) => pack.id !== id).map((pack) => pack.id));
+      await refresh();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -274,6 +281,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
               <button
                 key={`${device.packId ?? packId}:${device.vendor}:${device.name}:${device.core}:${device.processor ?? ''}:${device.ap}`}
                 type="button"
+                disabled={busy}
                 onClick={() => void choose(device)}
                 className="w-full rounded px-2.5 py-1.5 text-left transition-colors text-oz-text hover:bg-oz-hover"
               >
