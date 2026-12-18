@@ -449,6 +449,15 @@ pub(crate) fn abort_queries() {
     clear_queries();
 }
 
+/// Forget cached FPB breakpoints for a closed USB session.
+pub(crate) fn clear_arm_breakpoints(session: u32) {
+    if let Some(points) = ARM_BREAKPOINTS.get() {
+        if let Ok(mut points) = points.lock() {
+            points.retain(|(owner, _, _), _| *owner != session);
+        }
+    }
+}
+
 fn epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -724,7 +733,7 @@ fn validate_security_state(
     security_state: Option<&str>,
 ) -> Result<(), String> {
     match core_profile(core).trust_zone {
-        FeatureSupport::Optional | FeatureSupport::Yes => {
+        FeatureSupport::Optional => {
             if !matches!(security_state, Some("disabled" | "secure" | "non-secure")) {
                 return Err(format!(
                     "{device} supports optional TrustZone; select disabled, secure or non-secure before programming"

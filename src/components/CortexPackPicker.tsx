@@ -264,7 +264,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
           <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
             {devices.map((device) => (
               <button
-                key={`${device.vendor}:${device.name}:${device.core}:${device.processor ?? ''}`}
+                key={`${device.packId ?? packId}:${device.vendor}:${device.name}:${device.core}:${device.processor ?? ''}:${device.ap}`}
                 type="button"
                 onClick={() => choose(device)}
                 className="w-full rounded px-2.5 py-1.5 text-left transition-colors text-oz-text hover:bg-oz-hover"

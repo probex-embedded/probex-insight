@@ -698,4 +698,8 @@ export const workspaceEnglish = {
     'Connect and halt the CPU to read fault status registers (ARM CFSR/HFSR/SFSR/SFAR).',
   '模型验证 · 待实板': 'Model verified · hardware pending',
   '仅目录 · 待实板': 'Catalog only · hardware pending',
+  '将串口字节按 SWO/ITM 帧解码到 SWO 视图（SWO 引脚经串口桥接收时开启）':
+    'Decode serial bytes as SWO/ITM frames into the SWO view (enable when SWO is bridged to a UART port).',
+  'SWO 解码': 'SWO decode',
+  'SWO 解码: 开': 'SWO decode: on',
 } as const;

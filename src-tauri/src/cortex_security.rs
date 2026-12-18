@@ -756,10 +756,8 @@ mod tests {
         }
     }
 
-    fn caps(extended: bool) -> ArmDfpCapabilities {
-        let _ = extended;
-        let swd = 0x3bdb;
-        ArmDfpCapabilities::from_wire(16, 20_000, swd, 0x3ef5)
+    fn caps() -> ArmDfpCapabilities {
+        ArmDfpCapabilities::from_wire(16, 20_000, 0x3bdb, 0x3ef5)
     }
 
     #[test]
@@ -798,7 +796,7 @@ mod tests {
     #[test]
     fn reads_both_views_and_restores_the_original_csw() {
         let mut ap = FakeAp {
-            caps: caps(false),
+            caps: caps(),
             csw: 0x2300_0052,
             idr: AHB5_IDR,
             fail_secure: false,
@@ -833,7 +831,7 @@ mod tests {
     #[test]
     fn reads_both_views_through_an_apv2_port_and_restores_csw() {
         let mut ap = FakeAp {
-            caps: caps(true),
+            caps: caps(),
             csw: 0x2300_0052,
             idr: AHB5_IDR,
             fail_secure: false,
@@ -859,7 +857,7 @@ mod tests {
     #[test]
     fn restores_csw_when_a_view_read_fails() {
         let mut ap = FakeAp {
-            caps: caps(false),
+            caps: caps(),
             csw: 0x2300_0052,
             idr: AHB5_IDR,
             fail_secure: true,

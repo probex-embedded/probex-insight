@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { importedCortexTargets, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
-import { targetProfile } from '../src/engine/targetProfile';
+import { cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
 import type { CortexCatalogDevice } from '../src/engine/cortexEngine';
 import { useSessionStore } from '../src/stores/useSessionStore';
 import { deviceCapabilities } from '../src/engine/deviceCapabilities';
@@ -110,6 +110,11 @@ test('imported Cortex devices expose their default AP and accept ARM ELF segment
   assert.equal(caps.canDownload, true);
   assert.equal(caps.reset, true);
   assert.equal(caps.gdb, true);
+  assert.equal(cortexTargetAp(profile, 0), 2);
+  assert.equal(cortexTargetAp(profile, 2), 2);
+  const dual = targetProfile('stm32h747xi');
+  assert.equal(cortexTargetAp(dual, 3), 3);
+  assert.equal(cortexTargetAp(dual, 1), 0);
   const elf = {
     ...emptyElf,
     header: { ...emptyElf.header, architecture: 'ARM_CORTEX_M' as const, machine: 40, elfClass: 32 as const, endianness: 'little' as const },

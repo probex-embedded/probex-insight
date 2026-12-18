@@ -383,9 +383,12 @@ export class ProbeXSessionClient extends RiscvDebug {
   public async selectTargetCore(apOrHartIndex: number) {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
-    const cores = targetProfile(this.targetId).cores;
+    const profile = targetProfile(this.targetId);
+    const allowedCores = profile.cores?.length
+      ? profile.cores.map(([id]) => id)
+      : [profile.cortexEngine?.ap ?? 0];
     if (!Number.isInteger(apOrHartIndex) || apOrHartIndex < 0 || apOrHartIndex > 255 ||
-        (cores?.length && cores.every(([id]) => id !== apOrHartIndex))) throw Error('Invalid core index');
+        !allowedCores.includes(apOrHartIndex)) throw Error('Invalid core index');
     const idx = apOrHartIndex;
     let state: ReturnType<typeof parseRiscvHartStatusResponse> | undefined;
 

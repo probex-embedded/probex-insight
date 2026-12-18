@@ -21,8 +21,6 @@ pub enum CortexArchitecture {
 pub enum FeatureSupport {
     No,
     Optional,
-    #[allow(dead_code)]
-    Yes,
     Unknown,
 }
 

@@ -2,7 +2,7 @@
 import type { NativeRule } from '../nativeBreakpoint';
 import { memoryProfile } from '../targetRegions';
 import { ramPolicy, sbaAddress } from '../targetMemory';
-import { targetProfile } from '../targetProfile';
+import { cortexTargetAp, targetProfile } from '../targetProfile';
 import {
   buildArmCoreRegBatchPayload,
   buildTaskWalk,
@@ -45,13 +45,7 @@ import { ProbeXResponseError, ProbeXTimeout } from './requestQueue';
 
 export abstract class RiscvDebug extends SessionState {
   protected armAp(): number {
-    const profile = targetProfile(this.targetId);
-    if (profile.cores?.length) {
-      return profile.cores.some(([id]) => id === this.activeCoreIndex)
-        ? this.activeCoreIndex
-        : profile.cores[0]![0];
-    }
-    return profile.cortexEngine?.ap ?? this.activeCoreIndex;
+    return cortexTargetAp(targetProfile(this.targetId), this.activeCoreIndex);
   }
 
   protected desktopCortexDebug<T>(action: string, args: Record<string, unknown> = {}): Promise<T> | undefined {

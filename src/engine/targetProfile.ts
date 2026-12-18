@@ -181,6 +181,16 @@ export function targetProfile(chip = ''): TargetProfile {
   return /^hpm(?:67|64)[a-z0-9]{2}$/.test(id) ? familyMemory : generic;
 }
 
+/** Resolve the CoreSight AP for the active core slot or imported device. */
+export function cortexTargetAp(profile: TargetProfile, activeCoreIndex: number): number {
+  if (profile.cores?.length) {
+    return profile.cores.some(([id]) => id === activeCoreIndex)
+      ? activeCoreIndex
+      : profile.cores[0]![0];
+  }
+  return profile.cortexEngine?.ap ?? activeCoreIndex;
+}
+
 // Target trace hardware and the active debug transport must both permit ITM.
 export function supportsSwo(chip: string, connectedArch?: string) {
   return (

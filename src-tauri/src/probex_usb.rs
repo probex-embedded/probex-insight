@@ -1133,6 +1133,7 @@ pub async fn probex_v2_close(
     state.progress.notify_waiters();
     if let Some(mut handle) = guard.take() {
         crate::cortex_engine::abort_queries();
+        crate::cortex_engine::clear_arm_breakpoints(session_id);
         let cleanup = session::clear(&state, &mut handle).await;
         let restored = secondary_core::restore(&state, &mut handle).await;
         // Cancel the pending IN transfer even when the probe is completely idle.

@@ -862,6 +862,9 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       // commands (halt, breakpoints, registers, memory) are permitted again.
       if (!activeKind) return;
       await client.attachTransport(activeKind, clockHz);
+      const primaryCore = targetProfile(sess.selectedChipId).cores?.[0]?.[0] ?? 0;
+      if (primaryCore !== client.getActiveCoreIndex()) await client.selectTargetCore(primaryCore);
+      useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
       const st = await client.pollTargetHalted();
       useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
       const plan = computeDownloadPlan(

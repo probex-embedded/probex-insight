@@ -14,7 +14,7 @@ import {
 import type { IProbeXFrameTransport, TauriInternalsLike } from '../probeTypes';
 import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
 import type { ProbeXSessionClient } from '../probexClient';
-import { targetProfile } from '../targetProfile';
+import { targetProfile, cortexTargetAp } from '../targetProfile';
 
 type RttClient = Pick<ProbeXSessionClient, 'getSession' | 'targetId' | 'getActiveCoreIndex' | 'request' | 'readSba'>;
 
@@ -120,7 +120,7 @@ export class RttChannel {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
-      const ap = targetProfile(this.client.targetId).cortexEngine?.ap ?? this.client.getActiveCoreIndex();
+      const ap = cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex());
       const res = await this.client.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.RTT,
@@ -158,7 +158,7 @@ export class RttChannel {
     if (!active) return;
     const data = new TextEncoder().encode(text.endsWith('\n') ? text : `${text}\n`);
     if (active.arch === 'ARM_CORTEX_M') {
-      const ap = targetProfile(this.client.targetId).cortexEngine?.ap ?? this.client.getActiveCoreIndex();
+      const ap = cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex());
       await this.client.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.RTT,
