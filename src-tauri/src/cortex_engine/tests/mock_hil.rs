@@ -832,13 +832,25 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
     );
     // I-cache or D-cache enabled: readback is not an instruction-fetch receipt.
     for bit in [16, 17] {
-        state.lock().unwrap().write_ram(0xe000_ed14, &(1u32 << bit).to_le_bytes());
-        assert!(arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000)
-            .unwrap_err().contains("disabled Cortex-M caches"));
+        state
+            .lock()
+            .unwrap()
+            .write_ram(0xe000_ed14, &(1u32 << bit).to_le_bytes());
+        assert!(
+            arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000)
+                .unwrap_err()
+                .contains("disabled Cortex-M caches")
+        );
         assert!(arm_points(9).is_empty());
-        assert_eq!(state.lock().unwrap().read_ram(0x2000_0100, 2), vec![0x34, 0x12]);
+        assert_eq!(
+            state.lock().unwrap().read_ram(0x2000_0100, 2),
+            vec![0x34, 0x12]
+        );
     }
-    state.lock().unwrap().write_ram(0xe000_ed14, &0u32.to_le_bytes());
+    state
+        .lock()
+        .unwrap()
+        .write_ram(0xe000_ed14, &0u32.to_le_bytes());
     let installed = arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000).unwrap();
     assert_eq!(installed["software"], true);
     assert_eq!(
