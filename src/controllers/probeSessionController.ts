@@ -928,7 +928,7 @@ export async function selectCore(apOrHart: number): Promise<void> {
   }
 }
 
-export function toggleGdbServer(port: number): void {
+export function toggleGdbServer(port: number, allowFlash = false): void {
   const tauriInternals = (
     window as unknown as {
       __TAURI_INTERNALS__?: {
@@ -971,13 +971,22 @@ export function toggleGdbServer(port: number): void {
           useUiStore.getState().setErrorBanner(err instanceof Error ? err.message : String(err))
         );
     } else {
+      const currentCore = telemetryBus.probexClient?.getActiveCoreIndex() ?? -1;
+      const flash = allowFlash && arch === 'RISCV_RV32' &&
+        deviceCapabilities(state.selectedChipId, state.probexSession, currentCore).gdbFlash
+        ? { board: state.selectedChipId, options: state.xpiFlashOverrides[state.selectedChipId] }
+        : undefined;
+      if (allowFlash && !flash) {
+        useUiStore.getState().setErrorBanner('GDB Flash requires a supported single-hart HPM board with SBA, Program Buffer and FENCE.I.');
+        return;
+      }
       void invoke<{
         running: boolean;
         port: number;
         client_connected: boolean;
         packets_handled: number;
         thread_count?: number;
-      }>('probex_gdb_server_start', { port, arch, memory })
+      }>('probex_gdb_server_start', { port, arch, memory, flash })
         .then((st) => {
           setGdbServerStatus({
             running: st.running,

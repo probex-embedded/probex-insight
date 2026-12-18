@@ -252,6 +252,8 @@ export const workspaceEnglish = {
   '解除读保护 (RDP)': 'Disable read protection (RDP)',
   'GDB 服务、初始化脚本与 GPIO': 'GDB server, initialization and GPIO',
   'GDB 已接管调试，请断开客户端后再编辑断点和观察点': 'Disconnect the GDB client before editing breakpoints or watchpoints.',
+  '本机 GDB 服务。请先连接目标并暂停。': 'Local GDB server. Connect and halt the target first.',
+  '允许 GDB 下载 Flash（会擦除镜像涉及的扇区）': 'Allow GDB Flash downloads (erases sectors covered by the image).',
   '内置 GDB RSP Server': 'Built-in GDB RSP server',
   '实验性本机 GDB 服务。请先连接目标并暂停。仅支持调试，Flash 下载请使用工作台。':
     'Experimental local GDB server. Attach and halt first. Use the workbench for Flash programming.',

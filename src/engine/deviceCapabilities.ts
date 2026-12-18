@@ -2,6 +2,14 @@
 import type { ProbeXDiscoveredSession } from './probexClient';
 import { supportedTarget, supportsTransport } from './platform';
 import { supportsSwo, targetProfile } from './targetProfile';
+import hpmCatalog from '../../src-tauri/src/hpm-catalog.json';
+
+const hpmGdbFlashBoards = new Set<string>(
+  Object.values(hpmCatalog).flatMap((part) => part.cores === 1
+    ? part.boards.filter((board) => board.flashSizeKB > 0 && board.xpiBanks.length === 1)
+      .map((board) => board.id)
+    : []),
+);
 
 type Session = Pick<ProbeXDiscoveredSession, 'activeTransport' | 'link' | 'streaming'>;
 
@@ -41,6 +49,8 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     rttWrite: !!rv?.rttWrite,
     systemView: !!rv?.rttRead && rv.rttWrite && session?.link === 'tauri-usb' && !!profile.memory,
     swo: !!target && supportsSwo(id, active?.arch),
+    gdbFlash: attached && session?.link === 'tauri-usb' && !!rv?.sba && !!rv.progbufMethod &&
+      canDownload && hpmGdbFlashBoards.has(id),
     gdb: attached && session?.link === 'tauri-usb' && !!profile.memory && runControl,
     rtos: attached && !!profile.rtosAbi,
   };

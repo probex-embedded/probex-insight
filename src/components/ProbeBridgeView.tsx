@@ -93,7 +93,7 @@ interface ProbeBridgeViewProps {
     packetsHandled: number;
     threadCount?: number;
   };
-  onToggleGdbServer: (port: number) => void;
+  onToggleGdbServer: (port: number, allowFlash?: boolean) => void;
   onRunInitScript: (script: string) => Promise<InitScriptLineResult[]>;
   gpioPins: GpioPinState[];
   onToggleGpioPin: (pin: number) => void;
@@ -184,6 +184,8 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   );
   const flashFileInputRef = useRef<HTMLInputElement | null>(null);
   const [gdbPortDraft, setGdbPortDraft] = useState<string>(String(gdbServerStatus.port || 3333));
+  const [allowGdbFlash, setAllowGdbFlash] = useState(false);
+  const canGdbFlash = caps.gdbFlash;
   const arch = probexSession?.activeTransport?.arch;
   const presets = useMemo(() => initPresets(selectedChipId,arch), [selectedChipId, arch]);
   const [selectedPresetId, setSelectedPresetId] = useState('');
@@ -728,7 +730,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                       </span>
                     </div>
                     <p className="text-[11px] text-oz-muted leading-relaxed">
-                      {tr("实验性本机 GDB 服务。请先连接目标并暂停。仅支持调试，Flash 下载请使用工作台。")}
+                      {tr("本机 GDB 服务。请先连接目标并暂停。")}
                     </p>
                     <div className="flex items-center gap-1.5">
                       <span className="text-[11px] font-mono text-oz-faint">127.0.0.1:</span>
@@ -743,11 +745,21 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                       <Button
                         variant={gdbServerStatus.running ? 'danger' : 'primary'}
                         disabled={!gdbServerStatus.running && (!caps.gdb || !halted || isFlashing)}
-                        onClick={() => onToggleGdbServer(Number.parseInt(gdbPortDraft, 10) || 3333)}
+                        onClick={() => {
+                          onToggleGdbServer(Number.parseInt(gdbPortDraft, 10) || 3333, canGdbFlash && allowGdbFlash);
+                          setAllowGdbFlash(false);
+                        }}
                       >
                         {gdbServerStatus.running ? tr("停止服务") : tr("启动 GDB Server")}
                       </Button>
                     </div>
+                    {canGdbFlash && !gdbServerStatus.running && (
+                      <label className="flex items-start gap-2 text-[11px] text-oz-muted">
+                        <input type="checkbox" checked={allowGdbFlash}
+                          onChange={(event) => setAllowGdbFlash(event.target.checked)} />
+                        {tr("允许 GDB 下载 Flash（会擦除镜像涉及的扇区）")}
+                      </label>
+                    )}
                     <div className="text-[11px] font-mono text-oz-muted tabular-nums">
                       {tr("状态:")} {gdbServerStatus.clientConnected ? tr("IDE 已附着") : tr("等待 IDE 连接")} {tr("· 已处理")}{' '}
                       {gdbServerStatus.packetsHandled} {tr("帧 RSP")}

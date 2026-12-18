@@ -98,6 +98,7 @@ struct ActiveUsbHandle {
     gdb_operation: u32,
     trigger_order: TriggerOrder,
     threads: std::sync::Arc<Threads>,
+    gdb_flashing: bool,
     gdb_points: Vec<(u8, u32, u32)>,
     desktop_points: std::collections::HashMap<(u32, u8), ([u8; 14], Vec<u8>)>,
     external: Option<tokio::sync::watch::Sender<(u64, crate::debug_engine::Target, bool)>>,
@@ -280,6 +281,41 @@ impl ProbeXUsbState {
             tx.send_replace((handle.engine.revision, handle.engine.target, true));
         }
         Ok((session, lease))
+    }
+
+    pub(crate) async fn begin_gdb_flash(&self, session: u32) -> Result<(), String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let h = guard.as_mut().ok_or("USB closed")?;
+        if !h.engine.gdb_active()
+            || !h.engine.hart_zero_halted()
+            || h.gdb_flashing
+            || h.engine.programming
+            || h.engine.temporary
+            || h.trace.is_some()
+            || h.workbench.has_armed_points()
+            || !h.desktop_points.is_empty()
+            || !h.gdb_points.is_empty()
+        {
+            return Err(
+                "vFlash requires the halted, unarmed hart 0 and exclusive probe ownership".into(),
+            );
+        }
+        h.gdb_flashing = true;
+        Ok(())
+    }
+
+    pub(crate) async fn end_gdb_flash(&self, session: u32, success: bool) {
+        let mut guard = self.active.lock().await;
+        if self.order().is_ok_and(|o| o.session == session) {
+            if let Some(h) = guard.as_mut() {
+                h.gdb_flashing = false;
+                if !success {
+                    h.engine.temporary = true;
+                    h.engine.invalidate();
+                }
+            }
+        }
     }
 
     pub async fn release_gdb(&self, session: u32, lease: std::sync::Arc<()>, clean: bool) {
@@ -746,6 +782,7 @@ pub async fn probex_v2_open(
         gdb_operation: 0x8000_0000,
         trigger_order: Default::default(),
         threads: Default::default(),
+        gdb_flashing: false,
         gdb_points: Vec::new(),
         desktop_points: Default::default(),
         trace: None,
@@ -844,6 +881,9 @@ pub async fn probex_v2_send(
     }
     let handle = guard.as_mut().ok_or("ProbeX USB 尚未打开")?;
     let read_only = observer(frame[0], frame[6]);
+    if handle.gdb_flashing {
+        return Err("GDB Flash programming is active".into());
+    }
     if !lease_allows(read_only, control) {
         if handle.engine.gdb_active() {
             return Err("GDB owns execution".into());
