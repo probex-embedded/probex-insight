@@ -4,6 +4,8 @@ import { FileUp, RefreshCw, Search } from 'lucide-react';
 import {
   importCortexPack,
   listCortexPacks,
+  pickCortexImageFile,
+  pickCortexSupportDirectory,
   searchCortexCatalog,
   type CortexCatalogDevice,
   type CortexPackRecord,
@@ -22,6 +24,8 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [security, setSecurity] = useState<'' | CortexSecurityState>('');
+  const [supportPath, setSupportPath] = useState('');
+  const [imagePath, setImagePath] = useState('');
   const requestSequence = useRef(0);
 
   const refresh = async (preferred?: string) => {
@@ -76,7 +80,10 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     const state = device.coreProfile.trustZone === 'optional'
       ? security || undefined
       : 'disabled';
-    const target = registerImportedCortexTarget(packId, device, state);
+    const target = registerImportedCortexTarget(packId, device, state, {
+      supportPath: supportPath || undefined,
+      imagePath: imagePath || undefined,
+    });
     onSelect(target.id);
   };
 
@@ -115,6 +122,18 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
           <option value="secure">{en ? 'Secure state' : '安全态'}</option>
           <option value="non-secure">{en ? 'Non-secure state' : '非安全态'}</option>
         </select>
+        <Button variant="ghost" disabled={busy} onClick={() => void (async () => {
+          const value = await pickCortexSupportDirectory().catch(() => null);
+          if (value) setSupportPath(value);
+        })()}>
+          {en ? 'Support files…' : '支持文件目录…'}
+        </Button>
+        <Button variant="ghost" disabled={busy} onClick={() => void (async () => {
+          const value = await pickCortexImageFile().catch(() => null);
+          if (value) setImagePath(value);
+        })()}>
+          {en ? 'Image file…' : '脚本镜像文件…'}
+        </Button>
         <div className="relative flex-1 min-w-[180px]">
           <Search className="w-3.5 h-3.5 text-oz-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <Input
@@ -127,6 +146,12 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
         </div>
       </div>
 
+      {(supportPath || imagePath) && (
+        <div className="text-[10px] text-oz-muted break-all">
+          {supportPath && <div>$S: {supportPath}</div>}
+          {imagePath && <div>image: {imagePath}</div>}
+        </div>
+      )}
       <div className="grid grid-cols-[210px_1fr] border border-oz-border rounded bg-oz-canvas overflow-hidden h-[230px]">
         <div className="border-r border-oz-border flex flex-col min-h-0">
           <div className="px-2.5 py-1.5 text-[11px] font-semibold text-oz-muted bg-oz-panel border-b border-oz-border uppercase tracking-wide">

@@ -117,6 +117,25 @@ pub async fn cortex_security_snapshot(
         .map_err(|_| "Cortex security snapshot stopped without a result".to_string())?
 }
 
+#[tauri::command]
+pub async fn cortex_pick_support_directory() -> Option<String> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Select DFP support directory")
+        .pick_folder()
+        .await
+        .map(|file| file.path().to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn cortex_pick_image_file() -> Option<String> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Select firmware image for DFP scripts")
+        .add_filter("Firmware", &["elf", "axf", "bin", "hex", "ihex"])
+        .pick_file()
+        .await
+        .map(|file| file.path().to_string_lossy().into_owned())
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CortexPendingQuery {
