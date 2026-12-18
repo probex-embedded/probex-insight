@@ -104,7 +104,7 @@ probex-insight/
   - `session/riscvDebug.ts` 处理寄存器、内存、触发器和原生停机采集。`session/targetControl.ts` 处理源码单步和步出。
   - `session/capture.ts` 管理周期采样及流帧，`session/rtt.ts` 解析 RTT 环形缓冲区并读写 SystemView 通道。
   - `transport/` 分别实现 WebUSB、WebSocket 和 Tauri USB，接口与会话类型集中在 `probeTypes.ts`。`probexProtocol.ts` 统一导出 `protocol/` 下的帧格式、控制命令、架构协议和模板。
-- 桌面 GDB 仅接受明确指定的 `RISCV_RV32`。工作台仍可离线解析 ARM ELF，通用协议层保留 CoreSight 编解码和虚拟设备兼容逻辑。生产客户端在连接和发送帧时都执行目标能力校验。
+- 桌面 GDB 接受 `RISCV_RV32` 与 `ARM_CORTEX_M`（ARM 路径通过 `ap`/`clock_hz` 选择 CoreSight MEM-AP 与时钟，使用核心寄存器批处理、内存读写、FPB/DWT 断点观察点与 DHCSR/DFSR 控制）。Cortex-M 工作台控制、内存、寄存器、断点与编程统一经 Rust `probex-cortex` 引擎与状态机；通用协议层保留 CoreSight 编解码和虚拟设备兼容逻辑，生产客户端在连接和发送帧时执行目标能力校验。
 - `tests/fixtures/` 包含 MCU 模拟器、合成 RTOS 事件和虚拟探针。应用导入该目录时 Vite 会报错。测试固件需要模拟时使用 `VirtualSession`，验证目标限制时使用生产客户端。
 - `mcpController.ts` 管理本机服务生命周期与请求调度，`mcpActions.ts` 执行命令，`mcpState.ts` 定义状态和接口。LAN 继续禁用。
 - 浏览器中的行表、调试信息和 CFI 解析共用 `dwarfReader.ts`。桌面端使用 gimli。`tests/engine.test.ts` 和 `src-tauri/src/debug_image/freertos.rs` 读取同一份 `Os-dwarf4.elf` 和 `src-tauri/tests/fixtures/rv32-debug.json`，核对源码位置、调用者栈指针、返回地址及直接变量位置。复合表达式不能只取第一个操作作为直接位置。

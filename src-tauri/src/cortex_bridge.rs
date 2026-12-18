@@ -148,7 +148,7 @@ impl<E: ArmExchange> CortexWireBridge<E> {
         address: u32,
         data: &[u8],
     ) -> Result<(), ProberError> {
-        if address & 3 != 0 || data.is_empty() || data.len() % 4 != 0 {
+        if address & 3 != 0 || data.is_empty() || !data.len().is_multiple_of(4) {
             return Err(protocol(
                 "ARM MEM-AP write requires a word-aligned address and word-multiple data",
             ));
@@ -851,7 +851,10 @@ mod tests {
             .arm_execute_dap_batch(capabilities, ArmDapBatchTransport::Swd, 1_000_000, &ops)
             .unwrap();
         let failure = result.failure.expect("partial batch failure");
-        assert_eq!((failure.index, failure.status), (1, FirmwareStatus::IoFault));
+        assert_eq!(
+            (failure.index, failure.status),
+            (1, FirmwareStatus::IoFault)
+        );
         assert_eq!(result.completed.len(), 1);
         assert_eq!(result.completed[0].value, 7);
     }
@@ -862,9 +865,7 @@ mod tests {
             seen: vec![],
             replies: vec![ok(vec![1, 2, 3, 4])],
         });
-        let data = bridge
-            .arm_mem_read(4_000_000, 2, 0x0800_0000, 1)
-            .unwrap();
+        let data = bridge.arm_mem_read(4_000_000, 2, 0x0800_0000, 1).unwrap();
         assert_eq!(data, [1, 2, 3, 4]);
     }
 
@@ -937,6 +938,57 @@ mod tests {
             bridge.exchange.seen[0].2,
             decode_hex(core["hex"].as_str().unwrap())
         );
+    }
+
+    #[test]
+    fn truncated_arm_replies_fail_closed_without_retrying() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 2])],
+        });
+        let error = bridge
+            .arm_mem_read(1_000_000, 0, 0x0800_0000, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("returned 2 of 4 bytes"), "{error}");
+
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 0, 0])],
+        });
+        let error = bridge
+            .arm_core_registers_batch(1_000_000, 0, &[ArmCoreRegOp::Read(0)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("core register batch reply"), "{error}");
+
+        let mut caps_body = Vec::new();
+        caps_body.extend_from_slice(&[1, 16, 0, 0]);
+        caps_body.extend_from_slice(&0x3bdbu16.to_le_bytes());
+        caps_body.extend_from_slice(&0x3ef5u16.to_le_bytes());
+        caps_body.extend_from_slice(&20_000u32.to_le_bytes());
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(caps_body), ok(vec![1, 0, 0xff, 0xff, 0, 0, 0, 0, 1, 0])],
+        });
+        let capabilities = bridge.arm_dfp_capabilities().unwrap().unwrap();
+        let ops = [ArmDapBatchOp::Transfer {
+            ap: false,
+            read: true,
+            offset: 4,
+            value: 0,
+        }];
+        let error = bridge
+            .arm_execute_dap_batch(capabilities, ArmDapBatchTransport::Swd, 1_000_000, &ops)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid ARM DFP batch receipt"), "{error}");
+
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 16, 0])],
+        });
+        assert!(bridge.arm_dfp_capabilities().is_err());
     }
 
     #[test]

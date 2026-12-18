@@ -71,7 +71,7 @@ export async function restoreRam(
 ) {
   const client = telemetryBus.probexClient;
   const item = useRamImages.getState().images.find((i) => i.target === target && i.image === image);
-  if (!item || !client || !client.nativeSession)
+  if (!item || !client)
     throw Error('Select an approved RAM fingerprint from insight_capabilities');
   const [session, hart, revision] = stopId.split('/').map(Number);
   const current = useFirmwareStore.getState().elf;
@@ -116,7 +116,7 @@ export async function restoreRam(
   const result = await programCurrentElf(true, true, false, true);
   if (
     !active() ||
-    !result?.verified ||
+    !result || !('verified' in result) || !result.verified ||
     fw.elf !== useFirmwareStore.getState().elf ||
     client !== telemetryBus.probexClient
   )

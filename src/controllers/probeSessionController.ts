@@ -21,6 +21,7 @@ import {
   parseIntelHex,
   programAndVerifyTarget,
   unlockChipReadProtection,
+  crc32Segments,
 } from '../engine/flashProgrammer';
 import { programWithCortexEngine } from '../engine/cortexEngine';
 import {
@@ -448,7 +449,10 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void 
       }
       await client.attachTransport(attach.kind, attach.clockHz);
       if (telemetryBus.probexClient !== client) return;
-      if (resumeCore !== client.getActiveCoreIndex()) await client.selectTargetCore(resumeCore);
+      const coreIds = targetProfile(chipId).cores?.map(([id]) => id);
+      const desiredCore = resumeCore !== undefined && coreIds?.includes(resumeCore)
+        ? resumeCore : coreIds?.[0] ?? client.getActiveCoreIndex();
+      if (desiredCore !== client.getActiveCoreIndex()) await client.selectTargetCore(desiredCore);
       useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
       await restoreHardwareDebugResources(client);
       const st = await client.pollTargetHalted();
@@ -485,7 +489,9 @@ export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number)
       const st = await client.pollTargetHalted();
       useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
       if (st.halted) await syncHardwareSnapshotOnHalt(client, st.pc);
-      useSessionStore.getState().setActiveCoreIndex(0);
+      const primaryCore = targetProfile(useSessionStore.getState().selectedChipId).cores?.[0]?.[0] ?? 0;
+      if (primaryCore !== client.getActiveCoreIndex()) await client.selectTargetCore(primaryCore);
+      useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
       useUiStore.getState().setErrorBanner(null);
       useSessionStore.getState().setProbe((prev) => ({ ...prev, errorMessage: undefined }));
       await restoreHardwareDebugResources(client);
@@ -715,7 +721,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     return;
   }
   const activeProfile = targetProfile(sess.selectedChipId);
-  if (!activeProfile.memory && !activeProfile.cortexM && client.getLinkKind() !== 'virtual-v2') {
+  if (!activeProfile.memory && !activeProfile.cortexM && !activeProfile.cortexEngine && client.getLinkKind() !== 'virtual-v2') {
     ui.setErrorBanner('当前目标未配置下载算法');
     return;
   }
@@ -740,8 +746,55 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     }
     const total = segments.reduce((sum, segment) => sum + segment.data.byteLength, 0);
     if (ramOnly) {
-      ui.setErrorBanner('Cortex DFP 引擎当前不支持仅 RAM 重新下载');
-      return;
+      const plan = computeDownloadPlan(
+        fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump,
+      );
+      if (plan?.kind !== 'ram') {
+        ui.setErrorBanner('Only RAM downloads authorized');
+        return;
+      }
+      const expectedCrc = crc32Segments(segments);
+      const started = performance.now();
+      const sessionStore = useSessionStore.getState();
+      sessionStore.setIsFlashing(true);
+      telemetryBus.controlPending++;
+      try {
+        const st = await client.pollTargetHalted();
+        if (!st.halted) await client.halt(false);
+        let done = 0;
+        for (const segment of segments) {
+          await client.writeMemory(segment.address, segment.data);
+          const readback = await client.readMemory(segment.address, segment.data.byteLength);
+          if (readback.byteLength !== segment.data.byteLength) throw Error('Snapshot readback length mismatch');
+          for (let i = 0; i < segment.data.byteLength; i++) {
+            if (readback[i] !== segment.data[i]) {
+              throw Error(`RAM readback mismatch @ 0x${(segment.address + i).toString(16)}`);
+            }
+          }
+          done += segment.data.byteLength;
+          useSessionStore.getState().setFlashProgress({
+            stage: 'verify', percent: Math.round((done / total) * 100), bytesDone: done, bytesTotal: total,
+            speedKBps: 0, crc32: expectedCrc, message: `Cortex 引擎 RAM 回读校验 ${done}/${total}`,
+          });
+        }
+        useDebugStore.getState().setStatus('halted');
+        await syncHardwareSnapshotOnHalt(client);
+        useSessionStore.getState().setFlashProgress({
+          stage: 'done', percent: 100, bytesDone: total, bytesTotal: total,
+          speedKBps: 0, crc32: expectedCrc, message: 'Cortex 引擎 RAM 镜像已写入并回读校验',
+        });
+        return { totalBytes: total, crc32: expectedCrc, durationMs: performance.now() - started, verified: true };
+      } catch (error) {
+        ui.setErrorBanner(error instanceof Error ? error.message : String(error));
+        useSessionStore.getState().setFlashProgress({
+          stage: 'error', percent: 0, bytesDone: 0, bytesTotal: total, speedKBps: 0, crc32: expectedCrc,
+          message: `RAM 下载失败: ${error instanceof Error ? error.message : String(error)}`,
+        });
+        return;
+      } finally {
+        telemetryBus.controlPending--;
+        useSessionStore.getState().setIsFlashing(false);
+      }
     }
     if (!confirmed || ui.confirmDownload?.client !== client || ui.confirmDownload.elf !== fw.elf) {
       ui.setConfirmDownload({ elf: fw.elf, client });
@@ -793,28 +846,34 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
         speedKBps: 0, crc32: 0, message: '引擎已完成烧录并释放调试接口',
       });
       appendRttInfo(`Cortex engine: ${fw.elf.fileName} (${total} B) programmed by DFP ${engine.packId.slice(0, 12)}`);
-      if (activeKind) {
-        await client.attachTransport(activeKind, clockHz);
-        const st = await client.pollTargetHalted();
-        useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
-        const plan = computeDownloadPlan(
-          fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump,
-        );
-        const main = plan?.main;
-        if (main !== undefined) {
-          if (!st.halted) await client.halt();
-          const run = await client.runToTemporaryBreakpoint(main, 97);
-          const expected = fw.elf.header.architecture === 'ARM_CORTEX_M' ? main & ~1 : main;
-          if (run.pc === undefined || (run.pc & ~1) !== expected) {
-            throw Error('未停在 main，请检查目标 PC');
-          }
-          useDebugStore.getState().setStatus('halted');
-          await syncHardwareSnapshotOnHalt(client, run.pc);
-        } else if (st.halted) {
-          await syncHardwareSnapshotOnHalt(client, st.pc);
+      return { activeKind, clockHz };
+    }, true, async ({ activeKind, clockHz }) => {
+      // Reattach only after the programming lease is released so ARM debug
+      // commands (halt, breakpoints, registers, memory) are permitted again.
+      if (!activeKind) return;
+      await client.attachTransport(activeKind, clockHz);
+      const primaryCore = targetProfile(sess.selectedChipId).cores?.[0]?.[0] ?? 0;
+      if (primaryCore !== client.getActiveCoreIndex()) await client.selectTargetCore(primaryCore);
+      useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
+      const st = await client.pollTargetHalted();
+      useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
+      const plan = computeDownloadPlan(
+        fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump,
+      );
+      const main = plan?.main;
+      if (main !== undefined) {
+        if (!st.halted) await client.halt();
+        const run = await client.runToTemporaryBreakpoint(main, 97);
+        const expected = fw.elf.header.architecture === 'ARM_CORTEX_M' ? main & ~1 : main;
+        if (run.pc === undefined || (run.pc & ~1) !== expected) {
+          throw Error('未停在 main，请检查目标 PC');
         }
+        useDebugStore.getState().setStatus('halted');
+        await syncHardwareSnapshotOnHalt(client, run.pc);
+      } else if (st.halted) {
+        await syncHardwareSnapshotOnHalt(client, st.pc);
       }
-    }, true);
+    });
   }
   const downloadPlan = computeDownloadPlan(
     fw.elf,
@@ -981,13 +1040,23 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
   try {
     const arm = client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M';
     const dbg = useDebugStore.getState();
+    if (arm && (dbg.status === 'running' || dbg.status === 'uncertain')) {
+      await client.halt(false);
+    }
+    let state: { halted: boolean } | undefined;
     if (arm) {
-      if (dbg.status === 'running') await client.halt(false);
       await client.selectTargetCore(index);
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
-      await client.halt(false).catch(() => undefined);
+      state = await client.halt(false).then(
+        () => ({ halted: true }),
+        async () => {
+          try { return { halted: (await client.pollTargetHalted()).halted }; }
+          catch { return { halted: false }; }
+        },
+      );
+    } else {
+      state = await client.selectTargetCore(index);
     }
-    const state = arm ? { halted: true } : await client.selectTargetCore(index);
     if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
     if (state) {
       // The same local address can refer to entirely different bytes on another hart.

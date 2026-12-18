@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { importedCortexTargets, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
-import { targetProfile } from '../src/engine/targetProfile';
+import { cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
 import type { CortexCatalogDevice } from '../src/engine/cortexEngine';
 import { useSessionStore } from '../src/stores/useSessionStore';
+import { deviceCapabilities } from '../src/engine/deviceCapabilities';
+import { extractElfFlashSegments } from '../src/engine/flashProgrammer';
+import { emptyElf } from '../src/engine/workbenchSnapshot';
 import { ProbeXDebugTransportKind as Link } from '../src/engine/protocol/frame';
 
 test('a selected DFP device participates in target lookup and engine routing', () => {
@@ -71,4 +74,60 @@ test('cortex query dialog resolves a cancellation once and clears state', () => 
   useSessionStore.getState().answerCortexQueryDialog(2);
   assert.deepEqual(resolved, [null]);
   assert.equal(useSessionStore.getState().cortexQuery, null);
+});
+
+
+test('imported Cortex devices expose their default AP and accept ARM ELF segments', () => {
+  const target = registerImportedCortexTarget('d'.repeat(64), {
+    vendor: 'Example',
+    family: 'Dual',
+    name: 'DUAL_AP2',
+    core: 'Cortex-M7',
+    processor: 'CM7',
+    jtagDebug: false,
+    ap: 2,
+    coreProfile: {
+      name: 'Cortex-M7', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'optional', dataWatchpoints: 'full', cpuidPart: 0xc27,
+    },
+    banks: [{ name: 'Main', start: 0x0800_0000, size: 262144, default: true }],
+    hasScript: false,
+    hasDfpFlash: false,
+  });
+  const profile = targetProfile(target.id);
+  assert.deepEqual(profile.cores, [[2, 'CM7 · DUAL_AP2']]);
+  const caps = deviceCapabilities(target.id, {
+    link: 'tauri-usb',
+    streaming: false,
+    activeTransport: {
+      arch: 'ARM_CORTEX_M',
+      kind: Link.ArmSwd,
+      clockHz: 1_000_000,
+      idcodeOrDpidr: 0,
+      name: 'SWD',
+    },
+  } as never, 2);
+  assert.equal(caps.canDownload, true);
+  assert.equal(caps.reset, true);
+  assert.equal(caps.gdb, true);
+  assert.equal(cortexTargetAp(profile, 0), 2);
+  assert.equal(cortexTargetAp(profile, 2), 2);
+  const dual = targetProfile('stm32h747xi');
+  assert.equal(cortexTargetAp(dual, 3), 3);
+  assert.equal(cortexTargetAp(dual, 1), 0);
+  const elf = {
+    ...emptyElf,
+    header: { ...emptyElf.header, architecture: 'ARM_CORTEX_M' as const, machine: 40, elfClass: 32 as const, endianness: 'little' as const },
+    rawBytes: Uint8Array.of(1, 2, 3, 4),
+    programHeaders: [{
+      index: 0, type: 1, flags: 5, offset: 0, vaddr: 0x0800_0000, paddr: 0x0800_0000,
+      filesz: 4, memsz: 4, flagsText: 'R E', align: 4,
+    }],
+    headerWithProgramHeaders: undefined,
+  };
+  elf.header = { ...elf.header, phNum: 1, phEntSize: 32 };
+  const segments = extractElfFlashSegments(elf as never, target.id);
+  assert.equal(segments.length, 1);
+  assert.equal(segments[0]!.address, 0x0800_0000);
+  assert.deepEqual(Array.from(segments[0]!.data), [1, 2, 3, 4]);
 });

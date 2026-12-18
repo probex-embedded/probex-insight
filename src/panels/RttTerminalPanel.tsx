@@ -2,7 +2,7 @@
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import type { IDockviewPanelProps } from 'dockview-react';
 import React from 'react';
-import { sendTerminal } from '../controllers';
+import { feedSwoTrace, sendTerminal } from '../controllers';
 import { telemetryBus } from '../services/telemetryBus';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 
@@ -39,6 +39,7 @@ export const RttTerminalPanel: React.FC<IDockviewPanelProps> = () => {
       showSwo={caps.swo}
       swoPackets={swoPackets}
       onClearSwo={() => setSwoPackets([])}
+      onSwoBytes={caps.swo ? feedSwoTrace : undefined}
       onSendRttCommand={caps.rttWrite && !offlineCrashDump ? sendTerminal : undefined}
       onClearRttLogs={() => setRttLogs([])}
       onRttChannel={setTerminalChannel}

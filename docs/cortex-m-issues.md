@@ -1,0 +1,87 @@
+# Cortex-M 问题清单与修复状态（P0–P4）
+
+本清单是当前仓库对 Cortex-M（ARMv7-M / ARMv8-M / ARMv8.1-M）工作的权威问题列表。
+没有真实 Cortex-M 板卡或厂商 DFP 包的环境只完成模型验证与 Mock HIL 验证；实板验证状态见
+[`targets.md`](targets.md) 与 [`hardware-verification.md`](hardware-verification.md)。
+
+状态说明：`Fixed` 表示已实现并有自动测试/模型验证；`Hardware pending` 表示代码链路已接入，
+但真实目标/固件/厂商包验证仍需实板记录。
+
+## P0 — TrustZone 安全调试与安全故障
+
+| ID | 问题 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| P0-1 | TrustZone 双视图寄存器读取（MSP/PSP/VTOR/fault/SFSR/SFAR/DSCSR） | Fixed | `cortex_security.rs`、`trustZoneSnapshot.ts`、`tests/trustZoneSnapshot.test.ts` |
+| P0-2 | AP 安全视图切换与 CSW 恢复（AHB3/AHB5/AXI/APB4/5、APv2） | Fixed | `ApViewControl`、`programmer.rs`、mock HIL |
+| P0-3 | AP/安全域校验与 AP IDR 类型映射 | Fixed | `cortex_security.rs` 单测 |
+| P0-4 | 读取当前安全态（DSCSR.CDS） | Fixed | `SecurityViewSnapshot::current_security` |
+| P0-5 | Secure Flash 归属检查与未知归属 fail-closed | Fixed | `FlashOwnership`、`check_flash_ownership`、`dfp_flash.rs` 单测 |
+| P0-6 | Secure Fault 面板（SFSR/SFAR/DSCSR） | Fixed | `faultEngine.ts`、`FaultInspectorView.tsx`、`tests/secureFault.test.ts` |
+| P0-7 | FNC_RETURN 与完整性签名校验（Rust/TS 一致） | Fixed | `debug_image.rs`、`stackUnwinder.ts`、`tests/fixtures/arm-unwind-vectors.json` |
+| P0-8 | 安全调试解锁审计消息 | Fixed | `secure_debug_audit`、mock HIL |
+
+## P1 — DFP/烧录与内核差异
+
+| ID | 问题 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| P1-1 | 真实/合成 DFP 动态算法序列执行 | Fixed | `dfp_runtime.rs`、`program_sequence`、mock HIL `MOCKSEQUENCE` |
+| P1-2 | DFP 查询正式 UI、截止时间与取消 | Fixed | `CortexQueryDialog.tsx`、`cortexEngine.ts`、`cortex_engine.rs` 查询注册表 |
+| P1-3 | 查询取消/超时/断开/多项查询测试 | Fixed | `dfp_queries_support_multiple_pending_cancel_timeout_and_disconnect` |
+| P1-4 | 支持文件目录与脚本镜像路径参数 | Fixed | `CortexPackPicker.tsx`、`CortexProgramRequest`、`dfp_files.rs` |
+| P1-5 | SWD TARGETSEL 输入校验与引擎传入 | Fixed | `CortexPackPicker.tsx`、`cortex_engine.rs`、`arm_batch.rs` |
+| P1-6 | Flash 进度轮询与取消 | Fixed | `cortex_program_progress`、`cortex_cancel_program`、`ProbeBridgeView.tsx` |
+| P1-7 | 烧录后重新挂接并运行到 main | Fixed | `withProgrammingLease` 后置回调、租约释放顺序、核心索引恢复 |
+| P1-8 | DFP 包删除/更新/版本/失效目标清理/跨包搜索 | Fixed | `cortex_pack_delete`、`cortex_catalog_search_all`、`pruneImportedCortexTargets` |
+| P1-9 | M42/STAR 系列 CPUID 身份与烧录接受 | Fixed | `cortex_core.rs`、`check_core`、mock HIL `mock_hil_accepts_m42_and_star_cpuid_identities` |
+| P1-10 | M52 CPUID 身份（0x63/0xd24） | Fixed | `cortex_core.rs` 单测 |
+| P1-11 | M0/M0+ 无 DWT 观察点与 M23 受限槽位 | Fixed | `deviceCapabilities.ts`、`riscvDebug.ts` 槽位校验 |
+| P1-12 | Flashloader 前后 FPU/Helium 上下文保存 | Fixed | `with_flash_work_area`、FPSCR/S0–S31 恢复断言 |
+| P1-13 | M7/M52/M55/M85/M42/STAR 缓存维护 | Fixed | `cache_clean_invalidate`（D-Cache DCCISW + I-Cache ICIALLU） |
+| P1-14 | M23 受限调试资源建模 | Fixed | `WatchpointSupport::Limited`、观察点槽位限制 |
+
+## P2 — 调试路径统一、观测与验证
+
+| ID | 问题 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| P2-1 | 普通调试统一到 Rust Cortex 引擎 | Fixed | `cortex_debug_arm`、`cortex_bridge.rs`、`desktopCortexDebug` 路由 |
+| P2-2 | GDB RSP Cortex-M 支持 | Fixed | `gdb_server.rs` ARM 寄存器/内存/控制/FPB/DWT、目标 XML 测试 |
+| P2-3 | MCP Cortex-M 调试与控制权限接入 | Fixed | 引擎 halt/hart/revision 状态、`mcpActions` ARM 单步、`runHardwareGoal` ARM、RAM 恢复 |
+| P2-4 | Live Watch / 周期采样 / SignalWave Cortex-M | Fixed | `capture.ts` ARM STRICT_DUMP、`riscvDebug.ts` ARM 内存读写 |
+| P2-5 | ARMv8-M RTOS 安全任务上下文 | Fixed | `hardwareRtosParser.ts` DSCSR/安全态与 FreeRTOS ARM 解析 |
+| P2-6 | 多核 Cortex AP 选择、切核与停驻/恢复 | Fixed | `cortexTargetAp`、`select_ap`、`switchCore` 停驻状态回读、导入目标默认 AP |
+| P2-7 | SWO/ITM 采集链路 | Fixed（硬件线采集 Hardware pending） | `configureSwo`、串口字节解码开关、Semihosting 捕获、`swoCapture.ts` 测试 |
+| P2-8 | 协议向量、半包/部分批处理、Flash 中断、栈回溯对照测试 | Fixed | `arm-protocol-vectors.json`、`truncated_arm_replies_fail_closed_without_retrying`、`arm_batch_failure_reports_partial_completion_without_reissuing`、`mock_hil_cancel_after_erase_aborts_programming_and_restores_state`、`arm-unwind-vectors.json` |
+| P2-9 | UI 支持级别标记（model/catalog/待实板） | Fixed | `CortexPackPicker.tsx`、`ProbeBridgeView.tsx`、`docs/targets.md` |
+
+## P3 — 一致性、边界行为与 UX 修补（本轮审计新增）
+
+| ID | 问题 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| P3-1 | 跨包搜索设备列表 React key 缺少 packId/AP，可能重复 | Fixed | `CortexPackPicker.tsx` key 包含 `packId/vendor/name/core/processor/ap` |
+| P3-2 | 单核/无 cores 目标接受任意 AP 索引 | Fixed | `selectTargetCore` 按 `profile.cores` / 默认 AP 严格校验 |
+| P3-3 | ARM RTT 直接读取 `cortexEngine.ap` 绕过核映射 | Fixed | `cortexTargetAp` 统一解析并在 `rtt.ts`/`riscvDebug.ts` 共用 |
+| P3-4 | 引擎烧录后重新挂接未恢复活动核心索引 | Fixed | `probeSessionController.ts` afterRelease 选择主核并同步 store |
+| P3-5 | ARM FPB 断点缓存随会话关闭泄漏 | Fixed | `clear_arm_breakpoints` 在 `probex_v2_close` 清理 |
+| P3-6 | 串口数据无条件进入 SWO/ITM 解码器，与普通 UART 文本串扰 | Fixed | `RttTerminalView.tsx` 增加显式“SWO 解码”开关，默认关闭 |
+| P3-7 | M42/STAR 未纳入 TrustZone/FPU/缓存上下文策略 | Fixed | `programmer.rs` 扩展 `core_has_trust_zone`/`core_may_have_fpu`/`core_has_cache` |
+| P3-8 | Cortex 引擎 ARM ELF 段提取把 ARM 机器类型当 RV32 拒绝 | Fixed | `flashProgrammer.ts` expectedMachine 与 `tests/cortexPackTargets.test.ts` |
+| P3-9 | Cortex 引擎不支持 MCP RAM 恢复且提前返回未配置下载算法 | Fixed | `probeSessionController.ts` RAM-only 分支、`mcpRam.ts` |
+| P3-10 | 异常帧/查询/编辑等边界行为缺少模型测试 | Fixed | `tests/armExceptionFrames.test.ts`、`tests/secureFault.test.ts`、查询生命周期测试 |
+
+## P4 — 清理与健壮性
+
+| ID | 问题 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| P4-1 | `FeatureSupport::Yes` 死代码与未使用警告 | Fixed | 移除该变体，`validate_security_state` 只匹配 `Optional` |
+| P4-2 | 安全视图测试 `caps(extended)` 无效参数/相同分支告警 | Fixed | 简化测试 helper，`cargo clippy --all-targets` 无告警 |
+| P4-3 | 新增 Rust 代码格式与 clippy 告警 | Fixed | `cargo fmt --all -- --check`、`cargo clippy --all-targets` 通过 |
+| P4-4 | DFP 查询全局注册表测试并行竞争 | Fixed | `QUERY_TEST_LOCK` 串行化查询生命周期测试 |
+| P4-5 | 文档与代码能力不一致（Cortex-M 旧“未启用”描述） | Fixed | 更新 `docs/targets.md`、`docs/architecture.md`、`docs/hardware-verification.md` |
+
+## 仍需实板/厂商包验证（保持“待实板”标注）
+
+- 真实 ProbeX 固件上的 Cortex-M SWO 硬件引脚/TPIU 采集。
+- 真实 Cortex-M 板卡上的 TrustZone 双视图切换、安全调试解锁与 Secure Flash 烧录。
+- 厂商 DFP 包中真实 FLM/DFP 算法序列、多核处理器分组与目标复位/重新运行流程。
+
+这些项目缺少硬件与厂商包，按 P2 要求保留 `model` / `catalog` / “待实板”标记，未写入已验证记录。

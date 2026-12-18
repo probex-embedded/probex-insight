@@ -102,6 +102,7 @@ fn core_has_trust_zone(core: &str) -> bool {
         "CORTEX-M23"
             | "CORTEX-M33"
             | "CORTEX-M35P"
+            | "CORTEX-M42"
             | "CORTEX-M52"
             | "CORTEX-M55"
             | "CORTEX-M85"
@@ -475,14 +476,28 @@ fn state_label(state: Option<CortexSecurityState>) -> &'static str {
 fn core_may_have_fpu(core: &str) -> bool {
     matches!(
         core.trim().to_ascii_uppercase().as_str(),
-        "CORTEX-M4" | "CORTEX-M7" | "CORTEX-M33" | "CORTEX-M35P" | "CORTEX-M52" | "CORTEX-M55" | "CORTEX-M85"
-    )
+        "CORTEX-M4"
+            | "CORTEX-M7"
+            | "CORTEX-M33"
+            | "CORTEX-M35P"
+            | "CORTEX-M42"
+            | "CORTEX-M52"
+            | "CORTEX-M55"
+            | "CORTEX-M85"
+    ) || core.trim().to_ascii_uppercase().starts_with("STAR-MC")
 }
 
 fn core_has_cache(core: &str) -> bool {
     matches!(
         core.trim().to_ascii_uppercase().as_str(),
-        "CORTEX-M7" | "CORTEX-M52" | "CORTEX-M55" | "CORTEX-M85"
+        "CORTEX-M7"
+            | "CORTEX-M42"
+            | "CORTEX-M52"
+            | "CORTEX-M55"
+            | "CORTEX-M85"
+            | "STAR-MC1"
+            | "STAR-MC2"
+            | "STAR-MC3"
     )
 }
 
@@ -705,19 +720,19 @@ impl<'a> Arm<'a> {
                 core_may_have_fpu(&settings.core),
                 core_has_cache(&settings.core),
                 |arm| {
-                arm.run_loader(
-                    loader,
-                    &plan.layout,
-                    &plan.sectors,
-                    image,
-                    settings.cpu_hz,
-                    FlashHooks {
-                        script,
-                        globals,
-                        report,
-                    },
-                )
-            },
+                    arm.run_loader(
+                        loader,
+                        &plan.layout,
+                        &plan.sectors,
+                        image,
+                        settings.cpu_hz,
+                        FlashHooks {
+                            script,
+                            globals,
+                            report,
+                        },
+                    )
+                },
             )
         })();
         let after = self.hook(script, "HandleAfterFlashProg", globals, report);
@@ -1476,6 +1491,33 @@ impl<'a> Arm<'a> {
         self.write(address, &value.to_le_bytes())
     }
 
+    /// Clean and invalidate the Cortex-M7 data cache by set/way and flush the
+    /// instruction cache. Best effort on cores without these SCB registers.
+    fn cache_clean_invalidate(&mut self) -> Result<(), String> {
+        let ccr = self.word(0xe000_ed14)?;
+        if ccr & (1 << 16) != 0 {
+            let selected = self.word(0xe000_ed84).ok();
+            self.write_word(0xe000_ed84, 0)?;
+            let geometry = self.word(0xe000_ed80)?;
+            if geometry != 0 {
+                let ways = (geometry >> 3) & 0x3ff;
+                let way_shift = if ways != 0 { ways.leading_zeros() } else { 0 };
+                let set_shift = (geometry & 7) + 4;
+                let sets = (geometry >> 13) & 0x7fff;
+                for set in 0..=sets {
+                    for way in 0..=ways {
+                        self.write_word(0xe000_ef74, (set << set_shift) | (way << way_shift))?;
+                    }
+                }
+            }
+            if let Some(selected) = selected {
+                let _ = self.write_word(0xe000_ed84, selected);
+            }
+        }
+        let _ = self.write_word(0xe000_ef50, 0);
+        Ok(())
+    }
+
     fn wait_core(&mut self, flags: u32) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_millis(200);
         loop {
@@ -1553,9 +1595,7 @@ impl<'a> Arm<'a> {
     }
 
     fn ap_port(&self) -> ApPort {
-        self.dfp_ports
-            .apv2
-            .map_or(ApPort::V1(self.ap), ApPort::V2)
+        self.dfp_ports.apv2.map_or(ApPort::V1(self.ap), ApPort::V2)
     }
 
     fn ap_register(
@@ -1624,12 +1664,16 @@ impl<'a> Arm<'a> {
         } else {
             let idr = self
                 .ap_register(port, AP_IDR, ADIV6_AP_IDR, None)
-                .map_err(|error| format!("Cannot read AP IDR for security view mapping: {error}"))?;
+                .map_err(|error| {
+                    format!("Cannot read AP IDR for security view mapping: {error}")
+                })?;
             let control = ApViewControl::from_idr(idr)
                 .map_err(|error| format!("Cannot select AP security view: {error}"))?;
             let csw = self
                 .ap_register(port, AP_CSW, ADIV6_AP_CSW, None)
-                .map_err(|error| format!("Cannot read AP CSW for security view mapping: {error}"))?;
+                .map_err(|error| {
+                    format!("Cannot read AP CSW for security view mapping: {error}")
+                })?;
             self.ap_view_saved = Some((port, csw));
             self.ap_view_control = Some(control);
             csw
@@ -1848,6 +1892,8 @@ impl<'a> Arm<'a> {
     ) -> Result<(), String> {
         let registers: Vec<_> = (0..=18).chain(std::iter::once(20)).map(Reg::Read).collect();
         let saved = self.regs(&registers)?;
+        // Armv8.1-M MVE Q0-Q7 alias S0-S31, so saving FPSCR and S0-S31 also
+        // preserves Helium vector state on M52/M55/M85/M42/STAR targets.
         let fpu_reads: Vec<_> = std::iter::once(Reg::Read(0x21))
             .chain((0..32).map(|index| Reg::Read(0x40 + index)))
             .collect();
@@ -1856,6 +1902,9 @@ impl<'a> Arm<'a> {
         } else {
             None
         };
+        if invalidate_cache {
+            let _ = self.cache_clean_invalidate();
+        }
         let psoc6_vectors = if loader.fixed.is_some() {
             if self.word(8)? != PSOC6_SROM_NMI_HANDLER {
                 return Err("PSoC 6 ROM system-call vector is unavailable".into());
@@ -1932,9 +1981,10 @@ impl<'a> Arm<'a> {
                 self.regs(&operations)?;
             }
             if invalidate_cache {
-                // Invalidate the instruction cache after the loader wrote Flash
-                // so the restored application executes the new image.
-                let _ = self.write_word(0xe000_ef50, 0);
+                // The loader ran with the application's D-cache enabled and may
+                // hold dirty lines over the restored work RAM. Clean/invalidate
+                // both caches so the restored application sees the new image.
+                let _ = self.cache_clean_invalidate();
             }
             if let Some(fixed) = loader.fixed.filter(|_| resume_secondary) {
                 self.wire
@@ -2425,6 +2475,17 @@ impl<'a> Arm<'a> {
             .arm_core_resume(self.clock, self.ap)
             .map(|_| ())
             .map_err(error)
+    }
+
+    /// Select a CoreSight AP for subsequent engine-native operations.
+    pub fn select_ap(&mut self, ap: u8) -> Result<(), String> {
+        self.ap = ap;
+        self.dfp_ports.active = Some(u32::from(ap));
+        if self.dfp_ports.apv2.is_some() {
+            return Ok(());
+        }
+        self.transfer(false, false, 0x08, u32::from(ap) << 24)?;
+        Ok(())
     }
 
     pub fn halted(&mut self) -> Result<bool, String> {
@@ -3075,7 +3136,10 @@ mod tests {
             Some("Cortex-M33"),
         )
         .unwrap_err();
-        assert!(error.contains("cannot program it in the Secure state"), "{error}");
+        assert!(
+            error.contains("cannot program it in the Secure state"),
+            "{error}"
+        );
     }
 
     #[test]

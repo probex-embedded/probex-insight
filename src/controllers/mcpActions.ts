@@ -348,6 +348,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
           : text('源码单步', 'Source step');
     let completedSnapshot: typeof prev | undefined;
     let capturedStop = '';
+    let fallbackCompleted = false;
     const published = (capture: ObStepCapture) => {
       const current = useDebugStore.getState();
       const completed = hardware
@@ -392,6 +393,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
             'Queued step discarded: the stop changed before execution',
           ),
         );
+      fallbackCompleted = true;
     }
     const after = await session();
     if (
@@ -441,7 +443,9 @@ export async function performMcp(command: Command, enabled: () => boolean) {
           : hardware && initial
             ? 'write_stop'
             : 'pending';
-    const stepCompleted = snapshot === completedSnapshot && capturedStop === after.stopId;
+    const stepCompleted =
+      (snapshot === completedSnapshot && capturedStop === after.stopId) ||
+      (!hardware && fallbackCompleted && snapshot !== prev);
     const goalLabel = !goal
       ? ''
       : !stepCompleted

@@ -383,22 +383,31 @@ export class ProbeXSessionClient extends RiscvDebug {
   public async selectTargetCore(apOrHartIndex: number) {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
+    const profile = targetProfile(this.targetId);
+    const allowedCores = profile.cores?.length
+      ? profile.cores.map(([id]) => id)
+      : [profile.cortexEngine?.ap ?? 0];
     if (!Number.isInteger(apOrHartIndex) || apOrHartIndex < 0 || apOrHartIndex > 255 ||
-        (targetProfile(this.targetId).cores?.every(([id]) => id !== apOrHartIndex))) throw Error('Invalid core index');
+        !allowedCores.includes(apOrHartIndex)) throw Error('Invalid core index');
     const idx = apOrHartIndex;
     let state: ReturnType<typeof parseRiscvHartStatusResponse> | undefined;
 
     if (active.arch === 'ARM_CORTEX_M') {
-      // ARM DP SELECT register (0x08): bits [31:24] = APSEL via TRANSFER_SWD (0x02)
-      const payload = new Uint8Array(6);
-      const dv = new DataView(payload.buffer);
-      payload[0] = 0x08; // DP SELECT
-      payload[1] = 0x01; // write
-      dv.setUint32(2, (idx << 24) >>> 0, true);
-      try {
-        await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, payload);
-      } catch {
-        // Virtual or single-AP probe fallback: still keep activeCoreIndex tracked
+      const engine = this.desktopCortexDebug<Record<string, unknown>>('select_ap', { ap: idx });
+      if (engine) {
+        await engine;
+      } else {
+        // ARM DP SELECT register (0x08): bits [31:24] = APSEL via TRANSFER_SWD (0x02)
+        const payload = new Uint8Array(6);
+        const dv = new DataView(payload.buffer);
+        payload[0] = 0x08; // DP SELECT
+        payload[1] = 0x01; // write
+        dv.setUint32(2, (idx << 24) >>> 0, true);
+        try {
+          await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, payload);
+        } catch {
+          // Virtual or single-AP probe fallback: still keep activeCoreIndex tracked
+        }
       }
     } else {
       if (this.session?.streaming) throw new Error('切换 hart 前请先停止周期采样');
@@ -406,6 +415,10 @@ export class ProbeXSessionClient extends RiscvDebug {
       state = await this.selectHart(idx);
     }
     this.activeCoreIndex = idx;
+    if (active.arch === 'ARM_CORTEX_M') {
+      const sync = this.desktopCortexDebug<unknown>('status', { ap: idx });
+      if (sync) await sync.catch(() => undefined);
+    }
 
     this.callbacks.onWireLog({
       direction: 'SYS',

@@ -10,10 +10,10 @@ use probex_core::{FirmwareStatus, Session, TransportError, TunnelTransport};
 use super::*;
 use probex_cortex::{
     catalog::{Catalog, DfpFlashBlock, DfpFlashRegion},
-    types::FlashOwnership,
     development_boards,
     flm::Loader,
     programmer::{ArmLink, DfpInputs},
+    types::FlashOwnership,
 };
 
 const DHCSR: u32 = 0xe000_edf0;

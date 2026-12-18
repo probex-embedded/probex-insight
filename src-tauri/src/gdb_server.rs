@@ -247,7 +247,13 @@ trait Target {
         }
     }
 
-    async fn arm_point(&self, _install: bool, _kind: u8, _addr: u32, _size: u32) -> Result<(), String> {
+    async fn arm_point(
+        &self,
+        _install: bool,
+        _kind: u8,
+        _addr: u32,
+        _size: u32,
+    ) -> Result<(), String> {
         Err("Not supported".into())
     }
 
@@ -296,17 +302,15 @@ async fn arm_core_batch(
             body.extend_from_slice(&[0, selector, 0, 0, 0, 0]);
         }
     }
-    let reply = usb
-        .transact_v2_frame(0x03, 0x09, 0, &body, 1500)
-        .await?;
+    let reply = usb.transact_v2_frame(0x03, 0x09, 0, &body, 1500).await?;
     if reply.is_empty() || usize::from(reply[0]) != ops.len() || reply.len() < 1 + ops.len() * 5 {
         return Err("Invalid ARM core register batch reply".into());
     }
     let mut values = Vec::with_capacity(ops.len());
-    for index in 0..ops.len() {
+    for (index, op) in ops.iter().enumerate() {
         let at = 1 + index * 5;
         if reply[at] != 0 {
-            return Err(format!("ARM core register {} failed", ops[index].1));
+            return Err(format!("ARM core register {} failed", op.1));
         }
         values.push(u32::from_le_bytes(
             reply[at + 1..at + 5].try_into().expect("four bytes"),
@@ -315,13 +319,21 @@ async fn arm_core_batch(
     Ok(values)
 }
 
-async fn arm_register_write(usb: &(impl Target + ?Sized), selector: u8, value: u32) -> Result<(), String> {
+async fn arm_register_write(
+    usb: &(impl Target + ?Sized),
+    selector: u8,
+    value: u32,
+) -> Result<(), String> {
     arm_core_batch(usb, &[(true, selector, value)])
         .await
         .map(|_| ())
 }
 
-async fn arm_read_memory(usb: &(impl Target + ?Sized), addr: u32, len: usize) -> Result<Vec<u8>, String> {
+async fn arm_read_memory(
+    usb: &(impl Target + ?Sized),
+    addr: u32,
+    len: usize,
+) -> Result<Vec<u8>, String> {
     let config = usb.arm_config().ok_or("Not an ARM target")?;
     let start = addr & !3;
     let extra = (addr - start) as usize;
@@ -350,7 +362,11 @@ async fn arm_read_memory(usb: &(impl Target + ?Sized), addr: u32, len: usize) ->
     Ok(out[extra..extra + len].to_vec())
 }
 
-async fn arm_write_memory(usb: &(impl Target + ?Sized), addr: u32, data: &[u8]) -> Result<(), String> {
+async fn arm_write_memory(
+    usb: &(impl Target + ?Sized),
+    addr: u32,
+    data: &[u8],
+) -> Result<(), String> {
     if data.is_empty() {
         return Ok(());
     }
@@ -360,7 +376,7 @@ async fn arm_write_memory(usb: &(impl Target + ?Sized), addr: u32, data: &[u8]) 
         .checked_add(data.len() as u32)
         .ok_or("Memory address overflow")?;
     let words = (end - start).div_ceil(4);
-    let mut bytes = if addr & 3 != 0 || data.len() % 4 != 0 {
+    let mut bytes = if addr & 3 != 0 || !data.len().is_multiple_of(4) {
         arm_read_memory(usb, start, words as usize * 4).await?
     } else {
         vec![0; words as usize * 4]
@@ -522,7 +538,7 @@ impl Target for GdbUsb<'_> {
                     Ok(())
                 }
             }
-            2 | 3 | 4 => {
+            2..=4 => {
                 if !matches!(size, 1 | 2 | 4) || addr & (size - 1) != 0 {
                     return Err("Invalid watchpoint size or alignment".into());
                 }
@@ -1247,7 +1263,8 @@ pub async fn probex_gdb_server_start(
             match tokio::time::timeout(Duration::from_millis(200), listener.accept()).await {
                 Ok(Ok((stream, _peer))) => {
                     client_connected.store(true, Ordering::SeqCst);
-                    serve_gdb_client(stream, memory.clone(), flash, expected_session, app.clone(), arm).await;
+                    serve_gdb_client(stream, memory.clone(), flash, expected_session, app.clone(), arm)
+                        .await;
                     client_connected.store(false, Ordering::SeqCst);
                 }
                 Ok(Err(_)) => break,

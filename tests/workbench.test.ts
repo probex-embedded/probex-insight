@@ -2246,3 +2246,103 @@ test('probe selection drains the latest query and locks before awaiting discover
     Object.assign(telemetryBus, { probexClient, manualDisconnect });
   }
 });
+
+test('MCP Cortex-M session and step use the ARM debug state and complete', async () => {
+  const { cancelTaskRefresh } = await import('../src/controllers/debugExecutionController');
+  const oldCache = telemetryBus.snapshotCache;
+  const epoch = telemetryBus.controlEpoch;
+  const armElf = {
+    ...emptyElf,
+    fileName: 'arm.elf',
+    header: {
+      ...emptyElf.header,
+      architecture: 'ARM_CORTEX_M' as const,
+      machine: 40,
+      elfClass: 32 as const,
+      endianness: 'little' as const,
+    },
+    nativeImageId: 55,
+  };
+  telemetryBus.resetSnapshotCache(armElf);
+  const { performMcp, useMcp } = await import('../src/controllers/mcpController');
+  const { useDebugStore, useFirmwareStore, useSessionStore } = await import('../src/stores');
+  const prevDebug = useDebugStore.getState();
+  const prevFirmware = useFirmwareStore.getState();
+  const prevSession = useSessionStore.getState();
+  const original = telemetryBus.probexClient;
+  const active = () => true;
+  let pc = 0x0800_0100;
+  let revision = 5;
+  const registers = () => ({
+    R0: 0, R1: 0, R2: 0, R3: 0, R4: 0, R5: 0, R6: 0, R7: 0,
+    R8: 0, R9: 0, R10: 0, R11: 0, R12: 0, SP: 0x2000_1000, LR: 0xffff_ffff,
+    PC: pc, xPSR: 0x0100_0000, MSP: 0x2000_1000, PSP: 0, PRIMASK: 0,
+  });
+  const armSession = {
+    link: 'tauri-usb',
+    streaming: false,
+    activeTransport: { arch: 'ARM_CORTEX_M', kind: 0, clockHz: 1_000_000, name: 'SWD' },
+  };
+  try {
+    telemetryBus.probexClient = {
+      getLinkKind: () => 'tauri-usb',
+      isConnected: () => true,
+      getSession: () => armSession,
+      engineState: async () => ({ sessionId: 7, hart: 0, revision, target: 'halted' }),
+      supportsCapture: () => false,
+      canPipelineSteps: () => false,
+      hasRvTriggers: () => false,
+      getActiveCoreIndex: () => 0,
+      pollTargetHalted: async () => ({ halted: true, pc }),
+      stepContext: async () => ({ halted: true, pc }),
+      readCoreRegisters: async () => registers(),
+      step: async () => {
+        pc += 2;
+        revision++;
+        return { pc };
+      },
+      readMemory: async (_address: number, length: number) => new Uint8Array(length),
+      readHaltedRam: async () => undefined,
+      removeTemporaryBreakpoint: async () => undefined,
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    useFirmwareStore.setState({ ...prevFirmware, elf: armElf as never, diskElfPending: false, importFailed: false, isParsingElf: false, offlineCrashDump: null });
+    useSessionStore.setState({
+      ...prevSession, selectedChipId: 'stm32f103zet6', isFlashing: false,
+      gdbServerStatus: { running: false, clientConnected: false, port: 3333, threadCount: 0, packetsHandled: 0 },
+    });
+    const snapshot = telemetryBus.snapshotCache.getSnapshot();
+    useDebugStore.setState({
+      ...prevDebug, status: 'halted', disconnectedSnapshot: null,
+      snapshot: {
+        ...snapshot,
+        pc,
+        registers: [
+          { name: 'PC', value: pc, prevValue: pc, changed: false, group: 'core' },
+          { name: 'SP', value: 0x2000_1000, prevValue: 0x2000_1000, changed: false, group: 'core' },
+        ],
+      },
+    });
+    useMcp.setState({ control: true, ram: false });
+    const request = { id: 'arm-one', peer: '127.0.0.1', lan: false, args: { purpose: 'Check ARM PC' } };
+    const session = await performMcp({ ...request, name: 'insight_session' }, active);
+    assert.ok('stopId' in session && session.stopId);
+    assert.equal('status' in session ? session.status : undefined, 'halted');
+    const result = await performMcp({
+      ...request,
+      name: 'insight_step',
+      args: { ...request.args, mode: 'inst', stopId: session.stopId },
+    }, active);
+    assert.ok('pc' in result && result.pc === '0x08000102');
+    assert.ok('stepCompleted' in result && result.stepCompleted);
+    assert.ok('registers' in result && result.registers.PC === '0x08000102');
+  } finally {
+    cancelTaskRefresh();
+    telemetryBus.controlEpoch = epoch;
+    telemetryBus.snapshotCache = oldCache;
+    useMcp.setState({ control: false });
+    telemetryBus.probexClient = original;
+    useDebugStore.setState(prevDebug, true);
+    useFirmwareStore.setState(prevFirmware, true);
+    useSessionStore.setState(prevSession, true);
+  }
+});

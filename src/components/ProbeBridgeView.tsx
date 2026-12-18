@@ -170,6 +170,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const tr = useWorkspaceText();
   const selectedChip = useMemo(() => supportedTarget(selectedChipId), [selectedChipId]);
   const caps = deviceCapabilities(selectedChipId, probexSession, activeCoreIndex);
+  const engineProfile = targetProfile(selectedChipId).cortexEngine;
   const halted = useDebugStore(s => s.status === 'halted');
   const managedDownload = !!selectedChip && (!!caps.loader || !!targetProfile(selectedChipId).memory);
   const [streamPeriodUs, setStreamPeriodUs] = useState<number>(1000);
@@ -414,6 +415,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               {selectedChip.family} · Flash {selectedChip.flashSizeKB ? `${selectedChip.flashSizeKB} KB` : tr("外置")} · 0x
               {selectedChip.flashBase.toString(16).padStart(8, '0')}
               {selectedChip.connectUnderResetRecommended && ' ' + tr("· 建议在高级设置中使用复位下连接")}
+              {engineProfile && ' · ' + tr(engineProfile.supportLevel === 'model' ? '模型验证 · 待实板' : '仅目录 · 待实板')}
             </div>
           )}
           {caps.attached && (

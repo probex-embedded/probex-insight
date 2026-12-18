@@ -2179,8 +2179,12 @@ mod tests {
         assert_eq!(arm_exception_kind(0xffff_ffdd, no_security), None);
         // FNC_RETURN is not an exception frame and must stop unwinding.
         assert_eq!(arm_exception_kind(0xfefe_fffd, secured), None);
-        assert!(arm_integrity_signature_valid(ARM_SECURE_INTEGRITY_SIGNATURE));
-        assert!(arm_integrity_signature_valid(ARM_NONSECURE_INTEGRITY_SIGNATURE));
+        assert!(arm_integrity_signature_valid(
+            ARM_SECURE_INTEGRITY_SIGNATURE
+        ));
+        assert!(arm_integrity_signature_valid(
+            ARM_NONSECURE_INTEGRITY_SIGNATURE
+        ));
         assert!(!arm_integrity_signature_valid(0));
     }
 
@@ -2210,7 +2214,8 @@ mod tests {
                 .copy_from_slice(&(vector["stackPc"].as_u64().unwrap() as u32).to_le_bytes());
             stack[lr_offset as usize..lr_offset as usize + 4]
                 .copy_from_slice(&(vector["stackLr"].as_u64().unwrap() as u32).to_le_bytes());
-            stack[xpsr_offset as usize..xpsr_offset as usize + 4].copy_from_slice(&0u32.to_le_bytes());
+            stack[xpsr_offset as usize..xpsr_offset as usize + 4]
+                .copy_from_slice(&0u32.to_le_bytes());
             let mut image = Image {
                 arm: true,
                 ..Default::default()
@@ -2222,8 +2227,14 @@ mod tests {
             regs[14] = Some(lr);
             let stop = image.stop_with_context(0x0800_0000, regs, &stack, context);
             assert!(stop.frames.len() >= 2, "{key}: {:?}", stop.frames);
-            assert_eq!(stop.frames[1].address, vector["expectedPc"].as_u64().unwrap() as u32);
-            assert_eq!(stop.frames[1].sp, vector["expectedSp"].as_u64().unwrap() as u32);
+            assert_eq!(
+                stop.frames[1].address,
+                vector["expectedPc"].as_u64().unwrap() as u32
+            );
+            assert_eq!(
+                stop.frames[1].sp,
+                vector["expectedSp"].as_u64().unwrap() as u32
+            );
         }
     }
 }

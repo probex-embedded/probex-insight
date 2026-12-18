@@ -40,6 +40,7 @@ export type CortexEngineProfile = {
   supportPath?: string;
   imagePath?: string;
   swdTargetSel?: number;
+  supportLevel?: 'verified' | 'model' | 'catalog';
 };
 export type TargetProfile = {
   cortexM?: CortexMProfile;
@@ -170,12 +171,24 @@ export function targetProfile(chip = ''): TargetProfile {
         supportPath: imported.supportPath,
         imagePath: imported.imagePath,
         swdTargetSel: imported.swdTargetSel,
+        supportLevel: device.supportLevel,
       },
+      cores: [[device.ap, `${device.processor ?? device.core} · ${device.name}`]],
     };
   }
   const id = chip.toLowerCase();
   if (Object.hasOwn(profiles, id)) return profiles[id]!;
   return /^hpm(?:67|64)[a-z0-9]{2}$/.test(id) ? familyMemory : generic;
+}
+
+/** Resolve the CoreSight AP for the active core slot or imported device. */
+export function cortexTargetAp(profile: TargetProfile, activeCoreIndex: number): number {
+  if (profile.cores?.length) {
+    return profile.cores.some(([id]) => id === activeCoreIndex)
+      ? activeCoreIndex
+      : profile.cores[0]![0];
+  }
+  return profile.cortexEngine?.ap ?? activeCoreIndex;
 }
 
 // Target trace hardware and the active debug transport must both permit ITM.
