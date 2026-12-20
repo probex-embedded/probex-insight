@@ -3,7 +3,7 @@ import { deviceCapabilities } from '../engine/deviceCapabilities';
 import type { IDockviewPanelProps } from 'dockview-react';
 import React from 'react';
 import { feedSwoTrace, isHardwareAttachedNow, sendTerminal } from '../controllers';
-import { setRttPolling } from '../controllers/popoutController';
+import { clearTerminalLogs, setRttPolling } from '../controllers/popoutController';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 
 import { RttTerminalView } from '../components/RttTerminalView';
@@ -19,8 +19,6 @@ export const RttTerminalPanel: React.FC<IDockviewPanelProps> = () => {
   const rttLogs = useDebugStore((s) => s.rttLogs);
   const chip = useSessionStore(s => s.selectedChipId);
   const swoPackets = useDebugStore((s) => s.swoPackets);
-  const setRttLogs = useDebugStore((s) => s.setRttLogs);
-  const setSwoPackets = useDebugStore((s) => s.setSwoPackets);
   const hardwareAttachedNow = !offlineCrashDump && isHardwareAttachedNow();
 
   const caps = deviceCapabilities(chip, probexSession);
@@ -34,10 +32,10 @@ export const RttTerminalPanel: React.FC<IDockviewPanelProps> = () => {
       onToggleRttAutoPoll={caps.rttRead ? () => setRttPolling({ enabled: !rttAutoPoll }) : undefined}
       showSwo={caps.swo}
       swoPackets={swoPackets}
-      onClearSwo={() => setSwoPackets([])}
+      onClearSwo={() => clearTerminalLogs('SWO')}
       onSwoBytes={caps.swo ? feedSwoTrace : undefined}
       onSendRttCommand={caps.rttWrite && !offlineCrashDump ? sendTerminal : undefined}
-      onClearRttLogs={() => setRttLogs([])}
+      onClearRttLogs={() => clearTerminalLogs('RTT')}
       terminalChannel={terminalChannel}
       onRttChannel={(channel) => setRttPolling({ channel })}
       period={terminalPeriod}
