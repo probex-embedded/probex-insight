@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { asyncCallback } from '../engine/asyncCallback';
-import { dispatchPopoutRpc, isPopoutWindow } from '../services/windowSync';
+import { dispatchPopoutRpc, isPopoutWindow, updatePopoutPanelState } from '../services/windowSync';
 import type { IDockviewPanelProps } from 'dockview-react';
 import React, { Suspense, useMemo, useSyncExternalStore } from 'react';
 import { useShallow } from 'zustand/react/shallow';
@@ -317,7 +317,10 @@ export const InspectorPanel: React.FC<IDockviewPanelProps> = () => {
   return (
     <RightInspector
       tab={tab}
-      onTabChange={inspectorTab => useUiStore.setState({ inspectorTab })}
+      onTabChange={inspectorTab => {
+        useUiStore.setState({ inspectorTab });
+        updatePopoutPanelState({ panel: 'inspector', tab: inspectorTab });
+      }}
       fillContainer
       registers={displayedRegisters}
       contextLabel={
@@ -364,13 +367,16 @@ export const MemoryHexDockPanel: React.FC<
 > = ({ params, api }) => (
   <MemoryViewerPanel
     onAddressChange={(address) => {
-      if (isPopoutWindow()) return;
+      if (isPopoutWindow()) {
+        updatePopoutPanelState({ panel: 'memory-hex', address });
+        return;
+      }
       api.updateParameters({ initialBaseAddr: address, followGlobalFocus: false });
       api.setTitle('Mem 0x' + address.toString(16).padStart(8, '0'));
       dockController.saveActiveLayout();
     }}
     initialBaseAddr={params?.initialBaseAddr}
-    followGlobalFocus={isPopoutWindow() || (params?.followGlobalFocus ?? true)}
+    followGlobalFocus={params?.followGlobalFocus ?? true}
   />
 );
 
@@ -432,9 +438,10 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
     () => computeCoreSlots(elf.header.architecture, selectedChipId),
     [elf.header.architecture, selectedChipId]
   );
+  const xpiOverrides = useSessionStore(s => s.xpiFlashOverrides[selectedChipId]);
   const downloadPlan = useMemo(
-    () => computeDownloadPlan(elf, selectedChipId, importFailed, isParsingElf, offlineCrashDump),
-    [elf, selectedChipId, importFailed, isParsingElf, offlineCrashDump]
+    () => computeDownloadPlan(elf, selectedChipId, importFailed, isParsingElf, offlineCrashDump, xpiOverrides),
+    [elf, selectedChipId, importFailed, isParsingElf, offlineCrashDump, xpiOverrides]
   );
   const diskElfPending = useFirmwareStore((s) => s.diskElfPending);
   const canDownload = Boolean(!diskElfPending && downloadPlan?.segments && !isFlashing && !isParsingElf);
@@ -470,7 +477,7 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
         downloadReady={canDownload}
         downloadSummary={[destination, destinationHint].filter(Boolean).join(' · ')}
         onFlashCurrentElf={flashCurrentElf}
-        onFlashExternalFile={flashExternalFile}
+        onFlashExternalFile={(...args) => void flashExternalFile(...args)}
         firmwareName={elf.fileSize ? elf.fileName : ''}
         selectedChipId={selectedChipId}
         onSelectChip={setSelectedChipId}

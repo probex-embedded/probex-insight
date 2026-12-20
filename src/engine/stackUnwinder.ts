@@ -10,6 +10,193 @@ import { instructionAt } from './instructionIndex';
 import { ParsedElfImage, StackFrame } from '../types/debugger';
 import { parseDwarfCfiSections, unwindFrameWithCfi } from './cfiUnwinder';
 
+export type ArmExceptionFrameKind =
+  | 'not-exception'
+  | 'basic'
+  | 'extended-fpu'
+  | 'fnc-return'
+  | 'unsupported';
+
+export interface ArmUnwindContext {
+  /** ARMv8-M uses EXC_RETURN bits 6 and 5 for security and stacking rules. */
+  armv8m: boolean;
+  /** True when the device implements the ARMv8-M security extension. */
+  trustZone: boolean;
+}
+
+const CLASSIC_ARM_CONTEXT: ArmUnwindContext = { armv8m: false, trustZone: false };
+
+export interface ArmExceptionFrameLayout {
+  kind: 'basic' | 'extended-fpu';
+  stateOffset: number;
+  frameSize: number;
+  pcOffset: number;
+  lrOffset: number;
+  xpsrOffset: number;
+  integritySignature?: number;
+}
+
+export const ARM_EXTENDED_INTEGRITY_SIGNATURE = 0xfefa125a;
+export const ARM_BASIC_INTEGRITY_SIGNATURE = 0xfefa125b;
+
+export function isArmIntegritySignature(value: number): boolean {
+  const word = value >>> 0;
+  return word === ARM_EXTENDED_INTEGRITY_SIGNATURE || word === ARM_BASIC_INTEGRITY_SIGNATURE;
+}
+
+export function classifyArmExceptionReturn(
+  lr: number,
+  context: ArmUnwindContext = CLASSIC_ARM_CONTEXT,
+): ArmExceptionFrameKind {
+  const value = lr >>> 0;
+  if (context.armv8m) {
+    // FNC_RETURN is the secure-to-non-secure call return marker. Its stack
+    // contract is not the exception frame layout, so report it explicitly and
+    // stop rather than scan it as a normal LR.
+    if (value === 0xfefefefd || value === 0xfefefffd) return 'fnc-return';
+    if ((value >>> 24) !== 0xff) return 'not-exception';
+    if (((value & 0xffff_ff82) >>> 0) !== 0xffff_ff80 || (value & 0xc) === 4) return 'unsupported';
+    if (!(value & 0x20) && (!context.trustZone || !(value & 0x40))) return 'unsupported';
+    return ((value >>> 4) & 1) === 1 ? 'basic' : 'extended-fpu';
+  }
+  if (((value & 0xffffff80) >>> 0) !== 0xffffff80) return 'not-exception';
+  switch (value) {
+    case 0xfffffff1:
+    case 0xfffffff9:
+    case 0xfffffffd:
+      return 'basic';
+    case 0xffffffe1:
+    case 0xffffffe9:
+    case 0xffffffed:
+      return 'extended-fpu';
+    default:
+      return 'unsupported';
+  }
+}
+
+/**
+ * Resolve the layered ARM exception frame. Additional state is below the
+ * standard R0-R3/R12/LR/PC/xPSR context; FP context is above it. The frame
+ * may include four bytes of stack-realignment padding recorded in xPSR bit 9.
+ */
+export interface ArmRtosTaskFrameLayout {
+  lr: number;
+  pc: number;
+  nextSpOffset: number;
+  securityState?: 'secure' | 'non-secure';
+  /** Registers recovered from the FreeRTOS saved R4-R11 and hardware frame. */
+  registers: Record<string, number>;
+}
+
+/**
+ * Parse a FreeRTOS Cortex-M suspended task frame that starts at the task TCB
+ * stack pointer: saved R4-R11 (0x20 bytes) followed by the exception frame.
+ * Additional secure context starts with a signature identifying the frame type.
+ */
+export function parseArmRtosTaskFrame(
+  frame: Uint8Array,
+  trustZone: boolean,
+  isExecutable?: (address: number) => boolean,
+): ArmRtosTaskFrameLayout | null {
+  if (frame.byteLength < 0x40) return null;
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  const word = (offset: number) => view.getUint32(offset, true) >>> 0;
+
+  const build = (exceptionBase: number, fpSaved: boolean): ArmRtosTaskFrameLayout | null => {
+    let basicBase = exceptionBase;
+    let securityState: ArmRtosTaskFrameLayout['securityState'];
+    if (trustZone && frame.byteLength >= exceptionBase + 4 && isArmIntegritySignature(word(exceptionBase))) {
+      if (word(exceptionBase) !== (fpSaved ? ARM_EXTENDED_INTEGRITY_SIGNATURE : ARM_BASIC_INTEGRITY_SIGNATURE)) return null;
+      basicBase += 0x28;
+      securityState = 'secure';
+    }
+    if (frame.byteLength < basicBase + 0x20) return null;
+    const registers: Record<string, number> = {};
+    for (let index = 4; index <= 11; index++) registers[`r${index}`] = word((index - 4) * 4);
+    for (let index = 0; index <= 3; index++) registers[`r${index}`] = word(basicBase + index * 4);
+    registers.r12 = word(basicBase + 0x10);
+    registers.xpsr = word(basicBase + 0x1c);
+    const alignmentPadding = (registers.xpsr & (1 << 9)) !== 0 ? 4 : 0;
+    const nextSpOffset = basicBase + 0x20 + (fpSaved ? 0x48 : 0) + alignmentPadding;
+    if (nextSpOffset > frame.byteLength) return null;
+    return {
+      lr: word(basicBase + 0x14),
+      pc: word(basicBase + 0x18),
+      nextSpOffset,
+      securityState,
+      registers,
+    };
+  };
+
+  // ARM_CM3 ports save R4-R11 (0x20 bytes). ARM_CM4F/ARMv8-M ports also
+  // save R14 (EXC_RETURN) and, for an extended frame, S16-S31 below the
+  // hardware exception frame. Detect that saved EXC_RETURN at offset 0x20.
+  const savedReturn = word(0x20);
+  const returnKind = classifyArmExceptionReturn(savedReturn, {
+    armv8m: trustZone,
+    trustZone,
+  });
+  const hasSavedLr = returnKind === 'basic' || returnKind === 'extended-fpu';
+  const fpSaved = returnKind === 'extended-fpu';
+  const primaryBase = (hasSavedLr ? 0x24 : 0x20) + (fpSaved ? 0x40 : 0);
+  const candidates: ArmRtosTaskFrameLayout[] = [];
+  const seen = new Set<string>();
+  const add = (exceptionBase: number, fp: boolean) => {
+    const key = `${exceptionBase}:${fp}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const layout = build(exceptionBase, fp);
+    if (layout) candidates.push(layout);
+  };
+  add(primaryBase, fpSaved);
+  // Saved FP words can look like a valid PC. Never reinterpret a truncated
+  // extended frame as a shorter basic frame.
+  if (fpSaved && !candidates.length) return null;
+  if (!isExecutable && hasSavedLr) return candidates[0] ?? null;
+  // Fall back to common custom/older port layouts when the PC heuristic is
+  // not executable (for example when R0 happens to resemble EXC_RETURN).
+  add(0x20, false);
+  add(0x24, false);
+  add(0x20 + 0x40, true);
+  add(0x24 + 0x40, true);
+  if (!candidates.length) return null;
+  if (isExecutable) {
+    return candidates.find((layout) => isExecutable((layout.pc & ~1) >>> 0)) ?? null;
+  }
+  return candidates[0] ?? null;
+}
+
+export function armExceptionFrameLayout(
+  lr: number,
+  context: ArmUnwindContext,
+  stackBytes: Uint8Array,
+): ArmExceptionFrameLayout | null {
+  const kind = classifyArmExceptionReturn(lr, context);
+  if (kind !== 'basic' && kind !== 'extended-fpu') return null;
+  const additionalState = context.armv8m && context.trustZone && (lr & 0x40) && (lr & 0x21) !== 0x21 ? 0x28 : 0;
+  if (stackBytes.byteLength < additionalState + 0x20) return null;
+  const view = new DataView(stackBytes.buffer, stackBytes.byteOffset, stackBytes.byteLength);
+  let integritySignature: number | undefined;
+  if (additionalState > 0) {
+    integritySignature = view.getUint32(0, true);
+    if (integritySignature !== (kind === 'basic' ? ARM_BASIC_INTEGRITY_SIGNATURE : ARM_EXTENDED_INTEGRITY_SIGNATURE)) return null;
+  }
+  const xpsrOffset = additionalState + 0x1c;
+  const xpsr = view.getUint32(xpsrOffset, true);
+  const fpContext = kind === 'extended-fpu' ? 0x48 : 0;
+  const alignmentPadding = (xpsr & (1 << 9)) !== 0 ? 4 : 0;
+  if (stackBytes.byteLength < additionalState + 0x20 + fpContext + alignmentPadding) return null;
+  return {
+    kind,
+    stateOffset: additionalState,
+    frameSize: additionalState + 0x20 + fpContext + alignmentPadding,
+    pcOffset: additionalState + 0x18,
+    lrOffset: additionalState + 0x14,
+    xpsrOffset,
+    integritySignature,
+  };
+}
+
 interface FuncBound {
   name: string;
   start: number;
@@ -120,7 +307,8 @@ export function unwindHardwareCallStack(
   regs: Record<string, number>,
   stackBaseSp: number,
   stackBytes: Uint8Array,
-  maxFrames = 10
+  maxFrames = 10,
+  unwindContext: ArmUnwindContext = CLASSIC_ARM_CONTEXT,
 ): StackFrame[] {
   let table = functionTables.get(elf);
   if (!table) {
@@ -214,17 +402,26 @@ export function unwindHardwareCallStack(
     return clean >= execMin && clean < execMax && clean !== (pc & ~1);
   };
 
-  if (isArm && (lr & 0xffffff00) === 0xffffff00 && stackDv && stackBytes.byteLength >= 32) {
-    // ARM Cortex-M Exception EXC_RETURN: hardware stacked [R0,R1,R2,R3,R12,LR,PC,xPSR]
-    const excPc = stackDv.getUint32(24, true) >>> 0;
-    const excLr = stackDv.getUint32(20, true) >>> 0;
+  const exceptionKind = isArm
+    ? classifyArmExceptionReturn(lr, unwindContext)
+    : 'not-exception';
+  if (exceptionKind === 'unsupported' || exceptionKind === 'fnc-return') return frames;
+  const exceptionFrame = isArm && stackDv
+    ? armExceptionFrameLayout(lr, unwindContext, stackBytes)
+    : null;
+  if (exceptionKind !== 'not-exception' && !exceptionFrame) return frames;
+  if (exceptionFrame) {
+    const excPc = stackDv!.getUint32(exceptionFrame.pcOffset, true) >>> 0;
+    const excLr = stackDv!.getUint32(exceptionFrame.lrOffset, true) >>> 0;
+    const callerSp = (sp + exceptionFrame.frameSize) >>> 0;
     if (excPc >= execMin && excPc < execMax) {
-      pushFrame(excPc, (sp + 32) >>> 0, `EXC_RETURN=0x${lr.toString(16)}`);
+      const detail = exceptionFrame.kind === 'extended-fpu' ? 'extended' : 'basic';
+      pushFrame(excPc, callerSp, `EXC_RETURN=0x${lr.toString(16)} (${detail})`);
     }
     if (isValidCodeAddr(excLr)) {
-      pushFrame((excLr - 2) >>> 0, (sp + 36) >>> 0, 'Pre-IRQ Caller');
+      pushFrame((excLr - 2) >>> 0, callerSp, 'Pre-IRQ Caller');
     }
-  } else if (isValidCodeAddr(lr)) {
+  } else if (exceptionKind === 'not-exception' && isValidCodeAddr(lr)) {
     const callerAddr = isArm ? ((lr & ~1) - 2) >>> 0 : (lr - 4) >>> 0;
     pushFrame(callerAddr, (sp + 16) >>> 0, isArm ? 'LR' : 'ra');
   }

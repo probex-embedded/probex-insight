@@ -11,7 +11,9 @@ import {
   type QueryArgs,
 } from '../engine/mcpQueries';
 import { localHover } from '../engine/sourceInspection';
+import { evaluateCExpression } from '../engine/expressionEvaluator';
 import { hex32 } from '../engine/mcpTrace';
+import type { ParsedElfImage, RegisterInfo } from '../types/debugger';
 import { watchPath, widthOf } from '../engine/watchTypes';
 import { telemetryBus } from '../services/telemetryBus';
 import { useDebugStore, useFirmwareStore } from '../stores';
@@ -35,6 +37,69 @@ type Preview = { snapshot?: ReturnType<typeof useDebugStore.getState>['snapshot'
 export const useQueryPreview = create<Preview>(() => ({ items: [] }));
 export function clearQueryPreview() {
   useQueryPreview.setState({ snapshot: undefined, items: [] });
+}
+
+async function evaluateArmExpression(
+  elf: ParsedElfImage,
+  registers: RegisterInfo[],
+  expression: string,
+  readBlock: (address: number, length: number) => Promise<Uint8Array>,
+  stillValid: () => boolean,
+) {
+  const elfByte = (address: number): number | undefined => {
+    const clean = address >>> 0;
+    for (const section of elf.sections) {
+      if (!section.data.byteLength) continue;
+      const start = section.addr >>> 0;
+      if (clean >= start && clean < start + section.data.byteLength) {
+        return section.data[clean - start]!;
+      }
+    }
+    return undefined;
+  };
+  const bytes = new Map<number, number>();
+  const blocks = new Map<number, Uint8Array>();
+  let missing = new Set<number>();
+  let failure: string | undefined;
+  const readByte = (address: number): number => {
+    if (failure) throw Error(failure);
+    const clean = address >>> 0;
+    const fromImage = elfByte(clean);
+    if (fromImage !== undefined) return fromImage;
+    const block = blocks.get(clean & ~7);
+    if (block) return block[clean & 7]!;
+    const cached = bytes.get(clean);
+    if (cached !== undefined) return cached;
+    missing.add(clean);
+    return 0;
+  };
+  let result = evaluateCExpression(expression, { elf, registers, memoryRegions: [], readByte });
+  let fetched = 0;
+  for (let pass = 0; pass < 6 && missing.size > 0; pass++) {
+    const unique = new Set([...missing].map((address) => address & ~7));
+    if (unique.size > 32 || fetched + unique.size * 8 > 512) {
+      failure = 'Expression requires too many target memory reads';
+      break;
+    }
+    missing = new Set();
+    for (const base of unique) {
+      if (!stillValid()) throw Error('Stop changed during evaluation');
+      const data = await readBlock(base >>> 0, 8);
+      if (data.byteLength < 8) {
+        failure = 'Expression memory read failed';
+        break;
+      }
+      blocks.set(base, data);
+      for (let index = 0; index < 8; index++) bytes.set((base + index) >>> 0, data[index]!);
+      fetched += 8;
+    }
+    if (failure) {
+      return { ...result, ok: false, error: failure, expression };
+    }
+    result = evaluateCExpression(expression, { elf, registers, memoryRegions: [], readByte });
+  }
+  if (failure) return { ...result, ok: false, error: failure, expression };
+  return { ...result, expression };
 }
 
 export async function queryStop(
@@ -82,6 +147,12 @@ export async function queryStop(
   }
   const { pc } = snapshot;
   async function memory(address: number, length: number) {
+    if (elf.header.architecture === 'ARM_CORTEX_M') {
+      if (!valid()) throw Error('Inspection interrupted');
+      const bytes = await client!.readMemory(address, length);
+      if (bytes.length !== length) throw Error('Short ARM memory response');
+      return { data: bytes, method: 'MEM-AP', bus: hex32(address) };
+    }
     const plan = ramReadPlan(elf, before.target, hart!, address, length, client!.features);
     if (!valid()) throw Error('Inspection interrupted');
     const bytes = await (plan.method === 'SBA'
@@ -237,7 +308,18 @@ export async function queryStop(
   }
   if (pending.length) {
     if (!valid()) throw Error('Stop changed');
-    const replies = await client.evaluateBatch(elf.nativeImageId, pc, Number(stopId.split('/')[2]), pending);
+    const replies = elf.header.architecture === 'ARM_CORTEX_M'
+      ? await Promise.all(pending.map((expression) => evaluateArmExpression(
+          elf,
+          snapshot.registers,
+          expression,
+          async (address, length) => {
+            if (!valid()) throw Error('Stop changed');
+            return client.readMemory(address, length);
+          },
+          valid,
+        )))
+      : await client.evaluateBatch(elf.nativeImageId, pc, Number(stopId.split('/')[2]), pending);
     if (replies.length !== pending.length) throw Error('Incomplete evaluation');
     for (const item of items) if (!item.ok && !item.error) Object.assign(item, replies.shift());
   }

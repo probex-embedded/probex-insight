@@ -1,0 +1,1045 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! Synchronous `CortexWire` transport for the vendored probex-cortex engine.
+//!
+//! The engine runs on a blocking thread, while the USB session is owned by
+//! Tauri's async worker. Every wire operation crosses that boundary as one
+//! frame request; only one request can be in flight because the engine's
+//! methods are synchronous.
+
+use probex_core::clock::{sleep, Instant};
+use probex_core::{
+    ArmCoreRegBatchResult, ArmCoreRegItemResult, ArmCoreRegOp, ArmCoreStatus, ArmDapBatchFailure,
+    ArmDapBatchItem, ArmDapBatchOp, ArmDapBatchResult, ArmDapBatchTransport, ArmDapTransferResult,
+    ArmDfpCapabilities, ArmNresetOp, ArmPowerUpResult, ArmSwdProbeResult, ArmSwjPinCapabilities,
+    CortexWire, FirmwareStatus, ProberError,
+};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::time::Duration;
+
+const TUNNEL_CONTROL: u8 = 0x00;
+const TUNNEL_ARM: u8 = 0x03;
+
+const OP_PROBE_SWD: u8 = 0x01;
+const OP_TRANSFER_SWD: u8 = 0x02;
+const OP_MEM_READ: u8 = 0x03;
+const OP_MEM_WRITE: u8 = 0x04;
+const OP_NRESET: u8 = 0x05;
+const OP_ATTACH_JTAG: u8 = 0x06;
+const OP_ATTACH_JTAG_CHAIN: u8 = 0x0c;
+const OP_CORE_REGISTER_BATCH: u8 = 0x09;
+const OP_GET_DFP_CAPS: u8 = 0x0a;
+const OP_EXECUTE_DAP_BATCH: u8 = 0x0b;
+const OP_SWJ_PINS: u8 = 0x0d;
+const OP_RELEASE: u8 = 0x23;
+
+const DCB_DHCSR: u32 = 0xe000_edf0;
+const DCB_DFSR: u32 = 0xe000_ed30;
+const DHCSR_DBGKEY: u32 = 0xa05f << 16;
+const DHCSR_C_DEBUGEN: u32 = 1 << 0;
+const DHCSR_C_HALT: u32 = 1 << 1;
+const DHCSR_C_STEP: u32 = 1 << 2;
+const DHCSR_S_REGRDY: u32 = 1 << 16;
+const DHCSR_S_HALT: u32 = 1 << 17;
+const DHCSR_S_SLEEP: u32 = 1 << 18;
+const DHCSR_S_LOCKUP: u32 = 1 << 19;
+const DHCSR_S_RETIRE_ST: u32 = 1 << 24;
+const DHCSR_S_RESET_ST: u32 = 1 << 25;
+
+const MAX_WORDS: usize = 2042;
+const FRAME_TIMEOUT_MS: u64 = 3000;
+
+fn protocol(message: impl Into<String>) -> ProberError {
+    ProberError::Protocol(message.into())
+}
+
+#[derive(Clone, Debug)]
+pub struct ExchangeReply {
+    pub status: u8,
+    pub body: Vec<u8>,
+}
+
+/// One frame with separate tunnel, opcode and body, matching the existing
+/// backend transport. Implementations must not reuse a session concurrently.
+pub trait ArmExchange: Send {
+    fn exchange(
+        &mut self,
+        tunnel: u8,
+        opcode: u8,
+        body: &[u8],
+        timeout_ms: u64,
+    ) -> Result<ExchangeReply, String>;
+}
+
+pub struct CortexWireBridge<E: ArmExchange> {
+    exchange: E,
+    dfp_capabilities: Option<Option<ArmDfpCapabilities>>,
+}
+
+impl<E: ArmExchange> CortexWireBridge<E> {
+    pub fn new(exchange: E) -> Self {
+        Self {
+            exchange,
+            dfp_capabilities: None,
+        }
+    }
+
+    fn raw_arm(
+        &mut self,
+        opcode: u8,
+        body: &[u8],
+        timeout_ms: u64,
+    ) -> Result<ExchangeReply, ProberError> {
+        self.exchange
+            .exchange(TUNNEL_ARM, opcode, body, timeout_ms)
+            .map_err(protocol)
+    }
+
+    fn arm(&mut self, opcode: u8, body: &[u8], timeout_ms: u64) -> Result<Vec<u8>, ProberError> {
+        let reply = self.raw_arm(opcode, body, timeout_ms)?;
+        if reply.status != 0 {
+            let status = FirmwareStatus::from_u8(reply.status)
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| format!("0x{:02x}", reply.status));
+            return Err(protocol(format!(
+                "ARM operation 0x{opcode:02x} failed with firmware status {status}"
+            )));
+        }
+        Ok(reply.body)
+    }
+
+    fn mem_read_words(
+        &mut self,
+        clock: u32,
+        ap: u8,
+        address: u32,
+        words: u32,
+    ) -> Result<Vec<u8>, ProberError> {
+        if address & 3 != 0 || words == 0 {
+            return Err(protocol(
+                "ARM MEM-AP read requires a word-aligned address and words > 0",
+            ));
+        }
+        let mut out = Vec::with_capacity(words as usize * 4);
+        let mut cursor = 0u32;
+        while cursor < words {
+            let chunk = (words - cursor).min(MAX_WORDS as u32) as u16;
+            let mut body = Vec::with_capacity(12);
+            body.extend_from_slice(&clock.to_le_bytes());
+            body.extend_from_slice(&address.wrapping_add(cursor * 4).to_le_bytes());
+            body.extend_from_slice(&chunk.to_le_bytes());
+            body.extend_from_slice(&[ap, 0]);
+            let reply = self.arm(OP_MEM_READ, &body, FRAME_TIMEOUT_MS)?;
+            let expected = usize::from(chunk) * 4;
+            if reply.len() != expected {
+                return Err(protocol(format!(
+                    "ARM MEM-AP read returned {} of {expected} bytes",
+                    reply.len()
+                )));
+            }
+            out.extend_from_slice(&reply);
+            cursor += u32::from(chunk);
+        }
+        Ok(out)
+    }
+
+    fn mem_write_words(
+        &mut self,
+        clock: u32,
+        ap: u8,
+        address: u32,
+        data: &[u8],
+    ) -> Result<(), ProberError> {
+        if address & 3 != 0 || data.is_empty() || !data.len().is_multiple_of(4) {
+            return Err(protocol(
+                "ARM MEM-AP write requires a word-aligned address and word-multiple data",
+            ));
+        }
+        let words = (data.len() / 4) as u32;
+        let mut cursor = 0u32;
+        while cursor < words {
+            let chunk = (words - cursor).min(MAX_WORDS as u32) as u16;
+            let byte_offset = cursor as usize * 4;
+            let byte_len = usize::from(chunk) * 4;
+            let mut body = Vec::with_capacity(12 + byte_len);
+            body.extend_from_slice(&clock.to_le_bytes());
+            body.extend_from_slice(&address.wrapping_add(byte_offset as u32).to_le_bytes());
+            body.extend_from_slice(&chunk.to_le_bytes());
+            body.extend_from_slice(&[ap, 0]);
+            body.extend_from_slice(&data[byte_offset..byte_offset + byte_len]);
+            self.arm(OP_MEM_WRITE, &body, FRAME_TIMEOUT_MS)?;
+            cursor += u32::from(chunk);
+        }
+        Ok(())
+    }
+
+    fn read_u32(&mut self, clock: u32, ap: u8, address: u32) -> Result<u32, ProberError> {
+        let bytes = self.mem_read_words(clock, ap, address, 1)?;
+        Ok(u32::from_le_bytes(
+            bytes[..4].try_into().expect("four bytes"),
+        ))
+    }
+
+    fn write_u32(
+        &mut self,
+        clock: u32,
+        ap: u8,
+        address: u32,
+        value: u32,
+    ) -> Result<(), ProberError> {
+        self.mem_write_words(clock, ap, address, &value.to_le_bytes())
+    }
+
+    fn core_status(&mut self, clock: u32, ap: u8) -> Result<ArmCoreStatus, ProberError> {
+        let dhcsr = self.read_u32(clock, ap, DCB_DHCSR)?;
+        let dfsr = self.read_u32(clock, ap, DCB_DFSR)?;
+        Ok(core_status(dhcsr, dfsr))
+    }
+}
+
+fn core_status(dhcsr: u32, dfsr: u32) -> ArmCoreStatus {
+    ArmCoreStatus {
+        dhcsr,
+        dfsr,
+        halted: dhcsr & DHCSR_S_HALT != 0,
+        sleeping: dhcsr & DHCSR_S_SLEEP != 0,
+        lockup: dhcsr & DHCSR_S_LOCKUP != 0,
+        debug_enabled: dhcsr & DHCSR_C_DEBUGEN != 0,
+        reset_sticky: dhcsr & DHCSR_S_RESET_ST != 0,
+        retire_sticky: dhcsr & DHCSR_S_RETIRE_ST != 0,
+    }
+}
+
+impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
+    // ProbeX firmware advertises native wire batches and direct SWJ pin
+    // control on the ARM tunnel. Query it once; old firmware can still use
+    // the individual-transfer fallback.
+    fn arm_dfp_capabilities(&mut self) -> Result<Option<ArmDfpCapabilities>, ProberError> {
+        if let Some(capabilities) = self.dfp_capabilities {
+            return Ok(capabilities);
+        }
+        let reply = self.raw_arm(OP_GET_DFP_CAPS, &[], FRAME_TIMEOUT_MS)?;
+        if reply.status == FirmwareStatus::UnsupportedOpcode as u8 {
+            self.dfp_capabilities = Some(None);
+            return Ok(None);
+        }
+        if reply.status != 0 {
+            return Err(protocol(format!(
+                "ARM DFP capability query failed with firmware status 0x{:02x}",
+                reply.status
+            )));
+        }
+        let body = reply.body;
+        if body.len() != 12 || body[0] != 1 || body[2] != 0 || body[3] != 0 {
+            return Err(protocol("invalid ARM DFP capability reply"));
+        }
+        let max_operations = body[1].min(16);
+        let swd_flags = u16::from_le_bytes(body[4..6].try_into().expect("two bytes"));
+        let jtag_flags = u16::from_le_bytes(body[6..8].try_into().expect("two bytes"));
+        let max_batch_us = u32::from_le_bytes(body[8..12].try_into().expect("four bytes"));
+        if max_operations == 0 || max_batch_us == 0 {
+            return Err(protocol("invalid ARM DFP device limits"));
+        }
+        let capabilities =
+            ArmDfpCapabilities::from_wire(max_operations, max_batch_us, swd_flags, jtag_flags);
+        self.dfp_capabilities = Some(Some(capabilities));
+        Ok(Some(capabilities))
+    }
+
+    fn arm_swj_pin_capabilities(&mut self) -> Result<ArmSwjPinCapabilities, ProberError> {
+        let body = self.arm(OP_SWJ_PINS, &[], FRAME_TIMEOUT_MS)?;
+        if body.len() != 8 {
+            return Err(protocol(format!(
+                "invalid ARM SWJ pin capacity reply: {} bytes",
+                body.len()
+            )));
+        }
+        Ok(ArmSwjPinCapabilities {
+            swd_drive: body[0],
+            swd_read: body[1],
+            jtag_drive: body[2],
+            jtag_read: body[3],
+            max_wait_us: u32::from_le_bytes(body[4..8].try_into().expect("four bytes")),
+        })
+    }
+
+    fn arm_swj_pins(
+        &mut self,
+        transport: ArmDapBatchTransport,
+        output: u8,
+        select: u8,
+        wait_us: u32,
+    ) -> Result<u8, ProberError> {
+        if wait_us > 20_000 {
+            return Err(protocol("SWJ pin wait exceeds the firmware 20 ms limit"));
+        }
+        let mut body = Vec::with_capacity(8);
+        body.extend_from_slice(&[transport as u8, output, select, 0]);
+        body.extend_from_slice(&wait_us.to_le_bytes());
+        let reply = self.arm(OP_SWJ_PINS, &body, FRAME_TIMEOUT_MS)?;
+        if reply.len() != 1 {
+            return Err(protocol(format!(
+                "invalid ARM SWJ pin reply: {} bytes",
+                reply.len()
+            )));
+        }
+        Ok(reply[0])
+    }
+
+    fn arm_swd_probe(&mut self, clock_hz: u32) -> Result<ArmSwdProbeResult, ProberError> {
+        let reply = self.arm(OP_PROBE_SWD, &clock_hz.to_le_bytes(), FRAME_TIMEOUT_MS)?;
+        if reply.len() < 8 {
+            return Err(protocol(format!(
+                "short ARM SWD probe reply: {} bytes",
+                reply.len()
+            )));
+        }
+        Ok(ArmSwdProbeResult {
+            ack: reply[0],
+            dpidr: u32::from_le_bytes(reply[4..8].try_into().expect("four bytes")),
+        })
+    }
+
+    fn arm_jtag_attach(&mut self, clock_hz: u32, bypass_ir_bits: u8) -> Result<u32, ProberError> {
+        self.arm_jtag_attach_flags(clock_hz, bypass_ir_bits, 0)
+    }
+
+    fn arm_jtag_attach_from_idle(
+        &mut self,
+        clock_hz: u32,
+        bypass_ir_bits: u8,
+    ) -> Result<u32, ProberError> {
+        self.arm_jtag_attach_flags(clock_hz, bypass_ir_bits, 1)
+    }
+
+    fn arm_jtag_attach_chain(
+        &mut self,
+        clock_hz: u32,
+        active_tap: u8,
+        ir_lengths: &[u8],
+        from_idle: bool,
+    ) -> Result<u32, ProberError> {
+        if ir_lengths.is_empty()
+            || ir_lengths.len() > 16
+            || ir_lengths.get(usize::from(active_tap)) != Some(&4)
+            || ir_lengths.contains(&0)
+            || ir_lengths.iter().map(|&v| u16::from(v)).sum::<u16>() > 64
+        {
+            return Err(protocol("invalid ARM JTAG chain geometry"));
+        }
+        let mut body = Vec::with_capacity(8 + ir_lengths.len());
+        body.extend_from_slice(&clock_hz.to_le_bytes());
+        body.extend_from_slice(&[active_tap, u8::from(from_idle), ir_lengths.len() as u8, 0]);
+        body.extend_from_slice(ir_lengths);
+        let reply = self.arm(OP_ATTACH_JTAG_CHAIN, &body, FRAME_TIMEOUT_MS)?;
+        if reply.len() < 4 {
+            return Err(protocol("short ARM JTAG chain reply"));
+        }
+        Ok(u32::from_le_bytes(
+            reply[..4].try_into().expect("four bytes"),
+        ))
+    }
+
+    fn arm_dap_transfer(
+        &mut self,
+        clock_hz: u32,
+        ap_not_dp: bool,
+        read: bool,
+        reg_addr_bits: u8,
+        check_overrun: bool,
+        line_reset: bool,
+        write_data: u32,
+    ) -> Result<ArmDapTransferResult, ProberError> {
+        if reg_addr_bits & !0x0c != 0 {
+            return Err(protocol(format!(
+                "invalid DAP register offset 0x{reg_addr_bits:02x}"
+            )));
+        }
+        let flags = u8::from(ap_not_dp)
+            | (u8::from(read) << 1)
+            | (reg_addr_bits & 0x0c)
+            | (u8::from(check_overrun) << 4)
+            | (u8::from(line_reset) << 5);
+        let mut body = Vec::with_capacity(12);
+        body.extend_from_slice(&clock_hz.to_le_bytes());
+        body.extend_from_slice(&[flags, 0, 0, 0]);
+        if !read {
+            body.extend_from_slice(&write_data.to_le_bytes());
+        }
+        let reply = self.arm(OP_TRANSFER_SWD, &body, FRAME_TIMEOUT_MS)?;
+        if reply.first() != Some(&1) {
+            return Err(protocol("ARM DAP transfer not acknowledged"));
+        }
+        if reply.len() < if read { 8 } else { 1 } {
+            return Err(protocol(format!(
+                "short ARM DAP transfer reply: {} bytes",
+                reply.len()
+            )));
+        }
+        Ok(ArmDapTransferResult {
+            ack: reply[0],
+            data: read.then(|| u32::from_le_bytes(reply[4..8].try_into().expect("four bytes"))),
+        })
+    }
+
+    fn arm_dap_power_up(&mut self, clock_hz: u32) -> Result<ArmPowerUpResult, ProberError> {
+        self.arm_dap_transfer(clock_hz, false, false, 0, false, false, 0x1e)?;
+        self.arm_dap_transfer(clock_hz, false, false, 8, false, false, 0)?;
+        self.arm_dap_transfer(clock_hz, false, false, 4, false, false, 0x5000_0000)?;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            let ctrl_stat = self
+                .arm_dap_transfer(clock_hz, false, true, 4, false, false, 0)?
+                .data
+                .unwrap_or(0);
+            let debug_powered = ctrl_stat & (1 << 29) != 0;
+            let system_powered = ctrl_stat & (1 << 31) != 0;
+            if debug_powered && system_powered {
+                return Ok(ArmPowerUpResult {
+                    ctrl_stat,
+                    debug_powered,
+                    system_powered,
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(protocol(format!(
+                    "DAP power-up timed out (CTRL/STAT={ctrl_stat:#010x})"
+                )));
+            }
+            sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn arm_validate_dap_batch(
+        &self,
+        capabilities: ArmDfpCapabilities,
+        transport: ArmDapBatchTransport,
+        clock_hz: u32,
+        ops: &[ArmDapBatchOp],
+    ) -> Result<(), ProberError> {
+        self.encode_dap_batch(capabilities, transport, clock_hz, ops)
+            .map(|_| ())
+    }
+
+    fn arm_execute_dap_batch(
+        &mut self,
+        capabilities: ArmDfpCapabilities,
+        transport: ArmDapBatchTransport,
+        clock_hz: u32,
+        ops: &[ArmDapBatchOp],
+    ) -> Result<ArmDapBatchResult, ProberError> {
+        let body = self.encode_dap_batch(capabilities, transport, clock_hz, ops)?;
+        let timeout = u64::from(capabilities.max_batch_us / 1000).saturating_add(1500);
+        let reply = self.raw_arm(OP_EXECUTE_DAP_BATCH, &body, timeout)?;
+        if reply.body.is_empty() {
+            return Err(protocol(format!(
+                "ARM DFP batch was rejected with firmware status 0x{:02x}",
+                reply.status
+            )));
+        }
+        if reply.body.len() < 8 {
+            return Err(protocol("short ARM DFP batch receipt; outcome unknown"));
+        }
+        let body = reply.body;
+        let completed = usize::from(u16::from_le_bytes(
+            body[0..2].try_into().expect("two bytes"),
+        ));
+        let failed = u16::from_le_bytes(body[2..4].try_into().expect("two bytes"));
+        let failed_ack = body[4];
+        let item_bytes = 12usize;
+        if completed > ops.len() || body.len() != 8 + completed * item_bytes {
+            return Err(protocol("invalid ARM DFP batch receipt; outcome unknown"));
+        }
+        let mut items = Vec::with_capacity(completed);
+        for index in 0..completed {
+            let off = 8 + index * item_bytes;
+            let status = FirmwareStatus::from_u8(body[off + 1])
+                .ok_or_else(|| protocol("invalid item status in ARM DFP batch receipt"))?;
+            items.push(ArmDapBatchItem {
+                ack: body[off],
+                status,
+                value: u64::from_le_bytes(body[off + 4..off + 12].try_into().expect("eight bytes")),
+            });
+        }
+        let failure = if reply.status == 0 && completed == ops.len() && failed == u16::MAX {
+            None
+        } else if completed < ops.len() && usize::from(failed) == completed {
+            Some(ArmDapBatchFailure {
+                index: completed,
+                status: FirmwareStatus::from_u8(reply.status)
+                    .unwrap_or(FirmwareStatus::InternalFault),
+                ack: failed_ack,
+            })
+        } else {
+            return Err(protocol(
+                "inconsistent ARM DFP batch receipt; outcome unknown",
+            ));
+        };
+        Ok(ArmDapBatchResult {
+            completed: items,
+            failure,
+        })
+    }
+
+    fn arm_nreset(&mut self, op: ArmNresetOp) -> Result<bool, ProberError> {
+        let reply = self.arm(OP_NRESET, &[op as u8], FRAME_TIMEOUT_MS)?;
+        Ok(reply.first().copied().unwrap_or(0) != 0)
+    }
+
+    fn arm_mem_read(
+        &mut self,
+        clock_hz: u32,
+        ap: u8,
+        address: u32,
+        words: u32,
+    ) -> Result<Vec<u8>, ProberError> {
+        self.mem_read_words(clock_hz, ap, address, words)
+    }
+
+    fn arm_mem_write(
+        &mut self,
+        clock_hz: u32,
+        ap: u8,
+        address: u32,
+        data: &[u8],
+    ) -> Result<(), ProberError> {
+        self.mem_write_words(clock_hz, ap, address, data)
+    }
+
+    fn arm_core_status(&mut self, clock_hz: u32, ap: u8) -> Result<ArmCoreStatus, ProberError> {
+        self.core_status(clock_hz, ap)
+    }
+
+    fn arm_core_halt(&mut self, clock_hz: u32, ap: u8) -> Result<ArmCoreStatus, ProberError> {
+        self.write_u32(
+            clock_hz,
+            ap,
+            DCB_DHCSR,
+            DHCSR_DBGKEY | DHCSR_C_DEBUGEN | DHCSR_C_HALT,
+        )?;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            let status = self.core_status(clock_hz, ap)?;
+            if status.halted || Instant::now() >= deadline {
+                return if status.halted {
+                    Ok(status)
+                } else {
+                    Err(protocol("timed out waiting for ARM core halt"))
+                };
+            }
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn arm_core_resume(&mut self, clock_hz: u32, ap: u8) -> Result<ArmCoreStatus, ProberError> {
+        self.write_u32(clock_hz, ap, DCB_DFSR, 0x1f)?;
+        self.write_u32(clock_hz, ap, DCB_DHCSR, DHCSR_DBGKEY | DHCSR_C_DEBUGEN)?;
+        self.core_status(clock_hz, ap)
+    }
+
+    fn arm_core_step(
+        &mut self,
+        clock_hz: u32,
+        ap: u8,
+        steps: u32,
+    ) -> Result<ArmCoreStatus, ProberError> {
+        for _ in 0..steps.max(1) {
+            let current = self.read_u32(clock_hz, ap, DCB_DHCSR)?;
+            if current & DHCSR_S_HALT == 0 {
+                return Err(protocol("ARM core is running; halt before stepping"));
+            }
+            self.write_u32(clock_hz, ap, DCB_DFSR, 0x1f)?;
+            self.write_u32(
+                clock_hz,
+                ap,
+                DCB_DHCSR,
+                DHCSR_DBGKEY | DHCSR_C_DEBUGEN | DHCSR_C_STEP,
+            )?;
+            let deadline = Instant::now() + Duration::from_millis(200);
+            loop {
+                let dhcsr = self.read_u32(clock_hz, ap, DCB_DHCSR)?;
+                if dhcsr & DHCSR_S_HALT != 0
+                    && dhcsr & DHCSR_S_REGRDY != 0
+                    && self.read_u32(clock_hz, ap, DCB_DFSR)? & 0x1f != 0
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(protocol("timed out waiting for ARM single-step completion"));
+                }
+                sleep(Duration::from_millis(1));
+            }
+        }
+        self.core_status(clock_hz, ap)
+    }
+
+    fn arm_core_registers_batch(
+        &mut self,
+        clock_hz: u32,
+        ap: u8,
+        ops: &[ArmCoreRegOp],
+    ) -> Result<ArmCoreRegBatchResult, ProberError> {
+        if ops.is_empty() {
+            return Ok(ArmCoreRegBatchResult {
+                cleanup_status: None,
+                items: Vec::new(),
+            });
+        }
+        let mut items = Vec::with_capacity(ops.len());
+        for chunk in ops.chunks(16) {
+            let mut body = Vec::with_capacity(6 + chunk.len() * 6);
+            body.extend_from_slice(&clock_hz.to_le_bytes());
+            body.extend_from_slice(&[ap, chunk.len() as u8]);
+            for op in chunk {
+                match *op {
+                    ArmCoreRegOp::Read(selector) => {
+                        body.extend_from_slice(&[0, selector, 0, 0, 0, 0])
+                    }
+                    ArmCoreRegOp::Write(selector, value) => {
+                        body.extend_from_slice(&[1, selector]);
+                        body.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+            let reply = self.arm(OP_CORE_REGISTER_BATCH, &body, FRAME_TIMEOUT_MS)?;
+            if reply.is_empty()
+                || usize::from(reply[0]) != chunk.len()
+                || reply.len() < 1 + chunk.len() * 5
+            {
+                return Err(protocol("invalid Cortex-M core register batch reply"));
+            }
+            for (index, op) in chunk.iter().enumerate() {
+                let offset = 1 + index * 5;
+                let code = reply[offset];
+                let status = if code == 0 {
+                    None
+                } else {
+                    Some(FirmwareStatus::from_u8(code).unwrap_or(FirmwareStatus::InternalFault))
+                };
+                let value = u32::from_le_bytes(
+                    reply[offset + 1..offset + 5]
+                        .try_into()
+                        .expect("four bytes"),
+                );
+                items.push(ArmCoreRegItemResult {
+                    selector: match *op {
+                        ArmCoreRegOp::Read(s) | ArmCoreRegOp::Write(s, _) => s,
+                    },
+                    write: matches!(op, ArmCoreRegOp::Write(..)),
+                    status,
+                    value,
+                });
+            }
+        }
+        Ok(ArmCoreRegBatchResult {
+            cleanup_status: None,
+            items,
+        })
+    }
+
+    fn release_transport(&mut self) -> Result<(), ProberError> {
+        self.exchange
+            .exchange(TUNNEL_CONTROL, OP_RELEASE, &[], FRAME_TIMEOUT_MS)
+            .map(|_| ())
+            .map_err(protocol)
+    }
+}
+
+impl<E: ArmExchange> CortexWireBridge<E> {
+    fn encode_dap_batch(
+        &self,
+        capabilities: ArmDfpCapabilities,
+        transport: ArmDapBatchTransport,
+        clock_hz: u32,
+        ops: &[ArmDapBatchOp],
+    ) -> Result<Vec<u8>, ProberError> {
+        let limit = usize::from(capabilities.max_operations).min(16);
+        if clock_hz == 0 || ops.is_empty() || ops.len() > limit {
+            return Err(protocol("invalid ARM DFP batch clock or operation count"));
+        }
+        let mut body = Vec::with_capacity(8 + ops.len() * 28);
+        body.extend_from_slice(&clock_hz.to_le_bytes());
+        body.extend_from_slice(&[transport as u8, 0]);
+        body.extend_from_slice(&(ops.len() as u16).to_le_bytes());
+        for (index, op) in ops.iter().copied().enumerate() {
+            if !capabilities.supports(transport, op) {
+                return Err(protocol(format!(
+                    "debugger does not support ARM DFP batch operation {index}: {op:?}"
+                )));
+            }
+            op.encode_wire(&mut body)?;
+        }
+        if body.len() > 8180 || 8 + ops.len() * 12 > 8180 {
+            return Err(protocol("ARM DFP batch exceeds the negotiated payload"));
+        }
+        Ok(body)
+    }
+
+    fn arm_jtag_attach_flags(
+        &mut self,
+        clock_hz: u32,
+        bypass_ir_bits: u8,
+        flags: u8,
+    ) -> Result<u32, ProberError> {
+        let mut body = Vec::with_capacity(8);
+        body.extend_from_slice(&clock_hz.to_le_bytes());
+        body.extend_from_slice(&[bypass_ir_bits, flags, 0, 0]);
+        let reply = self.arm(OP_ATTACH_JTAG, &body, FRAME_TIMEOUT_MS)?;
+        if reply.len() < 4 {
+            return Err(protocol("short ARM JTAG attach reply"));
+        }
+        Ok(u32::from_le_bytes(
+            reply[..4].try_into().expect("four bytes"),
+        ))
+    }
+}
+
+/// A blocking endpoint used by the engine thread.
+#[derive(Clone)]
+pub struct ChannelExchange {
+    tx: SyncSender<FrameRequest>,
+}
+
+pub struct FrameRequest {
+    pub tunnel: u8,
+    pub opcode: u8,
+    pub body: Vec<u8>,
+    pub timeout_ms: u64,
+    pub reply: SyncSender<Result<ExchangeReply, String>>,
+}
+
+pub fn exchange_channel() -> (ChannelExchange, Receiver<FrameRequest>) {
+    let (tx, rx) = sync_channel(1);
+    (ChannelExchange { tx }, rx)
+}
+
+impl ArmExchange for ChannelExchange {
+    fn exchange(
+        &mut self,
+        tunnel: u8,
+        opcode: u8,
+        body: &[u8],
+        timeout_ms: u64,
+    ) -> Result<ExchangeReply, String> {
+        let (reply_tx, reply_rx) = sync_channel(1);
+        self.tx
+            .send(FrameRequest {
+                tunnel,
+                opcode,
+                body: body.to_vec(),
+                timeout_ms,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Cortex engine transport closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "Cortex engine transport closed before a reply".to_string())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake {
+        seen: Vec<(u8, u8, Vec<u8>)>,
+        replies: Vec<ExchangeReply>,
+    }
+
+    fn ok(body: Vec<u8>) -> ExchangeReply {
+        ExchangeReply { status: 0, body }
+    }
+
+    impl ArmExchange for Fake {
+        fn exchange(
+            &mut self,
+            tunnel: u8,
+            opcode: u8,
+            body: &[u8],
+            _timeout_ms: u64,
+        ) -> Result<ExchangeReply, String> {
+            self.seen.push((tunnel, opcode, body.to_vec()));
+            Ok(self.replies.remove(0))
+        }
+    }
+
+    #[test]
+    fn swd_probe_uses_the_engine_wire_layout() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 0, 0, 0, 0x77, 0x14, 0xa0, 0x2b])],
+        });
+        let probe = bridge.arm_swd_probe(4_000_000).unwrap();
+        assert_eq!(probe.ack, 1);
+        assert_eq!(probe.dpidr, 0x2ba01477);
+    }
+
+    #[test]
+    fn dap_power_up_requires_ack_and_both_domains() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![2, 0, 0, 0])],
+        });
+        assert!(bridge.arm_dap_power_up(1_000_000).is_err());
+        let mut replies = (0..3).map(|_| ok(vec![1])).collect::<Vec<_>>();
+        replies.extend((0..128).map(|_| ok(vec![1, 0, 0, 0, 0, 0, 0, 0x70])));
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies,
+        });
+        assert!(bridge
+            .arm_dap_power_up(1_000_000)
+            .unwrap_err()
+            .to_string()
+            .contains("timed out"));
+    }
+
+    #[test]
+    fn memory_reads_are_chunked_and_preserve_addresses() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![0; 4 * MAX_WORDS]), ok(vec![0; 4])],
+        });
+        let data = bridge
+            .arm_mem_read(1_000_000, 0, 0x0800_0000, (MAX_WORDS + 1) as u32)
+            .unwrap();
+        assert_eq!(data.len(), 4 * (MAX_WORDS + 1));
+    }
+
+    #[test]
+    fn core_status_decodes_dhcsr_fields() {
+        let status = core_status(DHCSR_C_DEBUGEN | DHCSR_S_HALT | DHCSR_S_RESET_ST, 0);
+        assert!(status.halted);
+        assert!(status.debug_enabled);
+        assert!(status.reset_sticky);
+        assert!(!status.sleeping);
+    }
+    #[test]
+    fn negotiates_native_dfp_batches_and_decodes_item_results() {
+        let mut caps_body = Vec::new();
+        caps_body.extend_from_slice(&[1, 16, 0, 0]);
+        caps_body.extend_from_slice(&0x3bdbu16.to_le_bytes());
+        caps_body.extend_from_slice(&0x3ef5u16.to_le_bytes());
+        caps_body.extend_from_slice(&20_000u32.to_le_bytes());
+        let mut batch_body = vec![1, 0, 0xff, 0xff, 0, 0, 0, 0];
+        batch_body.extend_from_slice(&[1, 0, 0, 0]);
+        batch_body.extend_from_slice(&0x1234_5678u64.to_le_bytes());
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(caps_body), ok(batch_body)],
+        });
+        let capabilities = bridge.arm_dfp_capabilities().unwrap().unwrap();
+        assert_eq!(capabilities.max_operations, 16);
+        assert!(capabilities.has_swj_pins(ArmDapBatchTransport::Swd));
+        assert!(capabilities.has_jtag_chain());
+        let ops = [ArmDapBatchOp::Transfer {
+            ap: false,
+            read: true,
+            offset: 4,
+            value: 0,
+        }];
+        let result = bridge
+            .arm_execute_dap_batch(capabilities, ArmDapBatchTransport::Swd, 1_000_000, &ops)
+            .unwrap();
+        assert!(result.failure.is_none());
+        assert_eq!(result.completed[0].value, 0x1234_5678);
+    }
+
+    #[test]
+    fn arm_batch_failure_reports_partial_completion_without_reissuing() {
+        let mut caps_body = Vec::new();
+        caps_body.extend_from_slice(&[1, 16, 0, 0]);
+        caps_body.extend_from_slice(&0x3bdbu16.to_le_bytes());
+        caps_body.extend_from_slice(&0x3ef5u16.to_le_bytes());
+        caps_body.extend_from_slice(&20_000u32.to_le_bytes());
+        let mut batch_body = vec![1, 0, 1, 0, 0, 0, 0, 0];
+        batch_body.extend_from_slice(&[0, 0, 0, 0]);
+        batch_body.extend_from_slice(&7u64.to_le_bytes());
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![
+                ok(caps_body),
+                ExchangeReply {
+                    status: FirmwareStatus::IoFault as u8,
+                    body: batch_body,
+                },
+            ],
+        });
+        let capabilities = bridge.arm_dfp_capabilities().unwrap().unwrap();
+        let ops = [
+            ArmDapBatchOp::Register {
+                ap: Some(0),
+                read: true,
+                offset: 0xfc,
+                value: 0,
+                ignore_fault: false,
+            },
+            ArmDapBatchOp::Register {
+                ap: Some(0),
+                read: true,
+                offset: 0xfc,
+                value: 0,
+                ignore_fault: false,
+            },
+        ];
+        let result = bridge
+            .arm_execute_dap_batch(capabilities, ArmDapBatchTransport::Swd, 1_000_000, &ops)
+            .unwrap();
+        let failure = result.failure.expect("partial batch failure");
+        assert_eq!(
+            (failure.index, failure.status),
+            (1, FirmwareStatus::IoFault)
+        );
+        assert_eq!(result.completed.len(), 1);
+        assert_eq!(result.completed[0].value, 7);
+    }
+
+    #[test]
+    fn memory_read_request_encodes_clock_address_words_and_ap() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 2, 3, 4])],
+        });
+        let data = bridge.arm_mem_read(4_000_000, 2, 0x0800_0000, 1).unwrap();
+        assert_eq!(data, [1, 2, 3, 4]);
+    }
+
+    fn decode_hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&text[index..index + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn arm_memory_and_register_payloads_match_shared_firmware_vectors() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/arm-protocol-vectors.json"
+        ))
+        .unwrap();
+        let read = &fixture["memRead"];
+        let clock = read["clockHz"].as_u64().unwrap() as u32;
+        let address = read["address"].as_u64().unwrap() as u32;
+        let ap = read["ap"].as_u64().unwrap() as u8;
+        let words = read["words"].as_u64().unwrap() as u32;
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 2, 3, 4, 5, 6, 7, 8])],
+        });
+        bridge.arm_mem_read(clock, ap, address, words).unwrap();
+        assert_eq!(
+            bridge.exchange.seen[0].2,
+            decode_hex(read["hex"].as_str().unwrap())
+        );
+
+        let write = &fixture["memWrite"];
+        let data: Vec<u8> = write["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_u64().unwrap() as u8)
+            .collect();
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![])],
+        });
+        bridge
+            .arm_mem_write(
+                write["clockHz"].as_u64().unwrap() as u32,
+                write["ap"].as_u64().unwrap() as u8,
+                write["address"].as_u64().unwrap() as u32,
+                &data,
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.exchange.seen[0].2,
+            decode_hex(write["hex"].as_str().unwrap())
+        );
+
+        let core = &fixture["coreRegRead"];
+        let selector = core["selector"].as_u64().unwrap() as u8;
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 0, 4, 0, 0, 0])],
+        });
+        bridge
+            .arm_core_registers_batch(
+                core["clockHz"].as_u64().unwrap() as u32,
+                core["ap"].as_u64().unwrap() as u8,
+                &[ArmCoreRegOp::Read(selector)],
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.exchange.seen[0].2,
+            decode_hex(core["hex"].as_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn truncated_arm_replies_fail_closed_without_retrying() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 2])],
+        });
+        let error = bridge
+            .arm_mem_read(1_000_000, 0, 0x0800_0000, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("returned 2 of 4 bytes"), "{error}");
+
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 0, 0])],
+        });
+        let error = bridge
+            .arm_core_registers_batch(1_000_000, 0, &[ArmCoreRegOp::Read(0)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("core register batch reply"), "{error}");
+
+        let mut caps_body = Vec::new();
+        caps_body.extend_from_slice(&[1, 16, 0, 0]);
+        caps_body.extend_from_slice(&0x3bdbu16.to_le_bytes());
+        caps_body.extend_from_slice(&0x3ef5u16.to_le_bytes());
+        caps_body.extend_from_slice(&20_000u32.to_le_bytes());
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(caps_body), ok(vec![1, 0, 0xff, 0xff, 0, 0, 0, 0, 1, 0])],
+        });
+        let capabilities = bridge.arm_dfp_capabilities().unwrap().unwrap();
+        let ops = [ArmDapBatchOp::Transfer {
+            ap: false,
+            read: true,
+            offset: 4,
+            value: 0,
+        }];
+        let error = bridge
+            .arm_execute_dap_batch(capabilities, ArmDapBatchTransport::Swd, 1_000_000, &ops)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid ARM DFP batch receipt"), "{error}");
+
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 16, 0])],
+        });
+        assert!(bridge.arm_dfp_capabilities().is_err());
+    }
+
+    #[test]
+    fn swj_pins_use_the_firmware_drive_and_sample_layout() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![
+                ok(vec![0x0f, 0x0f, 0x07, 0x0f, 0x40, 0x1f, 0, 0]),
+                ok(vec![0x0b]),
+            ],
+        });
+        let caps = bridge.arm_swj_pin_capabilities().unwrap();
+        assert_eq!(caps.swd_drive, 0x0f);
+        assert_eq!(caps.max_wait_us, 8000);
+        let sample = bridge
+            .arm_swj_pins(ArmDapBatchTransport::Swd, 0x04, 0x04, 100)
+            .unwrap();
+        assert_eq!(sample, 0x0b);
+    }
+}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! HPM single-hart board adapter for the same pinned RV32 XPI loader packaged by Insight.
+//! HPM board adapter for the same pinned RV32 XPI loader packaged by Insight.
 use super::{rv32, vflash, Target, TUNNEL_RISCV_DEBUG};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
@@ -27,14 +27,46 @@ impl Options {
     }
 }
 
+#[derive(Clone, Copy, Default, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Enabled {
+    #[default]
+    Auto,
+    Xpi0,
+    #[serde(rename = "xpi0_hybrid")]
+    Hybrid,
+    Xpi1,
+    Both,
+}
+
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
+    #[serde(default)]
+    enabled: Enabled,
     board: String,
     options: Option<Options>,
+    secondary_options: Option<Options>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Config {
+    enabled: Enabled,
+    primary: Controller,
+    secondary: Option<Controller>,
+}
+impl Config {
+    fn banks(self) -> impl Iterator<Item = Controller> {
+        std::iter::once(self.primary).chain(self.secondary)
+    }
+    pub(super) fn regions(self) -> Vec<vflash::Region> {
+        self.banks().map(|b| b.region).collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Controller {
+    onboard: bool,
     pub(super) region: vflash::Region,
     controller: u32,
     options: Options,
@@ -59,6 +91,7 @@ struct Board {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Bank {
+    name: String,
     flash_base: u32,
     length: u32,
     controller_base: u32,
@@ -75,11 +108,48 @@ pub(super) fn resolve(memory: &str, request: Request) -> Result<Config, String> 
     });
     let board = parts
         .get(memory)
-        .filter(|part| part.cores == 1)
-        .and_then(|part| part.boards.iter().find(|board| board.id == request.board))
-        .ok_or("GDB Flash requires a matching single-hart board profile")?;
-    let [bank] = board.xpi_banks.as_slice() else {
-        return Err("GDB Flash does not support this board's multi-bank XPI layout".into());
+        .and_then(|part| {
+            part.boards.iter().find(|board| {
+                board.id == request.board && (part.cores == 1 || board.xpi_banks.len() == 2)
+            })
+        })
+        .ok_or("GDB Flash requires a matching HPM board profile")?;
+    let hybrid = matches!(board.xpi_banks.as_slice(), [a,b]
+        if a.name == "xpi0" && b.name == "xpi0_hybrid" && a.controller_base == b.controller_base);
+    if hybrid && (request.secondary_options.is_some() || request.enabled == Enabled::Xpi1)
+        || !hybrid && request.enabled == Enabled::Hybrid
+    {
+        return Err("Invalid Hybrid XPI selection or separate controller options".into());
+    }
+    let (bank, secondary) = match board.xpi_banks.as_slice() {
+        [primary] if request.secondary_options.is_none() => (primary, None),
+        [primary, secondary]
+            if (hybrid || primary.controller_base != secondary.controller_base)
+                && secondary.controller_base != 0
+                && secondary.options.valid()
+                && u64::from(primary.flash_base) + u64::from(primary.length)
+                    <= u64::from(secondary.flash_base) =>
+        {
+            (
+                primary,
+                Some(Controller {
+                    onboard: false,
+                    region: vflash::Region::new(
+                        secondary.flash_base,
+                        secondary.length,
+                        ERASE_BLOCK,
+                    )
+                    .ok_or("Invalid secondary XPI window")?,
+                    controller: secondary.controller_base,
+                    options: if hybrid {
+                        request.options.unwrap_or(primary.options)
+                    } else {
+                        request.secondary_options.unwrap_or(secondary.options)
+                    },
+                }),
+            )
+        }
+        _ => return Err("Unsupported or ambiguous XPI windows".into()),
     };
     if bank.flash_base != board.flash_base
         || bank.controller_base == 0
@@ -96,13 +166,21 @@ pub(super) fn resolve(memory: &str, request: Request) -> Result<Config, String> 
     let region =
         vflash::Region::new(bank.flash_base, size, ERASE_BLOCK).ok_or("Invalid GDB NOR range")?;
     let options = request.options.unwrap_or(bank.options);
-    if !options.valid() {
+    if !options.valid() || secondary.is_some_and(|bank| !bank.options.valid()) {
         return Err("Invalid XPI option header or option words".into());
     }
+    if secondary.is_none() && !matches!(request.enabled, Enabled::Auto | Enabled::Xpi0) {
+        return Err("XPI1 is not available on this target".into());
+    }
     Ok(Config {
-        region,
-        controller: bank.controller_base,
-        options,
+        enabled: request.enabled,
+        primary: Controller {
+            onboard: true,
+            region,
+            controller: bank.controller_base,
+            options,
+        },
+        secondary,
     })
 }
 
@@ -176,6 +254,14 @@ async fn set(usb: &impl Target, regs: &[(u16, u32)]) -> Result<(), String> {
     Ok(())
 }
 
+fn with_cleanup<T>(result: Result<T, String>, cleanup: Result<(), String>) -> Result<T, String> {
+    match (result, cleanup) {
+        (Err(error), Err(other)) => Err(format!("{error}; XPI cleanup failed: {other}")),
+        (result, Ok(())) => result,
+        (Ok(_), Err(other)) => Err(format!("XPI cleanup failed: {other}")),
+    }
+}
+
 struct Invocation<'a, T> {
     usb: &'a T,
     uncertain: bool,
@@ -221,7 +307,30 @@ impl<T: Target> Invocation<'_, T> {
         }
     }
 
-    async fn program(&mut self, config: Config, sectors: &vflash::Sectors) -> Result<(), String> {
+    async fn visit(
+        &mut self,
+        config: Controller,
+        sectors: &vflash::Sectors,
+        probe_only: bool,
+        expected: Option<(u32, u32)>,
+    ) -> Result<(u32, u32), String> {
+        let result = self.run_bank(config, sectors, probe_only, expected).await;
+        // A loader on an uncertain PC may still be using the workspace.
+        let result = if self.uncertain {
+            result
+        } else {
+            with_cleanup(result, self.call(36, &[]).await)
+        };
+        result.map_err(|error| format!("XPI window {:#010x}: {error}", config.region.base))
+    }
+
+    async fn run_bank(
+        &mut self,
+        config: Controller,
+        sectors: &vflash::Sectors,
+        probe_only: bool,
+        expected: Option<(u32, u32)>,
+    ) -> Result<(u32, u32), String> {
         self.call(
             0,
             &[
@@ -233,14 +342,6 @@ impl<T: Target> Invocation<'_, T> {
             ],
         )
         .await?;
-        let result = self.sectors(config, sectors).await;
-        if !self.uncertain {
-            self.call(36, &[]).await?;
-        }
-        result
-    }
-
-    async fn sectors(&mut self, config: Config, sectors: &vflash::Sectors) -> Result<(), String> {
         self.call(24, &[config.region.base, WORK]).await?;
         let geo = read(self.usb, rv32::READ_CPU, WORK, 16).await?;
         let word = |i: usize| u32::from_le_bytes(geo[i..i + 4].try_into().unwrap());
@@ -248,7 +349,14 @@ impl<T: Target> Invocation<'_, T> {
         let page = word(4);
         let sector = word(8);
         // Fail before erase if the board disagrees with the RSP memory map.
-        if total < config.region.size
+        if total == 0
+            || u64::from(config.region.base) + u64::from(total) > 1u64 << 32
+            || expected.is_some_and(|old| old != (total, page))
+            || (config.onboard && total < config.region.size)
+            || sectors.keys().any(|&addr| {
+                config.region.contains(addr)
+                    && addr - config.region.base + config.region.block > total
+            })
             || !total.is_multiple_of(config.region.block)
             || sector != config.region.block
             || !page.is_power_of_two()
@@ -258,7 +366,12 @@ impl<T: Target> Invocation<'_, T> {
                 "Unexpected NOR capacity or block size: capacity={total}, page={page}, erase block={sector}"
             ));
         }
-        for (&addr, data) in sectors {
+        if probe_only {
+            return Ok((total, page));
+        }
+        for (&addr, data) in
+            sectors.range(config.region.base..config.region.base + config.region.size)
+        {
             let offset = addr - config.region.base;
             self.call(18, &[config.region.base, WORK, offset, sector])
                 .await?;
@@ -281,7 +394,7 @@ impl<T: Target> Invocation<'_, T> {
                     .await?;
             }
         }
-        Ok(())
+        Ok((total, page))
     }
 }
 
@@ -290,16 +403,42 @@ pub(super) async fn program(
     config: Config,
     sectors: &vflash::Sectors,
 ) -> Result<(), String> {
-    let region = config.region;
-    if sectors.is_empty()
-        || sectors.iter().any(|(&addr, bytes)| {
-            addr < region.base
-                || addr >= region.base + region.size
-                || !addr.is_multiple_of(region.block)
-                || bytes.len() != region.block as usize
+    // Advertise all NOR as Flash so GDB never treats a disabled window as RAM.
+    // Plan against the enabled controllers only, before any target operations.
+    let banks: Vec<_> = config
+        .banks()
+        .filter(|b| match config.enabled {
+            Enabled::Auto => b.controller == config.primary.controller,
+            Enabled::Xpi0 => b.onboard,
+            Enabled::Xpi1 | Enabled::Hybrid => !b.onboard,
+            Enabled::Both => true,
         })
-    {
-        return Err("Staged flash sectors do not belong to the active XPI bank".into());
+        .collect();
+    let windows: Vec<_> = banks
+        .iter()
+        .map(|b| {
+            let physical = if b.controller == config.primary.controller {
+                config.primary.region.base
+            } else {
+                b.region.base
+            };
+            [b.region.base, b.region.size, physical]
+        })
+        .collect();
+    let spans: Vec<_> = sectors
+        .iter()
+        .map(|(&addr, data)| [addr, data.len() as u32])
+        .collect();
+    let pieces = probex_core::flash_map::plan(&windows, &spans)?;
+    let mut jobs = std::collections::BTreeMap::new();
+    for piece in pieces {
+        let bank = banks[piece.bank];
+        if piece.length != bank.region.block
+            || !spans[piece.input][0].is_multiple_of(bank.region.block)
+        {
+            return Err("Invalid XPI sector alignment or length".into());
+        }
+        jobs.insert(piece.bank, None);
     }
     if LOADER.len() != WORK as usize || Sha256::digest(LOADER)[..] != LOADER_HASH {
         return Err("XPI loader integrity failure".into());
@@ -332,7 +471,17 @@ pub(super) async fn program(
         if configured[41] & 0x8007 != 0x8003 || configured[33] & 0x2000f != 0 {
             return Err("XPI debug setup failed".into());
         }
-        invocation.program(config, sectors).await
+        if jobs.len() > 1 {
+            for (&index, geometry) in &mut jobs {
+                *geometry = Some(invocation.visit(banks[index], sectors, true, None).await?);
+            }
+        }
+        for (index, geometry) in jobs {
+            invocation
+                .visit(banks[index], sectors, false, geometry)
+                .await?;
+        }
+        Ok::<_, String>(())
     }
     .await;
     if invocation.uncertain {
@@ -341,23 +490,27 @@ pub(super) async fn program(
             result.unwrap_err()
         ));
     }
-    write(usb, 0, &ilm).await?;
-    fence(usb).await?;
-    let mut restore: Vec<_> = (1..=31).map(|i| (0x1000 + i as u16, before[i])).collect();
-    restore.extend([
-        (0x7b0, before[41]),
-        (0x300, before[33]),
-        (0x7b1, before[32]),
-    ]);
-    set(usb, &restore).await?;
-    let after = registers(usb).await?;
-    if before[..34] != after[..34]
-        || (before[41] ^ after[41]) & !0x1c0 != 0
-        || read(usb, rv32::READ_CPU, 0, ILM).await? != ilm
-    {
-        return Err("XPI target context restore mismatch".into());
+    let restore_context = async {
+        write(usb, 0, &ilm).await?;
+        fence(usb).await?;
+        let mut restore: Vec<_> = (1..=31).map(|i| (0x1000 + i as u16, before[i])).collect();
+        restore.extend([
+            (0x7b0, before[41]),
+            (0x300, before[33]),
+            (0x7b1, before[32]),
+        ]);
+        set(usb, &restore).await?;
+        let after = registers(usb).await?;
+        if before[..34] != after[..34]
+            || (before[41] ^ after[41]) & !0x1c0 != 0
+            || read(usb, rv32::READ_CPU, 0, ILM).await? != ilm
+        {
+            return Err("XPI target context restore mismatch".into());
+        }
+        Ok(())
     }
-    result?;
+    .await;
+    with_cleanup(result, restore_context)?;
     for (&addr, expected) in sectors {
         if read(usb, 0x27, addr, expected.len()).await? != *expected {
             return Err(format!(
@@ -384,13 +537,15 @@ mod tests {
             Request {
                 board: "hpm5100evk".into(),
                 options: None,
+                secondary_options: None,
+                enabled: Enabled::Xpi0,
             },
         )
         .unwrap()
     }
 
     #[test]
-    fn catalog_routes_distinct_single_hart_boards_and_rejects_wrong_or_unisolated_targets() {
+    fn catalog_routes_distinct_controllers_and_rejects_wrong_or_aliased_targets() {
         let x = hpm5100();
         let get = |memory, board: &str| {
             resolve(
@@ -398,22 +553,23 @@ mod tests {
                 Request {
                     board: board.into(),
                     options: None,
+                    secondary_options: None,
+                    enabled: Enabled::Xpi0,
                 },
             )
         };
         let y = get("hpm5361xcbx", "hpm5300evk").unwrap();
-        assert_eq!(x.controller, 0xf00e_0000);
-        assert_eq!(y.controller, 0xf300_0000);
+        assert_eq!(x.primary.controller, 0xf00e_0000);
+        assert_eq!(y.primary.controller, 0xf300_0000);
         assert_eq!(
-            get("hpm6360xpax", "hpm6300evk").unwrap().region.size,
+            get("hpm6360xpax", "hpm6300evk")
+                .unwrap()
+                .primary
+                .region
+                .size,
             16 * 1024 * 1024
         );
-        for (memory, board) in [
-            ("hpm5151xpex", "hpm5300evk"),
-            ("hpm6750xvmx", "hpm6750evk2"),
-            ("hpm5e31xgnx", "hpm5e00evk"),
-            ("hpm5151xpex", "unknown"),
-        ] {
+        for (memory, board) in [("hpm5151xpex", "hpm5300evk"), ("hpm5151xpex", "unknown")] {
             assert!(get(memory, board).is_err());
         }
     }
@@ -428,6 +584,7 @@ mod tests {
         corrupt: bool,
         lose: Option<u32>,
         bad_erase_block: bool,
+        secondary_size: u32,
     }
 
     impl FakeNor {
@@ -439,19 +596,20 @@ mod tests {
                 config,
                 regs,
                 ilm: vec![BEFORE; ILM],
-                flash: vec![0x00; SIZE as usize],
+                flash: vec![0x00; 2 * SIZE as usize],
                 calls: Vec::new(),
                 corrupt: false,
                 lose: None,
                 bad_erase_block: false,
+                secondary_size: SIZE,
             }
         }
     }
 
     struct Probe(Mutex<FakeNor>);
     impl Target for Probe {
-        fn flash_region(&self) -> Option<vflash::Region> {
-            Some(self.0.lock().unwrap().config.region)
+        fn flash_regions(&self) -> Vec<vflash::Region> {
+            self.0.lock().unwrap().config.regions()
         }
         async fn program_flash(
             &self,
@@ -487,34 +645,47 @@ mod tests {
                 return Err("lost loader receipt".into());
             }
             let a = [n.regs[10], n.regs[11], n.regs[12], n.regs[13], n.regs[14]];
-            if pc != 36 {
-                assert_eq!(a[0], BASE);
-            }
+            let bank = if pc == 36 {
+                n.config.primary
+            } else {
+                n.config
+                    .banks()
+                    .find(|b| b.region.base == a[0])
+                    .expect("known XPI bank")
+            };
+            let offset = if bank.onboard { 0 } else { SIZE as usize };
             match pc {
                 0 => assert_eq!(
                     &a[1..],
                     &[
-                        n.config.options.header,
-                        n.config.options.opt0,
-                        n.config.options.opt1,
-                        n.config.controller,
+                        bank.options.header,
+                        bank.options.opt0,
+                        bank.options.opt1,
+                        bank.controller,
                     ]
                 ),
-                6 => n.flash[a[1] as usize..(a[1] + a[2]) as usize].fill(0xff),
+                6 => n.flash[offset + a[1] as usize..offset + (a[1] + a[2]) as usize].fill(0xff),
                 12 => {
                     let x = n.ilm[a[2] as usize..(a[2] + a[3]) as usize].to_vec();
-                    n.flash[a[1] as usize..(a[1] + a[3]) as usize].copy_from_slice(&x);
+                    n.flash[offset + a[1] as usize..offset + (a[1] + a[3]) as usize]
+                        .copy_from_slice(&x);
                     if n.corrupt {
-                        n.flash[a[1] as usize] ^= 1;
+                        n.flash[offset + a[1] as usize] ^= 1;
                     }
                 }
                 18 => {
-                    let x = n.flash[a[2] as usize..(a[2] + a[3]) as usize].to_vec();
+                    let x =
+                        n.flash[offset + a[2] as usize..offset + (a[2] + a[3]) as usize].to_vec();
                     n.ilm[a[1] as usize..(a[1] + a[3]) as usize].copy_from_slice(&x);
                 }
                 24 => {
                     let sector = if n.bad_erase_block { 8192u32 } else { SECTOR };
-                    let info = [SIZE, 256, sector, 0].map(u32::to_le_bytes).concat();
+                    let total = if bank.onboard {
+                        bank.region.size
+                    } else {
+                        n.secondary_size
+                    };
+                    let info = [total, 256, sector, 0].map(u32::to_le_bytes).concat();
                     n.ilm[WORK as usize..WORK as usize + 16].copy_from_slice(&info);
                 }
                 36 => {}
@@ -547,7 +718,15 @@ mod tests {
                         }
                         rv32::READ_CPU => Ok(n.ilm[addr..addr + len].to_vec()),
                         _ => {
-                            let offset = addr - BASE as usize;
+                            let offset = if let Some(bank) = n
+                                .config
+                                .secondary
+                                .filter(|b| b.region.contains(addr as u32))
+                            {
+                                addr - bank.region.base as usize + SIZE as usize
+                            } else {
+                                addr - BASE as usize
+                            };
                             Ok(n.flash[offset..offset + len].to_vec())
                         }
                     }
@@ -595,6 +774,157 @@ mod tests {
         )
     }
 
+    #[test]
+    fn gdb_routes_secondary_options_only_to_a_real_xpi1() {
+        let request = |board: &str, header: u32| {
+            serde_json::from_value(serde_json::json!({
+                "board": board,
+                "secondaryOptions": {"header": header, "opt0": 4, "opt1": 270}
+            }))
+            .unwrap()
+        };
+        let config = resolve("hpm6750xvmx", request("hpm6750evk", 0xfcf90002)).unwrap();
+        assert_eq!(config.primary.options.opt0, 7);
+        let secondary = config.secondary.unwrap().options;
+        assert_eq!((secondary.opt0, secondary.opt1), (4, 270));
+        assert!(resolve("hpm6750xvmx", request("hpm6750evk", 0xfcf90001)).is_err());
+        assert!(resolve("hpm5151xpex", request("hpm5100evk", 0xfcf90002)).is_err());
+    }
+
+    #[test]
+    fn reject_mismatched_gdb_window_and_option_fields() {
+        for (memory, board, enabled) in [
+            ("hpm5151xpex", "hpm5100evk", "both"),
+            ("hpm6750xvmx", "hpm6750evk", "xpi0_hybrid"),
+            ("hpm5e31xgnx", "hpm5e00evk", "xpi1"),
+        ] {
+            let request = serde_json::json!({"board":board,"enabled":enabled});
+            assert!(resolve(memory, serde_json::from_value(request).unwrap()).is_err());
+        }
+        // A misspelled selection or options key must not silently select defaults.
+        for key in ["enable", "secondary_options"] {
+            let mut request = serde_json::json!({"board":"hpm6750evk"});
+            request[key] = "xpi1".into();
+            assert!(serde_json::from_value::<Request>(request).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_windows_share_options_but_cannot_be_programmed_together() {
+        let request = serde_json::json!({"board":"hpm5e00evk",
+            "options":{"header":0xfcf90001u32, "opt0":4, "opt1":0}});
+        let config = resolve("hpm5e31xgnx", serde_json::from_value(request).unwrap()).unwrap();
+        assert_eq!(config.secondary.unwrap().options.opt0, 4);
+        let probe = Probe(Mutex::new(FakeNor::new(config)));
+        let mut sectors = vflash::Sectors::new();
+        sectors.insert(0xb0001000, vec![1; 4096]);
+        sectors.insert(0x80002000, vec![2; 4096]);
+        assert!(program(&probe, config, &sectors).await.is_err());
+        assert!(probe.0.lock().unwrap().calls.is_empty());
+        sectors.remove(&0x80002000);
+        assert!(program(
+            &probe,
+            Config {
+                enabled: Enabled::Xpi0,
+                ..config
+            },
+            &sectors
+        )
+        .await
+        .is_err());
+        program(&probe, config, &sectors).await.unwrap();
+        let hybrid_only = Config {
+            enabled: Enabled::Hybrid,
+            ..config
+        };
+        program(&probe, hybrid_only, &sectors).await.unwrap();
+        sectors.clear();
+        sectors.insert(0x80002000, vec![2; 4096]);
+        let previous_calls = probe.0.lock().unwrap().calls.len();
+        assert!(program(&probe, hybrid_only, &sectors).await.is_err());
+        assert_eq!(probe.0.lock().unwrap().calls.len(), previous_calls);
+        program(&probe, config, &sectors).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_bank_refuses_the_whole_gdb_load_before_erase() {
+        for (selection, disabled, allowed) in [
+            (None, 0x90001000, 0x80001000),
+            (Some("xpi1"), 0x80001000, 0x90001000),
+        ] {
+            let mut request = serde_json::json!({"board": "hpm6750evk"});
+            if let Some(name) = selection {
+                request["enabled"] = name.into();
+            }
+            let config = resolve("hpm6750xvmx", serde_json::from_value(request).unwrap()).unwrap();
+            let probe = Probe(Mutex::new(FakeNor::new(config)));
+            let mut sectors = vflash::Sectors::new();
+            sectors.insert(allowed, vec![1; 4096]);
+            sectors.insert(disabled, vec![2; 4096]);
+            assert!(program(&probe, config, &sectors).await.is_err());
+            assert!(probe.0.lock().unwrap().calls.is_empty());
+            sectors.remove(&disabled);
+            program(&probe, config, &sectors).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_xpi_uses_independent_offsets_and_preflights_before_erase() {
+        let config = resolve(
+            "hpm6750xvmx",
+            Request {
+                board: "hpm6750evk".into(),
+                options: Some(Options {
+                    header: 0xfcf90001,
+                    opt0: 5,
+                    opt1: 0,
+                }),
+                enabled: Enabled::Both,
+                secondary_options: Some(Options {
+                    header: 0xfcf90002,
+                    opt0: 4,
+                    opt1: 270,
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(config.secondary.unwrap().controller, 0xf304_4000);
+        let probe = Probe(Mutex::new(FakeNor::new(config)));
+        let map = probe.flash_memory_map().unwrap();
+        assert!(map.contains("0x80000000") && map.contains("0x90000000"));
+        let mut stage = vflash::Stage::default();
+        let regions = config.regions();
+        assert!(stage.stage_regions(&regions, "vFlashErase:80001000,1000", b""));
+        assert!(!stage.stage_regions(&regions, "vFlashErase:88001000,1000", b""));
+        assert!(stage.finish().is_none());
+        for cmd in ["vFlashErase:80001000,1000", "vFlashErase:90001000,1000"] {
+            assert!(stage.stage_regions(&regions, cmd, b""));
+        }
+        for raw in [b"vFlashWrite:90001000:data", b"vFlashWrite:80001000:code"] {
+            assert!(stage.stage_regions(&regions, "vFlashWrite", raw));
+        }
+        let sectors = stage.finish().unwrap();
+        probe.0.lock().unwrap().secondary_size = SECTOR;
+        assert!(program(&probe, config, &sectors)
+            .await
+            .unwrap_err()
+            .contains("capacity"));
+        {
+            let mut n = probe.0.lock().unwrap();
+            assert_eq!(n.calls, [0, 24, 36, 0, 24, 36]);
+            assert!(n.ilm.iter().all(|&v| v == BEFORE));
+            n.secondary_size = SIZE;
+        }
+        program(&probe, config, &sectors).await.unwrap();
+        let n = probe.0.lock().unwrap();
+        assert_eq!(&n.flash[4096..4100], b"code");
+        assert_eq!(
+            &n.flash[SIZE as usize + 4096..SIZE as usize + 4100],
+            b"data"
+        );
+        assert_eq!(n.calls.iter().filter(|&&pc| pc == 6).count(), 2);
+    }
+
     #[tokio::test]
     async fn commits_requested_sectors_only_and_restores_context() {
         let (probe, options, sectors) = fixture();
@@ -617,6 +947,8 @@ mod tests {
             Request {
                 board: "hpm5300evk".into(),
                 options: None,
+                secondary_options: None,
+                enabled: Enabled::Xpi0,
             },
         )
         .unwrap();
@@ -644,6 +976,26 @@ mod tests {
             .await
             .unwrap_err()
             .contains("readback mismatch"));
+    }
+
+    #[tokio::test]
+    async fn deinit_failure_preserves_geometry_error_and_blocks_restore_if_uncertain() {
+        let (probe, options, sectors) = fixture();
+        {
+            let mut n = probe.0.lock().unwrap();
+            n.bad_erase_block = true;
+            n.lose = Some(36);
+        }
+        let error = program(&probe, options, &sectors).await.unwrap_err();
+        assert!(
+            error.contains("capacity or block size")
+                && error.contains("cleanup failed")
+                && error.contains("completion unknown"),
+            "{error}"
+        );
+        let n = probe.0.lock().unwrap();
+        assert_eq!(n.calls, [0, 24, 36]);
+        assert_eq!(&n.ilm[..LOADER.len()], LOADER);
     }
 
     #[tokio::test]

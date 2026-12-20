@@ -34,7 +34,8 @@ interface FaultInspectorViewProps {
   onJumpToMemory: (addr: number) => void;
 }
 
-function hex32(val: number): string {
+function hex32(val: number | null): string {
+  if (val === null) return 'N/A';
   return '0x' + (val >>> 0).toString(16).padStart(8, '0');
 }
 
@@ -142,11 +143,17 @@ export const FaultInspectorView: React.FC<FaultInspectorViewProps> = ({
           </div>
 
           <div className="text-xs font-mono text-oz-muted truncate">
-            <span>RISC-V RV32 Trap Analyzer</span>
+            <span>{report.architecture === 'ARM_CORTEX_M' ? 'ARM Cortex-M Fault Analyzer' : 'RISC-V RV32 Trap Analyzer'}</span>
             <span className="mx-1.5" aria-hidden="true">·</span>
             <span className={report.hasFault ? 'text-oz-danger-text font-semibold' : 'text-oz-success-text'}>
               {report.hasFault ? `${report.exceptionName} (${report.exceptionCode})` : tr('Nominal · 无活跃异常')}
             </span>
+            {report.secureFault && (
+              <>
+                <span className="mx-1.5" aria-hidden="true">·</span>
+                <span className="text-oz-warning-text font-semibold">{report.secureFault.summary}</span>
+              </>
+            )}
           </div>
         </div>
 
@@ -175,7 +182,9 @@ export const FaultInspectorView: React.FC<FaultInspectorViewProps> = ({
       {sourceMode === 'live' ? (
         <div className="px-4 py-2 bg-oz-panel border-b border-oz-border flex items-center justify-between gap-3 shrink-0">
           <span className="text-xs text-oz-muted">
-            {tr('连接目标并暂停 CPU 后，可即时读取异常状态寄存器（RISC-V mcause/mepc/mtval）。')}
+            {report.architecture === 'ARM_CORTEX_M'
+              ? tr('连接目标并暂停 CPU 后，可即时读取异常状态寄存器（ARM CFSR/HFSR/SFSR/SFAR）。')
+              : tr('连接目标并暂停 CPU 后，可即时读取异常状态寄存器（RISC-V mcause/mepc/mtval）。')}
           </span>
           <Button variant="accent" size="xs" onClick={onReadFault}>
             <RefreshCw className="w-3 h-3" />
@@ -280,7 +289,8 @@ export const FaultInspectorView: React.FC<FaultInspectorViewProps> = ({
               <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => onJumpToCode(report.faultPc)}
+                  disabled={report.faultPc === null}
+                  onClick={() => report.faultPc !== null && onJumpToCode(report.faultPc)}
                   className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-oz-text bg-oz-canvas hover:bg-oz-elevated border border-oz-border-strong rounded cursor-pointer whitespace-nowrap"
                 >
                   <Crosshair className="w-3.5 h-3.5 text-oz-accent-text" />
@@ -298,7 +308,8 @@ export const FaultInspectorView: React.FC<FaultInspectorViewProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() => onJumpToMemory(report.stackPointer)}
+                  disabled={report.stackPointer === null}
+                  onClick={() => report.stackPointer !== null && onJumpToMemory(report.stackPointer)}
                   className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-oz-secondary bg-oz-canvas hover:bg-oz-elevated border border-oz-border rounded cursor-pointer whitespace-nowrap"
                 >
                   {tr('查看栈帧 SP')}
@@ -400,7 +411,9 @@ export const FaultInspectorView: React.FC<FaultInspectorViewProps> = ({
               </span>
             </div>
 
-            {report.armRegs ? (
+            {report.armRegs && !report.armRegs.stackedFrame ? (
+              <p className="p-3 text-oz-secondary">{tr('无法确认异常栈帧')}</p>
+            ) : report.armRegs?.stackedFrame ? (
               <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-oz-divider font-mono text-xs tabular-nums">
                 {(
                   [

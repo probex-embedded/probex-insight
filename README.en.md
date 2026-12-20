@@ -36,7 +36,7 @@
 
 ### 1. Dockable Instrument Workbench & Multi-Monitor Pop-Out
 - **Flexible Perspectives**: Powered by Dockview with four built-in perspectives (**Debug**, **Trace & Scope**, **Hardware & Flash**, **Diagnostics**) and multi-instance **Memory Viewers**.
-- **Native Multi-Window Pop-Out**: Detach any panel into an independent OS window with full real-time state sync and bidirectional RPC back to the live USB session.
+- **Detachable panels** – In WebUI and Desktop, detach a tab from its group or context menu. Windows share the main debug session. Dock a panel back individually or recover all detached panels together.
 - **Ergonomic Craft**: Five synchronized workbench/oscilloscope themes, Standard & Compact densities, Chinese/English UI toggle, and a global `Ctrl+K` Command & Symbol Palette.
 
 ### 2. Source, Mixed Disassembly & Optimized DWARF4/5 Debugging
@@ -83,9 +83,12 @@ See [docs/targets.md](docs/targets.md) for the supported SoC list, capability ma
 | Feature | Browser WebUSB | Desktop |
 | --- | --- | --- |
 | Connection and debugging | Requires WebUSB, a secure context and device permission. Run control, registers and memory depend on the target | Native USB discovery, session management and native step capture |
-| ELF and source | Supply files manually. The TypeScript reader may leave DWARF 5 `strx` and `addrx` references or complex locations unresolved | object and gimli, on-demand source lookup in authorized directories and optimized variable evaluation |
-| Call stacks | Basic CFI unwinding. Optimized frames and locals may be incomplete | Native unwinding, task contexts and broader location expression support |
-| Capture and integrations | RTT depends on probe capabilities. No native SystemView capture, built-in GDB server or local MCP | SystemView on supported targets, GDB server and loopback MCP. LAN is disabled |
+| Cortex-M Flash | 6,814 built-in device/processor entries via WebAssembly JSPI and WebUSB, pending board validation | Same built-in algorithms and selection flow plus DFP import, pending board validation |
+| ELF and source | Authorize source files manually. build:web uses the shared Rust/WASM index with a TypeScript fallback | object and gimli, on-demand source lookup in authorized directories and optimized variable evaluation |
+| Call stacks | Shared WASM unwinder with basic CFI fallback | Native unwinding and task contexts |
+| Capture and integrations | HPM RTT/SystemView on supported probes, optional read-only local GDB/MCP snapshots | SystemView on supported targets, GDB server and loopback MCP. LAN is disabled |
+
+[WebUI builds, read-only bridge and hardware comparisons (Chinese)](docs/web-parity.md)
 
 Select the target manually in both environments. Features depend on the target profile, firmware and probe.
 
@@ -131,8 +134,9 @@ npm run tauri:dev
 npm run tauri:build
 
 # Or run / build the WebUI (http://localhost:3000)
-npm run dev
-npm run build
+rustup target add wasm32-unknown-unknown
+npm run dev:web
+npm run build:web
 ```
 
 ---
@@ -169,4 +173,5 @@ npm run build
 - ProbeX Insight source code is licensed under the [BSD 3-Clause License](LICENSE). Bundled resources have separate notices.
   - [ProbeX Catalog Data Notice](docs/PROBEX-SOLUTION-NOTICE.txt)
   - [Bundled XPI Flash Loader License](public/loaders/LICENSE.txt)
+  - [Cortex-M Flash algorithm licenses and sources for batches 05–08](public/dfp-flash-NOTICE.txt)
 - Issues, target ports, and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).

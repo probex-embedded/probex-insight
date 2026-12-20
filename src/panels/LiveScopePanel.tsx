@@ -2,12 +2,12 @@
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { ExternalLink, LayoutGrid, Play, Plus, Square, X } from 'lucide-react';
-import React, { Suspense, useMemo } from 'react';
-import { clearSamples, togglePeriodicStream, toggleWatchPlot } from '../controllers';
-import { scopeChannelRejection, stoppedWatches } from '../engine/watchTypes';
+import React, { Suspense, useMemo, useState } from 'react';
+import { addScopeChannel, clearSamples, togglePeriodicStream, toggleWatchPlot } from '../controllers';
+import { scopeChannelTypes, stoppedWatches } from '../engine/watchTypes';
 import { useWorkspaceText } from '../i18n';
 import { telemetryBus } from '../services/telemetryBus';
-import { isPopoutWindow, openPopoutPanelWindow } from '../services/windowSync';
+import { addPopoutScopeChannel, isPopoutWindow, openPopoutPanelWindow } from '../services/windowSync';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { getThemeById, getThemeChannelColor } from '../theme/themes';
 import { WatchValueType } from '../types/debugger';
@@ -63,7 +63,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
   );
 
   const samples = useDebugStore((s) => s.samples);
-  const setSnapshot = useDebugStore((s) => s.setSnapshot);
+  const [addingChannel, setAddingChannel] = useState(false);
 
   const activeTheme = useMemo(() => getThemeById(themeId), [themeId]);
   const canStart = deviceCapabilities(chip, probexSession).periodic;
@@ -71,6 +71,21 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
   const hardwareAttachedNow = Boolean(
     probexSession?.activeTransport && (popout || telemetryBus.probexClient?.isConnected())
   );
+  const submitChannel = async () => {
+    setAddingChannel(true);
+    try {
+      if (popout) await addPopoutScopeChannel(channelAddress, channelType);
+      else {
+        const error = addScopeChannel(channelAddress, channelType);
+        if (error) throw Error(error);
+      }
+      setChannelAddress('');
+    } catch (error) {
+      setErrorBanner(error instanceof Error ? error.message : String(error));
+    } finally {
+      setAddingChannel(false);
+    }
+  };
   const focusedLabel = focusedWatch?.name ?? rawChannelName ?? rawChannelId ?? 'Signal';
   const focusedColor = focusedWatch
     ? getThemeChannelColor(activeTheme, colorIndices[focusedWatch.id] ?? 0)
@@ -99,7 +114,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
               disabled={!hardwareAttachedNow || (!probexSession?.streaming && (!canStart || status !== 'running'))}
               onClick={() => {
                 setActiveView('live-graph');
-                togglePeriodicStream(!probexSession?.streaming, samplePeriod);
+                togglePeriodicStream(!probexSession?.streaming, samplePeriod, false);
               }}
             >
               {probexSession?.streaming ? (
@@ -157,6 +172,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             list="watch-symbols-panel"
             placeholder="ELF 变量名或对齐地址"
             value={channelAddress}
+            disabled={addingChannel}
             onChange={(e) => setChannelAddress(e.target.value)}
             className="w-48"
           />
@@ -172,9 +188,10 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             size="xs"
             aria-label="采样类型"
             value={channelType}
+            disabled={addingChannel}
             onChange={(e) => setChannelType(e.target.value as WatchValueType)}
           >
-            {['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'f32', 'f64'].map((t) => (
+            {scopeChannelTypes.map((t) => (
               <option key={t} value={t}>
                 {t}
               </option>
@@ -183,23 +200,8 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
           <Button
             size="xs"
             variant="secondary"
-            disabled={!!probexSession?.streaming}
-            onClick={() => {
-              const name = channelAddress.trim();
-              const sym = elf.symbols.find((s) => s.name === name);
-              const dwarfSym = sym ? undefined : elf.dwarfVariables?.find((v) => v.name === name && !v.array);
-              const a =
-                sym?.value ??
-                dwarfSym?.address ??
-                (/^(0x)?[0-9a-f]{1,8}$/i.test(name) ? parseInt(name, 16) : NaN);
-              const symTypeName = elf.dwarfVariables?.find((v) => v.name === name && v.address === a)?.typeName;
-              const err = scopeChannelRejection(chip, elf, hart, name, a, channelType, symTypeName);
-              if (err) {
-                return setErrorBanner(err);
-              }
-              setSnapshot(telemetryBus.snapshotCache.addWatchVariable(name, a, channelType));
-              setChannelAddress('');
-            }}
+            disabled={addingChannel || !!probexSession?.streaming}
+            onClick={() => { void submitChannel(); }}
           >
             <Plus className="w-3 h-3" />
             添加通道
@@ -223,7 +225,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             disabled={!hardwareAttachedNow || (!probexSession?.streaming && (!canStart || status !== 'running'))}
             onClick={() => {
               setActiveView('live-graph');
-              togglePeriodicStream(!probexSession?.streaming, samplePeriod);
+              togglePeriodicStream(!probexSession?.streaming, samplePeriod, false);
             }}
           >
             {probexSession?.streaming ? (

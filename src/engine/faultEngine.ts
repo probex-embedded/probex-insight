@@ -101,7 +101,8 @@ export interface FaultDecodeContext {
   scenarioId?: string;
 }
 
-function hex32(v: number): string {
+function hex32(v: number | null): string {
+  if (v === null) return 'N/A';
   return '0x' + (v >>> 0).toString(16).padStart(8, '0');
 }
 
@@ -139,7 +140,7 @@ function lookupSymbolAndInstruction(
 
 export function decodeExcReturn(excReturn: number): string {
   const val = excReturn >>> 0;
-  if ((val & 0xffffff00) !== 0xffffff00) {
+  if (((val & 0xffff_ff82) >>> 0) !== 0xffff_ff80 || (val & 0xc) === 4) {
     return `非标准 EXC_RETURN (${hex32(val)})`;
   }
   const returnToThread = ((val >>> 3) & 1) === 1;
@@ -160,6 +161,8 @@ export function decodeArmFault(
   const bfsr = (cfsr >>> 8) & 0xff;
   const ufsr = (cfsr >>> 16) & 0xffff;
   const dfsr = regs.dfsr >>> 0;
+  const sfsr = regs.sfsr === undefined ? 0 : regs.sfsr >>> 0;
+  const sfar = regs.sfar;
 
   const flags: DecodedFaultFlag[] = [
     {
@@ -348,27 +351,53 @@ export function decodeArmFault(
       active: ((ufsr >>> 9) & 1) === 1,
       summary: '执行 SDIV/UDIV 整数除法指令时除数为 0 (CCR.DIV_0_TRP=1)',
     },
+    ...[
+      ['INVEP', '0', '非法进入 Secure 状态入口点'],
+      ['INVIS', '1', '异常栈帧完整性签名无效 (可能跨安全域或栈被破坏)'],
+      ['INVER', '2', '非法异常返回 (EXC_RETURN 安全状态位不匹配)'],
+      ['AUVIOL', '3', 'SAU/IDAU 归属单元违例 (访问了安全资源)'],
+      ['INVTRAN', '4', '非法安全域切换 (缺少 BLXNS 等域切换标记)'],
+      ['LSPERR', '5', '浮点惰性状态保存期间发生安全错误'],
+      ['SFARVALID', '6', 'SFAR 中保存了有效的安全故障地址'],
+      ['LSERR', '7', '浮点惰性状态保存/恢复失败'],
+    ].map(([name, bitIndex, summary]) => ({
+      id: `sfsr-${name!.toLowerCase()}`,
+      register: 'SFSR',
+      bit: bitIndex!,
+      name: name!,
+      active: ((sfsr >>> Number(bitIndex)) & 1) === 1,
+      summary: summary!,
+    })),
   ];
 
-  const hasFault = hfsr !== 0 || cfsr !== 0;
+  const hasFault = hfsr !== 0 || cfsr !== 0 || sfsr !== 0;
 
   const bfarValid = ((bfsr >>> 7) & 1) === 1;
   const mmarValid = ((mmfsr >>> 7) & 1) === 1;
-  const faultAddressValid = bfarValid || mmarValid;
-  const faultAddress = bfarValid ? regs.bfar >>> 0 : mmarValid ? regs.mmfar >>> 0 : null;
-  const faultAddressLabel = bfarValid ? 'BFAR' : mmarValid ? 'MMFAR' : 'N/A';
+  const sfarValid = ((sfsr >>> 6) & 1) === 1 && sfar !== undefined;
+  const faultAddressValid = sfarValid || bfarValid || mmarValid;
+  const faultAddress = sfarValid
+    ? sfar! >>> 0
+    : bfarValid
+      ? regs.bfar >>> 0
+      : mmarValid
+        ? regs.mmfar >>> 0
+        : null;
+  const faultAddressLabel = sfarValid ? 'SFAR' : bfarValid ? 'BFAR' : mmarValid ? 'MMFAR' : 'N/A';
 
-  const faultPc = regs.stackedFrame.pc >>> 0;
-  const returnAddr = regs.stackedFrame.lr >>> 0;
-  const sp = regs.stackedFrame.sp >>> 0;
+  const faultPc = regs.stackedFrame?.pc ?? null;
+  const returnAddr = regs.stackedFrame?.lr ?? null;
+  const sp = regs.stackedFrame?.sp ?? null;
 
   const activeTask = ctx.rtos?.tasks.find((t) => t.id === ctx.rtos?.activeTaskId);
   const stackOverflowSuspected =
     ((mmfsr >>> 4) & 1) === 1 ||
     ((bfsr >>> 4) & 1) === 1 ||
-    (activeTask !== undefined && sp < activeTask.stackBase);
+    // Nested exceptions stack handler state on MSP, outside the task's PSP.
+    (activeTask !== undefined && regs.excReturn !== null && (regs.excReturn & 0xc) === 0xc &&
+      sp !== null && sp < activeTask.stackBase);
 
-  const symInfo = lookupSymbolAndInstruction(ctx.elf, faultPc);
+  const symInfo = faultPc === null ? {} : lookupSymbolAndInstruction(ctx.elf, faultPc);
 
   let exceptionName = 'No Active Fault';
   let exceptionCode = 'Nominal';
@@ -396,6 +425,14 @@ export function decodeArmFault(
     } else if (ufsr !== 0) {
       exceptionName = 'UsageFault';
       exceptionCode = 'IPSR #6';
+    } else if (sfsr !== 0) {
+      exceptionName = 'SecureFault';
+      exceptionCode = 'IPSR #7';
+    }
+    if (sfsr !== 0 && hfsr === 0 && cfsr === 0) {
+      exceptionName = 'SecureFault';
+      exceptionCode = 'IPSR #7';
+      escalatedFrom = undefined;
     }
   }
 
@@ -500,7 +537,7 @@ export function decodeArmFault(
       title: '函数指针 Thumb 位 (bit 0) 丢失或 xPSR 损坏 (INVSTATE)',
       confidence: 'High',
       category: 'Interrupt / State',
-      evidence: `CFSR.UFSR.INVSTATE = 1 · Stacked xPSR = ${hex32(regs.stackedFrame.xpsr)} (T=${(regs.stackedFrame.xpsr >>> 24) & 1})`,
+      evidence: !regs.stackedFrame ? 'CFSR.UFSR.INVSTATE = 1' : `CFSR.UFSR.INVSTATE = 1 · Stacked xPSR = ${hex32(regs.stackedFrame.xpsr)} (T=${(regs.stackedFrame.xpsr >>> 24) & 1})`,
       explanation:
         'ARM Cortex-M 仅支持 Thumb 指令集，所有通过 BX/BLX 跳转的目标函数地址 bit[0] 必须为 1。若强转偶数地址为函数指针、中断向量表条目缺少 | 1、或栈覆盖破坏了出栈的 xPSR，将清空 EPSR.T 位立即触发 INVSTATE。',
       remediation: [
@@ -570,6 +607,25 @@ export function decodeArmFault(
     });
   }
 
+  if (sfsr !== 0) {
+    const secure = summarizeSecureFault(sfsr, sfar);
+    rootCauses.push({
+      id: 'rc-arm-securefault',
+      title: `SecureFault (${secure.codes.join(', ') || '未分类'})`,
+      confidence: 'High',
+      category: 'Interrupt / State',
+      evidence: `SFSR=${hex32(sfsr)}${sfarValid ? ` · SFAR=${hex32(sfar!)}` : ''}${
+        regs.currentSecurity ? ` · 当前域=${regs.currentSecurity}` : ''
+      }`,
+      explanation:
+        'SecureFault 表示安全域检查、栈帧完整性签名、异常返回安全位或 SAU/IDAU 归属规则违例。仅在 Secure 调试视图下可读取该组寄存器。',
+      remediation: [
+        sfarValid ? `跳转到安全故障地址 ${hex32(sfar!)} 检查访问该地址的代码与安全属性` : '检查 SFSR 标志位对应的安全边界与异常返回路径',
+        '核对 BLXNS/BXNS 等跨安全域调用指令、栈帧完整性签名以及 SAU/IDAU 区域配置',
+      ],
+    });
+  }
+
   if (hasFault && rootCauses.length === 0) {
     rootCauses.push({
       id: 'rc-arm-generic',
@@ -605,8 +661,9 @@ export function decodeArmFault(
     activeTaskName: activeTask?.name,
     stackPointer: sp,
     stackOverflowSuspected,
-    excReturnDecoded: decodeExcReturn(regs.excReturn),
+    excReturnDecoded: regs.excReturn === null ? undefined : decodeExcReturn(regs.excReturn),
     armRegs: regs,
+    secureFault: sfsr !== 0 ? summarizeSecureFault(sfsr, sfar) : undefined,
     flags,
     rootCauses,
   };
@@ -972,6 +1029,7 @@ export function formatFaultReportMarkdown(report: FaultDiagnosticReport): string
     `- **Architecture**: ${report.architecture === 'RISCV_RV32' ? 'RISC-V RV32GCB' : 'ARM Cortex-M'}`,
     `- **Exception**: ${report.exceptionName} (${report.exceptionCode})`,
     ...(report.escalatedFrom ? [`- **Escalated From**: ${report.escalatedFrom}`] : []),
+    ...(report.secureFault ? [`- **SecureFault**: ${report.secureFault.summary}`] : []),
     `- **Captured At**: ${report.capturedAtMs} ms`,
     `- **Faulting PC**: ${hex32(report.faultPc)}${report.faultSymbol ? ` (${report.faultSymbol})` : ''}`,
     ...(report.faultSource ? [`- **Source**: ${report.faultSource}`] : []),
@@ -1002,4 +1060,26 @@ export function formatFaultReportMarkdown(report: FaultDiagnosticReport): string
     ]),
   ];
   return lines.join('\n');
+}
+
+export interface SecureFaultSummary {
+  codes: string[];
+  faultAddress?: number;
+  summary: string;
+}
+
+/** Decode ARMv8-M SecureFault status without guessing a fault address. */
+export function summarizeSecureFault(sfsr: number, sfar?: number): SecureFaultSummary {
+  const value = sfsr >>> 0;
+  const names: Array<[number, string]> = [
+    [0, 'INVEP'], [1, 'INVIS'], [2, 'INVER'], [3, 'AUVIOL'],
+    [4, 'INVTRAN'], [5, 'LSPERR'], [6, 'SFARVALID'], [7, 'LSERR'],
+  ];
+  const codes = names.filter(([bit]) => ((value >>> bit) & 1) !== 0).map(([, name]) => name);
+  const faultAddress = (value & (1 << 6)) !== 0 ? (sfar === undefined ? undefined : sfar >>> 0) : undefined;
+  return {
+    codes,
+    faultAddress,
+    summary: codes.length ? `SecureFault: ${codes.join(', ')}` : 'No SecureFault flags set',
+  };
 }

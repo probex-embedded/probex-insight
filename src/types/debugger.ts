@@ -261,6 +261,7 @@ export interface ParsedElfImage {
   workspaceKey?: string;
   restoredFromCache?: boolean;
   nativeImageId?: number;
+  wasmImageId?: number;
   modified?: number;
   sourceVersions?: Record<string, { md5?: string; size: number; timestamp: number }>;
   noncacheable?: [number, number][];
@@ -343,7 +344,7 @@ export interface Breakpoint {
   hitCondition?: string;
   logMessage?: string;
   temporary?: boolean;
-  type: 'HW' | 'SW';
+  type: 'HW' | 'SW' | 'Auto';
 }
 
 export interface Watchpoint {
@@ -449,6 +450,7 @@ export interface WorkspaceProfile {
   flmFileName?: string;
   rttCtrlAddr: number;
   breakpoints: Array<{
+    type?: Breakpoint['type'];
     address: number;
     enabled: boolean;
     symbolName?: string;
@@ -608,7 +610,8 @@ export type RtosKernelType = 'freertos' | 'zephyr' | 'rt-thread';
 export type RtosTaskState = 'Running' | 'Interrupted' | 'Ready' | 'Blocked' | 'Suspended';
 
 export interface RtosTaskInfo {
-  savedContext?: {frameSp:number; fp?:number; ra?:number};
+  securityState?: 'secure' | 'non-secure' | 'unknown';
+  savedContext?: {frameSp:number; fp?:number; ra?:number; registers?: Record<string, number>};
   id: string;
   name: string;
   tcbAddr: number;
@@ -719,8 +722,11 @@ export interface ArmFaultRegisters {
   shcsr: number;
   dfsr: number;
   afsr: number;
-  excReturn: number;
-  stackedFrame: {
+  sfsr?: number;
+  sfar?: number;
+  currentSecurity?: 'secure' | 'non-secure' | 'unknown';
+  excReturn: number | null;
+  stackedFrame: null | {
     r0: number;
     r1: number;
     r2: number;
@@ -794,8 +800,8 @@ export interface FaultDiagnosticReport {
   escalatedFrom?: string;
   capturedAtMs: number;
   scenarioId?: string;
-  faultPc: number;
-  returnAddr: number;
+  faultPc: number | null;
+  returnAddr: number | null;
   faultAddress: number | null;
   faultAddressValid: boolean;
   faultAddressLabel: string;
@@ -803,11 +809,12 @@ export interface FaultDiagnosticReport {
   faultSource?: string;
   faultInstruction?: string;
   activeTaskName?: string;
-  stackPointer: number;
+  stackPointer: number | null;
   stackOverflowSuspected: boolean;
   excReturnDecoded?: string;
   armRegs?: ArmFaultRegisters;
   riscvRegs?: RiscvFaultRegisters;
+  secureFault?: { codes: string[]; faultAddress?: number; summary: string };
   flags: DecodedFaultFlag[];
   rootCauses: FaultRootCause[];
 }

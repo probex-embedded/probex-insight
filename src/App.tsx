@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { targetProfile } from './engine/targetProfile';
 import { asyncCallback } from './engine/asyncCallback';
 import { McpActivity } from './components/Mcp';
 import {
@@ -16,6 +17,7 @@ import React, { useMemo, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectionSettings } from './components/ConnectionSettings';
+import { CortexQueryDialog } from './components/CortexQueryDialog';
 import { DebugToolbar } from './components/DebugToolbar';
 import { StatusBar } from './components/StatusBar';
 import { TopBar } from './components/TopBar';
@@ -74,11 +76,13 @@ export default function App() {
     setOfflineCrashDump: s.setOfflineCrashDump,
   })));
   const sess = useSessionStore(useShallow(s => ({
+    xpiOverrides: s.xpiFlashOverrides[s.selectedChipId],
     selectedChipId: s.selectedChipId, probexSession: s.probexSession, isFlashing: s.isFlashing,
     hostEnvironment: s.probe.hostEnvironment, connectionStatus: s.probe.status,
     discoveredProbes: s.discoveredProbes, selectedProbeSerial: s.selectedProbeSerial,
     setSelectedProbeSerial: s.setSelectedProbeSerial,
   })));
+  const cortexQueryOpen = useSessionStore((s) => Boolean(s.cortexQuery));
   const dbg = useDebugStore(useShallow(s => ({
     peripherals: s.snapshot.peripherals, status: s.status,
     hasFault: (s.hardwareFaultReport ?? s.snapshot.fault).hasFault,
@@ -98,9 +102,10 @@ export default function App() {
         sess.selectedChipId,
         fw.importFailed,
         fw.isParsingElf,
-        fw.offlineCrashDump
+        fw.offlineCrashDump,
+        sess.xpiOverrides
       ),
-    [fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump]
+    [fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump, sess.xpiOverrides]
   );
 
   const offline = !!sess.selectedProbeSerial && !sess.probexSession &&
@@ -113,6 +118,9 @@ export default function App() {
     : downloadPlan?.error
     ? tr("地址无效")
     : downloadPlan?.label;
+  const confirmation = ui.confirmDownload;
+  const external = confirmation?.external;
+  const flashTarget = confirmation?.kind === 'flash' && targetProfile(confirmation.chip).cortexEngine;
   const destinationHint = downloadPlan?.error ?? downloadPlan?.detail;
 
   const displayedPeripherals = fw.customSvd
@@ -141,7 +149,7 @@ export default function App() {
 
   return (
     <div
-      inert={sess.isFlashing}
+      inert={sess.isFlashing && !cortexQueryOpen}
       aria-busy={sess.isFlashing}
       onDragOver={(e) => {
         e.preventDefault();
@@ -191,8 +199,9 @@ export default function App() {
               variant="secondary"
               mono
               onClick={() => openWorkspaceFiles('elf', fileInputRef.current)}
+              data-debug-engine={fw.elf.fileSize ? (fw.elf.nativeImageId ? 'native' : fw.elf.wasmImageId ? 'wasm' : 'typescript') : undefined}
               title={fw.elf.restoredFromCache ? tr("本机缓存副本，未检查磁盘更新。点击重新选择 ELF。") :
-                fw.elf.fileSize ? tr("切换 ELF 固件") + ' · ' + fw.elf.fileName : t('nav.openElf')}
+                fw.elf.fileSize ? tr("切换 ELF 固件") + ' · ' + fw.elf.fileName + (fw.elf.wasmImageId ? ' · Rust/WASM' : '') : t('nav.openElf')}
               className="max-w-[168px]"
             >
               <FileCode2 className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
@@ -281,7 +290,9 @@ export default function App() {
 
       <McpActivity />
       {/* Contextual Status & Confirmation Banners */}
-      {ui.confirmDownload && downloadPlan?.kind === 'flash_xip' && (
+      {confirmation && confirmation.chip === sess.selectedChipId &&
+        (confirmation.kind !== 'flash_xip' || confirmation.xpiOverrides === sess.xpiOverrides) &&
+        (external || (downloadPlan?.segments && confirmation.kind === downloadPlan.kind)) && (
         <Banner
           tone="warning"
           role="alertdialog"
@@ -294,16 +305,19 @@ export default function App() {
               <Button
                 variant="warning"
                 size="xs"
-                disabled={ui.confirmDownload.elf !== fw.elf || !hardwareAttachedNow || !canDownload}
+                disabled={confirmation.elf !== fw.elf || !hardwareAttachedNow ||
+                  (external ? fw.diskElfPending || fw.isParsingElf || sess.isFlashing : !canDownload)}
                 onClick={() => flashCurrentElf(true, true, true)}
               >
-                {tr("确认烧录")}
+                {confirmation.kind === 'ram' ? tr("确认写入 RAM") : tr("确认烧录")}
               </Button>
             </>
           }
         >
           <span className="font-mono">
-            {tr("即将写入 Flash XIP ·")} {ui.confirmDownload.elf.fileName} · {destinationHint} ·{' '}
+            {confirmation.kind === 'ram' ? tr("即将写入 RAM，校验后保持暂停 ·")
+              : confirmation.kind === 'flash' ? tr("即将写入 Flash ·") : tr("即将写入 Flash XIP ·")} {external?.name ?? confirmation.elf.fileName} · {external?.detail ?? destinationHint} ·{' '}
+            {flashTarget && (flashTarget.flashBank || flashTarget.autoBanks) && `${flashTarget.deviceName} · AP${flashTarget.ap} · ${flashTarget.flashBank?.name ?? flashTarget.autoBanks?.map(b => b.name).join(' + ')} · `}
             {sess.probexSession?.deviceLabel}
           </span>
         </Banner>
@@ -398,6 +412,8 @@ export default function App() {
           dockController.openOrFocusPanel('code-disasm');
         }}
       />
+
+      <CortexQueryDialog />
 
       {/* Drag & Drop Overlay */}
       {ui.isDraggingFile && (

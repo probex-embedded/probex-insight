@@ -220,9 +220,9 @@ export class ProbeXWebUsbTransport implements IProbeXFrameTransport {
     const connection: WebUsbConnection = { device: dev, maxPacketOut: outEp?.packetSize || 512, onClosed };
     this.desiredReadDepth = 1;
     this.connection = connection;
-    this.label = dev.productName
-      ? `${dev.productName} (WebUSB 34B7:8003)`
-      : 'ProbeX USB V2.0 (WebUSB 34B7:8003)';
+    // Flash confirmations must identify the device actually claimed, including
+    // when two probes have the same product name and USB identifiers.
+    this.label = `${dev.productName || 'ProbeX USB V2.0'} · ${webUsbKey(dev)} (WebUSB 34B7:8003)`;
     void this.readLoop(connection, onRxFrame);
   }
 

@@ -2,13 +2,18 @@
 import type { ProbeXDiscoveredSession } from './probexClient';
 import { supportedTarget, supportsTransport } from './platform';
 import { supportsSwo, targetProfile } from './targetProfile';
+import { findChipById } from './chipDatabase';
 import hpmCatalog from '../../src-tauri/src/hpm-catalog.json';
 
 const hpmGdbFlashBoards = new Set<string>(
-  Object.values(hpmCatalog).flatMap((part) => part.cores === 1
-    ? part.boards.filter((board) => board.flashSizeKB > 0 && board.xpiBanks.length === 1)
-      .map((board) => board.id)
-    : []),
+  Object.values(hpmCatalog).flatMap(part => part.boards
+    .filter(({ flashSizeKB, xpiBanks }) => {
+      if (!flashSizeKB) return false;
+      if (xpiBanks.length === 1) return part.cores === 1;
+      return xpiBanks.length === 2 && (xpiBanks[0]!.controllerBase !== xpiBanks[1]!.controllerBase ||
+        (part.cores === 1 && xpiBanks[1]!.name === 'xpi0_hybrid'));
+    })
+    .map(board => board.id)),
 );
 
 type Session = Pick<ProbeXDiscoveredSession, 'activeTransport' | 'link' | 'streaming'>;
@@ -25,16 +30,25 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     supportsTransport(id, active.kind) &&
     (profile.idcode === undefined || active.idcodeOrDpidr === profile.idcode);
   const rv = attached ? active.rv : undefined;
-  const runControl = !!rv?.step;
-  const loader = target && profile.loader;
-  const canDownload =
-    !!target &&
-    !!profile.memory &&
-    session?.link !== 'virtual-v2' &&
-    !!rv?.resetTransaction &&
-    rv.fenceI &&
-    core === 0 &&
-    !session?.streaming;
+  const cortexM = attached && active.arch === 'ARM_CORTEX_M' && profile.cortexM;
+  const engine = profile.cortexEngine;
+  const runControl = cortexM || (engine && attached) ? true : !!rv?.step;
+  const legacyCore = findChipById(id)?.core ?? '';
+  const dataWatchpoints = engine?.dataWatchpoints
+    ?? (target?.arch === 'ARM_CORTEX_M' && /Cortex-M0(?:\+|plus)?\b/i.test(legacyCore) ? 'none' : 'full');
+  const watchpointSlots = dataWatchpoints === 'none' ? 0 : dataWatchpoints === 'limited' ? 2 : 4;
+  const loader = target ? (profile.loader ?? profile.cortexM?.loader ?? (engine ? 'cortex-engine' : undefined)) : undefined;
+  const canDownload = engine
+    ? attached && (session?.link === 'tauri-usb' || (engine.builtin && session?.link === 'webusb')) && core === engine.ap && !session?.streaming
+    : cortexM
+    ? !!profile.cortexM?.loader && core === 0 && !session?.streaming
+    : !!target &&
+      !!profile.memory &&
+      session?.link !== 'virtual-v2' &&
+      !!rv?.resetTransaction &&
+      rv.fenceI &&
+      core === 0 &&
+      !session?.streaming;
   const gdbFlash = attached && session?.link === 'tauri-usb' && !!rv?.sba && !!rv.progbufMethod &&
     canDownload && hpmGdbFlashBoards.has(id);
   return {
@@ -42,19 +56,21 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     loader,
     canDownload,
     runControl,
-    reset: profile.reset === 'ndm' ? !!rv?.resetTransaction : runControl,
+    dataWatchpoints,
+    watchpointSlots,
+    reset: engine ? attached : cortexM ? true : profile.reset === 'ndm' ? !!rv?.resetTransaction : runControl,
     switchCore: attached && (profile.cores?.length ?? 1) > 1 && !session?.streaming,
-    liveWatch: !!rv?.sba,
+    liveWatch: !!rv?.sba || (attached && active?.arch === 'ARM_CORTEX_M'),
     progbuf: !!rv?.progbuf,
-    periodic: !!rv?.periodic,
-    rttRead: !!rv?.rttRead,
-    rttWrite: !!rv?.rttWrite,
-    systemView: !!rv?.rttRead && rv.rttWrite && session?.link === 'tauri-usb' && !!profile.memory,
+    periodic: !!rv?.periodic || (attached && active?.arch === 'ARM_CORTEX_M'),
+    rttRead: !!rv?.rttRead || (attached && active?.arch === 'ARM_CORTEX_M'),
+    rttWrite: !!rv?.rttWrite || (attached && active?.arch === 'ARM_CORTEX_M'),
+    systemView: !!rv?.rttRead && rv.rttWrite && (session?.link === 'tauri-usb' || session?.link === 'webusb') && !!profile.memory,
     swo: !!target && supportsSwo(id, active?.arch),
+    gdb: attached && session?.link === 'tauri-usb' && (!!profile.memory || !!engine) && runControl,
+    rtos: attached && (!!profile.rtosAbi || active?.arch === 'ARM_CORTEX_M'),
     gdbFlash,
     // Newly added catalog profiles remain experimental until hardware qualification.
     gdbFlashExperimental: gdbFlash && id !== 'hpm5100evk',
-    gdb: attached && session?.link === 'tauri-usb' && !!profile.memory && runControl,
-    rtos: attached && !!profile.rtosAbi,
   };
 }

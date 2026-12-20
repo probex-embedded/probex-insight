@@ -338,6 +338,17 @@ const catalog = Object.fromEntries(
   }),
 );
 
+// Optional second NOR window, independent of the SDK's boot Flash.
+// Apply after inheritance so XPI0 option words never leak into XPI1.
+const extra = JSON.parse(readFileSync('src-tauri/vendor/probex-host-tools/crates/probex-targets/xpi-secondary.json', 'utf8'));
+for (const part of Object.values(catalog)) {
+  if (!extra.parts.some(prefix => part.basePart.startsWith(prefix))) continue;
+  for (const target of [part, ...part.boards]) {
+    if (target.id && !extra.boards.includes(target.id)) continue;
+    if (!target.xpiBanks.some(bank => bank.flashBase === extra.bank.flashBase)) target.xpiBanks.push(extra.bank);
+  }
+}
+
 const path = 'src-tauri/src/hpm-catalog.json';
 const output = JSON.stringify(catalog, null, 2) + '\n';
 if (process.argv.includes('--check')) assert.equal(readFileSync(path, 'utf8'), output);

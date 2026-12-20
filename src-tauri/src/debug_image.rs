@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Immutable, image-scoped DWARF indexes. No target I/O or WebView callbacks.
+#[path = "debug_image/entry.rs"]
 mod entry;
+#[path = "debug_image/location.rs"]
 mod location;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::probex_usb::ProbeXUsbState;
 use gimli::{self as g, LittleEndian, UnwindSection};
 use location::{Snapshot, Storage};
@@ -15,6 +18,7 @@ use std::{
         Arc, Mutex,
     },
 };
+#[cfg(not(target_arch = "wasm32"))]
 use tauri::State;
 
 type R<'a> = g::EndianSlice<'a, LittleEndian>;
@@ -69,6 +73,7 @@ pub struct Image {
     inline_sites: HashMap<String, Vec<InlineSite>>,
     exidx: BTreeMap<u32, u32>,
 }
+#[cfg(not(target_arch = "wasm32"))]
 #[tauri::command]
 pub async fn probex_index_elf(
     request: tauri::ipc::Request<'_>,
@@ -94,6 +99,7 @@ pub async fn probex_index_elf(
     pending.insert(id, Arc::new(image));
     Ok(meta)
 }
+#[cfg(not(target_arch = "wasm32"))]
 #[tauri::command]
 pub fn probex_finish_elf(
     id: u64,
@@ -154,7 +160,10 @@ fn andes_rv32(data: &[u8]) -> object::read::Result<bool> {
     Ok(false)
 }
 
-fn parse(bytes: &[u8], id: u64) -> Result<(Image, Metadata), Box<dyn std::error::Error>> {
+pub(crate) fn parse(
+    bytes: &[u8],
+    id: u64,
+) -> Result<(Image, Metadata), Box<dyn std::error::Error>> {
     let obj = object::File::parse(bytes)?;
     if !obj.is_little_endian() || obj.is_64() {
         return Err("Expected little-endian ELF32".into());
@@ -919,6 +928,39 @@ impl Stop {
             .find(|v| v["name"] == name)
     }
 }
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArmUnwindContext {
+    pub armv8m: bool,
+    pub trust_zone: bool,
+}
+
+const ARM_EXTENDED_INTEGRITY_SIGNATURE: u32 = 0xfefa_125a;
+const ARM_BASIC_INTEGRITY_SIGNATURE: u32 = 0xfefa_125b;
+
+fn arm_exception_kind(lr: u32, context: ArmUnwindContext) -> Option<(bool, u32)> {
+    if context.armv8m {
+        if lr & 0xffff_ff82 != 0xffff_ff80
+            || lr & 0xc == 4
+            || (lr & 0x20 == 0 && (!context.trust_zone || lr & 0x40 == 0))
+        {
+            return None;
+        }
+        let additional = if context.trust_zone && lr & 0x40 != 0 && lr & 0x21 != 0x21 {
+            0x28
+        } else {
+            0
+        };
+        Some((lr & (1 << 4) == 0, additional))
+    } else {
+        match lr {
+            0xffff_fff1 | 0xffff_fff9 | 0xffff_fffd => Some((false, 0)),
+            0xffff_ffe1 | 0xffff_ffe9 | 0xffff_ffed => Some((true, 0)),
+            _ => None,
+        }
+    }
+}
+
 impl Image {
     fn read_cfi<'a, S: UnwindSection<R<'a>>>(&mut self, section: &S, bases: &g::BaseAddresses) {
         let mut entries = section.entries(bases);
@@ -1381,7 +1423,16 @@ impl Image {
     }
 
     pub fn stop(&self, pc: u32, regs: [Option<u32>; 32], stack: &[u8]) -> Stop {
-        self.unwind(pc, regs, stack, None)
+        self.unwind(pc, regs, stack, None, ArmUnwindContext::default())
+    }
+    pub fn stop_with_context(
+        &self,
+        pc: u32,
+        regs: [Option<u32>; 32],
+        stack: &[u8],
+        context: ArmUnwindContext,
+    ) -> Stop {
+        self.unwind(pc, regs, stack, None, context)
     }
     pub(crate) fn hart_stop(&self, registers: &[u32], stack: &[u8]) -> Option<Stop> {
         let pc = *registers.get(32)?;
@@ -1394,6 +1445,7 @@ impl Image {
             std::array::from_fn(|i| registers.get(i).copied()),
             stack,
             trap,
+            ArmUnwindContext::default(),
         ))
     }
     fn unwind(
@@ -1402,6 +1454,7 @@ impl Image {
         mut regs: [Option<u32>; 32],
         stack: &[u8],
         mut trap: Option<(u32, u32, u32)>,
+        arm_context: ArmUnwindContext,
     ) -> Stop {
         let (sp, lr) = if self.arm { (13, 14) } else { (2, 1) };
         let base = regs[sp].unwrap_or_default();
@@ -1562,16 +1615,46 @@ impl Image {
                 continue;
             }
             let Some(raw) = caller[lr] else { break };
-            if self.arm && raw >= 0xffffffe0 {
-                if raw & 4 != 0 {
-                    break;
-                }
+            let is_exception = self.arm
+                && if arm_context.armv8m {
+                    matches!(raw >> 24, 0xfe | 0xff)
+                } else {
+                    raw >= 0xffff_ffe0
+                };
+            if is_exception {
                 let Some(frame) = caller[sp] else { break };
-                let Some(saved) = frame.checked_add(24).and_then(word) else {
+                let Some((extended_fp, additional)) = arm_exception_kind(raw, arm_context) else {
                     break;
                 };
-                caller[lr] = frame.checked_add(20).and_then(word);
-                caller[sp] = frame.checked_add(if raw & 16 == 0 { 104 } else { 32 });
+                if additional > 0 {
+                    let Some(signature) = word(frame) else {
+                        break;
+                    };
+                    if signature
+                        != (if extended_fp {
+                            ARM_EXTENDED_INTEGRITY_SIGNATURE
+                        } else {
+                            ARM_BASIC_INTEGRITY_SIGNATURE
+                        })
+                    {
+                        break;
+                    }
+                }
+                let Some(xpsr) = frame.checked_add(additional + 0x1c).and_then(word) else {
+                    break;
+                };
+                let frame_size = additional
+                    + 0x20
+                    + if extended_fp { 0x48 } else { 0 }
+                    + if xpsr & (1 << 9) != 0 { 4 } else { 0 };
+                if frame.checked_add(frame_size - 4).and_then(word).is_none() {
+                    break;
+                }
+                let Some(saved) = frame.checked_add(additional + 0x18).and_then(word) else {
+                    break;
+                };
+                caller[lr] = frame.checked_add(additional + 0x14).and_then(word);
+                caller[sp] = frame.checked_add(frame_size);
                 addr = saved & !1;
             } else {
                 let ra = raw & !1;
@@ -1608,21 +1691,31 @@ pub struct Context {
     stack: Vec<u8>,
 }
 
+impl Context {
+    pub(crate) fn evaluate(self, image: &Image, unwind: ArmUnwindContext) -> Stop {
+        image.stop_with_context(self.pc, self.regs, &self.stack, unwind)
+    }
+}
+
 // A complete RTOS refresh takes one IPC round trip, independent of task count.
+#[cfg(not(target_arch = "wasm32"))]
 #[tauri::command]
 pub async fn probex_debug_stops(
     id: u64,
     contexts: Vec<Context>,
+    context: Option<ArmUnwindContext>,
     state: State<'_, ProbeXUsbState>,
 ) -> Result<Vec<Stop>, String> {
     let image = state.images.get(id)?;
+    let unwind = context.unwrap_or_default();
     Ok(contexts
         .into_iter()
-        .map(|ctx| image.stop(ctx.pc, ctx.regs, &ctx.stack))
+        .map(|ctx| ctx.evaluate(&image, unwind))
         .collect())
 }
 // The source identity comes from the current line table. A directory
 // substitution may relocate it but may not change its file name.
+#[cfg(not(target_arch = "wasm32"))]
 #[tauri::command]
 pub async fn probex_source_file(
     id: u64,
@@ -1650,6 +1743,7 @@ pub async fn probex_source_file(
     Ok(selection)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tauri::command]
 pub fn probex_source_plan(
     id: u64,
@@ -2078,6 +2172,86 @@ mod tests {
         assert_eq!(stop.frames[1].address, 0x100);
         assert_eq!(stop.plan.out, Some(0x104));
         assert_eq!(image.stop(0x202, regs, &data[..7]).frames.len(), 1);
+    }
+    #[test]
+    fn native_arm_exception_layout_matches_v7_and_v8_security_rules() {
+        let classic = ArmUnwindContext {
+            armv8m: false,
+            trust_zone: false,
+        };
+        assert_eq!(arm_exception_kind(0xffff_fff9, classic), Some((false, 0)));
+        assert_eq!(arm_exception_kind(0xffff_ffe9, classic), Some((true, 0)));
+        let secured = ArmUnwindContext {
+            armv8m: true,
+            trust_zone: true,
+        };
+        assert_eq!(
+            arm_exception_kind(0xffff_ffdd, secured),
+            Some((false, 0x28))
+        );
+        assert_eq!(arm_exception_kind(0xffff_ffb1, secured), Some((false, 0)));
+        let no_security = ArmUnwindContext {
+            armv8m: true,
+            trust_zone: false,
+        };
+        assert_eq!(arm_exception_kind(0xffff_ffdd, no_security), None);
+        // FNC_RETURN is not an exception frame and must stop unwinding.
+        assert_eq!(arm_exception_kind(0xfefe_fffd, secured), None);
+        assert_eq!(
+            arm_exception_kind(0xffff_fffc, secured),
+            Some((false, 0x28))
+        );
+        assert_eq!(arm_exception_kind(0xffff_ffff, secured), None);
+    }
+
+    #[test]
+    fn native_arm_unwind_matches_shared_ts_frame_vectors() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/arm-unwind-vectors.json"))
+                .unwrap();
+        for key in ["classic", "trustZone"] {
+            let vector = &fixture[key];
+            let lr = vector["lr"].as_u64().unwrap() as u32;
+            let context = ArmUnwindContext {
+                armv8m: vector["armv8m"].as_bool().unwrap(),
+                trust_zone: vector["trustZone"].as_bool().unwrap(),
+            };
+            let frame_size = vector["frameSize"].as_u64().unwrap() as u32;
+            let pc_offset = vector["pcOffset"].as_u64().unwrap() as u32;
+            let lr_offset = vector["lrOffset"].as_u64().unwrap() as u32;
+            let xpsr_offset = vector["xpsrOffset"].as_u64().unwrap() as u32;
+            let mut stack = vec![0u8; frame_size as usize];
+            if let Some(signature) = vector.get("signature") {
+                let offset = vector["signatureOffset"].as_u64().unwrap() as usize;
+                stack[offset..offset + 4]
+                    .copy_from_slice(&(signature.as_u64().unwrap() as u32).to_le_bytes());
+            }
+            stack[pc_offset as usize..pc_offset as usize + 4]
+                .copy_from_slice(&(vector["stackPc"].as_u64().unwrap() as u32).to_le_bytes());
+            stack[lr_offset as usize..lr_offset as usize + 4]
+                .copy_from_slice(&(vector["stackLr"].as_u64().unwrap() as u32).to_le_bytes());
+            stack[xpsr_offset as usize..xpsr_offset as usize + 4]
+                .copy_from_slice(&0u32.to_le_bytes());
+            let mut image = Image {
+                arm: true,
+                ..Default::default()
+            };
+            image.code.insert(0x0800_0000, vec![0x00, 0xbf, 0x00, 0xbf]);
+            image.code.insert(0x0800_1000, vec![0x00, 0xbf, 0x00, 0xbf]);
+            let mut regs = [None; 32];
+            regs[13] = Some(0x2000_0000);
+            regs[14] = Some(lr);
+            let stop = image.stop_with_context(0x0800_0000, regs, &stack, context);
+            assert!(stop.frames.len() >= 2, "{key}: {:?}", stop.frames);
+            assert_eq!(
+                stop.frames[1].address,
+                vector["expectedPc"].as_u64().unwrap() as u32
+            );
+            assert_eq!(
+                stop.frames[1].sp,
+                vector["expectedSp"].as_u64().unwrap() as u32
+            );
+        }
     }
 }
 

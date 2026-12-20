@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { findChipById } from './chipDatabase';
+import { targetProfile } from './targetProfile';
 import { regionsFor } from './targetRegions';
 
 
@@ -17,6 +18,8 @@ export function ramPolicy(chip: string, address: number, length: number, hart = 
   if (!valid(address, length)) return;
   const regions = regionsFor(chip);
   const end = address + length;
+  const flash = targetProfile(chip).cortexEngine?.flashRegions;
+  if (flash?.some((r) => address < r.start + r.size && r.start < end)) return;
   if (!regions) {
     const device = findChipById(chip);
     if (device && address >= device.ramBase && end <= device.ramBase + device.ramSizeKB * 1024)

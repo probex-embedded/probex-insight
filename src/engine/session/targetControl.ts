@@ -22,9 +22,10 @@ export async function stepSourceOver(
 ): Promise<StepResult> {
   const check = () => { if (cancelled()) throw Error('Source step cancelled'); };
   const cleanPc = (currentPc & ~1) >>> 0;
-  if (elf.nativeImageId) {
+  const imageId = elf.nativeImageId ?? elf.wasmImageId;
+  if (imageId) {
     // Compatibility transports execute the same Rust plan one command at a time.
-    const plan = await sourcePlan(elf.nativeImageId, cleanPc);
+    const plan = await sourcePlan(imageId, cleanPc);
     check();
     let pc = cleanPc;
     for (const expected of plan.line) {
@@ -84,8 +85,14 @@ export async function stepSourceOver(
  * Sets a temporary HW breakpoint at the caller return address (LR / ra), resumes, and waits for halt.
  */
 export async function stepSourceOut(client: StepTarget, cancelled: () => boolean, returnAddr: number, native = false, elf?: ParsedElfImage, pc?: number): Promise<StepResult> {
-  if (elf?.nativeImageId && pc !== undefined) {
-    const target = (await sourcePlan(elf.nativeImageId, pc, returnAddr)).out;
+  if (elf?.header.architecture === 'ARM_CORTEX_M') {
+    const lr = returnAddr >>> 0;
+    if (lr >= 0xff000000 || lr === 0xfefefefd || lr === 0xfefefffd)
+      throw Error('No reliable caller address for Cortex-M exception or function return');
+  }
+  const imageId = elf?.nativeImageId ?? elf?.wasmImageId;
+  if (imageId && pc !== undefined) {
+    const target = (await sourcePlan(imageId, pc, returnAddr)).out;
     if (cancelled()) throw Error('Source step cancelled');
     if (target === null || target === pc) throw Error('No reliable caller address');
     return client.runToTemporaryBreakpoint(target, 98, native);

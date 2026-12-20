@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import type { CortexCatalogDevice, CortexProgramRequest } from '../src/engine/cortexEngine';
+import { automaticBanks, BUILTIN_CORTEX, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { planFlash } from '../src/engine/flashMap';
+import { pickerCatalog, pickerGroups } from '../src/engine/targetPickerCatalog';
+import { targetProfile } from '../src/engine/targetProfile';
+
+test('the shipped Wasm catalog round-trips every target and rejects invalid writes before WebUSB', () => {
+  const module = new WebAssembly.Module(readFileSync(new URL('../public/probex-cortex.wasm', import.meta.url)));
+  let result: unknown;
+  const instance = new WebAssembly.Instance(module, { env: {
+    now_ms: () => performance.now(),
+    cancelled: () => 1,
+    wait_ms: () => assert.fail('unexpected delay'),
+    query: () => assert.fail('unexpected DFP query'),
+    exchange: () => assert.fail('no USB exchanges allowed during preflight'),
+    notify(ptr: number, size: number) {
+      result = JSON.parse(new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, ptr, size)));
+    },
+  } });
+  const wasm = instance.exports as unknown as {
+    memory: WebAssembly.Memory; reserve_input(size: number): number; catalog(): void; program(): void;
+  };
+  wasm.catalog();
+  const catalog = result as CortexCatalogDevice[];
+  assert.equal(catalog.length, 6814);
+  const rows = pickerCatalog(catalog);
+  assert.equal(new Set(rows.map(r => r.target.id)).size, rows.length);
+  const chips = pickerGroups(rows, '', 'chip');
+  assert.equal(chips.vendors.size, 21);
+  assert.deepEqual(chips.counts, {chip: 6884, board: 12});
+  assert.equal(chips.vendors.get('HPMicro')?.length, 69);
+  const cm4 = pickerGroups(rows, ' STM32H747XIHx  cm4 ', 'board');
+  assert.equal(cm4.category, 'chip');
+  assert.equal(cm4.counts.chip, 1);
+  assert.equal(cm4.vendors.get('STMicroelectronics')?.[0]?.builtin?.ap, 3);
+  assert.equal(pickerGroups(rows, 'NXP MKE14Z128VLH7', 'chip').counts.chip, 1);
+  assert.equal(pickerGroups(rows, 'HPM5100EVK', 'chip').category, 'board');
+  assert.equal(pickerGroups(rows, '', 'board').vendors.size, 1);
+  const ids = new Set<string>();
+  for (const device of catalog) {
+    const flashBank = device.banks.find(b => b.size && b.securityStates?.length);
+    assert.ok(flashBank, device.name);
+    const state = flashBank.securityStates![0]!;
+    assert.ok(state === 'disabled' || state === 'secure' || state === 'non-secure');
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, state, { flashBank });
+    ids.add(id);
+    const profile = targetProfile(id).cortexEngine!;
+    assert.equal(profile.builtin, true);
+    assert.equal(profile.deviceName, device.name);
+    assert.equal(profile.processor, device.processor);
+    assert.equal(profile.ap, device.ap);
+    assert.equal(profile.flashBank?.name, flashBank.name);
+  }
+  assert.equal(ids.size, catalog.length);
+  assert.deepEqual(catalog.filter(d => d.name === 'CY8C624ABZI-S2D44')
+    .map(d => d.banks[0]!.jtagBypassIrBits), [18, 18]);
+  function preflight(part: string, overrides: Partial<CortexProgramRequest> = {}) {
+    const { vendor, name, core, processor, ap, banks } = catalog.find(d => d.name === part)!;
+    const request: CortexProgramRequest = {
+      sessionId: 0, deviceName: name, clockHz: 1000000, vendor, core, processor, ap,
+      securityState: 'disabled', segments: [{ address: banks[0]!.start, data: [1, 2, 3, 4] }],
+      ...overrides,
+    };
+    const input = new TextEncoder().encode(JSON.stringify(request));
+    const ptr = wasm.reserve_input(input.length);
+    new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
+    result = null;
+    wasm.program();
+    const response = result as unknown as { complete: boolean; error: string };
+    assert.equal(response.complete, true);
+    return response.error;
+  }
+  // The review includes partial packs and inventory-only devices.
+  const reviewed = readFileSync(new URL('../scripts/dfp-review/targets.tsv', import.meta.url), 'utf8')
+    .trimEnd().split(/\r?\n/).slice(1);
+  assert.equal(reviewed.length, 3084);
+  const index = new Map(catalog.map(d => [[d.vendor, d.name, d.core, d.processor, d.ap].join('|'), d]));
+  let added = 0;
+  for (const row of reviewed) {
+    const [pack, vendor, part, core, processor, ap, name, base, length] = row.split('\t');
+    const device = index.get([vendor, part, core, processor, ap].join('|'));
+    const label = pack + ' ' + part;
+    if (name === '-') {
+      assert.equal(device, undefined, label);
+      continue;
+    }
+    assert.ok(device && name, label);
+    assert.equal(device.banks.length, 1, label);
+    const start = Number(base);
+    const size = Number(length);
+    const bank = device.banks[0]!;
+    assert.deepEqual([bank.name, bank.start, bank.size, bank.securityStates], [name, start, size, ['disabled']], label);
+    const write = (address: number, extra: Partial<CortexProgramRequest> = {}) => preflight(device.name, {
+      vendor: device.vendor, core: device.core, processor: device.processor, ap: device.ap,
+      flashBank: { name, start }, segments: [{ address, data: [1, 2, 3, 4] }], ...extra,
+    });
+    assert.match(write(start), /cancelled/, label);
+    assert.match(write(start + size - 4), /cancelled/, label);
+    assert.match(write(start + size), /outside/, label);
+    assert.match(write(start, { ramStart: 0x40000000, ramSize: 0x10000 }), /work RAM/, label);
+    if (part === 'ADuCM410') {
+      // The M33 in this DFP explicitly has Dtz="NO_TZ".
+      for (const securityState of ['secure', 'non-secure'] as const) {
+        assert.match(write(start, { securityState }), /ownership/, label);
+      }
+    }
+    added++;
+  }
+  assert.equal(added, 1514);
+  const h7p = catalog.filter(d => d.name.startsWith('STM32H7P'));
+  assert.equal(h7p.length, 58);
+  for (const device of h7p) {
+    const size = device.name[10] === 'G' ? 0x100000 : 0x200000;
+    assert.equal(device.ap, 1);
+    assert.equal(device.banks.length, 1);
+    const flashBank = { name: 'STM32H7Pxx.xldr', start: 0x08000000 };
+    assert.equal(device.banks[0]!.size, size, device.name);
+    const write = (address: number) => preflight(device.name, {
+      flashBank, segments: [{ address, data: [1, 2, 3, 4] }],
+    });
+    assert.match(write(flashBank.start + size - 4), /cancelled/, device.name);
+    assert.match(write(flashBank.start + size), /outside/, device.name);
+  }
+  const g5 = catalog.filter(d => d.name.startsWith('STM32G5'));
+  assert.equal(g5.length, 401);
+  for (const device of g5) {
+    assert.equal(device.ap, 1);
+    assert.equal(device.banks.length, 2);
+    for (const securityState of ['disabled', 'non-secure', 'secure'] as const) {
+      const secure = securityState === 'secure';
+      const start = secure ? 0x0c000000 : 0x08000000;
+      const compatible = device.banks.filter(b => b.securityStates?.includes(securityState));
+      assert.deepEqual(compatible.map(b => b.start), [start], device.name);
+      assert.equal(compatible[0]!.physicalStart, 0x08000000);
+      assert.deepEqual(automaticBanks(device, securityState), []);
+      const { name, size } = compatible[0]!;
+      const flashBank = { name, start };
+      const write = (address: number, extra: Partial<CortexProgramRequest> = {}) => preflight(device.name, {
+        securityState, flashBank, segments: [{ address, data: [1, 2, 3, 4] }], ...extra,
+      });
+      assert.match(write(start + size! - 4), /cancelled/, device.name);
+      assert.match(write(start + size!), /outside/, device.name);
+      if (device === g5[0]) {
+        const other = secure ? 0x08000000 : 0x0c000000;
+        assert.match(write(other, { flashBank: { name, start: other } }), /ownership/);
+        assert.match(write(start, { ramStart: secure ? 0x20000000 : 0x30000000, ramSize: 0xf000 }), /work RAM/);
+        assert.match(write(start, { segments: [start, other].map(address => ({ address, data: [1, 2, 3, 4] })) }), /outside/);
+      }
+    }
+  }
+  let multiCount = 0;
+  for (const device of catalog) {
+    const banks = automaticBanks(device, 'disabled');
+    if (!banks.length) continue;
+    const error = preflight(device.name, {
+      vendor: device.vendor, processor: device.processor, core: device.core, ap: device.ap,
+      autoFlash: true, segments: banks.map(({ start }) => ({ address: start, data: [1, 2, 3, 4] })),
+    });
+    assert.match(error, /cancelled/, device.name + ' ' + error);
+    multiCount++;
+  }
+  assert.equal(multiCount, 54);
+  const multi = 'MKE14Z128VLH7';
+  const segments = [0, 0x10000000].map(address => ({ address, data: [1, 2, 3, 4] }));
+  assert.match(preflight(multi, { autoFlash: true, segments }), /cancelled/);
+  assert.match(preflight(multi, { autoFlash: true, segments: [{ address: 0x1ffff, data: [1, 2] }] }), /outside/);
+  assert.match(preflight(multi, { segments, flashBank: { name: 'MKE1x_P256_2KB_SEC.FLM', start: 0 } }), /outside/);
+  const part = 'LPC54005';
+  const flashBank = { name: 'LPC540xx_W25Q128JVFM', start: 0x10000000 };
+  assert.match(preflight(part), /Choose a built-in Flash algorithm/);
+  assert.match(preflight(part, { autoFlash: true }), /Select the board/);
+  assert.match(preflight(part, { autoFlash: true, flashBank }), /automatic routing/);
+  assert.match(preflight('GD32F450VG', { autoFlash: true }), /Multiple Flash algorithms/);
+  assert.match(preflight('STM32F407VG', { autoFlash: true }), /cancelled/);
+  assert.match(preflight(part, { flashBank: { ...flashBank, name: 'missing' } }), /Unknown built-in Flash algorithm/);
+  assert.match(preflight(part, { flashBank, ap: 7 }), /Unknown built-in/);
+  assert.match(preflight(part, { flashBank, packId: 'other' }), /pack is unavailable/);
+  assert.match(preflight(part, { flashBank, sessionId: 2 }), /Unexpected native session/);
+  assert.match(preflight(part, { flashBank, segments: [{ address: 0x10ffffff, data: [1, 2] }] }), /outside/);
+  assert.match(preflight(part, { flashBank, segments: [0, 1].map(i => ({address: flashBank.start + i, data: [1, 2]})) }), /Overlapping/);
+  assert.match(preflight('STM32U575RITx', { securityState: undefined }), /TrustZone/);
+  assert.match(preflight(part, { flashBank }), /cancelled/);
+  assert.match(preflight('STM32F407VG'), /cancelled/);
+});
+
+test('WebUI routes XPI spans through the shipped planner without accessing USB', async (t) => {
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (++requests === 1) return new Response('', { status: 503 });
+    assert.equal(url, '/probex-cortex.wasm');
+    return new Response(readFileSync('public/probex-cortex.wasm'));
+  });
+  const windows = [[0x80000000, 0x1000000, 0x80000000], [0x90000000, 0x2000000, 0x90000000]];
+  const spans = [[0x80001004, 2], [0x90001004, 2]];
+  await assert.rejects(planFlash(windows, spans), /module unavailable/);
+  assert.deepEqual(await planFlash(windows, spans), [
+    { bank: 0, input: 0, offset: 0, length: 2 }, { bank: 1, input: 1, offset: 0, length: 2 },
+  ]);
+  await assert.rejects(planFlash(windows, [[0x80ffffff, 2]]));
+  await assert.rejects(planFlash([windows[0]!, [0x90000000, 0x2000000, 0x80000000]], spans), /aliases/);
+  assert.equal(requests, 2);
+});

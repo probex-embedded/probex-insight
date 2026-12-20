@@ -7,6 +7,8 @@ import {
   encodeProbeXFrame,
   formatHexPreview,
   isSessionFaultFrame,
+  ProbeXArmOp,
+  ProbeXControlOp,
   ProbeXFlags,
   ProbeXFrame,
   ProbeXRiscvOp,
@@ -41,10 +43,33 @@ interface PendingReq {
 export abstract class RequestQueue {
   protected abstract handleStreamFrame(frame: ProbeXFrame, raw: Uint8Array): void;
   protected abstract samplingFailed(message: string): void;
+  protected abstract resetPeriodicStream(): void;
 
   protected transport: IProbeXFrameTransport;
   protected callbacks: ProbeXClientCallbacks;
   private nextTag = 1;
+  private webProgramming = false;
+
+  protected setWebProgramming(active: boolean) {
+    if (active && (this.webProgramming || this.pending.size || this.session?.activeTransport || this.session?.streaming))
+      throw Error('WebUSB is busy');
+    this.webProgramming = active;
+  }
+
+  async cortexExchange(tunnel: number, opcode: number, body: Uint8Array, timeout: number) {
+    if (!this.webProgramming || this.transport.linkKind !== 'webusb' || this.pending.size ||
+        (tunnel !== ProbeXTunnel.ArmCoreSight && !(tunnel === ProbeXTunnel.Control && opcode === ProbeXControlOp.RELEASE)))
+      throw Error('Cortex-M programming lease required');
+    try {
+      const frame = await this.sendRequest(tunnel, opcode, body, 0, timeout);
+      return { status: frame.aux, body: frame.payload };
+    } catch (error) {
+      // DAP batch failures can include partial receipts. Forward them intact.
+      if (error instanceof ProbeXResponseError && error.frame.aux !== 0)
+        return { status: error.frame.aux, body: error.frame.payload };
+      throw error;
+    }
+  }
   private pending = new Map<number, PendingReq>();
   protected session: ProbeXDiscoveredSession | null = null;
   abstract getActiveStreamTag(): number | null;
@@ -92,6 +117,11 @@ export abstract class RequestQueue {
     aux = 0,
     timeoutMs = 3500
   ): Promise<ProbeXFrame> {
+    if (this.webProgramming) throw Error('Cortex-M programming in progress');
+    return this.sendRequest(tunnelId, opcode, payload, aux, timeoutMs);
+  }
+
+  private async sendRequest(tunnelId: number, opcode: number, payload: Uint8Array, aux: number, timeoutMs: number) {
     if (!this.transport.isOpen()) {
       throw new Error('ProbeX V2.0 session is not connected');
     }
@@ -168,7 +198,14 @@ export abstract class RequestQueue {
         raw: formatHexPreview(raw, 16),
         summary: 'SESSION_FAULT (tag=0, LENGTH_MISMATCH) — session reset required',
       });
-      this.rejectAllPending(new Error('ProbeX SESSION_FAULT (LENGTH_MISMATCH)'));
+      const error = new Error('ProbeX SESSION_FAULT (LENGTH_MISMATCH). Disconnect and reconnect.');
+      this.rejectAllPending(error);
+      if (this.session) {
+        this.resetPeriodicStream();
+        this.session = { ...this.session, activeTransport: null, streaming: false };
+        this.callbacks.onSessionUpdate(this.session);
+        this.callbacks.onSamplingError?.(error.message);
+      }
       return;
     }
 
@@ -179,8 +216,10 @@ export abstract class RequestQueue {
       return;
     }
 
-    if (frame.tag === this.getActiveStreamTag() && frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP &&
-        typeBits === ProbeXFlags.RESP && frame.aux !== ProbeXStatus.OK) {
+    if (frame.tag === this.getActiveStreamTag() && typeBits === ProbeXFlags.RESP &&
+        (frame.flags & ProbeXFlags.ERROR || frame.aux !== ProbeXStatus.OK) &&
+        ((frame.tunnelId === ProbeXTunnel.RiscvDebug && frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP) ||
+         (frame.tunnelId === ProbeXTunnel.ArmCoreSight && frame.opcode === ProbeXArmOp.STRICT_DUMP))) {
       this.samplingFailed(statusName(frame.aux));
       return;
     }

@@ -10,11 +10,16 @@ use tokio::sync::mpsc;
 async fn main() -> Result<(), String> {
     let serial = std::env::args()
         .nth(1)
-        .filter(|s| s.starts_with("PXOB-"))
-        .ok_or("Pass the exact ProbeX OB serial number")?;
+        .filter(|s| s.starts_with("PXOB-") || s.starts_with("PXLITE-"))
+        .ok_or("Pass the exact ProbeX OB or Lite serial number")?;
     let bulk = usb_bulk::UsbBulk::open(0x34b7, 0x8003, Some(serial.clone()))?;
-    if !bulk.label.contains("ProbeX OB") || !bulk.label.contains(&serial) {
-        return Err(format!("Expected ProbeX OB, found {}", bulk.label));
+    let product = if serial.starts_with("PXOB-") {
+        "ProbeX OB"
+    } else {
+        "ProbeX Lite"
+    };
+    if !bulk.label.contains(product) || !bulk.label.contains(&serial) {
+        return Err(format!("Expected {product}, found {}", bulk.label));
     }
     println!("{}", serde_json::json!({ "label": bulk.label }));
     io::stdout().flush().map_err(|e| e.to_string())?;

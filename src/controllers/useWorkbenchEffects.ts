@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { hasFlashRun } from './flashPointController';
 import { asyncCallback } from '../engine/asyncCallback';
 import { createRttPoll } from '../engine/rttPoll';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
@@ -12,9 +13,11 @@ import { telemetryBus } from '../services/telemetryBus';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import {
   watchedSpans,
+  addScopeChannel,
   appendRttInfo,
   controlStep,
   haltTarget,
+  inspectRam,
   runTarget,
 } from './debugExecutionController';
 import { dockController } from '../workbench/dockController';
@@ -27,6 +30,16 @@ import { startMainWindowSyncHost } from '../services/windowSync';
  * and global debugger keyboard shortcuts (Ctrl+K, F5, Ctrl+F5, F6, F10, F11, Shift+F11).
  */
 export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (hasFlashRun(telemetryBus.probexClient)) {
+        event.preventDefault();
+        event.returnValue = true;
+      }
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, []);
   const themeId = useUiStore((s) => s.themeId);
   const panelLayout = useUiStore((s) => s.panelLayout);
   const terminalChannel = useUiStore((s) => s.terminalChannel);
@@ -81,7 +94,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
       if (cmd.op === 'jumpToAddress') {
         dockController.openOrFocusPanel(cmd.isData ? 'memory-hex' : 'code-disasm');
       }
-    });
+    }, inspectRam, addScopeChannel);
     return () => {
       window.clearInterval(discovery);
       stopSync();

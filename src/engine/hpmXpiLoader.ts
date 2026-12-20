@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { planFlash } from './flashMap';
 import { findChipById } from './chipDatabase';
 import { targetProfile, xpiReferenceTarget, type XpiBankConfig } from './targetProfile';
 import { ramPolicy } from './targetMemory';
@@ -14,6 +15,29 @@ export interface HpmXpiFlashOptions {
   readonly header: 0xfcf90001 | 0xfcf90002;
   readonly opt0: number;
   readonly opt1: number;
+}
+
+export type XpiController = 'xpi0' | 'xpi1';
+export type HpmXpiOverrides = Partial<Record<XpiController, HpmXpiFlashOptions>> & {
+  // A damaged saved selection must never silently enable a different window.
+  enabled?: XpiController | 'xpi0_hybrid' | 'both' | 'none';
+};
+
+export function defaultXpiWindows(banks?: readonly XpiBankConfig[]) {
+  return banks?.some(b => b.name === 'xpi0_hybrid') ? 'both' : 'xpi0';
+}
+
+export function validateXpiSelection(banks: readonly XpiBankConfig[], overrides: HpmXpiOverrides) {
+  const enabled = overrides.enabled === undefined ? defaultXpiWindows(banks) : overrides.enabled;
+  if ((enabled === 'both' ? banks.length !== 2 : !banks.some(b => b.name === enabled)) ||
+      (overrides.xpi1 !== undefined && !banks.some(b => b.name === 'xpi1'))) {
+    throw Error('Invalid XPI selection or secondary options for this target');
+  }
+  return enabled;
+}
+
+export function xpiWindowLabel(name: string) {
+  return name === 'xpi0_hybrid' ? 'XPI0 Hybrid' : name.toUpperCase();
 }
 
 export function normalizeXpiFlashOptions(raw: {
@@ -57,7 +81,7 @@ function bankStaticLimit(chip: string, bank: XpiBankConfig): number {
   return bank.length;
 }
 
-function findXpiBankForRange(chip: string, address: number, end: number): XpiBankConfig | undefined {
+export function findXpiBankForRange(chip: string, address: number, end: number): XpiBankConfig | undefined {
   const banks = targetProfile(chip).xpiBanks;
   if (!banks?.length) return undefined;
   return banks.find((bank) => address >= bank.flashBase && end <= bank.flashBase + bankStaticLimit(chip, bank));
@@ -96,22 +120,23 @@ export function resolveXpiBank(chip: string, segments: FlashSegment[]): XpiBankC
 }
 
 // Validate the entire physical load map before halting the target or writing a byte.
-export function hpmImageKind(segments: FlashSegment[], chip = xpiReferenceTarget): 'ram' | 'flash_xip' {
+export function hpmImageKind(segments: FlashSegment[], chip = xpiReferenceTarget, overrides?: HpmXpiOverrides): 'ram' | 'flash_xip' {
   const sorted = validateSegments(segments);
   const profile = targetProfile(chip);
   const device = findChipById(chip);
   const fallbackBase = device?.flashBase ?? XPI_BASE;
   const fallbackSize = (device?.flashSizeKB ?? 0) * 1024 || UNCONFIGURED_XPI_WINDOW;
   let kind: 'ram' | 'flash_xip' | undefined;
-  let bank: XpiBankConfig | undefined;
+  const controllers = new Map<number, XpiBankConfig>();
   for (const { address, data } of sorted) {
     const end = address + data.length;
     let next: 'ram' | 'flash_xip' | undefined;
     if (profile.xpiBanks?.length) {
       const matched = findXpiBankForRange(chip, address, end);
       if (matched) {
-        if (bank && bank !== matched) throw new Error('Invalid mixed or out-of-range image');
-        bank = matched;
+        const prior = controllers.get(matched.controllerBase);
+        if (prior && prior !== matched) throw new Error('Invalid mixed or out-of-range image');
+        controllers.set(matched.controllerBase, matched);
         next = 'flash_xip';
       } else if (isHpmLoadableRam(address, end - address, chip)) {
         next = 'ram';
@@ -125,6 +150,17 @@ export function hpmImageKind(segments: FlashSegment[], chip = xpiReferenceTarget
     kind = next;
   }
   if (!kind) throw new Error('Empty image');
+  // Callers inspecting raw addresses can omit overrides. Download preview and
+  // execution always supply a selection, including the default empty profile.
+  if (kind === 'flash_xip' && overrides && profile.xpiBanks?.length) {
+    const banks = profile.xpiBanks;
+    const enabled = validateXpiSelection(banks, overrides);
+    for (const bank of controllers.values()) {
+      if (enabled !== 'both' && enabled !== bank.name) {
+        throw Error(`${xpiWindowLabel(bank.name)} 未启用，请在目标设备的 XPI Flash 参数中勾选后再烧录。`);
+      }
+    }
+  }
   return kind;
 }
 
@@ -142,8 +178,10 @@ function usesProgbufMemory(client: ProbeXSessionClient): boolean {
   );
 }
 
-function readCpuLocalRam(client: ProbeXSessionClient, address: number, length: number): Promise<Uint8Array> {
-  return usesProgbufMemory(client) ? client.readProgbuf(address, length) : client.readMemory(address, length);
+async function readCpuLocalRam(client: ProbeXSessionClient, address: number, length: number): Promise<Uint8Array> {
+  const bytes = await (usesProgbufMemory(client) ? client.readProgbuf(address, length) : client.readMemory(address, length));
+  if (bytes.length !== length) throw Error(`Short XPI RAM read at 0x${address.toString(16)}: ${bytes.length}/${length}`);
+  return bytes;
 }
 
 function writeCpuLocalRam(client: ProbeXSessionClient, address: number, data: Uint8Array): Promise<void> {
@@ -210,11 +248,15 @@ export function hpmSectors(
   sectorSize = SECTOR_SIZE,
 ): number[] {
   if (!isPowerOfTwo(sectorSize)) throw new Error(`Invalid XPI sector size: ${sectorSize}`);
-  const bank = resolveXpiBank(chip, segments);
+  if (hpmImageKind(segments, chip) !== 'flash_xip') throw Error('Not an XPI image');
   const sectors = new Set<number>();
   for (const { address, data } of segments) {
+    const bank = findXpiBankForRange(chip, address, address + data.length);
+    if (!bank) throw Error('Invalid mixed or out-of-range image');
     const startOffset = address - bank.flashBase;
     const endOffset = startOffset + data.length;
+    if (Math.ceil(endOffset / sectorSize) * sectorSize > bankStaticLimit(chip, bank))
+      throw Error('XPI erase sector exceeds the selected bank');
     for (let offset = startOffset - (startOffset % sectorSize); offset < endOffset; offset += sectorSize) {
       sectors.add(bank.flashBase + offset);
     }
@@ -244,14 +286,38 @@ export async function programHpmXpi(
   segments: FlashSegment[],
   progress: XpiProgress,
   image?: Uint8Array,
-  xpiOverride?: HpmXpiFlashOptions,
+  xpiOverrides: HpmXpiOverrides = {},
+  beforeSector?: (base: number, before: Uint8Array, after: Uint8Array) => void,
 ): Promise<number> {
   checkHpmTarget(client);
-  const baseBank = resolveXpiBank(client.targetId, segments);
-  const override = xpiOverride ? normalizeXpiFlashOptions(xpiOverride) : undefined;
-  const bank: XpiBankConfig = override
-    ? { ...baseBank, header: override.header, opt0: override.opt0, opt1: override.opt1 }
-    : baseBank;
+  const chip = client.targetId;
+  segments = validateSegments(segments);
+  if (hpmImageKind(segments, chip, xpiOverrides) !== 'flash_xip') throw Error('Not an XPI image');
+  const banks = targetProfile(chip).xpiBanks;
+  if (!banks?.length) throw Error('Missing XPI bank configuration');
+  const groups = new Map<XpiBankConfig, FlashSegment[]>();
+  const first = findXpiBankForRange(chip, segments[0]!.address, segments[0]!.address + segments[0]!.data.length);
+  if (first && segments.every(s => findXpiBankForRange(chip, s.address, s.address + s.data.length) === first)) {
+    groups.set(first, segments);
+  } else {
+    const pieces = await planFlash(
+      banks.map(b => [b.flashBase, bankStaticLimit(chip, b), b.flashBase]),
+      segments.map(s => [s.address, s.data.length]),
+    );
+    for (const { bank, input, offset, length } of pieces) {
+      const target = banks[bank]!;
+      const src = segments[input]!;
+      if (!groups.has(target)) groups.set(target, []);
+      groups.get(target)!.push({ ...src, address: src.address + offset, data: src.data.subarray(offset, offset + length) });
+    }
+  }
+  const jobs = [...groups].map(([bank, parts]) => {
+    const override = bank.name === 'xpi0_hybrid' ? xpiOverrides.xpi0 :
+      bank.name === 'xpi0' || bank.name === 'xpi1' ? xpiOverrides[bank.name] : undefined;
+    return { bank: override ? { ...bank, ...normalizeXpiFlashOptions(override) } : bank, parts };
+  });
+  if (!jobs.length) throw Error('Empty XPI plan');
+  let bank = jobs[0]!.bank;
   if (client.hasRvTriggers()) throw new Error('XPI 算法使用 ILM 和工作栈，请先停用硬件断点和观察点。');
   const loader = await verifiedHpmLoader(image);
   await client.halt();
@@ -272,11 +338,11 @@ export async function programHpmXpi(
     for (;;) {
       const state = await client.pollTargetHalted();
       if (state.halted) {
-        executing = false;
         const [dcsr, result] = await client.readRv32Registers([DCSR, A0]);
         if (dcsr === undefined || result === undefined || state.pc !== pc + 4 || ((dcsr >>> 6) & 7) !== 1) {
           throw new Error(`XPI ${name}: expected ebreak at 0x${(pc + 4).toString(16)}, pc=0x${state.pc?.toString(16)}`);
         }
+        executing = false;
         if (result) throw new Error(`XPI ${name} returned 0x${result.toString(16)}`);
         return;
       }
@@ -307,8 +373,26 @@ export async function programHpmXpi(
     }
   }
 
+  // A missing EBREAK leaves the loader potentially running. Never deinit
+  // or restore its code in that state. Keep both errors if cleanup fails.
+  async function withCleanup(run: () => Promise<void>, cleanup: () => Promise<void>) {
+    try {
+      await run();
+    } catch (failure) {
+      if (!executing) {
+        try {
+          await cleanup();
+        } catch (secondary) {
+          throw Error(`${failure}; XPI cleanup failed: ${secondary}`, { cause: secondary });
+        }
+      }
+      throw failure;
+    }
+    await cleanup();
+  }
+
   let changed = 0;
-  try {
+  await withCleanup(async () => {
     await writeCpuLocalRam(client, 0, loader);
     checkBytes(loader, await readCpuLocalRam(client, 0, loader.length), 0);
     await client.fenceI();
@@ -318,77 +402,91 @@ export async function programHpmXpi(
     if (dcsr === undefined || status === undefined || (dcsr & 0x8007) !== 0x8003 || (status & 0x2000f)) {
       throw new Error('XPI debug setup failed');
     }
-    try {
-      await call('init', bank.header, bank.opt0, bank.opt1, bank.controllerBase);
-      await call('info', WORK);
-      const info = await readCpuLocalRam(client, WORK, 16);
-      const dv = new DataView(info.buffer, info.byteOffset);
-      const totalSize = dv.getUint32(0, true);
-      const pageSize = dv.getUint32(4, true);
-      const sectorSize = dv.getUint32(8, true);
-      if (
-        totalSize === 0 ||
-        !isPowerOfTwo(pageSize) ||
-        !isPowerOfTwo(sectorSize) ||
-        sectorSize < pageSize ||
-        totalSize % sectorSize !== 0 ||
-        pageSize > WORK_SIZE
-      ) {
-        throw new Error(`Unexpected XPI geometry: size=${totalSize}, page=${pageSize}, sector=${sectorSize}`);
-      }
-      for (const { address, data } of segments) {
-        if (address < bank.flashBase || address + data.length > bank.flashBase + totalSize) {
-          throw new Error(
-            `Image exceeds probed XPI flash size (${totalSize} B @ 0x${bank.flashBase.toString(16)})`,
-          );
+    type Geometry = { totalSize: number; pageSize: number; sectorSize: number };
+    const probed = new Map<number, Geometry>();
+    let done = 0;
+    let count = 0;
+    // The unified loader holds one NOR context. Probe all used controllers
+    // before the first erase, then reinitialize and verify each in turn.
+    const visit = async (job: typeof jobs[number], probeOnly: boolean) => {
+      bank = job.bank;
+      const parts = job.parts;
+      await withCleanup(async () => {
+        await call('init', bank.header, bank.opt0, bank.opt1, bank.controllerBase);
+        await call('info', WORK);
+        const info = await readCpuLocalRam(client, WORK, 16);
+        const dv = new DataView(info.buffer, info.byteOffset);
+        const totalSize = dv.getUint32(0, true);
+        const pageSize = dv.getUint32(4, true);
+        const sectorSize = dv.getUint32(8, true);
+        if (
+          totalSize === 0 || bank.flashBase + totalSize > 0x1_0000_0000 ||
+          !isPowerOfTwo(pageSize) ||
+          !isPowerOfTwo(sectorSize) ||
+          sectorSize < pageSize || sectorSize > bankStaticLimit(chip, bank) ||
+          totalSize % sectorSize !== 0 ||
+          pageSize > WORK_SIZE
+        ) {
+          throw new Error(`Unexpected XPI geometry: size=${totalSize}, page=${pageSize}, sector=${sectorSize}`);
         }
-      }
-      const chunkSize = Math.min(sectorSize, Math.floor(WORK_SIZE / pageSize) * pageSize);
-      const sectors = hpmSectors(segments, client.targetId, sectorSize);
-      const blank = new Uint8Array(sectorSize).fill(0xff);
-      for (const [i, base] of sectors.entries()) {
-        const offset = base - bank.flashBase;
-        const before = await readFlashRange(offset, sectorSize, chunkSize);
-        const after = overlaySector(base, before, segments);
-        if (after.some((b, j) => b !== before[j])) {
-          progress('erase', i, sectors.length, base);
-          await call('erase', offset, sectorSize);
-          checkBytes(blank, await readFlashRange(offset, sectorSize, chunkSize), base);
-          if (after.some((b) => b !== 0xff)) {
-            progress('program', i, sectors.length, base);
-            await programFlashRange(offset, after, chunkSize);
+        for (const { address, data } of parts) {
+          if (address < bank.flashBase || address + data.length > bank.flashBase + totalSize) {
+            throw new Error(
+              `Image exceeds probed XPI flash size (${totalSize} B @ 0x${bank.flashBase.toString(16)})`,
+            );
           }
-          checkBytes(after, await readFlashRange(offset, sectorSize, chunkSize), base);
-          changed++;
         }
-        progress('verify', i + 1, sectors.length, base);
-      }
-    } finally {
-      // On a lost USB session or a still-busy ROM call, never overwrite running code.
-      if (!executing) await call('deinit');
+        const chunkSize = Math.min(sectorSize, Math.floor(WORK_SIZE / pageSize) * pageSize);
+        const sectors = hpmSectors(parts, chip, sectorSize);
+        const prior = probed.get(bank.flashBase);
+        if (prior && (prior.totalSize !== totalSize || prior.pageSize !== pageSize || prior.sectorSize !== sectorSize))
+          throw Error('XPI geometry changed after preflight');
+        if (!prior) {
+          probed.set(bank.flashBase, { totalSize, pageSize, sectorSize });
+          count += sectors.length;
+        }
+        if (probeOnly) return;
+        const blank = new Uint8Array(sectorSize).fill(0xff);
+        for (const base of sectors) {
+          const offset = base - bank.flashBase;
+          const before = await readFlashRange(offset, sectorSize, chunkSize);
+          const after = overlaySector(base, before, parts);
+          beforeSector?.(base, before, after);
+          if (after.some((b, j) => b !== before[j])) {
+            progress('erase', done, count, base);
+            await call('erase', offset, sectorSize);
+            checkBytes(blank, await readFlashRange(offset, sectorSize, chunkSize), base);
+            if (after.some((b) => b !== 0xff)) {
+              progress('program', done, count, base);
+              await programFlashRange(offset, after, chunkSize);
+            }
+            checkBytes(after, await readFlashRange(offset, sectorSize, chunkSize), base);
+            changed++;
+          }
+          progress('verify', ++done, count, base);
+        }
+      }, () => call('deinit'));
+    };
+    if (jobs.length > 1) for (const job of jobs) await visit(job, true);
+    for (const job of jobs) await visit(job, false);
+  }, async () => {
+    await writeCpuLocalRam(client, 0, ilm);
+    await client.fenceI();
+    await client.writeRv32Registers(regs.map((r, i) => [r, saved[i]!]));
+    checkBytes(ilm, await readCpuLocalRam(client, 0, ilm.length), 0);
+    const restored = await client.readRv32Registers(regs);
+    // DCSR.cause is read-only, and describes the most recent ebreak.
+    if (
+      restored.length !== saved.length ||
+      restored.some((v, i) => ((v ^ saved[i]!) & (i === 0 ? ~0x1c0 : -1)) !== 0)
+    ) {
+      throw new Error('XPI register restore mismatch');
     }
-  } catch (error) {
-    if (executing) {
-      throw new XpiExecutionUnknown('XPI 操作完成状态未知，已停止后续写入和复位。' + String(error));
-    }
-    throw error;
-  } finally {
-    if (!executing) {
-      await writeCpuLocalRam(client, 0, ilm);
-      await client.fenceI();
-      await client.writeRv32Registers(regs.map((r, i) => [r, saved[i]!]));
-      checkBytes(ilm, await readCpuLocalRam(client, 0, ilm.length), 0);
-      const restored = await client.readRv32Registers(regs);
-      // DCSR.cause is read-only, and describes the most recent ebreak.
-      if (
-        restored.length !== saved.length ||
-        restored.some((v, i) => ((v ^ saved[i]!) & (i === 0 ? ~0x1c0 : -1)) !== 0)
-      ) {
-        // eslint-disable-next-line no-unsafe-finally -- a failed register restore takes priority.
-        throw new Error('XPI register restore mismatch');
-      }
-    }
-  }
+  }).catch(error => {
+    const detail = `${xpiWindowLabel(bank.name)} @ 0x${bank.flashBase.toString(16)}, ${changed} sectors updated: ${error}`;
+    if (executing) throw new XpiExecutionUnknown('XPI 操作完成状态未知，已停止后续写入和复位。' + detail);
+    throw Error(detail, { cause: error });
+  });
   const useSba = Boolean(client.getSession()?.activeTransport?.rv?.sba && typeof client.readSba === 'function');
   for (const { address, data } of segments) {
     const actual = useSba ? await client.readSba(address, data.length) : await readCpuLocalRam(client, address, data.length);

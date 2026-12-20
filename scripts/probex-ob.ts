@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Headless stdio adapter transport for ProbeX OB HIL scripts on Linux.
+// Headless stdio adapter transport for ProbeX OB and Lite HIL scripts on Linux.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
@@ -9,14 +9,12 @@ import type { IProbeXFrameTransport } from '../src/engine/probeTypes';
 const root = path.resolve(import.meta.dirname, '..');
 const adapter = path.join(root, 'src-tauri/target/debug/examples/probex_ob');
 
-export class ObUsb implements IProbeXFrameTransport {
+class ProbeUsb implements IProbeXFrameTransport {
   readonly linkKind = 'tauri-usb';
   label = '';
   private child?: ChildProcessWithoutNullStreams;
 
-  constructor(readonly serial: string) {
-    if (!/^PXOB-[a-zA-Z0-9]+$/.test(serial)) throw new Error('Specify an exact PXOB-… serial number');
-  }
+  constructor(readonly serial: string, private readonly product: string) {}
 
   async open(receive: (bytes: Uint8Array) => void, disconnected: (reason?: string) => void) {
     const child = spawn(adapter, [this.serial], { cwd: root, detached: true });
@@ -30,13 +28,13 @@ export class ObUsb implements IProbeXFrameTransport {
       child.on('close', (code) => {
         if (this.child !== child) return;
         this.child = undefined;
-        const message = stderr.trim() || `OB USB adapter exited (${code})`;
+        const message = stderr.trim() || `ProbeX USB adapter exited (${code})`;
         reject(new Error(message));
         disconnected(message);
       });
       input.once('line', (line: string) => {
         this.label = String((JSON.parse(line) as { label?: unknown }).label ?? '');
-        if (!this.label.includes('ProbeX OB') || !this.label.includes(this.serial)) {
+        if (!this.label.includes(this.product) || !this.label.includes(this.serial)) {
           reject(new Error('Unexpected USB device: ' + this.label));
           return;
         }
@@ -61,4 +59,18 @@ export class ObUsb implements IProbeXFrameTransport {
   }
 
   isOpen() { return !!this.child; }
+}
+
+export class ObUsb extends ProbeUsb {
+  constructor(serial: string) {
+    if (!/^PXOB-[a-zA-Z0-9]+$/.test(serial)) throw new Error('Specify an exact PXOB-… serial number');
+    super(serial, 'ProbeX OB');
+  }
+}
+
+export class LiteUsb extends ProbeUsb {
+  constructor(serial: string) {
+    if (!/^PXLITE-[a-zA-Z0-9]+$/.test(serial)) throw new Error('Specify an exact PXLITE-… serial number');
+    super(serial, 'ProbeX Lite');
+  }
 }

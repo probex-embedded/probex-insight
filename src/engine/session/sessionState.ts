@@ -40,6 +40,7 @@ import { RequestQueue } from './requestQueue';
 export abstract class SessionState extends RequestQueue {
   abstract releaseTransport(): Promise<void>;
   abstract supportsCapture(action: CaptureAction): boolean;
+  protected abstract forgetCortexPoints(): void;
   protected abstract supportsPast(): boolean;
 
   protected activeCoreIndex = 0;
@@ -53,7 +54,7 @@ export abstract class SessionState extends RequestQueue {
       this.session = { ...this.session, reconnectRequired: true };
       this.callbacks.onSessionUpdate(this.session);
     }
-    return Error('Temporary breakpoint cleanup unconfirmed. Disconnect and reconnect. ' + String(error));
+    return Error((error instanceof AggregateError ? error.message : 'Temporary breakpoint cleanup unconfirmed') + '. Disconnect and reconnect. ' + String(error));
   }
 
   protected configPending?: Promise<void>;
@@ -121,7 +122,7 @@ export abstract class SessionState extends RequestQueue {
   get features() { return rvCapabilities(this.rvCaps, this.session?.nativeCaps?.rv32Actions); }
 
   protected rvCaps = { caps0: 0, caps1: 0 };
-  protected rvTriggers = new Map<string, { address: number; kind: number; size: number; remove: Uint8Array }>();
+  protected rvTriggers = new Map<string, { address: number; kind: 1 | 2 | 3 | 4; size: 0 | 1 | 2 | 4; remove: Uint8Array }>();
 
   async engineState() {
     if (this.transport instanceof ProbeXTauriUsbTransport) return this.transport.engineState();
@@ -131,9 +132,18 @@ export abstract class SessionState extends RequestQueue {
     if (this.transport instanceof ProbeXTauriUsbTransport) return this.transport.publishTasks(stop, tasks);
   }
 
+  protected programmingLoader = false;
+
   async programming(active: boolean) {
     if (active) await this.readySession();
-    if (this.transport instanceof ProbeXTauriUsbTransport) await this.transport.programming(active);
+    if (this.transport instanceof ProbeXTauriUsbTransport) {
+      await this.transport.programming(active);
+      // The built-in STM32 loader drives the halted core via individual
+      // engine commands. Imported DFP programming owns a separate Rust pump.
+      this.programmingLoader = active && !!targetProfile(this.targetId).cortexM;
+    } else if (this.getLinkKind() === 'webusb' && (!active || targetProfile(this.targetId).cortexEngine?.builtin)) {
+      this.setWebProgramming(active);
+    }
   }
 
   public async discoverTransportsOnly(): Promise<ProbeXDebugTransportRecord[]> {
@@ -166,6 +176,8 @@ export abstract class SessionState extends RequestQueue {
       (raw) => this.handleIncomingBytes(raw),
       (reason) => {
         this.rejectAllPending(new Error(reason || 'Transport disconnected'));
+        this.resetPeriodicStream();
+        this.forgetCortexPoints();
         this.session = null;
         this.callbacks.onSessionUpdate(null);
         this.callbacks.onDisconnected(reason);
@@ -255,10 +267,15 @@ export abstract class SessionState extends RequestQueue {
       if (this.session?.activeTransport && !this.session.reconnectRequired) await this.releaseTransport();
     } finally {
       this.rejectAllPending(new Error('Client closed'));
+      this.resetPeriodicStream();
       this.session = null;
+      this.forgetCortexPoints();
       this.rvTriggers.clear();
-      await this.transport.close();
-      this.callbacks.onSessionUpdate(null);
+      try {
+        await this.transport.close();
+      } finally {
+        this.callbacks.onSessionUpdate(null);
+      }
     }
   }
 

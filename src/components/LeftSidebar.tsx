@@ -239,6 +239,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onDeleteWatchpoint,
 }) => {
   const tr = useWorkspaceText();
+  const policy = useDebugStore(s => s.breakpointPolicy);
   const remote = useDebugStore(s => s.gdbPoints);
   const sharedCode = new Set<string>();
   const sharedData = new Map<string, number>();
@@ -928,6 +929,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       {/* Tab 2: Breakpoints */}
       {tab === 'breakpoints' && (
         <div className="flex flex-col flex-1 min-h-0">
+          <label className="px-2 py-1 flex items-center justify-between gap-2 text-xs">
+            {tr('新断点策略')}
+            <select aria-label="Breakpoint policy" value={policy}
+              className="bg-oz-canvas border border-oz-border rounded p-1"
+              onChange={e => useDebugStore.setState({ breakpointPolicy: e.target.value as Breakpoint['type'] })}>
+              <option value="Auto">Auto</option>
+              <option value="HW">Hardware</option>
+              <option value="SW">Software</option>
+            </select>
+          </label>
+          {policy !== 'HW' && <div className="px-2 pb-1 text-xs text-oz-warning-text">
+            {policy === 'Auto' ? tr('硬件资源用尽时使用 Flash 软件断点。') : tr('仅支持 HPM XPI Flash。')}
+            {tr('继续运行会擦写 Flash，停机后恢复。请勿断电。')}
+          </div>}
           <form
             onSubmit={handleAddBp}
             className={`${isCompact ? 'p-1.5' : 'p-2.5'} border-b border-oz-border flex gap-1.5 shrink-0`}
@@ -969,7 +984,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             {code.map(remoteRow)}
             {breakpoints.length + code.length === 0 ? (
               <div className="p-2.5 text-[11px] text-oz-faint leading-relaxed">
-                {tr("暂无代码断点。点击代码行号槽或在上方输入地址添加硬件断点。")}
+                {tr("暂无代码断点。点击代码行号槽或在上方输入地址添加断点。")}
               </div>
             ) : (
               breakpoints.map((bp) => {

@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { MessageKey, useI18n, useWorkspaceText } from '../i18n';
-import { openPopoutPanelWindow } from '../services/windowSync';
+import { detachedPanelCount, onDetachedPanelsChanged, openPopoutPanelWindow, recoverDetachedPanels } from '../services/windowSync';
 import { DesktopHostKind, UiDensity } from '../types/debugger';
 import { Button, Dialog, IconButton, TextButton } from '../ui';
 import { dockController } from '../workbench/dockController';
@@ -42,6 +42,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const { t } = useI18n();
   const [aboutOpen, setAboutOpen] = useState(false);
   const [panelMenuOpen, setPanelMenuOpen] = useState(false);
+  const detachedCount = useSyncExternalStore(onDetachedPanelsChanged, detachedPanelCount);
   const panelMenuRef = useRef<HTMLDivElement | null>(null);
 
   const activePerspective = useSyncExternalStore(
@@ -218,6 +219,17 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <RotateCcw className="w-3 h-3" />
                 </IconButton>
               </div>
+
+              {detachedCount > 0 && (
+                <div className="px-2.5 pb-1.5">
+                  <Button size="xs" variant="secondary" className="w-full" onClick={() => {
+                    setPanelMenuOpen(false);
+                    void recoverDetachedPanels();
+                  }}>
+                    {t('dock.recoverAll')} ({detachedCount})
+                  </Button>
+                </div>
+              )}
 
               {CATEGORY_ORDER.map((cat) => {
                 const items = WORKBENCH_PANELS.filter((p) => p.category === cat);

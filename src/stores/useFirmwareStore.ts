@@ -17,6 +17,7 @@ import { useSessionStore } from './useSessionStore';
 import { emptyElf } from '../engine/workbenchSnapshot';
 import { ParsedFlmAlgorithm } from '../engine/flashProgrammer';
 import { DecodedCrashDump } from '../engine/crashDump';
+import type { HpmXpiOverrides } from '../engine/hpmXpiLoader';
 import { inspectFirmware } from '../engine/hardwareSession';
 import { extractElfFlashSegments, FlashSegment } from '../engine/flashProgrammer';
 
@@ -88,12 +89,14 @@ export function computeDownloadPlan(
   selectedChipId: string,
   importFailed: boolean,
   isParsingElf: boolean,
-  offlineCrashDump: DecodedCrashDump | null
+  offlineCrashDump: DecodedCrashDump | null,
+  xpiOverrides?: HpmXpiOverrides
 ): DownloadPlan | null {
   if (!selectedChipId || !elf.fileSize || importFailed || isParsingElf || offlineCrashDump) return null;
   try {
-    if (targetProfile(selectedChipId).memory) {
-      const image = inspectFirmware(elf, selectedChipId);
+    const profile = targetProfile(selectedChipId);
+    if (profile.memory || profile.cortexM || profile.cortexEngine) {
+      const image = inspectFirmware(elf, selectedChipId, xpiOverrides);
       const ranges = image.ranges.map(
         ({ start, end }) =>
           '0x' + start.toString(16).padStart(8, '0') + '–0x' + (end - 1).toString(16).padStart(8, '0')
@@ -102,7 +105,7 @@ export function computeDownloadPlan(
         segments: image.segments,
         main: image.main,
         kind: image.kind,
-        label: image.kind === 'ram' ? 'RAM' : 'Flash XIP',
+        label: image.kind === 'ram' ? 'RAM' : image.kind === 'flash_xip' ? 'Flash XIP' : 'Flash',
         detail: ranges.join(' · ') + ' · ' + image.bytes + ' B',
       };
     }

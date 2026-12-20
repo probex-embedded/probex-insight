@@ -100,6 +100,7 @@ struct ActiveUsbHandle {
     threads: std::sync::Arc<Threads>,
     gdb_flashing: bool,
     gdb_points: Vec<(u8, u32, u32)>,
+    gdb_arm_recovery: Option<crate::gdb_server::ArmRecovery>,
     desktop_points: std::collections::HashMap<(u32, u8), ([u8; 14], Vec<u8>)>,
     external: Option<tokio::sync::watch::Sender<(u64, crate::debug_engine::Target, bool)>>,
     trace: Option<TraceReader>,
@@ -176,6 +177,7 @@ pub struct ProbeXUsbState {
     progress: tokio::sync::Notify,
     step_slots: tokio::sync::Semaphore,
     worker: std::sync::Mutex<Option<(u32, DebugWorker)>>,
+    pub(crate) cortex_operation: Mutex<()>,
     active: Mutex<Option<ActiveUsbHandle>>,
     order: std::sync::Mutex<CommandOrder>,
     tag_counter: AtomicU16,
@@ -187,6 +189,7 @@ impl Default for ProbeXUsbState {
             progress: Default::default(),
             images: Default::default(),
             step_slots: tokio::sync::Semaphore::new(16),
+            cortex_operation: Mutex::new(()),
             active: Mutex::new(None),
             worker: Default::default(),
             order: Default::default(),
@@ -213,6 +216,15 @@ impl ProbeXUsbState {
         let guard = self.active.lock().await;
         guard.as_ref()?;
         Some(self.order().ok()?.session)
+    }
+
+    pub(crate) async fn gdb_session_current(&self, session: u32) -> bool {
+        let guard = self.active.lock().await;
+        self.order()
+            .is_ok_and(|order| order.verify(session).is_ok())
+            && guard
+                .as_ref()
+                .is_some_and(|handle| !handle.reader.inner().is_finished())
     }
 
     pub async fn gdb_threads(&self, session: Option<u32>) -> Option<std::sync::Arc<Threads>> {
@@ -266,15 +278,26 @@ impl ProbeXUsbState {
         }
     }
 
-    pub async fn claim_gdb(&self, expected: u32) -> Result<(u32, std::sync::Arc<()>), String> {
+    pub async fn claim_gdb(
+        &self,
+        expected: u32,
+        ap: Option<u8>,
+    ) -> Result<(u32, std::sync::Arc<()>), String> {
+        let _operation = self.cortex_operation.lock().await;
         let mut guard = self.active.lock().await;
         let handle = guard.as_mut().ok_or("USB closed")?;
         if handle.trace.is_some() {
             return Err("Trace active".into());
         }
+        if let Some(recovery) = &handle.gdb_arm_recovery {
+            return Err(gdb_arm_recovery_message(recovery));
+        }
         let session = self.order()?.session;
         if session != expected {
             return Err("GDB target changed".into());
+        }
+        if ap.is_some_and(|ap| u32::from(ap) != handle.engine.selected_hart()) {
+            return Err("CoreSight AP changed, restart GDB".into());
         }
         let lease = handle.engine.claim_gdb()?;
         if let Some(tx) = &handle.external {
@@ -335,6 +358,87 @@ impl ProbeXUsbState {
                 tx.send_replace((handle.engine.revision, handle.engine.target, false));
             }
         }
+    }
+
+    pub(crate) async fn store_gdb_arm_recovery(
+        &self,
+        session: u32,
+        recovery: crate::gdb_server::ArmRecovery,
+    ) {
+        let mut guard = self.active.lock().await;
+        if self
+            .order()
+            .is_ok_and(|order| order.verify(session).is_ok())
+        {
+            if let Some(handle) = guard.as_mut() {
+                handle.gdb_arm_recovery = Some(recovery);
+            }
+        }
+    }
+
+    // Only called on an explicit stop after the client has exited. Hold the
+    // operation lock across retry so open/close or AP selection cannot race it.
+    pub(crate) async fn retry_gdb_arm_recovery(&self) -> Result<(), String> {
+        let _operation = self.cortex_operation.lock().await;
+        let (session, mut recovery) = {
+            let guard = self.active.lock().await;
+            let Some(handle) = guard.as_ref() else {
+                return Ok(());
+            };
+            let Some(recovery) = handle.gdb_arm_recovery.clone() else {
+                return Ok(());
+            };
+            if handle.reader.inner().is_finished() {
+                return Err(gdb_arm_recovery_message(&recovery));
+            }
+            (self.order()?.session, recovery)
+        };
+        recovery.retry(self, session).await;
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if recovery.count() != 0 {
+            let message = gdb_arm_recovery_message(&recovery);
+            handle.gdb_arm_recovery = Some(recovery);
+            return Err(message);
+        }
+        handle.gdb_arm_recovery = None;
+        handle.engine.temporary = false;
+        handle.engine.target = if handle.reader.inner().is_finished() {
+            crate::debug_engine::Target::Uncertain
+        } else {
+            crate::debug_engine::Target::Halted
+        };
+        handle.engine.revision = handle.engine.revision.wrapping_add(1);
+        handle.snapshot = None;
+        if let Some(tx) = &handle.external {
+            tx.send_replace((handle.engine.revision, handle.engine.target, false));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn gdb_arm_recovery_frame(
+        &self,
+        session: u32,
+        arm: crate::gdb_server::ArmGdb,
+        (tunnel, opcode, aux): (u8, u8, u8),
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if handle.reader.inner().is_finished()
+            || handle.engine.gdb_active()
+            || handle.engine.programming
+            || !handle.gdb_arm_recovery.as_ref().is_some_and(|recovery| {
+                recovery.arm == arm && u32::from(recovery.ap()) == handle.engine.selected_hart()
+            })
+        {
+            return Err("Original Cortex-M recovery session unavailable".into());
+        }
+        self.exchange(handle, tunnel, opcode, aux, payload, timeout_ms)
+            .await
     }
 
     // Each client owns only the comparators for which it holds a receipt.
@@ -424,10 +528,25 @@ impl ProbeXUsbState {
             return Err("GDB lease expired".into());
         }
         let op = Control::decode(tunnel_id, opcode, payload);
-        if op.is_none() && handle.engine.target != crate::debug_engine::Target::Halted {
+        // Cortex-M controls use single-word MEM-AP operations. Permit a DHCSR
+        // poll or an explicit halt even after the core has left debug state.
+        let dhcsr = tunnel_id == 3 && payload.get(4..10) == Some(&[0xf0, 0xed, 0, 0xe0, 1, 0]);
+        let poll = dhcsr && opcode == 3 && payload.len() == 12;
+        let control = dhcsr && opcode == 4 && payload.len() == 16 && payload[14..] == [0x5f, 0xa0];
+        let halt = control && payload[12..14] == [3, 0];
+        if op.is_none()
+            && !poll
+            && !halt
+            && handle.engine.target != crate::debug_engine::Target::Halted
+        {
             return Err("GDB access requires a halted target".into());
         }
-        let changed = !observer(tunnel_id, opcode) && op.is_none();
+        let arm_read = tunnel_id == 3
+            && (opcode == 3
+                || (opcode == 9
+                    && payload.len() >= 6
+                    && payload[6..].chunks(6).all(|item| item[0] == 0)));
+        let changed = !arm_read && !observer(tunnel_id, opcode) && op.is_none();
         if changed {
             handle.snapshot = None;
             handle.engine.revision += 1;
@@ -440,12 +559,137 @@ impl ProbeXUsbState {
         let result = self
             .exchange(handle, tunnel_id, opcode, aux, payload, timeout_ms)
             .await;
+        if poll || control {
+            let target = if poll {
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|bytes| arm_dhcsr_target(bytes))
+            } else {
+                None
+            }
+            .unwrap_or(crate::debug_engine::Target::Uncertain);
+            if target != handle.engine.target {
+                handle.engine.target = target;
+                handle.engine.revision += 1;
+                handle.snapshot = None;
+            }
+        }
         if changed || handle.engine.revision != before {
             if let Some(tx) = &handle.external {
                 tx.send_replace((handle.engine.revision, handle.engine.target, true));
             }
         }
         result
+    }
+
+    /// One raw frame for the Rust-side Cortex engine. The caller must hold the
+    /// programming lease; the server keeps the same USB handle and command
+    /// ordering as the workbench, so no second transport can open the probe.
+    pub async fn cortex_exchange(
+        &self,
+        session: u32,
+        tunnel_id: u8,
+        opcode: u8,
+        body: &[u8],
+        timeout_ms: u64,
+    ) -> Result<(u8, Vec<u8>), String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if !handle.engine.programming {
+            return Err("Cortex engine requires the programming lease".into());
+        }
+        let result = self
+            .exchange_packet(handle, tunnel_id, opcode, 0, body, timeout_ms)
+            .await;
+        handle.snapshot = None;
+        handle.engine.interrupt();
+        let packet = result?;
+        let status = if packet[7] != 0 {
+            packet[7]
+        } else if packet[1] & 4 != 0 {
+            0x0f
+        } else {
+            0
+        };
+        Ok((status, packet[8..].to_vec()))
+    }
+
+    /// Publish the Cortex-M halt state so MCP/GDB gates see the actual target.
+    pub async fn cortex_debug_update_state(
+        &self,
+        session: u32,
+        programming: bool,
+        target: Option<crate::debug_engine::Target>,
+        hart: Option<u32>,
+        mutated: bool,
+    ) -> Result<(), String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if handle.engine.programming != programming
+            || handle.engine.gdb_active()
+            || handle.engine.temporary
+            || handle.trace.is_some()
+        {
+            return Err("Debug session busy".into());
+        }
+        // Desktop commands already return to their caller. Only GDB changes
+        // should interrupt local stepping via the external event channel.
+        let mut changed = mutated;
+        if let Some(hart) = hart {
+            if handle.engine.selected_hart() != hart {
+                handle.engine.set_hart(hart);
+                changed = true;
+            }
+        }
+        if let Some(target) = target {
+            if handle.engine.target != target {
+                handle.engine.target = target;
+                changed = true;
+            }
+        }
+        if changed {
+            handle.engine.revision = handle.engine.revision.wrapping_add(1);
+            handle.snapshot = None;
+        }
+        Ok(())
+    }
+
+    /// Exchange one raw frame for the Cortex-M debug service while the normal
+    /// workbench owns the session (no programming or GDB lease).
+    pub async fn cortex_debug_exchange(
+        &self,
+        session: u32,
+        tunnel_id: u8,
+        opcode: u8,
+        body: &[u8],
+        timeout_ms: u64,
+    ) -> Result<(u8, Vec<u8>), String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if handle.engine.programming
+            || handle.engine.gdb_active()
+            || handle.engine.temporary
+            || handle.trace.is_some()
+        {
+            return Err("Debug session busy".into());
+        }
+        let result = self
+            .exchange_packet(handle, tunnel_id, opcode, 0, body, timeout_ms)
+            .await;
+        handle.snapshot = None;
+        let packet = result?;
+        let status = if packet[7] != 0 {
+            packet[7]
+        } else if packet[1] & 4 != 0 {
+            0x0f
+        } else {
+            0
+        };
+        Ok((status, packet[8..].to_vec()))
     }
 
     async fn exchange(
@@ -701,8 +945,15 @@ pub async fn probex_v2_open(
     webview: tauri::Webview,
     state: State<'_, ProbeXUsbState>,
 ) -> Result<(String, u32), String> {
+    let _operation = state.cortex_operation.lock().await;
     let mut guard = state.active.lock().await;
     if let Some(prev) = guard.as_mut() {
+        ensure_breakpoint_recovery_safe(prev)?;
+        let previous = state.order()?.session;
+        // Never retire the original handle if breakpoint recovery is unresolved.
+        restore_arm_points(&state, prev, previous).await.map_err(|error| {
+            format!("Cortex-M breakpoint cleanup on the original probe failed: {error}. If that target is disconnected, reset/reload it before restarting ProbeX.")
+        })?;
         secondary_core::restore(&state, prev).await?;
     }
     let session_id = state.order()?.open()?;
@@ -784,6 +1035,7 @@ pub async fn probex_v2_open(
         threads: Default::default(),
         gdb_flashing: false,
         gdb_points: Vec::new(),
+        gdb_arm_recovery: None,
         desktop_points: Default::default(),
         trace: None,
         bulk,
@@ -816,6 +1068,26 @@ fn temporary_and_gdb_leases_allow_only_observers_and_halt() {
     }
     assert!(!allows(0, 0x23, &[]));
     assert!(!allows(99, 1, &[]));
+}
+
+fn arm_dhcsr_target(bytes: &[u8]) -> Option<crate::debug_engine::Target> {
+    let dhcsr = u32::from_le_bytes(bytes.try_into().ok()?);
+    Some(if dhcsr & (1 << 17) != 0 {
+        crate::debug_engine::Target::Halted
+    } else {
+        crate::debug_engine::Target::Running
+    })
+}
+
+#[test]
+fn arm_state_is_observed_from_s_halt_not_control_bits() {
+    use crate::debug_engine::Target;
+    assert_eq!(arm_dhcsr_target(&3u32.to_le_bytes()), Some(Target::Running));
+    assert_eq!(
+        arm_dhcsr_target(&0x20001u32.to_le_bytes()),
+        Some(Target::Halted)
+    );
+    assert_eq!(arm_dhcsr_target(&[0; 3]), None);
 }
 
 fn observer(tunnel: u8, op: u8) -> bool {
@@ -852,9 +1124,9 @@ pub async fn probex_v2_send(
     {
         return Err("Invalid USB request".into());
     }
-    // HPMicro release: refuse ARM, WCH and non-RISC-V CONFIGURE before USB I/O.
-    if matches!(frame[0], 3 | 4)
-        || (frame[0] == 0 && frame[6] == 0x21 && !matches!(frame.get(8), Some(1 | 2)))
+    // Refuse WCH and non-RISC-V CONFIGURE before USB I/O. Cortex-M uses the
+    // ARM CoreSight tunnel (0x03), including raw attach and RTT operations.
+    if frame[0] == 4 || (frame[0] == 0 && frame[6] == 0x21 && !matches!(frame.get(8), Some(1 | 2)))
     {
         return Err("Unsupported target transport".into());
     }
@@ -864,6 +1136,11 @@ pub async fn probex_v2_send(
         order.verify(session_id)?;
         order.halt = order.halt.max(serial);
     }
+    let _operation = if frame[0] == 3 {
+        Some(state.cortex_operation.lock().await)
+    } else {
+        None
+    };
     let mut guard = state.active.lock().await;
     {
         let mut order = state.order()?;
@@ -963,6 +1240,46 @@ pub async fn probex_v2_send(
         }
         handle.engine.interrupt();
     }
+    let native = frame[0] == 3 && frame[6] == 0x0e && frame.len() >= 24;
+    let select =
+        frame[0] == 3 && frame[6] == 2 && frame.get(8..10) == Some(&[8, 1]) && frame.len() >= 14;
+    if native || select {
+        let result = state
+            .exchange_packet(handle, 3, frame[6], frame[7], &frame[8..], 3000)
+            .await;
+        let mut packet = match result {
+            Ok(packet) => packet,
+            Err(error) => {
+                handle.engine.invalidate();
+                return Err(error);
+            }
+        };
+        let valid = packet[7] == 0
+            && packet[1] & 4 == 0
+            && (!native
+                || (packet.len() == 40 && packet[8] == frame[8] && packet[9..11] == [0, 0]));
+        if valid {
+            let ap = if native { frame[9] } else { frame[13] };
+            let changed = handle.engine.selected_hart() != u32::from(ap);
+            handle.engine.set_hart(u32::from(ap));
+            let target = if native && matches!(frame[8], 1..=6) {
+                arm_dhcsr_target(&packet[24..28]).unwrap()
+            } else if changed {
+                crate::debug_engine::Target::Uncertain
+            } else {
+                handle.engine.target
+            };
+            if changed || target != handle.engine.target || (native && frame[8] != 6) {
+                handle.engine.target = target;
+                handle.engine.revision += 1;
+                handle.snapshot = None;
+            }
+        } else {
+            handle.engine.invalidate();
+        }
+        packet[2..4].copy_from_slice(&frame[2..4]);
+        return Ok(Some(packet));
+    }
     // Writes can change registers or memory without changing the halt state.
     if !read_only {
         // Invalidate pending task walks on actual Desktop writes, without
@@ -982,6 +1299,7 @@ pub async fn probex_programming(
     active: bool,
     state: State<'_, ProbeXUsbState>,
 ) -> Result<(), String> {
+    let _operation = state.cortex_operation.lock().await;
     let mut guard = state.active.lock().await;
     state.order()?.verify(session_id)?;
     let handle = guard.as_mut().ok_or("USB closed")?;
@@ -1006,14 +1324,107 @@ pub async fn probex_debug_state(
 ) -> Result<serde_json::Value, String> {
     let guard = state.active.lock().await;
     state.order()?.verify(session_id)?;
-    let engine = &guard.as_ref().ok_or("USB closed")?.engine;
+    let handle = guard.as_ref().ok_or("USB closed")?;
+    let engine = &handle.engine;
     let mut snapshot = serde_json::json!(engine);
     snapshot["sessionId"] = session_id.into();
     snapshot["gdbPoints"] = serde_json::json!(guard.as_ref().unwrap().gdb_points);
     snapshot["triggerSequence"] = guard.as_ref().unwrap().trigger_order.sequence.into();
     snapshot["gdb"] = engine.gdb_active().into();
+    snapshot["gdbRecovery"] = serde_json::json!(handle
+        .gdb_arm_recovery
+        .as_ref()
+        .map(gdb_arm_recovery_message));
     snapshot["session"] = guard.as_ref().unwrap().workbench.view();
     Ok(snapshot)
+}
+
+fn gdb_arm_recovery_message(recovery: &crate::gdb_server::ArmRecovery) -> String {
+    format!(
+        "GDB could not restore {} Cortex-M debug point(s) on AP {}. Keep the original target attached and retry Stop GDB. If the original connection is lost, reset/reload that target before restarting ProbeX. No saved writes will be applied to a new connection.",
+        recovery.count(), recovery.ap(),
+    )
+}
+
+fn ensure_breakpoint_recovery_safe(handle: &ActiveUsbHandle) -> Result<(), String> {
+    if let Some(recovery) = &handle.gdb_arm_recovery {
+        return Err(gdb_arm_recovery_message(recovery));
+    }
+    if handle.engine.gdb_active() {
+        return Err("Stop the GDB server before disconnecting the probe".into());
+    }
+    Ok(())
+}
+
+async fn restore_arm_point(
+    state: &ProbeXUsbState,
+    handle: &mut ActiveUsbHandle,
+    point: crate::cortex_engine::ArmBreakpoint,
+) -> Result<(), String> {
+    use crate::cortex_engine::ArmBreakpoint::*;
+    let (ap, clock, address, mask, installed, original) = match point {
+        Fpb {
+            ap,
+            clock_hz,
+            register,
+            installed,
+            original,
+        } => (ap, clock_hz, register, u32::MAX, installed, original),
+        Software {
+            ap,
+            clock_hz,
+            address,
+            original,
+        } => {
+            let shift = (address & 2) * 8;
+            (
+                ap,
+                clock_hz,
+                address & !3,
+                0xffff << shift,
+                0xbe00 << shift,
+                u32::from(original) << shift,
+            )
+        }
+    };
+    let mut body = clock.to_le_bytes().to_vec();
+    body.extend_from_slice(&address.to_le_bytes());
+    body.extend_from_slice(&[1, 0, ap, 0]);
+    for attempt in 0..2 {
+        let packet = state.exchange_packet(handle, 3, 3, 0, &body, 3000).await?;
+        if packet.len() != 12 || packet[7] != 0 || packet[1] & 4 != 0 {
+            return Err("Failed to read breakpoint on disconnect".into());
+        }
+        let word = u32::from_le_bytes(packet[8..].try_into().unwrap());
+        if word & mask == original {
+            return Ok(());
+        }
+        if word & mask != installed || attempt != 0 {
+            return Err(format!("Cannot restore breakpoint at {address:#x}"));
+        }
+        let mut write = body.clone();
+        write.extend_from_slice(&((word & !mask) | original).to_le_bytes());
+        let reply = state.exchange_packet(handle, 3, 4, 0, &write, 3000).await?;
+        if reply.get(7) != Some(&0) || reply[1] & 4 != 0 {
+            return Err("Breakpoint restore write failed".into());
+        }
+    }
+    unreachable!()
+}
+
+async fn restore_arm_points(
+    state: &ProbeXUsbState,
+    handle: &mut ActiveUsbHandle,
+    session: u32,
+) -> Result<(), String> {
+    let mut result = Ok(());
+    for (token, point) in crate::cortex_engine::arm_points(session) {
+        match restore_arm_point(state, handle, point).await {
+            Ok(()) => crate::cortex_engine::forget_arm_point(session, token),
+            Err(error) => result = result.and(Err(error)),
+        }
+    }
+    result
 }
 
 #[tauri::command]
@@ -1021,8 +1432,14 @@ pub async fn probex_v2_close(
     session_id: u32,
     state: State<'_, ProbeXUsbState>,
 ) -> Result<(), String> {
+    let _operation = state.cortex_operation.lock().await;
     let mut guard = state.active.lock().await;
     state.order()?.verify(session_id)?;
+    if let Some(handle) = guard.as_mut() {
+        ensure_breakpoint_recovery_safe(handle)?;
+        crate::cortex_engine::abort_queries();
+        restore_arm_points(&state, handle, session_id).await?;
+    }
     state
         .worker
         .lock()

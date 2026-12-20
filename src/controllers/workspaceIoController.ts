@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { hasFlashRun } from './flashPointController';
 import { asyncCallback } from '../engine/asyncCallback';
 import { breakpointSources } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
@@ -73,7 +74,8 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   const sess = useSessionStore.getState();
   const ui = useUiStore.getState();
 
-  if (!supportedImage(nextElf)) throw Error('当前版本仅支持 HPMicro RV32 小端 ELF32 文件');
+  if (hasFlashRun(telemetryBus.probexClient)) throw Error('Halt before replacing ELF');
+  if (!supportedImage(nextElf)) throw Error('当前版本不支持此 ELF 架构或格式');
   const prevArch = fw.elf.header.architecture;
   const prevBps = dbg.breakpoints.filter(b => !b.temporary);
   const prevWps = dbg.watchpoints;
@@ -115,6 +117,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   const cache = telemetryBus.resetSnapshotCache(nextElf);
   telemetryBus.waveformRing.clear();
   telemetryBus.bpHwSlotMap.clear();
+  telemetryBus.bpExtraSlots.clear();
   telemetryBus.bpHwSlotCounter = 1;
 
   const rttDiscovery = findRttSymbolAddress(nextElf);
@@ -150,15 +153,18 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
     const client = telemetryBus.probexClient;
     if (client && !client.nativeSession && client.isConnected() && client.getSession()?.activeTransport) {
       for (const bp of bpRes.breakpoints) {
-        if (!bp.enabled) continue;
-        if (bp.extraAddresses?.length) {
-          dbg.setBreakpoints(prev => prev.map(p => p.id === bp.id ? {...p, enabled:false} : p));
-          ui.setErrorBanner('此调试通道不支持多地址断点，已停用该断点');
-          continue;
-        }
+        if (!bp.enabled || bp.type !== 'HW') continue;
         const slot = telemetryBus.bpHwSlotCounter++;
         telemetryBus.bpHwSlotMap.set(bp.id, slot);
         void client.installBreakpoint(bp.address, slot).catch(() => undefined);
+        const extras = bp.extraAddresses ?? [];
+        if (extras.length) {
+          const tokens = extras.map(() => telemetryBus.bpHwSlotCounter++);
+          telemetryBus.bpExtraSlots.set(bp.id, tokens);
+          extras.forEach((addr, index) => {
+            void client.installBreakpoint(addr, tokens[index]!).catch(() => undefined);
+          });
+        }
       }
     }
 
@@ -196,7 +202,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
             condition: b.condition,
             hitCondition: b.hitCondition,
             logMessage: b.logMessage,
-            type: 'HW',
+            type: b.type === 'Auto' || b.type === 'SW' ? b.type : 'HW',
           }));
           dbg.setBreakpoints(relocateBreakpointsOnElf(hydrated, nextElf).breakpoints);
         }
@@ -271,13 +277,13 @@ export async function loadElfFile(file: File & {disk?: DiskFile}, expectedKey?: 
     if (expectedKey && key !== expectedKey) throw Error('ELF 缓存校验失败，请重新打开文件');
     const parsed = await parseElfAsync(bytes, file.name);
     if (!supportedImage(parsed)) {
-      await finishElf(parsed.nativeImageId, false);
-      throw Error('当前版本仅支持 HPMicro RV32 小端 ELF32 文件');
+      await finishElf(parsed.nativeImageId ?? parsed.wasmImageId, false);
+      throw Error('当前版本不支持此 ELF 架构或格式');
     }
     parsed.disk = file.disk;
     if (!expectedKey) parsed.modified = file.lastModified;
     if (rebuild && ((!verifyAttachedSwitch && busyTarget()) || parsed.header.architecture !== useFirmwareStore.getState().elf.header.architecture)) {
-      await finishElf(parsed.nativeImageId, false);
+      await finishElf(parsed.nativeImageId ?? parsed.wasmImageId, false);
       throw Error('目标状态或 ELF 架构改变，请重新打开 ELF');
     }
     parsed.restoredFromCache = !!expectedKey;
@@ -292,10 +298,10 @@ export async function loadElfFile(file: File & {disk?: DiskFile}, expectedKey?: 
       const c = telemetryBus.probexClient;
       if (seq === telemetryBus.importSeq && c?.getSession()?.streaming) await c.stopPeriodicSampling();
     } catch (error) {
-      await finishElf(parsed.nativeImageId, false);
+      await finishElf(parsed.nativeImageId ?? parsed.wasmImageId, false);
       throw error;
     }
-    await finishElf(parsed.nativeImageId, seq === telemetryBus.importSeq);
+    await finishElf(parsed.nativeImageId ?? parsed.wasmImageId, seq === telemetryBus.importSeq);
     if (seq !== telemetryBus.importSeq) return;
     const old = useFirmwareStore.getState().elf;
     const preserveSession = rebuild || (!!key && old.workspaceKey === key) || (!saved && sameBuildFamily(old, parsed));
@@ -521,6 +527,7 @@ export function buildCurrentWorkspaceProfile(): WorkspaceProfile {
     rttCtrlAddr: sess.rttCtrlAddr,
     breakpoints: dbg.breakpoints.filter(b => !b.temporary).map((b) => ({
       address: b.address >>> 0,
+      type: b.type,
       enabled: b.enabled,
       symbolName: b.symbolName,
       symbolOffset: b.symbolOffset,
@@ -588,6 +595,7 @@ export function exportProfile(): void {
 }
 
 export async function importProfile(file: File): Promise<void> {
+  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt before importing breakpoints');
   try {
     const parsed = parseProjectWorkspaceJson(await file.text());
     if (parsed.architecture !== 'RISCV_RV32') throw Error('当前版本仅支持 HPMicro RV32 工作区');
@@ -625,7 +633,8 @@ export async function importProfile(file: File): Promise<void> {
       const rawBps: Breakpoint[] = parsed.breakpoints.map((b, i) => ({
         id: `bp-imp-${i}-${(b.address >>> 0).toString(16)}`,
         address: b.address >>> 0,
-        enabled: b.enabled !== false,
+        // Importing another person's project cannot consent to NOR writes.
+        enabled: b.enabled !== false && b.type !== 'SW' && b.type !== 'Auto',
         hitCount: 0,
         symbolName: b.symbolName,
         symbolOffset: b.symbolOffset,
@@ -633,7 +642,7 @@ export async function importProfile(file: File): Promise<void> {
         condition: b.condition,
         hitCondition: b.hitCondition,
         logMessage: b.logMessage,
-        type: 'HW',
+        type: b.type === 'Auto' || b.type === 'SW' ? b.type : 'HW',
       }));
       const sources = await breakpointSources(fw.elf, rawBps, useFirmwareStore.getState().pathRules);
       if (fw.elf !== useFirmwareStore.getState().elf) throw Error('ELF 已切换，请重新导入工程');

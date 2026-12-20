@@ -8,6 +8,7 @@ import { inspectStop } from '../engine/stopDiagnostics';
 import { sourcePlan } from '../engine/nativeDebug';
 import { goalAddresses, localSample, selectGoalMethod } from '../engine/mcpGoal';
 import { regionsFor } from '../engine/targetRegions';
+import { targetProfile } from '../engine/targetProfile';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { telemetryBus } from '../services/telemetryBus';
 import { dockController } from '../workbench/dockController';
@@ -80,7 +81,8 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     );
     if (fw.isParsingElf || fw.importFailed || matches.length !== 1)
       throw Error(text('当前 ELF 中找不到唯一函数', 'No unique function in the current ELF'));
-    const address = matches[0]!.value;
+    const rawAddress = matches[0]!.value;
+    const address = fw.elf.header.architecture === 'ARM_CORTEX_M' ? rawAddress & ~1 : rawAddress;
     useDebugStore.getState().setFocusAddress(address);
     reveal('code-disasm');
     return { summary: args.symbol + ' @ ' + hex(address), address };
@@ -110,6 +112,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
   if (!enabled()) throw Error(text('服务已关闭', 'Service stopped'));
   const auth = useMcp.getState();
   const ramAllowed = !!(auth.control && auth.ram && !command.lan);
+  const cortexRamLoadOnly = !!targetProfile(before.target).cortexEngine;
   if (info) {
     const client = telemetryBus.probexClient;
     const link = client?.getSession?.();
@@ -127,6 +130,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       approvedImages: ramAllowed ? approvedImages(before.target) : [],
       permissions: {
         ram: ramAllowed,
+        ramRestart: ramAllowed && !cortexRamLoadOnly,
         step: command.lan ? auth.lanControl : auth.control,
         hardware: auth.hardware && (command.lan ? auth.lanControl : auth.control),
       },
@@ -138,6 +142,8 @@ export async function performMcp(command: Command, enabled: () => boolean) {
   if (restore) {
     if (!ramAllowed || before.stopId !== args.stopId)
       throw Error('Local RAM permission and current stop required');
+    if (name === 'insight_restart' && cortexRamLoadOnly)
+      throw Error('Cortex-M RAM restart is unavailable without a verified startup context; insight_download loads without running');
     const result = await restoreRam(
       before.target,
       before.stopId,
@@ -159,7 +165,9 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       ...after,
       ...result,
       image: fingerprint(useFirmwareStore.getState().elf),
-      summary: 'RAM ✓ · ' + after.elf + ' · ' + after.pc,
+      summary: result.started === false
+        ? text('RAM 已校验，仍暂停，未启动镜像', 'RAM verified; target still halted, image not started')
+        : 'RAM ✓ · ' + after.elf + ' · ' + after.pc,
     };
   }
   if (name === 'insight_compare' && args.fromEvidence && args.toEvidence) {
@@ -261,13 +269,13 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       return {
         ...before,
         fault,
-        summary: report ? report.exceptionName + ' @ ' + hex(report.faultPc) : fault.state,
+        summary: report ? report.exceptionName + (report.faultPc === null ? '' : ' @ ' + hex(report.faultPc)) : fault.state,
         evidence: report
           ? evidence
           : [fault.state, fault.csr && 'mcause=' + hex(fault.csr.mcause)].filter(Boolean).join(' · '),
       };
     }
-    if (report?.faultInstruction) {
+    if (report?.faultInstruction && report.faultPc !== null) {
       dbg.setFocusAddress(report.faultPc);
       reveal('code-disasm');
     } else reveal('rtos-tasks');
@@ -348,6 +356,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
           : text('源码单步', 'Source step');
     let completedSnapshot: typeof prev | undefined;
     let capturedStop = '';
+    let fallbackCompleted = false;
     const published = (capture: ObStepCapture) => {
       const current = useDebugStore.getState();
       const completed = hardware
@@ -392,6 +401,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
             'Queued step discarded: the stop changed before execution',
           ),
         );
+      fallbackCompleted = true;
     }
     const after = await session();
     if (
@@ -416,8 +426,11 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     const frame = hardwareCallStack?.[0];
     const caller = hardwareCallStack?.[1];
     // Reuse the published stop. No extra reads from the target or panel switches.
+    const armRegisters = /^(R[0-9]|R1[0-2]|SP|LR|PC|xPSR)$/;
+    const rvRegisters = /^(x1|x2|x1[0-7])$/;
+    const registerPattern = fw.elf.header.architecture === 'ARM_CORTEX_M' ? armRegisters : rvRegisters;
     const registers = Object.fromEntries(
-      snapshot.registers.filter((r) => /^(x1|x2|x1[0-7])$/.test(r.name)).map((r) => [r.name, hex(r.value)]),
+      snapshot.registers.filter((r) => registerPattern.test(r.name)).map((r) => [r.name, hex(r.value)]),
     );
     const locals = frame?.locals?.slice(0, 8) ?? [];
     const changed = Object.entries(registers).filter(([key, value]) => {
@@ -438,7 +451,9 @@ export async function performMcp(command: Command, enabled: () => boolean) {
           : hardware && initial
             ? 'write_stop'
             : 'pending';
-    const stepCompleted = snapshot === completedSnapshot && capturedStop === after.stopId;
+    const stepCompleted =
+      (snapshot === completedSnapshot && capturedStop === after.stopId) ||
+      (!hardware && fallbackCompleted && snapshot !== prev);
     const goalLabel = !goal
       ? ''
       : !stepCompleted

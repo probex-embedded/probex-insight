@@ -1,5 +1,7 @@
 # ProbeX Insight 系统架构总览
 
+烧录路径的地址映射、擦除边界与失败处理见 [Flashloader 的地址与执行约束](flashloader-invariants.md)。
+
 ProbeX Insight 采用 **前后端职责严格分离** 的桌面架构：前端聚焦高密度、低抖动的专业仪器界面与布局编排；Rust 后端独占 USB 句柄、调试状态机、DWARF 解析、原生单步流水线、内置 GDB RSP 服务与 MCP 协议网关。
 
 ---
@@ -9,7 +11,7 @@ ProbeX Insight 采用 **前后端职责严格分离** 的桌面架构：前端�
 ```mermaid
 flowchart TB
   subgraph UI["WebView 前端层（React 19 + TypeScript + Tailwind v4）"]
-    Dock["Dockview 可停靠工作台 · 4 视角 · 多屏 Pop-out (BroadcastChannel v2)"]
+    Dock["Dockview 可停靠工作台 · 4 视角 · 多屏 Pop-out (BroadcastChannel v4)"]
     Panels["专业仪器面板：Code/Disasm · Watch/Locals · SignalWave · RTOS/SystemView · SVD · Memory · RTT · MCP 活动条"]
     Stores["Zustand 分域状态（Debug / Firmware / Session / UI） + telemetryBus 高频通道"]
     Ctrl["业务控制器：debugExecution · probeSession · workspaceIo · mcpController · popoutController"]
@@ -51,7 +53,7 @@ flowchart TB
 
 - **状态分域**：`src/stores/` 将状态拆分为 `useDebugStore`（执行态/寄存器/断点/观察值）、`useFirmwareStore`（ELF/DWARF/源码/SVD）、`useSessionStore`（调试器连接/能力/采流健康）与 `useUiStore`（主题/密度/弹窗/提示）。
 - **零 React 抖动的高频通道**：65,536 组示波器环形缓存（`WaveformRingBuffer`）、指令覆盖率表与 SystemView 事件归档驻留在 [`src/services/telemetryBus.ts`](../src/services/telemetryBus.ts)，由 Canvas `requestAnimationFrame` 与分帧订阅器（`useFrameValue`）按需拉取，避免 5 kHz 采流阻塞 React 主树。
-- **多屏双向同步**：[`src/services/windowSync.ts`](../src/services/windowSync.ts) 通过 `BroadcastChannel` 向独立弹出的 Tauri 原生窗口同步整包状态（保留栈帧引用一致性），并由 [`src/controllers/popoutController.ts`](../src/controllers/popoutController.ts) 承接 22 项副屏交互 RPC。
+- **多屏双向同步**。[windowSync.ts](../src/services/windowSync.ts) 通过 BroadcastChannel 同步浏览器和 Tauri 窗口，按主窗口、工作区和分离实例区分消息。子窗口就绪后，[dockController.ts](../src/workbench/dockController.ts) 保存标签位置和面板状态。主窗口通过 [popoutController.ts](../src/controllers/popoutController.ts) 执行受支持的调试操作。
 
 ### 2.3 安全与防误操作边界
 
@@ -104,7 +106,7 @@ probex-insight/
   - `session/riscvDebug.ts` 处理寄存器、内存、触发器和原生停机采集。`session/targetControl.ts` 处理源码单步和步出。
   - `session/capture.ts` 管理周期采样及流帧，`session/rtt.ts` 解析 RTT 环形缓冲区并读写 SystemView 通道。
   - `transport/` 分别实现 WebUSB、WebSocket 和 Tauri USB，接口与会话类型集中在 `probeTypes.ts`。`probexProtocol.ts` 统一导出 `protocol/` 下的帧格式、控制命令、架构协议和模板。
-- 桌面 GDB 仅接受明确指定的 `RISCV_RV32`。工作台仍可离线解析 ARM ELF，通用协议层保留 CoreSight 编解码和虚拟设备兼容逻辑。生产客户端在连接和发送帧时都执行目标能力校验。
+- 桌面 GDB 接受 `RISCV_RV32` 与 `ARM_CORTEX_M`（ARM 路径通过 `ap`/`clock_hz` 选择 CoreSight MEM-AP 与时钟，使用核心寄存器批处理、内存读写、FPB/DWT 断点观察点与 DHCSR/DFSR 控制）。Cortex-M 工作台控制、内存、寄存器、断点与编程统一经 Rust `probex-cortex` 引擎与状态机；通用协议层保留 CoreSight 编解码和虚拟设备兼容逻辑，生产客户端在连接和发送帧时执行目标能力校验。
 - `tests/fixtures/` 包含 MCU 模拟器、合成 RTOS 事件和虚拟探针。应用导入该目录时 Vite 会报错。测试固件需要模拟时使用 `VirtualSession`，验证目标限制时使用生产客户端。
 - `mcpController.ts` 管理本机服务生命周期与请求调度，`mcpActions.ts` 执行命令，`mcpState.ts` 定义状态和接口。LAN 继续禁用。
 - 浏览器中的行表、调试信息和 CFI 解析共用 `dwarfReader.ts`。桌面端使用 gimli。`tests/engine.test.ts` 和 `src-tauri/src/debug_image/freertos.rs` 读取同一份 `Os-dwarf4.elf` 和 `src-tauri/tests/fixtures/rv32-debug.json`，核对源码位置、调用者栈指针、返回地址及直接变量位置。复合表达式不能只取第一个操作作为直接位置。

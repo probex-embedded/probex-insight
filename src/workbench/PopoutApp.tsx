@@ -1,22 +1,37 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { IDockviewPanelProps } from 'dockview-react';
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useI18n, workspaceNotice } from '../i18n';
-import { startPopoutWindowSyncClient } from '../services/windowSync';
+import { returnPopoutPanel, startPopoutWindowSyncClient } from '../services/windowSync';
 import { useDebugStore, useSessionStore, useUiStore } from '../stores';
 import { getThemeById } from '../theme/themes';
-import { Badge } from '../ui';
+import { Badge, Button } from '../ui';
 import { getPanelDefinition, PanelId } from './panelRegistry';
 
 interface PopoutAppProps {
   panelId: PanelId;
   title: string;
   params?: Record<string, unknown>;
+  detachId?: string;
 }
 
-export const PopoutApp: React.FC<PopoutAppProps> = ({ panelId, title, params }) => {
-  const { locale } = useI18n();
+export const PopoutApp: React.FC<PopoutAppProps> = ({ panelId, title, params, detachId }) => {
+  const { locale, t } = useI18n();
+  const [returning, setReturning] = useState(false);
+  const [returnError, setReturnError] = useState<string | null>(null);
+  const dockBack = async () => {
+    setReturning(true);
+    setReturnError(null);
+    try {
+      if (!await returnPopoutPanel()) setReturnError(t('dock.returnFailed'));
+    } catch (error) {
+      setReturnError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setReturning(false);
+    }
+  };
   const diskNotice = useUiStore((s) => s.diskNotice);
+  const errorBanner = useUiStore((s) => s.errorBanner);
   const reason = useDebugStore((s) => s.stopLabel);
   const lost = useDebugStore((s) => !!s.disconnectedSnapshot);
   const core = useSessionStore((s) => s.activeCoreIndex);
@@ -58,17 +73,29 @@ export const PopoutApp: React.FC<PopoutAppProps> = ({ panelId, title, params }) 
           <span className="text-xs font-semibold text-oz-text truncate">{title}</span>
           <Badge tone="neutral">Pop-out</Badge>
         </div>
-        <Badge tone={status === 'running' ? 'success' : status === 'fault' ? 'danger' : 'warning'}>
-          {attached && 'CPU' + core + ' · '}
-          {lost
-            ? workspaceNotice(locale, '连接丢失 · 只读')
-            : status === 'halted' && reason
-              ? workspaceNotice(locale, reason)
-              : !attached
-                ? workspaceNotice(locale, '未连接')
-                : status.toUpperCase()}
-        </Badge>
+        <div className="flex shrink-0 items-center gap-1">
+          {detachId && (
+            <Button size="xs" variant="secondary" onClick={() => void dockBack()} disabled={returning}>
+              {t('dock.return')}
+            </Button>
+          )}
+          <Badge tone={status === 'running' ? 'success' : status === 'fault' ? 'danger' : 'warning'}>
+            {attached && 'CPU' + core + ' · '}
+            {lost
+              ? workspaceNotice(locale, '连接丢失 · 只读')
+              : status === 'halted' && reason
+                ? workspaceNotice(locale, reason)
+                : !attached
+                  ? workspaceNotice(locale, '未连接')
+                  : status.toUpperCase()}
+          </Badge>
+        </div>
       </header>
+      {(returnError || errorBanner) && (
+        <div role="alert" className="text-xs px-3 py-1 text-oz-danger-text border-b border-oz-border">
+          {returnError ?? workspaceNotice(locale, errorBanner!)}
+        </div>
+      )}
       {diskNotice && (
         <div role="status" className="text-xs px-3 py-1 text-oz-muted border-b border-oz-border">
           {workspaceNotice(locale, diskNotice)}

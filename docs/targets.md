@@ -4,6 +4,37 @@ ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **
 
 ---
 
+## Cortex-M 支持（模型 / 目录 / 实板状态）
+
+Cortex-M 支持分为三类，界面与文档明确区分，**尚未在真实 Cortex-M 板卡与厂商 DFP 包上完成实板验证**：
+
+- **模型验证（`model`）**：内置目录/模型条目及 `STM32F103ZET6`（Cortex-M3、512 KiB Flash、64 KiB SRAM、2 KiB 擦除页）路径。STM32F1 路径在附加后校验 `DBGMCU_IDCODE` 与 Flash 容量（器件 ID `0x414`），使用 `ProbeX-STM32F1-2K.FLM` 执行解锁、按页擦除、编程与回读校验；算法加载前校验 SHA-256。ELF Flash 段按 2 KiB 页规划，SRAM 段单独写入，越界/重叠镜像在擦除前拒绝。该路径已通过 TS 单测、Rust mock HIL 与状态机测试，**待实板验证**。
+- **仅目录（`catalog`）**：从用户导入的 CMSIS DFP/J-Link 包解析出的器件。目标选择器与 DFP 包面板显示“仅目录 / 待实板”标记；导入包保留原始 Flash 算法、脚本与版本信息，编程前校验 CPUID 身份、TrustZone/安全状态与 Secure Flash 归属。**待厂商包与实板验证**。
+- **已验证（`verified`）**：当前没有任何 Cortex-M 条目标记为已验证。
+
+### 内置 Cortex-M 烧录流程
+
+在 WebUI 或 Desktop 的目标选择器中打开 **Cortex-M / DFP…**，选择内置算法。当前包含 6,814 条器件与处理器记录，均可直接选择，无需另行提供 DFP。多核器件按处理器分别计数，全部标为模型验证。
+
+1. 搜索厂商、系列、型号、处理器或 AP。可选 TrustZone 内核需明确选择当前安全状态。
+2. 对同一处理器、AP 和安全状态下的多个独立区域，可选 **按地址自动选择**。例如 MKE14Z128VLH7 可同时写入从 `0x00000000` 开始的程序区和从 `0x10000000` 开始的数据区。手动指定算法时，所有镜像段必须在该算法覆盖范围内。同地址的多种 Flash 和板载外部存储需要明确选择板上对应的算法。切换 AP 后请重新选择处理器。
+3. 连接探针并停止采样。加载 ELF，或在硬件面板的“其他烧录选项”中选择 HEX、BIN。BIN 需要核对起始地址。单段可跨越连续区域，分散的镜像段可以跳过空洞。任何一段落入空洞、命中多个算法或同时使用同一物理存储的两个地址视图，都会在烧录前被拒绝。
+4. 核对文件、范围、目标、AP 和算法后确认。引擎完成烧录和校验后重新连接，复位暂停并恢复调试资源。纯 RAM 下载仍走 RAM 写入和校验流程。
+
+引擎会先检查所有涉及区域的地址、擦除几何和工作区配置，再在同一调试会话中依次擦除、写入和校验。运行中取消或目标报错会停止后续区域，已经写入的内容不会回滚。重新烧录前请检查目标状态。
+
+WebUSB 烧录的构建和浏览器要求见[双端验证说明](web-parity.md)。Desktop 另支持安装外部厂商包。
+
+已接入的 Cortex-M 调试能力（Rust 引擎 + 模型/Mock HIL 验证）：
+
+- **调试与烧录引擎**：`probex-cortex` 驱动 AP 安全视图映射（AHB3/AHB5/AXI/APB CSW 安全位、AP IDR 类型）、TrustZone 双视图寄存器读取与恢复、DSCSR 当前安全态、Secure Flash 归属检查、DFP 动态算法序列与查询（截止时间/取消/断开中止）、Flash 进度与取消、FLM 前后 FPU/Helium 寄存器与 M7 缓存维护、ES/CSW 还原。
+- **内核差异**：Cortex-M0/M0+ 无 DWT 数据观察点、M23 受限观察点槽位、M33/M35P/M42/M52/M55/M85/STAR-MC1/2/3 CPUID 身份与架构/TrustZone/FPU/DSP/Helium/Cache 能力模型。
+- **统一调试路径**：内核 Halt/Resume/Step/Reset-Halt、寄存器读写、内存读写、FPB 断点、DWT 观察点、AP 选择与多核切换/停驻均经 Rust 引擎；内置 GDB RSP 支持 `ARM_CORTEX_M`（寄存器、内存、FPB/DWT 断点观察点、step/continue、线程视图）；MCP 支持 ARM 会话、单步、硬件断点/观察点目标、内存/表达式查询与 RAM 恢复。
+- **观测链路**：ARM RTT 上下行、Live Watch/周期采样、SWO/ITM 目标侧初始化（`swo <cpu_hz> <baud_hz>` 初始化脚本）、串口/Semihosting 字节流进入 SWO/ITM 解码存储链路（Halt 时捕获 BKPT 0xAB）。
+- **未完成 / 待实板**：真实 ProbeX 固件下的 Cortex-M SWO 硬件线采集、厂商 DFP 包全流程（多核处理器分组与真实 FLM/DFP 序列）、真实目标 TrustZone 安全调试解锁与 Secure Flash 编程。所有上述条目在实板通过前保持“模型/待实板”标注，不写入已验证记录。
+
+---
+
 ## 1. 支持的 SoC 系列与开发板
 
 | 芯片系列 | 内核数 | 内核 ISA（按厂商 `coreArch` 规范化） | 内置开发板 | 内存映射 | 下载与复位 |
@@ -35,6 +66,27 @@ ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **
 
 - 硬件固定非缓存的 `ILM`、`DLM`、`AHB SRAM` 默认允许运行态 SBA 实时采样（Live Watch / SignalWave）；
 - 受 PMA 配置影响的 `AXI` / `Shared` / `APB` 等区域运行态默认禁止后台 SBA 读取，需停机经 Program Buffer 读取，或由 ELF `.noncacheable*` 段显式声明。
+
+### 1.2 HPM6300 和 HPM6700 双 XPI 下载
+
+WebUI 和 Desktop 支持目录中的 HPM63xx、HPM67xx 芯片。板卡配置覆盖 `hpm6300evk`、`hpm6750evk`、`hpm6750evk2` 和 `hpm6750evkmini`。CLI 和 GDB 使用同一组板卡配置。双 XPI 路径已通过模拟测试，仍待实板验证。
+
+| 区域 | 映射起址 | 控制器 | 配置 |
+| --- | --- | --- | --- |
+| XPI0 | `0x80000000` | `0xF3040000` | 沿用目标参数和板载容量限制 |
+| XPI1 | `0x90000000` | `0xF3044000` | 可选外接 NOR，独立自动探测，软件窗口上限 32 MiB |
+
+WebUI 和 Desktop 首次选择双控制器芯片或开发板时只勾选 XPI0。勾选框决定允许烧录的窗口，点击名称切换参数页。两个控制器独立保存参数。ELF 预览会提示未勾选的窗口，整笔下载在擦除前中止。更改窗口或参数后需重新确认下载。如果双窗口目标的已保存配置无效，请重新勾选并保存。
+
+镜像按物理加载地址分区，各区依次复用同一份加载器。只写 XPI0 时无需连接 XPI1。跨区镜像在首次擦除前探测两颗 NOR，地址空洞、无响应或容量不足会中止下载。已完成的擦写无法自动回滚。XPI0 的自定义参数只应用于 XPI0。可选区域由 [xpi-secondary.json](../src-tauri/vendor/probex-host-tools/crates/probex-targets/xpi-secondary.json) 定义。
+
+CLI 可用 `probex-cli --device hpm6300evk flash app.elf`，也支持 Intel HEX。单独写入 XPI1 的 BIN 文件时指定 `--base 0x90000000`。多段下载强制回读校验。Desktop 的 [GDB 下载](gdb-vflash.md) 要求 4 KiB 擦除扇区，按 GDB 请求重建擦除扇区。
+
+### 1.3 HPM5E00 混合模式与 Cortex-M 地址别名
+
+HPM5E00 芯片和 HPM5E00EVK 默认同时勾选 XPI0（`0x80000000`）与 XPI0 Hybrid（`0xB0000000`）。两者共享 `0xF3000000` 控制器及同一组配置字。可按镜像的加载地址使用任一窗口，也可只勾选一个。单次下载混用这两个窗口会在擦除前中止。
+
+对于支持可选 TrustZone 的 Cortex-M 目标，先选择与芯片实际配置匹配的安全状态。按地址自动选择只在同一 AP 和安全状态内匹配算法。对目录明确标注为同一物理区域的多个地址别名，每次下载只能使用一个别名。
 
 ---
 

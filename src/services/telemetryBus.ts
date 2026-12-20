@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { createStore } from 'zustand/vanilla';
 import { scopeLayout } from '../engine/watchTypes';
 import { instructionAt } from '../engine/instructionIndex';
 import { TraceArchive } from '../engine/traceArchive';
@@ -31,6 +32,7 @@ class TelemetryBus {
   pcSampleCounts: Map<string, PcSampleBucket> = new Map();
 
   bpHwSlotMap: Map<string, number> = new Map();
+  bpExtraSlots: Map<string, number[]> = new Map();
   bpHwSlotCounter = 1;
 
   packetIdSeq = 1;
@@ -46,7 +48,11 @@ class TelemetryBus {
 
   executingStep = false;
   switchingCore = false;
-  controlPending = 0;
+  // A stop can be reported before its register snapshot is ready. Expose
+  // the same counter the command dispatcher checks, without publishing samples.
+  readonly pendingControls = createStore<number>(() => 0);
+  get controlPending() { return this.pendingControls.getState(); }
+  set controlPending(count: number) { this.pendingControls.setState(count); }
   controlEpoch = 0;
   get backgroundPaused() {
     return this.executingStep || this.controlPending > 0;

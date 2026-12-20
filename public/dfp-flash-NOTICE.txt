@@ -1,0 +1,1277 @@
+Flash programming algorithms | batches 05-08
+
+The original Flash loaders are distributed unmodified. Their respective
+licenses and notices follow. ProbeX Insight's source license does not
+replace the terms of these independent components.
+
+Sources and target packs
+------------------------
+337  Keil.EFM32Gxxx_DFP.1.4.0.pack  https://www.keil.com/pack/Keil.EFM32Gxxx_DFP.1.4.0.pack
+338  Keil.EFM32HGxxx_DFP.1.4.0.pack  https://www.keil.com/pack/Keil.EFM32HGxxx_DFP.1.4.0.pack
+339  Keil.EFM32JG12B_DFP.1.1.0.pack  https://www.keil.com/pack/Keil.EFM32JG12B_DFP.1.1.0.pack
+340  Keil.EFM32JG1B_DFP.1.2.0.pack  https://www.keil.com/pack/Keil.EFM32JG1B_DFP.1.2.0.pack
+341  Keil.EFM32LGxxx_DFP.1.6.0.pack  https://www.keil.com/pack/Keil.EFM32LGxxx_DFP.1.6.0.pack
+342  Keil.EFM32PG12B_DFP.1.1.0.pack  https://www.keil.com/pack/Keil.EFM32PG12B_DFP.1.1.0.pack
+343  Keil.EFM32PG1B_DFP.1.2.0.pack  https://www.keil.com/pack/Keil.EFM32PG1B_DFP.1.2.0.pack
+344  Keil.EFM32TGxxx_DFP.1.4.0.pack  https://www.keil.com/pack/Keil.EFM32TGxxx_DFP.1.4.0.pack
+345  Keil.EFM32WGxxx_DFP.1.5.0.pack  https://www.keil.com/pack/Keil.EFM32WGxxx_DFP.1.5.0.pack
+346  Keil.EFM32ZGxxx_DFP.1.4.0.pack  https://www.keil.com/pack/Keil.EFM32ZGxxx_DFP.1.4.0.pack
+347  Keil.EFR32BG12P_DFP.1.0.1.pack  https://www.keil.com/pack/Keil.EFR32BG12P_DFP.1.0.1.pack
+348  Keil.EFR32BG1P_DFP.1.1.0.pack  https://www.keil.com/pack/Keil.EFR32BG1P_DFP.1.1.0.pack
+349  Keil.EFR32FG12P_DFP.1.0.1.pack  https://www.keil.com/pack/Keil.EFR32FG12P_DFP.1.0.1.pack
+350  Keil.EFR32MG12P_DFP.1.0.1.pack  https://www.keil.com/pack/Keil.EFR32MG12P_DFP.1.0.1.pack
+351  Keil.EZR32HG_DFP.1.2.0.pack  https://www.keil.com/pack/Keil.EZR32HG_DFP.1.2.0.pack
+352  Keil.EZR32LG_DFP.1.3.0.pack  https://www.keil.com/pack/Keil.EZR32LG_DFP.1.3.0.pack
+353  Keil.EZR32WG_DFP.1.3.0.pack  https://www.keil.com/pack/Keil.EZR32WG_DFP.1.3.0.pack
+355  Keil.FM3Basic_DFP.1.1.1.pack  https://www.keil.com/pack/Keil.FM3Basic_DFP.1.1.1.pack
+356  Keil.FM3HighPerformance_DFP.1.2.1.pack  https://www.keil.com/pack/Keil.FM3HighPerformance_DFP.1.2.1.pack
+357  Keil.FM3LowPower_DFP.1.1.1.pack  https://www.keil.com/pack/Keil.FM3LowPower_DFP.1.1.1.pack
+358  Keil.FM3UltraLowLeak_DFP.1.1.1.pack  https://www.keil.com/pack/Keil.FM3UltraLowLeak_DFP.1.1.1.pack
+360  Keil.Kinetis_K10_DFP.1.3.1.pack  https://www.keil.com/pack/Keil.Kinetis_K10_DFP.1.3.1.pack
+361  Keil.Kinetis_K20_DFP.1.7.1.pack  https://www.keil.com/pack/Keil.Kinetis_K20_DFP.1.7.1.pack
+362  Keil.Kinetis_K30_DFP.1.1.1.pack  https://www.keil.com/pack/Keil.Kinetis_K30_DFP.1.1.1.pack
+364  Keil.Kinetis_K40_DFP.1.1.1.pack  https://www.keil.com/pack/Keil.Kinetis_K40_DFP.1.1.1.pack
+365  Keil.Kinetis_K50_DFP.1.2.1.pack  https://www.keil.com/pack/Keil.Kinetis_K50_DFP.1.2.1.pack
+366  Keil.Kinetis_K60_DFP.1.5.1.pack  https://www.keil.com/pack/Keil.Kinetis_K60_DFP.1.5.1.pack
+368  Keil.Kinetis_KEAxx_DFP.1.3.1.pack  https://www.keil.com/pack/Keil.Kinetis_KEAxx_DFP.1.3.1.pack
+369  Keil.Kinetis_KExx_DFP.1.8.3.pack  https://www.keil.com/pack/Keil.Kinetis_KExx_DFP.1.8.3.pack
+371  Keil.Kinetis_KMxx_DFP.1.4.0.pack  https://www.keil.com/pack/Keil.Kinetis_KMxx_DFP.1.4.0.pack
+376  Keil.LPC1100_DFP.1.4.1.pack  https://www.keil.com/pack/Keil.LPC1100_DFP.1.4.1.pack
+377  Keil.LPC1200_DFP.1.0.2.pack  https://www.keil.com/pack/Keil.LPC1200_DFP.1.0.2.pack
+378  Keil.LPC1300_DFP.1.1.1.pack  https://www.keil.com/pack/Keil.LPC1300_DFP.1.1.1.pack
+382  Keil.LPC4000_DFP.2.2.2.pack  https://www.keil.com/pack/Keil.LPC4000_DFP.2.2.2.pack
+390  Keil.SAM-C_DFP.1.4.3.pack  https://www.keil.com/pack/Keil.SAM-C_DFP.1.4.3.pack
+392  Keil.SAM-L_DFP.1.2.3.pack  https://www.keil.com/pack/Keil.SAM-L_DFP.1.2.3.pack
+397  Keil.SAMD09_DFP.1.0.3.pack  https://www.keil.com/pack/Keil.SAMD09_DFP.1.0.3.pack
+398  Keil.SAMD10_DFP.1.1.3.pack  https://www.keil.com/pack/Keil.SAMD10_DFP.1.1.3.pack
+399  Keil.SAMD11_DFP.1.1.3.pack  https://www.keil.com/pack/Keil.SAMD11_DFP.1.1.3.pack
+400  Keil.SAMD20_DFP.1.1.3.pack  https://www.keil.com/pack/Keil.SAMD20_DFP.1.1.3.pack
+401  Keil.SAMD21_DFP.1.3.2.pack  https://www.keil.com/pack/Keil.SAMD21_DFP.1.3.2.pack
+402  Keil.SAMD51_DFP.1.0.4.pack  https://www.keil.com/pack/Keil.SAMD51_DFP.1.0.4.pack
+403  Keil.SAMDA0_DFP.1.0.3.pack  https://www.keil.com/pack/Keil.SAMDA0_DFP.1.0.3.pack
+404  Keil.SAMDA1_DFP.1.1.3.pack  https://www.keil.com/pack/Keil.SAMDA1_DFP.1.1.3.pack
+405  Keil.SAME51_DFP.1.0.3.pack  https://www.keil.com/pack/Keil.SAME51_DFP.1.0.3.pack
+406  Keil.SAME53_DFP.1.0.3.pack  https://www.keil.com/pack/Keil.SAME53_DFP.1.0.3.pack
+407  Keil.SAME54_DFP.1.0.4.pack  https://www.keil.com/pack/Keil.SAME54_DFP.1.0.4.pack
+408  Keil.SAMG_DFP.1.2.2.pack  https://www.keil.com/pack/Keil.SAMG_DFP.1.2.2.pack
+409  Keil.SAMHA1_DFP.1.1.3.pack  https://www.keil.com/pack/Keil.SAMHA1_DFP.1.1.3.pack
+412  Keil.SAMR21_DFP.1.1.3.pack  https://www.keil.com/pack/Keil.SAMR21_DFP.1.1.3.pack
+413  Keil.SN32F2_DFP.1.0.2.pack  https://www.keil.com/pack/Keil.SN32F2_DFP.1.0.2.pack
+415  Keil.STBlueNRG-1_DFP.1.2.1.pack  https://www.keil.com/pack/Keil.STBlueNRG-1_DFP.1.2.1.pack
+417  Keil.STBlueNRG-LP_DFP.3.0.0.pack  https://www.keil.com/pack/Keil.STBlueNRG-LP_DFP.3.0.0.pack
+422  Keil.TM4C_DFP.1.1.0.pack  https://www.keil.com/pack/Keil.TM4C_DFP.1.1.0.pack
+423  Keil.TMPM0_DFP.1.3.1.pack  https://www.keil.com/pack/Keil.TMPM0_DFP.1.3.1.pack
+424  Keil.TMPM3_DFP.1.4.1.pack  https://www.keil.com/pack/Keil.TMPM3_DFP.1.4.1.pack
+425  Keil.TMPM4_DFP.1.2.1.pack  https://www.keil.com/pack/Keil.TMPM4_DFP.1.2.1.pack
+426  Keil.TXZ3_DFP.1.2.1.pack  https://www.keil.com/pack/Keil.TXZ3_DFP.1.2.1.pack
+427  Keil.ZEUS_DFP.1.0.2.pack  https://www.keil.com/pack/Keil.ZEUS_DFP.1.0.2.pack
+495  SiliconLabs.BGM13_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.BGM13_DFP.5.8.10.pack
+496  SiliconLabs.BGM1_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.BGM1_DFP.5.8.10.pack
+500  SiliconLabs.EFM32PG1B_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFM32PG1B_DFP.5.8.10.pack
+502  SiliconLabs.EFR32BG12P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32BG12P_DFP.5.8.10.pack
+503  SiliconLabs.EFR32BG13P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32BG13P_DFP.5.8.10.pack
+504  SiliconLabs.EFR32BG14P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32BG14P_DFP.5.8.10.pack
+505  SiliconLabs.EFR32BG1B_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32BG1B_DFP.5.8.10.pack
+506  SiliconLabs.EFR32BG1P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32BG1P_DFP.5.8.10.pack
+508  SiliconLabs.EFR32FG12P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32FG12P_DFP.5.8.10.pack
+509  SiliconLabs.EFR32FG13P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32FG13P_DFP.5.8.10.pack
+510  SiliconLabs.EFR32FG14P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32FG14P_DFP.5.8.10.pack
+511  SiliconLabs.EFR32FG14V_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32FG14V_DFP.5.8.10.pack
+512  SiliconLabs.EFR32FG1P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32FG1P_DFP.5.8.10.pack
+513  SiliconLabs.EFR32FG1V_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32FG1V_DFP.5.8.10.pack
+514  SiliconLabs.EFR32MG12P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32MG12P_DFP.5.8.10.pack
+515  SiliconLabs.EFR32MG13P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32MG13P_DFP.5.8.10.pack
+516  SiliconLabs.EFR32MG14P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32MG14P_DFP.5.8.10.pack
+517  SiliconLabs.EFR32MG1B_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32MG1B_DFP.5.8.10.pack
+518  SiliconLabs.EFR32MG1P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32MG1P_DFP.5.8.10.pack
+519  SiliconLabs.EFR32MG1V_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32MG1V_DFP.5.8.10.pack
+521  SiliconLabs.EFR32ZG13P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32ZG13P_DFP.5.8.10.pack
+522  SiliconLabs.EFR32ZG14P_DFP.5.8.10.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.EFR32ZG14P_DFP.5.8.10.pack
+550  SiliconLabs.GeckoPlatform_EFR32ZG13L_DFP.4.4.0.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.GeckoPlatform_EFR32ZG13L_DFP.4.4.0.pack
+551  SiliconLabs.GeckoPlatform_EFR32ZG13S_DFP.4.4.0.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.GeckoPlatform_EFR32ZG13S_DFP.4.4.0.pack
+552  SiliconLabs.GeckoPlatform_EFR32ZG14P_DFP.4.4.0.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.GeckoPlatform_EFR32ZG14P_DFP.4.4.0.pack
+556  SiliconLabs.GeckoPlatform_MGM12_DFP.4.4.0.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.GeckoPlatform_MGM12_DFP.4.4.0.pack
+557  SiliconLabs.GeckoPlatform_MGM13_DFP.4.4.0.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.GeckoPlatform_MGM13_DFP.4.4.0.pack
+558  SiliconLabs.GeckoPlatform_MGM1_DFP.4.4.0.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.GeckoPlatform_MGM1_DFP.4.4.0.pack
+567  SiliconLabs.GeckoPlatform_ZGM13_DFP.4.4.0.pack  https://www.silabs.com/documents/public/cmsis-packs/SiliconLabs.GeckoPlatform_ZGM13_DFP.4.4.0.pack
+023  AnalogDevices.ADuCM410_DFP.1.7.0.pack  https://download.analog.com/tools/EZBoards/ADuCM41x/Releases/AnalogDevices.ADuCM410_DFP.1.7.0.pack
+
+File bindings (source column identifies the binary supplier)
+id	loader	sha256	source	asset	evidence
+337	Flash/EFM32.FLM	840928824014908910ae9bcbad235b9f7b8d5898d5b6a751e0e003218321a9bb	337	algorithms/Inventory/dfp/840928824014908910ae9bcbad235b9f7b8d5898d5b6a751e0e003218321a9bb.flm	Flash/EFM32/EFM32.uvprojx -> EFM32
+338	Flash/EFM32M0P.FLM	a4c8a6e1c7ec72de1834cb595f6964b9070fe74ad44b0439b0b52cc8bdab4f1b	338	algorithms/Inventory/dfp/a4c8a6e1c7ec72de1834cb595f6964b9070fe74ad44b0439b0b52cc8bdab4f1b.flm	Flash/EFM32M0P/EFM32M0P.uvprojx -> EFM32M0P
+339	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	Flash/GECKOS1/GECKOS1.uvprojx -> GECKOS1
+340	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	Flash/GECKOP2/GECKOP2.uvprojx -> GECKOP2
+341	Flash/EFM32LG.FLM	a4d1c73395269f3887bc2430451d98f5cf6699cb943ab80da7726e5665126a71	341	algorithms/Inventory/dfp/a4d1c73395269f3887bc2430451d98f5cf6699cb943ab80da7726e5665126a71.flm	Flash/EFM32LG/EFM32LG.uvprojx -> EFM32LG
+342	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	Flash/GECKOS1/GECKOS1.uvprojx -> GECKOS1
+343	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	Flash/GECKOP2/GECKOP2.uvprojx -> GECKOP2
+344	Flash/EFM32.FLM	840928824014908910ae9bcbad235b9f7b8d5898d5b6a751e0e003218321a9bb	337	algorithms/Inventory/dfp/840928824014908910ae9bcbad235b9f7b8d5898d5b6a751e0e003218321a9bb.flm	Flash/EFM32/EFM32.uvprojx -> EFM32
+345	Flash/EFM32WG.FLM	5c204dea4d9bbed342059342e4ee9c617ed331587e94f7fb90324470aab1a3a5	345	algorithms/Inventory/dfp/5c204dea4d9bbed342059342e4ee9c617ed331587e94f7fb90324470aab1a3a5.flm	Flash/EFM32WG/EFM32WG.uvprojx -> EFM32WG
+346	Flash/EFM32ZG.FLM	1492a954dff0fd1a22cf0a2a78036b6885a40e2d2a1faa32e837eecef1068e34	346	algorithms/Inventory/dfp/1492a954dff0fd1a22cf0a2a78036b6885a40e2d2a1faa32e837eecef1068e34.flm	Flash/EFM32ZG/EFM32ZG.uvprojx -> EFM32ZG
+347	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	Flash/GECKOS1/GECKOS1.uvprojx -> GECKOS1
+348	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	Flash/GECKOP2/GECKOP2.uvprojx -> GECKOP2
+349	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	Flash/GECKOS1/GECKOS1.uvprojx -> GECKOS1
+350	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	Flash/GECKOS1/GECKOS1.uvprojx -> GECKOS1
+351	Flash/EFM32M0P.FLM	a4c8a6e1c7ec72de1834cb595f6964b9070fe74ad44b0439b0b52cc8bdab4f1b	338	algorithms/Inventory/dfp/a4c8a6e1c7ec72de1834cb595f6964b9070fe74ad44b0439b0b52cc8bdab4f1b.flm	Flash/EFM32M0P/EFM32M0P.uvprojx -> EFM32M0P
+352	Flash/EFM32LG.FLM	a4d1c73395269f3887bc2430451d98f5cf6699cb943ab80da7726e5665126a71	341	algorithms/Inventory/dfp/a4d1c73395269f3887bc2430451d98f5cf6699cb943ab80da7726e5665126a71.flm	Flash/EFM32LG/EFM32LG.uvprojx -> EFM32LG
+353	Flash/EFM32WG.FLM	5c204dea4d9bbed342059342e4ee9c617ed331587e94f7fb90324470aab1a3a5	345	algorithms/Inventory/dfp/5c204dea4d9bbed342059342e4ee9c617ed331587e94f7fb90324470aab1a3a5.flm	Flash/EFM32WG/EFM32WG.uvprojx -> EFM32WG
+355	Flash/MB9A310_128.FLM	4bac24f7f9ef0b877891e19500174dfb9c73a2d4d8a6636d975706f2bfe99e14	355	algorithms/Inventory/dfp/4bac24f7f9ef0b877891e19500174dfb9c73a2d4d8a6636d975706f2bfe99e14.flm	Flash/MB9A310/MB9A310.uvproj -> MB9A310_128
+355	Flash/MB9A310_64.FLM	442c510db3c17db398468f46a5b3b5c75ad311d15176a032589185e8f3055501	355	algorithms/Inventory/dfp/442c510db3c17db398468f46a5b3b5c75ad311d15176a032589185e8f3055501.flm	Flash/MB9A310/MB9A310.uvproj -> MB9A310_64
+355	Flash/MB9AB40_128.FLM	b793692ad686fe46ced6af48a7feaa6a53df235df15804639c908623768b933b	355	algorithms/Inventory/dfp/b793692ad686fe46ced6af48a7feaa6a53df235df15804639c908623768b933b.flm	Flash/MB9AB40/MB9AB40.uvproj -> MB9AB40_128
+355	Flash/MB9AB40_256.FLM	15243de5a602428030416853d41b73ca59f38b26843928a4d6d4b59cc416ce98	355	algorithms/Inventory/dfp/15243de5a602428030416853d41b73ca59f38b26843928a4d6d4b59cc416ce98.flm	Flash/MB9AB40/MB9AB40.uvproj -> MB9AB40_256
+355	Flash/MB9AB40_64.FLM	cfeacc5e3b142b24fd922983a9475442071ddf377e25d82dbd9c26ff576137ee	355	algorithms/Inventory/dfp/cfeacc5e3b142b24fd922983a9475442071ddf377e25d82dbd9c26ff576137ee.flm	Flash/MB9AB40/MB9AB40.uvproj -> MB9AB40_64
+355	Flash/MB9BFx01_64.FLM	9f942e8f2a84b4efea5c0effd36395a62b28ee20b7ad5e23a30ed77daf07657d	355	algorithms/Inventory/dfp/9f942e8f2a84b4efea5c0effd36395a62b28ee20b7ad5e23a30ed77daf07657d.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx01_64
+355	Flash/MB9BFx02_128.FLM	cc5374065dc7c4e27b265ba1c9f26d648e41127f4852eec9bc41a12b82429297	355	algorithms/Inventory/dfp/cc5374065dc7c4e27b265ba1c9f26d648e41127f4852eec9bc41a12b82429297.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx02_128
+355	Flash/MB9BFx04_256.FLM	4e3615c75ff4edf0a0da4321eb259eed96c9ceaa15602d85852bfec7e23b825f	355	algorithms/Inventory/dfp/4e3615c75ff4edf0a0da4321eb259eed96c9ceaa15602d85852bfec7e23b825f.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx04_256
+355	Flash/MB9BFx05_384.FLM	8be244fface1080acb64ffe8e162bb7806c70fc98506f5701abf99783164a024	355	algorithms/Inventory/dfp/8be244fface1080acb64ffe8e162bb7806c70fc98506f5701abf99783164a024.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx05_384
+355	Flash/MB9BFx06_512.FLM	baee8828030b09995d2d3b544bf8eaaa41bbdd39f8d921c6440b1ea84b397c07	355	algorithms/Inventory/dfp/baee8828030b09995d2d3b544bf8eaaa41bbdd39f8d921c6440b1ea84b397c07.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx06_512
+356	Flash/MB9BF500_256.FLM	d770969cd273739fdc7d4ba4ab255e0be683eaf2ccd29a9a09a1fa2807ea21f3	356	algorithms/Inventory/dfp/d770969cd273739fdc7d4ba4ab255e0be683eaf2ccd29a9a09a1fa2807ea21f3.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BF500_256
+356	Flash/MB9BFx02_128.FLM	cc5374065dc7c4e27b265ba1c9f26d648e41127f4852eec9bc41a12b82429297	355	algorithms/Inventory/dfp/cc5374065dc7c4e27b265ba1c9f26d648e41127f4852eec9bc41a12b82429297.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx02_128
+356	Flash/MB9BFx04_256.FLM	4e3615c75ff4edf0a0da4321eb259eed96c9ceaa15602d85852bfec7e23b825f	355	algorithms/Inventory/dfp/4e3615c75ff4edf0a0da4321eb259eed96c9ceaa15602d85852bfec7e23b825f.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx04_256
+356	Flash/MB9BFx05_384.FLM	8be244fface1080acb64ffe8e162bb7806c70fc98506f5701abf99783164a024	355	algorithms/Inventory/dfp/8be244fface1080acb64ffe8e162bb7806c70fc98506f5701abf99783164a024.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx05_384
+356	Flash/MB9BFx06_512.FLM	baee8828030b09995d2d3b544bf8eaaa41bbdd39f8d921c6440b1ea84b397c07	355	algorithms/Inventory/dfp/baee8828030b09995d2d3b544bf8eaaa41bbdd39f8d921c6440b1ea84b397c07.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx06_512
+356	Flash/MB9BFx07_768.FLM	7bb66709863e52bd912e28fe7c421451da3682df8d76639c82e9c7c1eb3b00f6	356	algorithms/Inventory/dfp/7bb66709863e52bd912e28fe7c421451da3682df8d76639c82e9c7c1eb3b00f6.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx07_768
+356	Flash/MB9BFx08_1024.FLM	cd7c8de299815c79e9b3c11d1badcf6288156d34380761c763fa00218db82b00	356	algorithms/Inventory/dfp/cd7c8de299815c79e9b3c11d1badcf6288156d34380761c763fa00218db82b00.flm	Flash/MB9BFxxx/MB9BFxxx.uvproj -> MB9BFx08_1024
+357	Flash/MB9AB40_128.FLM	b793692ad686fe46ced6af48a7feaa6a53df235df15804639c908623768b933b	355	algorithms/Inventory/dfp/b793692ad686fe46ced6af48a7feaa6a53df235df15804639c908623768b933b.flm	Flash/MB9AB40/MB9AB40.uvproj -> MB9AB40_128
+357	Flash/MB9AB40_256.FLM	15243de5a602428030416853d41b73ca59f38b26843928a4d6d4b59cc416ce98	355	algorithms/Inventory/dfp/15243de5a602428030416853d41b73ca59f38b26843928a4d6d4b59cc416ce98.flm	Flash/MB9AB40/MB9AB40.uvproj -> MB9AB40_256
+357	Flash/MB9AB40_384.FLM	d4a3b4d8297b7b2ec84164c036c4a5524e090591372224e2df7f9b3b99ec4600	357	algorithms/Inventory/dfp/d4a3b4d8297b7b2ec84164c036c4a5524e090591372224e2df7f9b3b99ec4600.flm	Flash/MB9AB40/MB9AB40.uvproj -> MB9AB40_384
+357	Flash/MB9AB40_512.FLM	bc7e1f5c39e15d2d96f4b0c9e82b58bb1fdcd09dcc0e8dc9f56298d5d0c1df79	357	algorithms/Inventory/dfp/bc7e1f5c39e15d2d96f4b0c9e82b58bb1fdcd09dcc0e8dc9f56298d5d0c1df79.flm	Flash/MB9AB40/MB9AB40.uvproj -> MB9AB40_512
+357	Flash/MB9AB40_64.FLM	cfeacc5e3b142b24fd922983a9475442071ddf377e25d82dbd9c26ff576137ee	355	algorithms/Inventory/dfp/cfeacc5e3b142b24fd922983a9475442071ddf377e25d82dbd9c26ff576137ee.flm	Flash/MB9AB40/MB9AB40.uvproj -> MB9AB40_64
+358	Flash/MB9AF13x_128.FLM	fcd6e62536d07e66896fd4c89673e945c4fd5a68b9ac0887349d89995b638649	358	algorithms/Inventory/dfp/fcd6e62536d07e66896fd4c89673e945c4fd5a68b9ac0887349d89995b638649.flm	Flash/MB9AF13x/MB9AF13x.uvproj -> MB9AF13x_128
+358	Flash/MB9AF13x_64.FLM	f341d9398f025291e1dc3a2294c55b6402854aebebacc24c3600f580f597c919	358	algorithms/Inventory/dfp/f341d9398f025291e1dc3a2294c55b6402854aebebacc24c3600f580f597c919.flm	Flash/MB9AF13x/MB9AF13x.uvproj -> MB9AF13x_64
+360	Flash/MK_P128.FLM	4b1eb0ce83fef9d47be007c382c2bc37ada156fb8c0c3a1c0ea6733aa6a464e8	NXP	algorithms/Nxp/mcux-devices-kinetis/00973556e9e2f59685f2c389d75463e3edfb860f/MK_P128.FLM	BSD-3-Clause (mcux-devices-kinetis)
+360	Flash/MK_P256.FLM	4dc69814a8ac34f34efa5b47df01b3e956e8d2286360aa64f3f450de33569c95	NXP	algorithms/Nxp/mcux-devices-kinetis/9db35ab813a7bdd1bc77065b225ea8abb2dcea7b/MK_P256.FLM	BSD-3-Clause (mcux-devices-kinetis)
+360	Flash/MK_P512.FLM	dd4393e0f100152a532090b272f3e73e55d5c126986d7139d6c32516d3ac6d7f	NXP	algorithms/Nxp/mcux-devices-kinetis/eadbd76130368cdc377b6aaa4eace72eb72b40b1/MK_P512.FLM	BSD-3-Clause (mcux-devices-kinetis)
+360	Flash/MK_P64.FLM	a636f972ca97c790146f6b8037820e85a9115ac11f14a7b4bca76e6bac18360d	NXP	algorithms/Nxp/mcux-devices-kinetis/fe7594e684964cd268380a75678813d97da01b1f/MK_P64.FLM	BSD-3-Clause (mcux-devices-kinetis)
+361	Flash/MK_P128.FLM	4b1eb0ce83fef9d47be007c382c2bc37ada156fb8c0c3a1c0ea6733aa6a464e8	NXP	algorithms/Nxp/mcux-devices-kinetis/00973556e9e2f59685f2c389d75463e3edfb860f/MK_P128.FLM	BSD-3-Clause (mcux-devices-kinetis)
+361	Flash/MK_P256.FLM	4dc69814a8ac34f34efa5b47df01b3e956e8d2286360aa64f3f450de33569c95	NXP	algorithms/Nxp/mcux-devices-kinetis/9db35ab813a7bdd1bc77065b225ea8abb2dcea7b/MK_P256.FLM	BSD-3-Clause (mcux-devices-kinetis)
+361	Flash/MK_P512.FLM	dd4393e0f100152a532090b272f3e73e55d5c126986d7139d6c32516d3ac6d7f	NXP	algorithms/Nxp/mcux-devices-kinetis/eadbd76130368cdc377b6aaa4eace72eb72b40b1/MK_P512.FLM	BSD-3-Clause (mcux-devices-kinetis)
+361	Flash/MK_P64.FLM	a636f972ca97c790146f6b8037820e85a9115ac11f14a7b4bca76e6bac18360d	NXP	algorithms/Nxp/mcux-devices-kinetis/fe7594e684964cd268380a75678813d97da01b1f/MK_P64.FLM	BSD-3-Clause (mcux-devices-kinetis)
+362	Flash/MK_P128.FLM	4b1eb0ce83fef9d47be007c382c2bc37ada156fb8c0c3a1c0ea6733aa6a464e8	NXP	algorithms/Nxp/mcux-devices-kinetis/00973556e9e2f59685f2c389d75463e3edfb860f/MK_P128.FLM	BSD-3-Clause (mcux-devices-kinetis)
+362	Flash/MK_P256.FLM	4dc69814a8ac34f34efa5b47df01b3e956e8d2286360aa64f3f450de33569c95	NXP	algorithms/Nxp/mcux-devices-kinetis/9db35ab813a7bdd1bc77065b225ea8abb2dcea7b/MK_P256.FLM	BSD-3-Clause (mcux-devices-kinetis)
+362	Flash/MK_P512.FLM	dd4393e0f100152a532090b272f3e73e55d5c126986d7139d6c32516d3ac6d7f	NXP	algorithms/Nxp/mcux-devices-kinetis/eadbd76130368cdc377b6aaa4eace72eb72b40b1/MK_P512.FLM	BSD-3-Clause (mcux-devices-kinetis)
+362	Flash/MK_P64.FLM	a636f972ca97c790146f6b8037820e85a9115ac11f14a7b4bca76e6bac18360d	NXP	algorithms/Nxp/mcux-devices-kinetis/fe7594e684964cd268380a75678813d97da01b1f/MK_P64.FLM	BSD-3-Clause (mcux-devices-kinetis)
+364	Flash/MK_P128.FLM	4b1eb0ce83fef9d47be007c382c2bc37ada156fb8c0c3a1c0ea6733aa6a464e8	NXP	algorithms/Nxp/mcux-devices-kinetis/00973556e9e2f59685f2c389d75463e3edfb860f/MK_P128.FLM	BSD-3-Clause (mcux-devices-kinetis)
+364	Flash/MK_P256.FLM	4dc69814a8ac34f34efa5b47df01b3e956e8d2286360aa64f3f450de33569c95	NXP	algorithms/Nxp/mcux-devices-kinetis/9db35ab813a7bdd1bc77065b225ea8abb2dcea7b/MK_P256.FLM	BSD-3-Clause (mcux-devices-kinetis)
+364	Flash/MK_P512.FLM	dd4393e0f100152a532090b272f3e73e55d5c126986d7139d6c32516d3ac6d7f	NXP	algorithms/Nxp/mcux-devices-kinetis/eadbd76130368cdc377b6aaa4eace72eb72b40b1/MK_P512.FLM	BSD-3-Clause (mcux-devices-kinetis)
+364	Flash/MK_P64.FLM	a636f972ca97c790146f6b8037820e85a9115ac11f14a7b4bca76e6bac18360d	NXP	algorithms/Nxp/mcux-devices-kinetis/fe7594e684964cd268380a75678813d97da01b1f/MK_P64.FLM	BSD-3-Clause (mcux-devices-kinetis)
+365	Flash/MK_P128.FLM	4b1eb0ce83fef9d47be007c382c2bc37ada156fb8c0c3a1c0ea6733aa6a464e8	NXP	algorithms/Nxp/mcux-devices-kinetis/00973556e9e2f59685f2c389d75463e3edfb860f/MK_P128.FLM	BSD-3-Clause (mcux-devices-kinetis)
+365	Flash/MK_P256.FLM	4dc69814a8ac34f34efa5b47df01b3e956e8d2286360aa64f3f450de33569c95	NXP	algorithms/Nxp/mcux-devices-kinetis/9db35ab813a7bdd1bc77065b225ea8abb2dcea7b/MK_P256.FLM	BSD-3-Clause (mcux-devices-kinetis)
+365	Flash/MK_P512.FLM	dd4393e0f100152a532090b272f3e73e55d5c126986d7139d6c32516d3ac6d7f	NXP	algorithms/Nxp/mcux-devices-kinetis/eadbd76130368cdc377b6aaa4eace72eb72b40b1/MK_P512.FLM	BSD-3-Clause (mcux-devices-kinetis)
+366	Flash/MK_P256.FLM	4dc69814a8ac34f34efa5b47df01b3e956e8d2286360aa64f3f450de33569c95	NXP	algorithms/Nxp/mcux-devices-kinetis/9db35ab813a7bdd1bc77065b225ea8abb2dcea7b/MK_P256.FLM	BSD-3-Clause (mcux-devices-kinetis)
+366	Flash/MK_P512.FLM	dd4393e0f100152a532090b272f3e73e55d5c126986d7139d6c32516d3ac6d7f	NXP	algorithms/Nxp/mcux-devices-kinetis/eadbd76130368cdc377b6aaa4eace72eb72b40b1/MK_P512.FLM	BSD-3-Clause (mcux-devices-kinetis)
+368	Flash/MKE02Zxxx_P16KB.FLM	9d9da856b03a1b2a2251ba7c37be9c33711383141cd058896af18fb88c7a8203	NXP	algorithms/Nxp/mcux-devices-kinetis/a597d497782a26f46ae51f5cf206f16bf3662656/MKE02Zxxx_P16KB.FLM	BSD-3-Clause (mcux-devices-kinetis)
+368	Flash/MKE02Zxxx_P32KB.FLM	cd2ccbda743e56ea52255a5409b7f88b1582a20eacff776eef835a995925e9ca	NXP	algorithms/Nxp/mcux-devices-kinetis/1f1d1c95a9d0cce3d4f1d7a11bc165955e425afe/MKE02Zxxx_P32KB.FLM	BSD-3-Clause (mcux-devices-kinetis)
+368	Flash/MKE02Zxxx_P64KB.FLM	d6fed5654fb0a9b986ef1b67b8cd739dfff68ce4fb9c6e92134a2d1b4f94bdb0	NXP	algorithms/Nxp/mcux-devices-kinetis/0a32a4a9d540b3a7e35719b995da4191bb137ab5/MKE02Zxxx_P64KB.FLM	BSD-3-Clause (mcux-devices-kinetis)
+368	Flash/MKE04Zxxx_P128KB.FLM	bfe70bf51b1a6cfea7154dde57966cbf1add1ded2ae3fa8476b7ab34567099a3	368	algorithms/Inventory/dfp/bfe70bf51b1a6cfea7154dde57966cbf1add1ded2ae3fa8476b7ab34567099a3.flm	Flash/MKE04Zxxx/MKE04Zxxx.uvproj -> MKE04Zxxx_P128KB
+368	Flash/MKE04Zxxx_P64KB.FLM	5da6dac78ba0363ebdc8b9313d29a2f75d1443e4e5abe6df01a73a0ae98de2d8	368	algorithms/Inventory/dfp/5da6dac78ba0363ebdc8b9313d29a2f75d1443e4e5abe6df01a73a0ae98de2d8.flm	Flash/MKE04Zxxx/MKE04Zxxx.uvproj -> MKE04Zxxx_P64KB
+368	Flash/MKE04Zxxx_P8KB.FLM	d8f6ba7e4a0de4cc92e11c6d80b557c0a3244a4088e40411028d7bdbefdeaa01	368	algorithms/Inventory/dfp/d8f6ba7e4a0de4cc92e11c6d80b557c0a3244a4088e40411028d7bdbefdeaa01.flm	Flash/MKE04Zxxx/MKE04Zxxx.uvproj -> MKE04Zxxx_P8KB
+369	Flash/MKE02Zxxx_P16KB.FLM	9d9da856b03a1b2a2251ba7c37be9c33711383141cd058896af18fb88c7a8203	NXP	algorithms/Nxp/mcux-devices-kinetis/a597d497782a26f46ae51f5cf206f16bf3662656/MKE02Zxxx_P16KB.FLM	BSD-3-Clause (mcux-devices-kinetis)
+369	Flash/MKE02Zxxx_P32KB.FLM	cd2ccbda743e56ea52255a5409b7f88b1582a20eacff776eef835a995925e9ca	NXP	algorithms/Nxp/mcux-devices-kinetis/1f1d1c95a9d0cce3d4f1d7a11bc165955e425afe/MKE02Zxxx_P32KB.FLM	BSD-3-Clause (mcux-devices-kinetis)
+369	Flash/MKE02Zxxx_P64KB.FLM	d6fed5654fb0a9b986ef1b67b8cd739dfff68ce4fb9c6e92134a2d1b4f94bdb0	NXP	algorithms/Nxp/mcux-devices-kinetis/0a32a4a9d540b3a7e35719b995da4191bb137ab5/MKE02Zxxx_P64KB.FLM	BSD-3-Clause (mcux-devices-kinetis)
+371	Flash/MKMP128_1KB.FLM	50dcc634e5dcea935158859830425780503c72a4d206ac38c0efa8d92afa60db	NXP	algorithms/Nxp/mcux-devices-kinetis/f4fc703d6d6c53c9292a874cdd36bd702e3d70ed/MKMP128_1KB.FLM	BSD-3-Clause (mcux-devices-kinetis)
+371	Flash/MKMP64_1KB.FLM	945a98cbbdf9a9367c3f277fab351ed1ce6250ffd6e6095fdd284a588e08cb5f	NXP	algorithms/Nxp/mcux-devices-kinetis/b90eac767ba08a9d73a71f4a4c8437dffcc120e4/MKMP64_1KB.FLM	BSD-3-Clause (mcux-devices-kinetis)
+376	Flash/LPC1xxx_128.FLM	4631ca373f090ebce852aac739ae6305b59c5caf801e3f92df813e0b99d1657a	376	algorithms/Inventory/dfp/4631ca373f090ebce852aac739ae6305b59c5caf801e3f92df813e0b99d1657a.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_128
+376	Flash/LPC1xxx_16.FLM	12dc9377b92fbb920ddc0c8f621b428f2ee14bca094ec8a3765b5e36c39e82e3	376	algorithms/Inventory/dfp/12dc9377b92fbb920ddc0c8f621b428f2ee14bca094ec8a3765b5e36c39e82e3.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_16
+376	Flash/LPC1xxx_24.FLM	1f6138bd7c333907cfcfdc0bbb0171e1fc8f308eff33632973fc2e3995e7525a	376	algorithms/Inventory/dfp/1f6138bd7c333907cfcfdc0bbb0171e1fc8f308eff33632973fc2e3995e7525a.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_24
+376	Flash/LPC1xxx_32.FLM	bb818069dba1ab64d56cfd4802cd075ee91615fc88b3adb911379b543b0d802a	376	algorithms/Inventory/dfp/bb818069dba1ab64d56cfd4802cd075ee91615fc88b3adb911379b543b0d802a.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_32
+376	Flash/LPC1xxx_4.FLM	77e7cd5961eb75000563d988479320fa6193162e6d67be19c7deec305bd73cee	376	algorithms/Inventory/dfp/77e7cd5961eb75000563d988479320fa6193162e6d67be19c7deec305bd73cee.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_4
+376	Flash/LPC1xxx_40.FLM	b0d6f32cbcedf3af61f36123fd319fa1b52e351aa3d143d809a15863776b53b8	376	algorithms/Inventory/dfp/b0d6f32cbcedf3af61f36123fd319fa1b52e351aa3d143d809a15863776b53b8.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_40
+376	Flash/LPC1xxx_48.FLM	52083e25ffaec9946e6ff68abda26dc5103202871f63464ac1a78333a01d8405	376	algorithms/Inventory/dfp/52083e25ffaec9946e6ff68abda26dc5103202871f63464ac1a78333a01d8405.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_48
+376	Flash/LPC1xxx_56.FLM	6757bd316de15f7b8cbf0f3bcf675188711fcc070058f8171362afb162fb98cf	376	algorithms/Inventory/dfp/6757bd316de15f7b8cbf0f3bcf675188711fcc070058f8171362afb162fb98cf.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_56
+376	Flash/LPC1xxx_64.FLM	176d7ee5476d5c62e0d6aa9c67ca586bd1e8bf55b834a86a5327b0ce1e68b534	376	algorithms/Inventory/dfp/176d7ee5476d5c62e0d6aa9c67ca586bd1e8bf55b834a86a5327b0ce1e68b534.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_64
+376	Flash/LPC1xxx_8.FLM	03b2a3125ac29c263835428cebd8e92657e84a36f2a65d73797ca94892912983	376	algorithms/Inventory/dfp/03b2a3125ac29c263835428cebd8e92657e84a36f2a65d73797ca94892912983.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_8
+376	Flash/LPC1xxx_96.FLM	e75d8296634f5aa0a50e3b786928109c69b9a99c794c0fd2c7dc19d72f714b88	376	algorithms/Inventory/dfp/e75d8296634f5aa0a50e3b786928109c69b9a99c794c0fd2c7dc19d72f714b88.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_96
+376	Flash/LPC1xxx_96_160.FLM	ccc75007f3f4db19d3ceab8533c089769ced0c55629d10905fd61ecb3e6a7bb0	376	algorithms/Inventory/dfp/ccc75007f3f4db19d3ceab8533c089769ced0c55629d10905fd61ecb3e6a7bb0.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_96_160
+376	Flash/LPC1xxx_96_32.FLM	5661c489784054dd0160b56456a25841913b35f60e91bcd64a8e9bf293965471	376	algorithms/Inventory/dfp/5661c489784054dd0160b56456a25841913b35f60e91bcd64a8e9bf293965471.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_96_32
+377	Flash/LPC1xxx_128.FLM	4631ca373f090ebce852aac739ae6305b59c5caf801e3f92df813e0b99d1657a	376	algorithms/Inventory/dfp/4631ca373f090ebce852aac739ae6305b59c5caf801e3f92df813e0b99d1657a.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_128
+377	Flash/LPC1xxx_32.FLM	bb818069dba1ab64d56cfd4802cd075ee91615fc88b3adb911379b543b0d802a	376	algorithms/Inventory/dfp/bb818069dba1ab64d56cfd4802cd075ee91615fc88b3adb911379b543b0d802a.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_32
+377	Flash/LPC1xxx_48.FLM	52083e25ffaec9946e6ff68abda26dc5103202871f63464ac1a78333a01d8405	376	algorithms/Inventory/dfp/52083e25ffaec9946e6ff68abda26dc5103202871f63464ac1a78333a01d8405.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_48
+377	Flash/LPC1xxx_64.FLM	176d7ee5476d5c62e0d6aa9c67ca586bd1e8bf55b834a86a5327b0ce1e68b534	376	algorithms/Inventory/dfp/176d7ee5476d5c62e0d6aa9c67ca586bd1e8bf55b834a86a5327b0ce1e68b534.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_64
+377	Flash/LPC1xxx_80.FLM	c681bce15c5f599cce027cd86dc2ea5d7e0a59512183d157e70b9c3bdd98f4c8	377	algorithms/Inventory/dfp/c681bce15c5f599cce027cd86dc2ea5d7e0a59512183d157e70b9c3bdd98f4c8.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_80
+377	Flash/LPC1xxx_96.FLM	e75d8296634f5aa0a50e3b786928109c69b9a99c794c0fd2c7dc19d72f714b88	376	algorithms/Inventory/dfp/e75d8296634f5aa0a50e3b786928109c69b9a99c794c0fd2c7dc19d72f714b88.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_96
+378	Flash/LPC1xxx_16.FLM	12dc9377b92fbb920ddc0c8f621b428f2ee14bca094ec8a3765b5e36c39e82e3	376	algorithms/Inventory/dfp/12dc9377b92fbb920ddc0c8f621b428f2ee14bca094ec8a3765b5e36c39e82e3.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_16
+378	Flash/LPC1xxx_32.FLM	bb818069dba1ab64d56cfd4802cd075ee91615fc88b3adb911379b543b0d802a	376	algorithms/Inventory/dfp/bb818069dba1ab64d56cfd4802cd075ee91615fc88b3adb911379b543b0d802a.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_32
+378	Flash/LPC1xxx_48.FLM	52083e25ffaec9946e6ff68abda26dc5103202871f63464ac1a78333a01d8405	376	algorithms/Inventory/dfp/52083e25ffaec9946e6ff68abda26dc5103202871f63464ac1a78333a01d8405.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_48
+378	Flash/LPC1xxx_64.FLM	176d7ee5476d5c62e0d6aa9c67ca586bd1e8bf55b834a86a5327b0ce1e68b534	376	algorithms/Inventory/dfp/176d7ee5476d5c62e0d6aa9c67ca586bd1e8bf55b834a86a5327b0ce1e68b534.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_64
+378	Flash/LPC1xxx_8.FLM	03b2a3125ac29c263835428cebd8e92657e84a36f2a65d73797ca94892912983	376	algorithms/Inventory/dfp/03b2a3125ac29c263835428cebd8e92657e84a36f2a65d73797ca94892912983.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC1xxx_8
+382	Flash/LPC_IAP_128.FLM	07f8b2dde0c6a27e278beb08507d6ec215661fc156c2b37e83d28a191b81b12e	382	algorithms/Inventory/dfp/07f8b2dde0c6a27e278beb08507d6ec215661fc156c2b37e83d28a191b81b12e.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC_IAP_128
+382	Flash/LPC_IAP_256.FLM	7399f53dca80a199e09812d4d5df027e39029bc671e00db661b712feda2f79b3	382	algorithms/Inventory/dfp/7399f53dca80a199e09812d4d5df027e39029bc671e00db661b712feda2f79b3.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC_IAP_256
+382	Flash/LPC_IAP_512.FLM	c957fe4a3f7c49da671e211e9738c0b95a002ad4e8d16f5a68c46ad09a86447d	382	algorithms/Inventory/dfp/c957fe4a3f7c49da671e211e9738c0b95a002ad4e8d16f5a68c46ad09a86447d.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC_IAP_512
+382	Flash/LPC_IAP_64.FLM	ddf739e325e4cc0aa6980c5a5b0d2bd266e2b16f32006837544673d178e81468	382	algorithms/Inventory/dfp/ddf739e325e4cc0aa6980c5a5b0d2bd266e2b16f32006837544673d178e81468.flm	Flash/LPC_IAP/LPC_IAP.uvproj -> LPC_IAP_64
+390	Flash/ATSAMC_128.FLM	3bb43231d2179d690af51cd9a6748aacbf4b3a22d6eb81d3d786b7599f6d3772	390	algorithms/Inventory/dfp/3bb43231d2179d690af51cd9a6748aacbf4b3a22d6eb81d3d786b7599f6d3772.flm	Flash/ATSAMC/ATSAMC.uvproj -> ATSAMC_128
+390	Flash/ATSAMC_256.FLM	6f27029e126989477a70e789b1d3f522b34e7fa87a0ec4b3d330d9afae38a63d	390	algorithms/Inventory/dfp/6f27029e126989477a70e789b1d3f522b34e7fa87a0ec4b3d330d9afae38a63d.flm	Flash/ATSAMC/ATSAMC.uvproj -> ATSAMC_256
+390	Flash/ATSAMC_32.FLM	b4b3c74ec9e750092e4791d0f95f301b7bca5632915e7e6e5d8196d8122e73af	390	algorithms/Inventory/dfp/b4b3c74ec9e750092e4791d0f95f301b7bca5632915e7e6e5d8196d8122e73af.flm	Flash/ATSAMC/ATSAMC.uvproj -> ATSAMC_32
+390	Flash/ATSAMC_64.FLM	b3b006470d69d0ca51ac068011e5f615a6981a42d9da4488ad7e9d0704a87b45	390	algorithms/Inventory/dfp/b3b006470d69d0ca51ac068011e5f615a6981a42d9da4488ad7e9d0704a87b45.flm	Flash/ATSAMC/ATSAMC.uvproj -> ATSAMC_64
+392	Flash/ATSAML21_128.FLM	94f168919e80248fd6a2a644581e565b3e20d30436954b6bdd8972d8384d2865	392	algorithms/Inventory/dfp/94f168919e80248fd6a2a644581e565b3e20d30436954b6bdd8972d8384d2865.flm	Flash/ATSAML21/ATSAML21.uvproj -> ATSAML21_128
+392	Flash/ATSAML21_256.FLM	83910266b29606b370fec2f57783d733025f583e5ba47075df2c96ef0e50a821	392	algorithms/Inventory/dfp/83910266b29606b370fec2f57783d733025f583e5ba47075df2c96ef0e50a821.flm	Flash/ATSAML21/ATSAML21.uvproj -> ATSAML21_256
+392	Flash/ATSAML21_32.FLM	3797b620bccf11e8e4063c23b47abfad85fe8cf3b3125a114d7f9bede9f51e49	392	algorithms/Inventory/dfp/3797b620bccf11e8e4063c23b47abfad85fe8cf3b3125a114d7f9bede9f51e49.flm	Flash/ATSAML21/ATSAML21.uvproj -> ATSAML21_32
+392	Flash/ATSAML21_64.FLM	8db61bddbfde29a4650dd82166252b79c2065da9ea04a91afe099d278d14711c	392	algorithms/Inventory/dfp/8db61bddbfde29a4650dd82166252b79c2065da9ea04a91afe099d278d14711c.flm	Flash/ATSAML21/ATSAML21.uvproj -> ATSAML21_64
+392	Flash/ATSAML22_128.FLM	eae9a96ae9d1ca47b99a6905931ac1ba01581c4bc0d88fe081b29f8a1022a644	392	algorithms/Inventory/dfp/eae9a96ae9d1ca47b99a6905931ac1ba01581c4bc0d88fe081b29f8a1022a644.flm	Flash/ATSAML22/ATSAML22.uvproj -> ATSAML22_128
+392	Flash/ATSAML22_256.FLM	a8b9f2f3cc76cce30f4e677da3cc74e2677da6adc7b1b03c46183770854a281a	392	algorithms/Inventory/dfp/a8b9f2f3cc76cce30f4e677da3cc74e2677da6adc7b1b03c46183770854a281a.flm	Flash/ATSAML22/ATSAML22.uvproj -> ATSAML22_256
+392	Flash/ATSAML22_64.FLM	d063ec7bb3241b8833cbfbd59c5af2203f0b7e52059378f8e02614b4d568e6f2	392	algorithms/Inventory/dfp/d063ec7bb3241b8833cbfbd59c5af2203f0b7e52059378f8e02614b4d568e6f2.flm	Flash/ATSAML22/ATSAML22.uvproj -> ATSAML22_64
+397	Flash/ATSAMD09_16.FLM	c976bae2448e3b01f4af6720715ee49eec7e1316ef0b64995176c1bb1e01dff2	397	algorithms/Inventory/dfp/c976bae2448e3b01f4af6720715ee49eec7e1316ef0b64995176c1bb1e01dff2.flm	Flash/ATSAMD09/ATSAMD09.uvproj -> ATSAMD09_16
+397	Flash/ATSAMD09_8.FLM	34287d952f3de24eecf07efe52ff572afe6589af4e193e2f2f46396b9ce77e83	397	algorithms/Inventory/dfp/34287d952f3de24eecf07efe52ff572afe6589af4e193e2f2f46396b9ce77e83.flm	Flash/ATSAMD09/ATSAMD09.uvproj -> ATSAMD09_8
+398	Flash/ATSAMD10_16.FLM	b5c7ebcee87249912fcebefef5056f6ab7ef928545a4173d7ab04445b9c17c12	398	algorithms/Inventory/dfp/b5c7ebcee87249912fcebefef5056f6ab7ef928545a4173d7ab04445b9c17c12.flm	Flash/ATSAMD10/ATSAMD10.uvproj -> ATSAMD10_16
+398	Flash/ATSAMD10_8.FLM	b6ac2769444e10cae04d7f441f1448e5f648afda3a90742f19ec2ab43af8984c	398	algorithms/Inventory/dfp/b6ac2769444e10cae04d7f441f1448e5f648afda3a90742f19ec2ab43af8984c.flm	Flash/ATSAMD10/ATSAMD10.uvproj -> ATSAMD10_8
+399	Flash/ATSAMD11_16.FLM	b5bf17d24d191eb71c9d414dde0e2701d5a6748f83231d7a0c1601e643ff909a	399	algorithms/Inventory/dfp/b5bf17d24d191eb71c9d414dde0e2701d5a6748f83231d7a0c1601e643ff909a.flm	Flash/ATSAMD11/ATSAMD11.uvproj -> ATSAMD11_16
+399	Flash/ATSAMD11_8.FLM	cdb386240c8fe5d3f5a2ad06a57b9137442d4a9e86fbde48d2b86a15d944e767	399	algorithms/Inventory/dfp/cdb386240c8fe5d3f5a2ad06a57b9137442d4a9e86fbde48d2b86a15d944e767.flm	Flash/ATSAMD11/ATSAMD11.uvproj -> ATSAMD11_8
+400	Flash/ATSAMD20_128.FLM	f83dfbd57723ec8e168901556f675e82c6af4365c4a7b380fd7d640675df87dc	400	algorithms/Inventory/dfp/f83dfbd57723ec8e168901556f675e82c6af4365c4a7b380fd7d640675df87dc.flm	Flash/ATSAMD20/ATSAMD20.uvproj -> ATSAMD20_128
+400	Flash/ATSAMD20_16.FLM	cb3b3f4761dfe53b675addf03b3325a599001a97493c216cd2d9056638cb8c3e	400	algorithms/Inventory/dfp/cb3b3f4761dfe53b675addf03b3325a599001a97493c216cd2d9056638cb8c3e.flm	Flash/ATSAMD20/ATSAMD20.uvproj -> ATSAMD20_16
+400	Flash/ATSAMD20_256.FLM	5da81b0b1097d69a4a7cca37a13f3d4bdf17fa127c1aa7f5b37b118b1948eef6	400	algorithms/Inventory/dfp/5da81b0b1097d69a4a7cca37a13f3d4bdf17fa127c1aa7f5b37b118b1948eef6.flm	Flash/ATSAMD20/ATSAMD20.uvproj -> ATSAMD20_256
+400	Flash/ATSAMD20_32.FLM	b3db0212f007c1dba482353411a386a81475afa90a1d345332fef2d4e89bf19b	400	algorithms/Inventory/dfp/b3db0212f007c1dba482353411a386a81475afa90a1d345332fef2d4e89bf19b.flm	Flash/ATSAMD20/ATSAMD20.uvproj -> ATSAMD20_32
+400	Flash/ATSAMD20_64.FLM	ba77f0a2328983c118a55dbd0c40da4a6047519a03a7e6e278ae2eefd0c5d5e1	400	algorithms/Inventory/dfp/ba77f0a2328983c118a55dbd0c40da4a6047519a03a7e6e278ae2eefd0c5d5e1.flm	Flash/ATSAMD20/ATSAMD20.uvproj -> ATSAMD20_64
+401	Flash/ATSAMD21_128.FLM	67e345a3904c850550fec31b457c6174ffc48a71713b9e21e61b45fbd20bb916	401	algorithms/Inventory/dfp/67e345a3904c850550fec31b457c6174ffc48a71713b9e21e61b45fbd20bb916.flm	Flash/ATSAMD21/ATSAMD21.uvprojx -> ATSAMD21_128
+401	Flash/ATSAMD21_256.FLM	aa9433e48c3a194ae95d138faba184ae90a816ff4cc9cecd87338a5a49888984	401	algorithms/Inventory/dfp/aa9433e48c3a194ae95d138faba184ae90a816ff4cc9cecd87338a5a49888984.flm	Flash/ATSAMD21/ATSAMD21.uvprojx -> ATSAMD21_256
+401	Flash/ATSAMD21_32.FLM	a33498c5b1805b8cef7da29ecfac95409d74e6094639cd2fa37d3088bc6df29c	401	algorithms/Inventory/dfp/a33498c5b1805b8cef7da29ecfac95409d74e6094639cd2fa37d3088bc6df29c.flm	Flash/ATSAMD21/ATSAMD21.uvprojx -> ATSAMD21_32
+401	Flash/ATSAMD21_64.FLM	93cfd29a42768312922af68fd7559cc1d79c7ed117c724d2fb0790fa272799ff	401	algorithms/Inventory/dfp/93cfd29a42768312922af68fd7559cc1d79c7ed117c724d2fb0790fa272799ff.flm	Flash/ATSAMD21/ATSAMD21.uvprojx -> ATSAMD21_64
+402	arm_addon/flash/ATSAMD51_1024.FLM	2e1a1eb260109838d5c3a4c9cf7901c834fa373ac5467f2a5701b0817a280d7f	402	algorithms/Inventory/dfp/2e1a1eb260109838d5c3a4c9cf7901c834fa373ac5467f2a5701b0817a280d7f.flm	arm_addon/flash/ATSAMD51/ATSAMD51.uvprojx -> ATSAMD51_1024
+402	arm_addon/flash/ATSAMD51_256.FLM	ad8c1718ee008976de192ab0a779bd06be21a92ecb91de542c1af4af08f5a205	402	algorithms/Inventory/dfp/ad8c1718ee008976de192ab0a779bd06be21a92ecb91de542c1af4af08f5a205.flm	arm_addon/flash/ATSAMD51/ATSAMD51.uvprojx -> ATSAMD51_256
+402	arm_addon/flash/ATSAMD51_512.FLM	a882b0a31e1872e2d8d79b8480e8970f6c303bf7e5513bd3f2ab77628553b35c	402	algorithms/Inventory/dfp/a882b0a31e1872e2d8d79b8480e8970f6c303bf7e5513bd3f2ab77628553b35c.flm	arm_addon/flash/ATSAMD51/ATSAMD51.uvprojx -> ATSAMD51_512
+403	Flash/ATSAMDA0_16.FLM	8ff6c69eeb7ccf6bd41186b2704716cc9eb1ef85b40b66dab704c164f516535b	403	algorithms/Inventory/dfp/8ff6c69eeb7ccf6bd41186b2704716cc9eb1ef85b40b66dab704c164f516535b.flm	Flash/ATSAMDA0/ATSAMDA0.uvproj -> ATSAMDA0_16
+403	Flash/ATSAMDA0_32.FLM	308e19e92a2de1ffec098301119677973a9b0e30ace83609945346c5a549303c	403	algorithms/Inventory/dfp/308e19e92a2de1ffec098301119677973a9b0e30ace83609945346c5a549303c.flm	Flash/ATSAMDA0/ATSAMDA0.uvproj -> ATSAMDA0_32
+403	Flash/ATSAMDA0_64.FLM	ccc6107ea27d410f12c2d5b462f61abb338bb4bbcb44b3a02f12c5d1648eac0f	403	algorithms/Inventory/dfp/ccc6107ea27d410f12c2d5b462f61abb338bb4bbcb44b3a02f12c5d1648eac0f.flm	Flash/ATSAMDA0/ATSAMDA0.uvproj -> ATSAMDA0_64
+404	arm_addon/flash/ATSAMDA1_16.FLM	2b080b8e4e97c8505605c06c690852dd7bdeaf7e59a15154f65acbde11bcb06b	404	algorithms/Inventory/dfp/2b080b8e4e97c8505605c06c690852dd7bdeaf7e59a15154f65acbde11bcb06b.flm	arm_addon/flash/ATSAMDA1/ATSAMDA1.uvproj -> ATSAMDA1_16
+404	arm_addon/flash/ATSAMDA1_32.FLM	74fba295ee257e4cbf8609ae80670126428ad3aa34b0fc85097ba1c82a368622	404	algorithms/Inventory/dfp/74fba295ee257e4cbf8609ae80670126428ad3aa34b0fc85097ba1c82a368622.flm	arm_addon/flash/ATSAMDA1/ATSAMDA1.uvproj -> ATSAMDA1_32
+404	arm_addon/flash/ATSAMDA1_64.FLM	ff3a34dfe77d0d1fb564c8c6d32ab2e9e7a4f9d2abf117cbb1e7f20bcd9c63df	404	algorithms/Inventory/dfp/ff3a34dfe77d0d1fb564c8c6d32ab2e9e7a4f9d2abf117cbb1e7f20bcd9c63df.flm	arm_addon/flash/ATSAMDA1/ATSAMDA1.uvproj -> ATSAMDA1_64
+405	arm_addon/flash/ATSAME51_1024.FLM	dfe37c0f679bae3d8cfe54fb6e829d1ac53bd965418c8048717d0f8c3e84630d	405	algorithms/Inventory/dfp/dfe37c0f679bae3d8cfe54fb6e829d1ac53bd965418c8048717d0f8c3e84630d.flm	arm_addon/flash/ATSAME51/ATSAME51.uvprojx -> ATSAME51_1024
+405	arm_addon/flash/ATSAME51_256.FLM	f46c1cfca0007f071fe2eeb7b517c387b55e0b3a0612fc663037f19e046a6b80	405	algorithms/Inventory/dfp/f46c1cfca0007f071fe2eeb7b517c387b55e0b3a0612fc663037f19e046a6b80.flm	arm_addon/flash/ATSAME51/ATSAME51.uvprojx -> ATSAME51_256
+405	arm_addon/flash/ATSAME51_512.FLM	60b12e29b3abd247653755f1a70a9b98bd003f42856cbf1df7893c87c7b17821	405	algorithms/Inventory/dfp/60b12e29b3abd247653755f1a70a9b98bd003f42856cbf1df7893c87c7b17821.flm	arm_addon/flash/ATSAME51/ATSAME51.uvprojx -> ATSAME51_512
+406	arm_addon/flash/ATSAME53_1024.FLM	dd8a446fec8ae82d12d718aa11f93e8dbce3ec5d18ef342d9a31c8daba9b5bcd	406	algorithms/Inventory/dfp/dd8a446fec8ae82d12d718aa11f93e8dbce3ec5d18ef342d9a31c8daba9b5bcd.flm	arm_addon/flash/ATSAME53/ATSAME53.uvprojx -> ATSAME53_1024
+406	arm_addon/flash/ATSAME53_256.FLM	88d9bde08208094eddb5fadd0d71501af4eb5d42fa4e344041f3b92642418c01	406	algorithms/Inventory/dfp/88d9bde08208094eddb5fadd0d71501af4eb5d42fa4e344041f3b92642418c01.flm	arm_addon/flash/ATSAME53/ATSAME53.uvprojx -> ATSAME53_256
+406	arm_addon/flash/ATSAME53_512.FLM	d5aecfe5682c0b3a0c90712d3a637c2f30ab576de526da624879b26ce0ad998f	406	algorithms/Inventory/dfp/d5aecfe5682c0b3a0c90712d3a637c2f30ab576de526da624879b26ce0ad998f.flm	arm_addon/flash/ATSAME53/ATSAME53.uvprojx -> ATSAME53_512
+407	arm_addon/flash/ATSAME54_1024.FLM	6e6c6e00d1d5e8f261c38cf977760b8fc489cef81f5083f304316585406c2053	407	algorithms/Inventory/dfp/6e6c6e00d1d5e8f261c38cf977760b8fc489cef81f5083f304316585406c2053.flm	arm_addon/flash/ATSAME54/ATSAME54.uvprojx -> ATSAME54_1024
+407	arm_addon/flash/ATSAME54_512.FLM	c16c3b05de176d26a4c6e55ff83a39226a7a8349626ee75eb2d0a39a21e3ddef	407	algorithms/Inventory/dfp/c16c3b05de176d26a4c6e55ff83a39226a7a8349626ee75eb2d0a39a21e3ddef.flm	arm_addon/flash/ATSAME54/ATSAME54.uvprojx -> ATSAME54_512
+408	Flash/ATSAMG_256.FLM	1097c4400265dd675e782a808a3dd548b7859a103c601f87799a14489209dccd	408	algorithms/Inventory/dfp/1097c4400265dd675e782a808a3dd548b7859a103c601f87799a14489209dccd.flm	Flash/ATSAMG/ATSAMG.uvproj -> ATSAMG_256
+408	Flash/ATSAMG_512.FLM	e25757f63b4f528c92d1968ca62c02695e817e3dcd46bfb34a125f3fa85c5c72	408	algorithms/Inventory/dfp/e25757f63b4f528c92d1968ca62c02695e817e3dcd46bfb34a125f3fa85c5c72.flm	Flash/ATSAMG/ATSAMG.uvproj -> ATSAMG_512
+409	samha1a/keil/flash/ATSAMH_16.FLM	4d203b1776b7b2b20ce336f6d1d9053d1b9a3456e3f4653698948bb7c49a7f76	409	algorithms/Inventory/dfp/4d203b1776b7b2b20ce336f6d1d9053d1b9a3456e3f4653698948bb7c49a7f76.flm	samha1a/keil/flash/ATSAMH/ATSAMH.uvproj -> ATSAMH_16
+409	samha1a/keil/flash/ATSAMH_32.FLM	796989bbd2a328b6319ff2b687ca79e831594cf77a7dc4c002d63cbc1ac68241	409	algorithms/Inventory/dfp/796989bbd2a328b6319ff2b687ca79e831594cf77a7dc4c002d63cbc1ac68241.flm	samha1a/keil/flash/ATSAMH/ATSAMH.uvproj -> ATSAMH_32
+409	samha1a/keil/flash/ATSAMH_64.FLM	e268c6260aaf09482483d887dd680d021bdfaaf696c946391853e733914aec74	409	algorithms/Inventory/dfp/e268c6260aaf09482483d887dd680d021bdfaaf696c946391853e733914aec74.flm	samha1a/keil/flash/ATSAMH/ATSAMH.uvproj -> ATSAMH_64
+409	samha1ab/keil/flash/ATSAMH_16.FLM	4d203b1776b7b2b20ce336f6d1d9053d1b9a3456e3f4653698948bb7c49a7f76	409	algorithms/Inventory/dfp/4d203b1776b7b2b20ce336f6d1d9053d1b9a3456e3f4653698948bb7c49a7f76.flm	samha1ab/keil/flash/ATSAMH/ATSAMH.uvproj -> ATSAMH_16
+409	samha1ab/keil/flash/ATSAMH_32.FLM	796989bbd2a328b6319ff2b687ca79e831594cf77a7dc4c002d63cbc1ac68241	409	algorithms/Inventory/dfp/796989bbd2a328b6319ff2b687ca79e831594cf77a7dc4c002d63cbc1ac68241.flm	samha1ab/keil/flash/ATSAMH/ATSAMH.uvproj -> ATSAMH_32
+409	samha1ab/keil/flash/ATSAMH_64.FLM	e268c6260aaf09482483d887dd680d021bdfaaf696c946391853e733914aec74	409	algorithms/Inventory/dfp/e268c6260aaf09482483d887dd680d021bdfaaf696c946391853e733914aec74.flm	samha1ab/keil/flash/ATSAMH/ATSAMH.uvproj -> ATSAMH_64
+409	samha1b/keil/flash/ATSAMH_16.FLM	4d203b1776b7b2b20ce336f6d1d9053d1b9a3456e3f4653698948bb7c49a7f76	409	algorithms/Inventory/dfp/4d203b1776b7b2b20ce336f6d1d9053d1b9a3456e3f4653698948bb7c49a7f76.flm	samha1b/keil/flash/ATSAMH/ATSAMH.uvproj -> ATSAMH_16
+409	samha1b/keil/flash/ATSAMH_32.FLM	796989bbd2a328b6319ff2b687ca79e831594cf77a7dc4c002d63cbc1ac68241	409	algorithms/Inventory/dfp/796989bbd2a328b6319ff2b687ca79e831594cf77a7dc4c002d63cbc1ac68241.flm	samha1b/keil/flash/ATSAMH/ATSAMH.uvproj -> ATSAMH_32
+409	samha1b/keil/flash/ATSAMH_64.FLM	e268c6260aaf09482483d887dd680d021bdfaaf696c946391853e733914aec74	409	algorithms/Inventory/dfp/e268c6260aaf09482483d887dd680d021bdfaaf696c946391853e733914aec74.flm	samha1b/keil/flash/ATSAMH/ATSAMH.uvproj -> ATSAMH_64
+412	Flash/ATSAMR21_128.FLM	9b4ced97f5d33c745a222fdabc03682f088b8a699bf1297cfdd07f3360d336d1	412	algorithms/Inventory/dfp/9b4ced97f5d33c745a222fdabc03682f088b8a699bf1297cfdd07f3360d336d1.flm	Flash/ATSAMR21/ATSAMR21.uvprojx -> ATSAMR21_128
+412	Flash/ATSAMR21_256.FLM	4131ef76ea3e6157d2d661aa38e39829d0534c2b90dd4fe02fdf74d9b03dc114	412	algorithms/Inventory/dfp/4131ef76ea3e6157d2d661aa38e39829d0534c2b90dd4fe02fdf74d9b03dc114.flm	Flash/ATSAMR21/ATSAMR21.uvprojx -> ATSAMR21_256
+412	Flash/ATSAMR21_64.FLM	0a91f93b3da9d5a77710eb1a08d90f9380df78c470cc78056e11b87481834b54	412	algorithms/Inventory/dfp/0a91f93b3da9d5a77710eb1a08d90f9380df78c470cc78056e11b87481834b54.flm	Flash/ATSAMR21/ATSAMR21.uvprojx -> ATSAMR21_64
+413	Flash/SN32F220_16.FLM	5fde6fc571777efed1a7dea99c7cbd1267be2d4269d555e92def1b25dffcd103	413	algorithms/Inventory/dfp/5fde6fc571777efed1a7dea99c7cbd1267be2d4269d555e92def1b25dffcd103.flm	Flash/SN32F240/SN32F240.uvproj -> SN32F220_16
+413	Flash/SN32F230_32.FLM	2e36680cb72804d4382f5e3a467f31f858b647814b30b47418619a4d7f072fce	413	algorithms/Inventory/dfp/2e36680cb72804d4382f5e3a467f31f858b647814b30b47418619a4d7f072fce.flm	Flash/SN32F240/SN32F240.uvproj -> SN32F230_32
+413	Flash/SN32F240_64.FLM	655a026ec49d3eb686c5190fb1e80339081abf4918500846155be20fefc96957	413	algorithms/Inventory/dfp/655a026ec49d3eb686c5190fb1e80339081abf4918500846155be20fefc96957.flm	Flash/SN32F240/SN32F240.uvproj -> SN32F240_64
+415	Flash/STBlueNRG1.FLM	285eca2c53f5844a03e2df5afdf689bf18290777a6e08abe93fb5f726a243068	415	algorithms/Inventory/dfp/285eca2c53f5844a03e2df5afdf689bf18290777a6e08abe93fb5f726a243068.flm	Flash/BlueNRG1/BlueNRG1.uvprojx -> STBlueNRG1
+417	CMSIS/Flash/STBlueNRGLP.FLM	8d2b08f972807c2f67bc97747776b4859f6e5ec03d07658159cac134671dd20e	417	algorithms/Inventory/dfp/8d2b08f972807c2f67bc97747776b4859f6e5ec03d07658159cac134671dd20e.flm	CMSIS/Flash/BlueNRGLPX/BlueNRGLPX.uvprojx -> STBlueNRGLP
+417	CMSIS/Flash/STBlueNRGLPS.FLM	7a5923455a0c1a003afed5a30c60d18716e785c8aa289de4af052ab05fadd97f	417	algorithms/Inventory/dfp/7a5923455a0c1a003afed5a30c60d18716e785c8aa289de4af052ab05fadd97f.flm	CMSIS/Flash/BlueNRGLPX/BlueNRGLPX.uvprojx -> STBlueNRGLPS
+422	Flash/TM4C123_128.FLM	30b5f5b3ea214a9198bac4e609391ff4cf54c0eb0a3ae7a24bf3fd80f870002a	422	algorithms/Inventory/dfp/30b5f5b3ea214a9198bac4e609391ff4cf54c0eb0a3ae7a24bf3fd80f870002a.flm	Flash/TM4C123/TM4C123.uvproj -> TM4C123_128
+422	Flash/TM4C123_256.FLM	bc9db0db9bb6579645de7904573f0b9ad68c3c9c02ca2714ffeb66e902699218	422	algorithms/Inventory/dfp/bc9db0db9bb6579645de7904573f0b9ad68c3c9c02ca2714ffeb66e902699218.flm	Flash/TM4C123/TM4C123.uvproj -> TM4C123_256
+422	Flash/TM4C123_32.FLM	609fd3ba754be5be09b83ea71e2671116b6abfb2a0e48e2ec99b8ad6c1f4d05f	422	algorithms/Inventory/dfp/609fd3ba754be5be09b83ea71e2671116b6abfb2a0e48e2ec99b8ad6c1f4d05f.flm	Flash/TM4C123/TM4C123.uvproj -> TM4C123_32
+422	Flash/TM4C123_64.FLM	3e1de75e5047d22b2b1612dfdca70c93ae9d1bec075f633370760e592b841374	422	algorithms/Inventory/dfp/3e1de75e5047d22b2b1612dfdca70c93ae9d1bec075f633370760e592b841374.flm	Flash/TM4C123/TM4C123.uvproj -> TM4C123_64
+422	Flash/TM4C129_1024.FLM	963d5c4c7d1e97a564967136ac304599f6ec7d298fe3a4049fd0f72063662a0d	422	algorithms/Inventory/dfp/963d5c4c7d1e97a564967136ac304599f6ec7d298fe3a4049fd0f72063662a0d.flm	Flash/TM4C129/TM4C129.uvproj -> TM4C129_1024
+422	Flash/TM4C129_512.FLM	d53a7f51b2a4e3f0baca526fd184fc7c96463c33cf1aa4d47130690842fc2132	422	algorithms/Inventory/dfp/d53a7f51b2a4e3f0baca526fd184fc7c96463c33cf1aa4d47130690842fc2132.flm	Flash/TM4C129/TM4C129.uvproj -> TM4C129_512
+423	Flash/TMPM03x_128.FLM	320c530d8b3df89a7a64cf31eac88fc96746874ef50fefedabc96f0e4495e2c6	423	algorithms/Inventory/dfp/320c530d8b3df89a7a64cf31eac88fc96746874ef50fefedabc96f0e4495e2c6.flm	Flash/TMPM03x/TMPM03x.uvprojx -> TMPM03x_128
+423	Flash/TMPM06x_128.FLM	bcd0e02419ca516b2a89b1c7d0d3ece0bb9d850a36f99740d6bb912220d9ae6e	423	algorithms/Inventory/dfp/bcd0e02419ca516b2a89b1c7d0d3ece0bb9d850a36f99740d6bb912220d9ae6e.flm	Flash/TMPM06x/TMPM06x.uvprojx -> TMPM06x_128
+423	Flash/TMPM07x_64.FLM	076b2ff41d5ce8720220e933a6320afdd14a8384d7a970c3677e02aa10d7ace8	423	algorithms/Inventory/dfp/076b2ff41d5ce8720220e933a6320afdd14a8384d7a970c3677e02aa10d7ace8.flm	Flash/TMPM07x/TMPM07x.uvprojx -> TMPM07x_64
+424	Flash/TMPM33x_128.FLM	f9fe6ecbb313be6edb27e49482491e17e37d75712aeece95d801b25ece5842d2	424	algorithms/Inventory/dfp/f9fe6ecbb313be6edb27e49482491e17e37d75712aeece95d801b25ece5842d2.flm	Flash/TMPM33x/TMPM33x.uvproj -> TMPM33x_128
+424	Flash/TMPM33x_256.FLM	c0bf5b217b9217a4b1907519880e3c1d3b75dea11e225307d1bb575dd4ecf921	424	algorithms/Inventory/dfp/c0bf5b217b9217a4b1907519880e3c1d3b75dea11e225307d1bb575dd4ecf921.flm	Flash/TMPM33x/TMPM33x.uvproj -> TMPM33x_256
+424	Flash/TMPM33x_512.FLM	d4e46190f3403641efab1d6449794daea658e4ab01f80a75a099a5863b42ccb7	424	algorithms/Inventory/dfp/d4e46190f3403641efab1d6449794daea658e4ab01f80a75a099a5863b42ccb7.flm	Flash/TMPM33x/TMPM33x.uvproj -> TMPM33x_512
+424	Flash/TMPM341_256.FLM	f5c289cde0298f14f8924b3aadfd63a64cc98d7e6ea3e202c465ef706025eaf6	424	algorithms/Inventory/dfp/f5c289cde0298f14f8924b3aadfd63a64cc98d7e6ea3e202c465ef706025eaf6.flm	Flash/TMPM341/TMPM341.uvproj -> TMPM341_256
+424	Flash/TMPM341_512.FLM	fc75b790ab627b39af0b058ec97603b70ae1112546bc1c869600a9ec47e05e4f	424	algorithms/Inventory/dfp/fc75b790ab627b39af0b058ec97603b70ae1112546bc1c869600a9ec47e05e4f.flm	Flash/TMPM341/TMPM341.uvproj -> TMPM341_512
+424	Flash/TMPM342_256.FLM	f2f0e3e29e143d2db5e354be957b2c2ba9c12cec37851fce045d5cb46f83d4b2	424	algorithms/Inventory/dfp/f2f0e3e29e143d2db5e354be957b2c2ba9c12cec37851fce045d5cb46f83d4b2.flm	Flash/TMPM342/TMPM342.uvproj -> TMPM342_256
+424	Flash/TMPM343_1024.FLM	7533d235210f8491e6508fb8f69d4a13bfc5951f3cbc9c12eac06cfe5a1507cd	424	algorithms/Inventory/dfp/7533d235210f8491e6508fb8f69d4a13bfc5951f3cbc9c12eac06cfe5a1507cd.flm	Flash/TMPM343/TMPM343.uvproj -> TMPM343_1024
+424	Flash/TMPM343_512.FLM	93eba4a41a1a788a1118647a5a26c3ff08e63de6ae1ee52c64da2a70ee23f9b1	424	algorithms/Inventory/dfp/93eba4a41a1a788a1118647a5a26c3ff08e63de6ae1ee52c64da2a70ee23f9b1.flm	Flash/TMPM343/TMPM343.uvproj -> TMPM343_512
+424	Flash/TMPM343_768.FLM	2d8134e4a4706b80540c109b9a065fb15f83af423107099b29a11c8591c92704	424	algorithms/Inventory/dfp/2d8134e4a4706b80540c109b9a065fb15f83af423107099b29a11c8591c92704.flm	Flash/TMPM343/TMPM343.uvproj -> TMPM343_768
+424	Flash/TMPM365_256.FLM	4b37d6c0e08292020af023046bc9e1e2f3595ed8cb5a08805b6670d3a20489ec	424	algorithms/Inventory/dfp/4b37d6c0e08292020af023046bc9e1e2f3595ed8cb5a08805b6670d3a20489ec.flm	Flash/TMPM365/TMPM365.uvproj -> TMPM365_256
+424	Flash/TMPM36x_128.FLM	4831ce1fa7baabb3bca1924a2b58119579121682e4e39e8e9ef27b3f1d58043a	424	algorithms/Inventory/dfp/4831ce1fa7baabb3bca1924a2b58119579121682e4e39e8e9ef27b3f1d58043a.flm	Flash/TMPM36x/TMPM36x.uvproj -> TMPM36x_128
+424	Flash/TMPM36x_256.FLM	859a6401eb9017c356c9322995113a5aa6911a21d997fd70d08efb4fdf0dedc0	424	algorithms/Inventory/dfp/859a6401eb9017c356c9322995113a5aa6911a21d997fd70d08efb4fdf0dedc0.flm	Flash/TMPM36x/TMPM36x.uvproj -> TMPM36x_256
+424	Flash/TMPM36x_512.FLM	00928cd339ddfcf9f9b2fa2f74041f7018caa0e806b4d8984e9896880fd73753	424	algorithms/Inventory/dfp/00928cd339ddfcf9f9b2fa2f74041f7018caa0e806b4d8984e9896880fd73753.flm	Flash/TMPM36x/TMPM36x.uvproj -> TMPM36x_512
+424	Flash/TMPM37x_128.FLM	e12b678f87e942a20572973d800ba2c6be9c9a860621b32b7e2efb8b2d5f1d89	424	algorithms/Inventory/dfp/e12b678f87e942a20572973d800ba2c6be9c9a860621b32b7e2efb8b2d5f1d89.flm	Flash/TMPM37x/TMPM37x.uvproj -> TMPM37x_128
+424	Flash/TMPM37x_512.FLM	475e4c79f59d7a0aa2ed6b0583ed707b8c8602ee0c47b37e399d8e003bf99276	424	algorithms/Inventory/dfp/475e4c79f59d7a0aa2ed6b0583ed707b8c8602ee0c47b37e399d8e003bf99276.flm	Flash/TMPM37x/TMPM37x.uvproj -> TMPM37x_512
+424	Flash/TMPM37x_64.FLM	6e575d6abf6eda51737b6880e2c6a94d74ad0b7501d4201ce849904511d059a4	424	algorithms/Inventory/dfp/6e575d6abf6eda51737b6880e2c6a94d74ad0b7501d4201ce849904511d059a4.flm	Flash/TMPM37x/TMPM37x.uvproj -> TMPM37x_64
+424	Flash/TMPM381_128.FLM	e7444510cb0c3f5de0751bba93dc87a9ed5cb2e3b0e129203cdde7252596a255	424	algorithms/Inventory/dfp/e7444510cb0c3f5de0751bba93dc87a9ed5cb2e3b0e129203cdde7252596a255.flm	Flash/TMPM381/TMPM381.uvprojx -> TMPM381_128
+424	Flash/TMPM383_128.FLM	8149dbfaf89bfd611619950caacdf3e2036fcaa1c5f31e1c76b9418237f5c8f4	424	algorithms/Inventory/dfp/8149dbfaf89bfd611619950caacdf3e2036fcaa1c5f31e1c76b9418237f5c8f4.flm	Flash/TMPM383/TMPM383.uvprojx -> TMPM383_128
+424	Flash/TMPM383_64.FLM	88669d6fd4c257005f25ca1fa8da18c22a9c99e8043f89ab9b227eabdcc31eb2	424	algorithms/Inventory/dfp/88669d6fd4c257005f25ca1fa8da18c22a9c99e8043f89ab9b227eabdcc31eb2.flm	Flash/TMPM383/TMPM383.uvprojx -> TMPM383_64
+424	Flash/TMPM38x_512.FLM	1778be46e7eaf34802fc4949552cc8959b9e0cd75d9cc51bf0453d1627742421	424	algorithms/Inventory/dfp/1778be46e7eaf34802fc4949552cc8959b9e0cd75d9cc51bf0453d1627742421.flm	Flash/TMPM38x/TMPM38x.uvproj -> TMPM38x_512
+424	Flash/TMPM39x_128.FLM	52b0f3feaa42419d7c19107fce790cf04cac4c94c60a27b71cfaf73eab0535bd	424	algorithms/Inventory/dfp/52b0f3feaa42419d7c19107fce790cf04cac4c94c60a27b71cfaf73eab0535bd.flm	Flash/TMPM39x/TMPM39x.uvproj -> TMPM39x_128
+425	Flash/TMPM41xA_512.FLM	b6d9a5bf0d1258b0ba2dba6b9dfa5cd5594b24f147968594c8e35ab4186969a6	425	algorithms/Inventory/dfp/b6d9a5bf0d1258b0ba2dba6b9dfa5cd5594b24f147968594c8e35ab4186969a6.flm	Flash/TMPM41x/TMPM41x.uvproj -> TMPM41xA_512
+425	Flash/TMPM41xB_1536.FLM	46697f9da6cc6137f81ec7ecaf6a1d56057abd786030e5141d3b276763bd3b12	425	algorithms/Inventory/dfp/46697f9da6cc6137f81ec7ecaf6a1d56057abd786030e5141d3b276763bd3b12.flm	Flash/TMPM41x/TMPM41x.uvproj -> TMPM41xB_1536
+425	Flash/TMPM440_1024.FLM	53bda253ae7f654c0f81206197a5fb04a92d309d759ee78e36ffb8528b66317e	425	algorithms/Inventory/dfp/53bda253ae7f654c0f81206197a5fb04a92d309d759ee78e36ffb8528b66317e.flm	Flash/TMPM440/TMPM440.uvproj -> TMPM440_1024
+425	Flash/TMPM440_768.FLM	a3c7ee22e458bd539739c41df4ed73faa7e371f1b544fdd6491376f867fb0fd6	425	algorithms/Inventory/dfp/a3c7ee22e458bd539739c41df4ed73faa7e371f1b544fdd6491376f867fb0fd6.flm	Flash/TMPM440/TMPM440.uvproj -> TMPM440_768
+425	Flash/TMPM461_1024.FLM	b340e51181d34bf22d648c96cf0070007b698e984601f9815e93c6b57d4a6cba	425	algorithms/Inventory/dfp/b340e51181d34bf22d648c96cf0070007b698e984601f9815e93c6b57d4a6cba.flm	Flash/TMPM46x/TMPM46x.uvproj -> TMPM461_1024
+425	Flash/TMPM461_1536.FLM	fa2744282ec9ebe2b557565f6b37f901ee00ce14d07eba5083a844d0e506b793	425	algorithms/Inventory/dfp/fa2744282ec9ebe2b557565f6b37f901ee00ce14d07eba5083a844d0e506b793.flm	Flash/TMPM46x/TMPM46x.uvproj -> TMPM461_1536
+425	Flash/TMPM462_1024.FLM	f5191b08a80fcd84cd7170426f0290d289036ff93824d2a332d9ccece5421c08	425	algorithms/Inventory/dfp/f5191b08a80fcd84cd7170426f0290d289036ff93824d2a332d9ccece5421c08.flm	Flash/TMPM46x/TMPM46x.uvproj -> TMPM462_1024
+425	Flash/TMPM462_1536.FLM	d10d4ffe51adf4aa3d2669da759fd88b5dbd8f56359632f55221888fb9027d23	425	algorithms/Inventory/dfp/d10d4ffe51adf4aa3d2669da759fd88b5dbd8f56359632f55221888fb9027d23.flm	Flash/TMPM46x/TMPM46x.uvproj -> TMPM462_1536
+425	Flash/TMPM46B_1024.FLM	8e829cee48bfcbdac038404622a3156d8040cb5188c94115c74a87f4e4a2f801	425	algorithms/Inventory/dfp/8e829cee48bfcbdac038404622a3156d8040cb5188c94115c74a87f4e4a2f801.flm	Flash/TMPM46x/TMPM46x.uvproj -> TMPM46B_1024
+425	Flash/TMPM470_256.FLM	123e989aa5813e8cf3d51fd9744b8f760fa6fce88cd2e8c3261bb99403b241f8	425	algorithms/Inventory/dfp/123e989aa5813e8cf3d51fd9744b8f760fa6fce88cd2e8c3261bb99403b241f8.flm	Flash/TMPM470/TMPM470.uvproj -> TMPM470_256
+425	Flash/TMPM470_384.FLM	aceb794c6a175772a4679b2dc82a79fff44118e841413c8ba0960d455b71df30	425	algorithms/Inventory/dfp/aceb794c6a175772a4679b2dc82a79fff44118e841413c8ba0960d455b71df30.flm	Flash/TMPM470/TMPM470.uvproj -> TMPM470_384
+425	Flash/TMPM470_512.FLM	cf896af8ec08992c242d588ff7d4a250eeb5680fdfde0a47308e3c08f60a41c8	425	algorithms/Inventory/dfp/cf896af8ec08992c242d588ff7d4a250eeb5680fdfde0a47308e3c08f60a41c8.flm	Flash/TMPM470/TMPM470.uvproj -> TMPM470_512
+426	Flash/TMPM3Hx_code_128.FLM	d61481d9b88d7d9174d6965018a25ca19797dc05e075b2d6d5f1832f2cc4c37a	426	algorithms/Inventory/dfp/d61481d9b88d7d9174d6965018a25ca19797dc05e075b2d6d5f1832f2cc4c37a.flm	Flash/TMPM3Hx_code_128/TMPM3Hx_code_128.uvprojx -> TMPM3Hx_code_128
+426	Flash/TMPM3Hx_code_256.FLM	1c230e2b7b8ffece5490f6bfbbea95d4efb0e923151ec6aaadb8a4298bcb3be5	426	algorithms/Inventory/dfp/1c230e2b7b8ffece5490f6bfbbea95d4efb0e923151ec6aaadb8a4298bcb3be5.flm	Flash/TMPM3Hx_code_256/TMPM3Hx_code_256.uvprojx -> TMPM3Hx_code_256
+426	Flash/TMPM3Hx_code_32.FLM	cd4ed5cade1de5e18e49a01df98507ea58299b99175fd509e274c331e46a29b9	426	algorithms/Inventory/dfp/cd4ed5cade1de5e18e49a01df98507ea58299b99175fd509e274c331e46a29b9.flm	Flash/TMPM3Hx_code_32/TMPM3Hx_code_32.uvprojx -> TMPM3Hx_code_32
+426	Flash/TMPM3Hx_code_384.FLM	db6d5fa4266e63125e17d4999024bf76e19983a93e6556492747d40a38cce9cf	426	algorithms/Inventory/dfp/db6d5fa4266e63125e17d4999024bf76e19983a93e6556492747d40a38cce9cf.flm	Flash/TMPM3Hx_code_384/TMPM3Hx_code_384.uvprojx -> TMPM3Hx_code_384
+426	Flash/TMPM3Hx_code_48.FLM	e44bc0935ae8d0c9cade245faa431eba48ae01e332ca9c12434898e732d6df8c	426	algorithms/Inventory/dfp/e44bc0935ae8d0c9cade245faa431eba48ae01e332ca9c12434898e732d6df8c.flm	Flash/TMPM3Hx_code_48/TMPM3Hx_code_48.uvprojx -> TMPM3Hx_code_48
+426	Flash/TMPM3Hx_code_512.FLM	80287e902aff29020b055938e6d3d844f228b1caf215f6f86eb435e908a54e41	426	algorithms/Inventory/dfp/80287e902aff29020b055938e6d3d844f228b1caf215f6f86eb435e908a54e41.flm	Flash/TMPM3Hx_code_512/TMPM3Hx_code_512.uvprojx -> TMPM3Hx_code_512
+426	Flash/TMPM3Hx_code_64.FLM	798ec532503781a4063224775f7b1733151bd5b50788ecd7905fb677fb3bc7e8	426	algorithms/Inventory/dfp/798ec532503781a4063224775f7b1733151bd5b50788ecd7905fb677fb3bc7e8.flm	Flash/TMPM3Hx_code_64/TMPM3Hx_code_64.uvprojx -> TMPM3Hx_code_64
+426	Flash/TMPM3Hx_code_96.FLM	11837bc73f465112d8effb6bf433bcd4e2f0c2e539f701066597ea276dd668a5	426	algorithms/Inventory/dfp/11837bc73f465112d8effb6bf433bcd4e2f0c2e539f701066597ea276dd668a5.flm	Flash/TMPM3Hx_code_96/TMPM3Hx_code_96.uvprojx -> TMPM3Hx_code_96
+427	Flash/MAX716xx_1MB.FLM	d5c90f43c8c200ea30ea72463e1138b085417c25fe332a78c968c576e439974f	427	algorithms/Inventory/dfp/d5c90f43c8c200ea30ea72463e1138b085417c25fe332a78c968c576e439974f.flm	Flash/MAX716xx/MAX716xx.uvproj -> MAX716xx_1MB
+427	Flash/MAX716xx_512KB.FLM	0b7875133ed080bc04fae598061a6edd2f31985dacc31421834c3b3a710c225c	427	algorithms/Inventory/dfp/0b7875133ed080bc04fae598061a6edd2f31985dacc31421834c3b3a710c225c.flm	Flash/MAX716xx/MAX716xx.uvproj -> MAX716xx_512KB
+495	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+496	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	identical to 340 Flash/GECKOP2.FLM
+500	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	identical to 340 Flash/GECKOP2.FLM
+502	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+503	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+504	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+505	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	identical to 340 Flash/GECKOP2.FLM
+506	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	identical to 340 Flash/GECKOP2.FLM
+508	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+509	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+510	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+511	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+512	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	identical to 340 Flash/GECKOP2.FLM
+513	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	identical to 340 Flash/GECKOP2.FLM
+514	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+515	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+516	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+517	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	identical to 340 Flash/GECKOP2.FLM
+518	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	identical to 340 Flash/GECKOP2.FLM
+519	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	identical to 340 Flash/GECKOP2.FLM
+521	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+522	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+550	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+551	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+552	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+556	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+557	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+558	Flash/GECKOP2.FLM	c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d	340	algorithms/Inventory/dfp/c8b5035f7b96c0e63dd9b1ebf74427dd9ac535968f4184c68530333c9a77f03d.flm	identical to 340 Flash/GECKOP2.FLM
+567	Flash/GECKOS1.FLM	c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703	339	algorithms/Inventory/dfp/c7d591de750eeaffaae33dd2015bed0eb135c2d7a00c100d1fb693cc679c6703.flm	identical to 339 Flash/GECKOS1.FLM
+023	Flash/ADuCM410.FLM	3a0e74aa0a8adeb77b771e497045dfc2c191cb71fe18e70308fae55af74db733	023	algorithms/Inventory/dfp/3a0e74aa0a8adeb77b771e497045dfc2c191cb71fe18e70308fae55af74db733.flm	ADI License/License.txt, sections 1 and 2
+
+
+337 Flash/EFM32/FlashDev.c
+337 Flash/EFM32/FlashPrg.c
+338 Flash/EFM32M0P/FlashDev.c
+338 Flash/EFM32M0P/FlashPrg.c
+339 Flash/GECKOS1/FlashDev.c
+339 Flash/GECKOS1/FlashPrg.c
+340 Flash/GECKOP2/FlashDev.c
+340 Flash/GECKOP2/FlashPrg.c
+341 Flash/EFM32LG/FlashDev.c
+341 Flash/EFM32LG/FlashPrg.c
+342 Flash/GECKOS1/FlashDev.c
+342 Flash/GECKOS1/FlashPrg.c
+343 Flash/GECKOP2/FlashDev.c
+343 Flash/GECKOP2/FlashPrg.c
+344 Flash/EFM32/FlashDev.c
+344 Flash/EFM32/FlashPrg.c
+345 Flash/EFM32WG/FlashDev.c
+345 Flash/EFM32WG/FlashPrg.c
+346 Flash/EFM32ZG/FlashDev.c
+346 Flash/EFM32ZG/FlashPrg.c
+347 Flash/GECKOS1/FlashDev.c
+347 Flash/GECKOS1/FlashPrg.c
+348 Flash/GECKOP2/FlashDev.c
+348 Flash/GECKOP2/FlashPrg.c
+349 Flash/GECKOS1/FlashDev.c
+349 Flash/GECKOS1/FlashPrg.c
+350 Flash/GECKOS1/FlashDev.c
+350 Flash/GECKOS1/FlashPrg.c
+351 Flash/EFM32M0P/FlashDev.c
+351 Flash/EFM32M0P/FlashPrg.c
+352 Flash/EFM32LG/FlashDev.c
+352 Flash/EFM32LG/FlashPrg.c
+353 Flash/EFM32WG/FlashDev.c
+353 Flash/EFM32WG/FlashPrg.c
+401 Flash/ATSAMD21/FlashDev.c
+401 Flash/ATSAMD21/FlashPrg.c
+
+Copyright (c) 2014 - 2017 ARM Ltd.
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+
+337 Flash/FlashOS.h
+338 Flash/FlashOS.h
+339 Flash/FlashOS.h
+340 Flash/FlashOS.h
+341 Flash/FlashOS.h
+342 Flash/FlashOS.h
+343 Flash/FlashOS.h
+344 Flash/FlashOS.h
+345 Flash/FlashOS.h
+346 Flash/FlashOS.h
+347 Flash/FlashOS.h
+348 Flash/FlashOS.h
+349 Flash/FlashOS.h
+350 Flash/FlashOS.h
+351 Flash/FlashOS.h
+352 Flash/FlashOS.h
+353 Flash/FlashOS.h
+355 Flash/MB9A310/FlashDev.c
+355 Flash/MB9A310/FlashPrg.c
+355 Flash/MB9AB40/FlashDev.c
+355 Flash/MB9AB40/FlashPrg.c
+355 Flash/MB9BFxxx/FlashDev.c
+355 Flash/MB9BFxxx/FlashPrg.c
+356 Flash/MB9BFxxx/FlashDev.c
+356 Flash/MB9BFxxx/FlashPrg.c
+357 Flash/MB9AB40/FlashDev.c
+357 Flash/MB9AB40/FlashPrg.c
+358 Flash/MB9AF13x/FlashDev.c
+358 Flash/MB9AF13x/FlashPrg.c
+368 Flash/FlashOS.h
+368 Flash/MKE04Zxxx/FlashDev.c
+368 Flash/MKE04Zxxx/FlashPrg.c
+377 Flash/FlashOS.h
+378 Flash/FlashOS.h
+390 Flash/ATSAMC/FlashDev.c
+390 Flash/ATSAMC/FlashPrg.c
+390 Flash/FlashOS.h
+392 Flash/ATSAML21/FlashDev.c
+392 Flash/ATSAML21/FlashPrg.c
+392 Flash/FlashOS.h
+397 Flash/FlashOS.h
+398 Flash/ATSAMD10/FlashDev.c
+398 Flash/ATSAMD10/FlashPrg.c
+398 Flash/FlashOS.h
+399 Flash/ATSAMD11/FlashDev.c
+399 Flash/ATSAMD11/FlashPrg.c
+399 Flash/FlashOS.h
+400 Flash/ATSAMD20/FlashDev.c
+400 Flash/ATSAMD20/FlashPrg.c
+400 Flash/FlashOS.h
+401 Flash/FlashOS.h
+402 arm_addon/flash/FlashOS.h
+403 Flash/FlashOS.h
+404 arm_addon/flash/FlashOS.h
+405 arm_addon/flash/FlashOS.h
+406 arm_addon/flash/FlashOS.h
+407 arm_addon/flash/FlashOS.h
+408 Flash/ATSAMG/FlashDev.c
+408 Flash/ATSAMG/FlashPrg.c
+408 Flash/FlashOS.h
+409 samha1a/keil/flash/FlashOS.h
+409 samha1ab/keil/flash/FlashOS.h
+409 samha1b/keil/flash/FlashOS.h
+412 Flash/ATSAMR21/FlashDev.c
+412 Flash/ATSAMR21/FlashPrg.c
+412 Flash/FlashOS.h
+413 Flash/SN32F240/FlashDev.c
+413 Flash/SN32F240/FlashPrg.c
+415 Flash/BlueNRG1/FlashDev.c
+415 Flash/BlueNRG1/FlashPrg.c
+415 Flash/FlashOS.h
+417 CMSIS/Flash/BlueNRGLPX/FlashDev.c
+417 CMSIS/Flash/BlueNRGLPX/FlashPrg.c
+417 CMSIS/Flash/FlashOS.h
+422 Flash/FlashOS.h
+422 Flash/TM4C123/FlashDev.c
+422 Flash/TM4C123/FlashPrg.c
+422 Flash/TM4C129/FlashDev.c
+422 Flash/TM4C129/FlashPrg.c
+423 Flash/FlashOS.h
+423 Flash/TMPM03x/FlashDev.c
+423 Flash/TMPM03x/FlashPrg.c
+423 Flash/TMPM07x/FlashDev.c
+423 Flash/TMPM07x/FlashPrg.c
+424 Flash/FlashOS.h
+424 Flash/TMPM33x/FlashDev.c
+424 Flash/TMPM33x/FlashPrg.c
+424 Flash/TMPM341/FlashDev.c
+424 Flash/TMPM341/FlashPrg.c
+424 Flash/TMPM342/FlashDev.c
+424 Flash/TMPM342/FlashPrg.c
+424 Flash/TMPM343/FlashDev.c
+424 Flash/TMPM343/FlashPrg.c
+424 Flash/TMPM365/FlashDev.c
+424 Flash/TMPM365/FlashPrg.c
+424 Flash/TMPM36x/FlashDev.c
+424 Flash/TMPM36x/FlashPrg.c
+424 Flash/TMPM37x/FlashDev.c
+424 Flash/TMPM37x/FlashPrg.c
+424 Flash/TMPM381/FlashPrg.c
+424 Flash/TMPM383/FlashPrg.c
+424 Flash/TMPM38x/FlashDev.c
+424 Flash/TMPM38x/FlashPrg.c
+424 Flash/TMPM39x/FlashDev.c
+424 Flash/TMPM39x/FlashPrg.c
+425 Flash/FlashOS.h
+425 Flash/TMPM41x/FlashDev.c
+425 Flash/TMPM41x/FlashPrg.c
+425 Flash/TMPM440/FlashDev.c
+425 Flash/TMPM440/FlashPrg.c
+426 Flash/FlashOS.h
+426 Flash/TMPM3Hx_code_128/FlashDev.c
+426 Flash/TMPM3Hx_code_128/FlashPrg.c
+426 Flash/TMPM3Hx_code_256/FlashDev.c
+426 Flash/TMPM3Hx_code_256/FlashPrg.c
+426 Flash/TMPM3Hx_code_32/FlashDev.c
+426 Flash/TMPM3Hx_code_32/FlashPrg.c
+426 Flash/TMPM3Hx_code_384/FlashDev.c
+426 Flash/TMPM3Hx_code_384/FlashPrg.c
+426 Flash/TMPM3Hx_code_48/FlashDev.c
+426 Flash/TMPM3Hx_code_48/FlashPrg.c
+426 Flash/TMPM3Hx_code_512/FlashDev.c
+426 Flash/TMPM3Hx_code_512/FlashPrg.c
+426 Flash/TMPM3Hx_code_64/FlashDev.c
+426 Flash/TMPM3Hx_code_64/FlashPrg.c
+426 Flash/TMPM3Hx_code_96/FlashDev.c
+426 Flash/TMPM3Hx_code_96/FlashPrg.c
+427 Flash/FlashOS.h
+427 Flash/MAX716xx/FlashDev.c
+427 Flash/MAX716xx/FlashPrg.c
+
+Copyright (c) 2014 ARM Ltd.
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+
+337 Device/EFM32G/Include/em_device.h
+338 Device/EFM32HG/Include/em_device.h
+339 Device/EFM32JG12B/Include/em_device.h
+340 Device/EFM32JG1B/Include/em_device.h
+341 Device/EFM32LG/Include/em_device.h
+342 Device/EFM32PG12B/Include/em_device.h
+343 Device/EFM32PG1B/Include/em_device.h
+344 Device/EFM32TG/Include/em_device.h
+345 Device/EFM32WG/Include/em_device.h
+346 Device/EFM32ZG/Include/em_device.h
+347 Device/EFR32BG12P/Include/em_device.h
+348 Device/EFR32BG1B/Include/em_device.h
+348 Device/EFR32BG1P/Include/em_device.h
+348 Device/EFR32BG1V/Include/em_device.h
+349 Device/EFR32FG12P/Include/em_device.h
+350 Device/EFR32MG12P/Include/em_device.h
+351 Device/EZR32HG/Include/em_device.h
+352 Device/EZR32LG/Include/em_device.h
+353 Device/EZR32WG/Include/em_device.h
+
+@section License
+ * <b>Copyright 2017 Silicon Laboratories, Inc. http://www.silabs.com</b>
+ ******************************************************************************
+ *
+ * Permission is granted to anyone to use this software for any purpose,
+ * including commercial applications, and to alter it and redistribute it
+ * freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software.@n
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.@n
+ * 3. This notice may not be removed or altered from any source distribution.
+ *
+ * DISCLAIMER OF WARRANTY/LIMITATION OF REMEDIES: Silicon Laboratories, Inc.
+ * has no obligation to support this Software. Silicon Laboratories, Inc. is
+ * providing the Software "AS IS", with no express or implied warranties of any
+ * kind, including, but not limited to, any implied warranties of
+ * merchantability or fitness for any particular purpose or warranties against
+ * infringement of any proprietary rights of a third party.
+ *
+ * Silicon Laboratories, Inc. will not be liable for any consequential,
+ * incidental, or special damages, or any other relief, or for any claim by
+ * any third party, arising from your use of this Software.
+
+337 emlib/inc/em_msc.h
+338 emlib/inc/em_msc.h
+339 emlib/inc/em_msc.h
+340 emlib/inc/em_msc.h
+341 emlib/inc/em_msc.h
+342 emlib/inc/em_msc.h
+343 emlib/inc/em_msc.h
+344 emlib/inc/em_msc.h
+345 emlib/inc/em_msc.h
+346 emlib/inc/em_msc.h
+347 emlib/inc/em_msc.h
+348 emlib/inc/em_msc.h
+349 emlib/inc/em_msc.h
+350 emlib/inc/em_msc.h
+351 emlib/inc/em_msc.h
+352 emlib/inc/em_msc.h
+353 emlib/inc/em_msc.h
+
+@section License
+ * <b>Copyright 2016 Silicon Laboratories, Inc. http://www.silabs.com</b>
+ *******************************************************************************
+ *
+ * Permission is granted to anyone to use this software for any purpose,
+ * including commercial applications, and to alter it and redistribute it
+ * freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software.
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ * 3. This notice may not be removed or altered from any source distribution.
+ *
+ * DISCLAIMER OF WARRANTY/LIMITATION OF REMEDIES: Silicon Labs has no
+ * obligation to support this Software. Silicon Labs is providing the
+ * Software "AS IS", with no express or implied warranties of any kind,
+ * including, but not limited to, any implied warranties of merchantability
+ * or fitness for any particular purpose or warranties against infringement
+ * of any proprietary rights of a third party.
+ *
+ * Silicon Labs will not be liable for any consequential, incidental, or
+ * special damages, or any other relief, or for any claim by any third party,
+ * arising from your use of this Software.
+
+355 Flash/FlashOS.h
+356 Flash/FlashOS.h
+357 Flash/FlashOS.h
+358 Flash/FlashOS.h
+376 Flash/FlashOS.h
+382 Flash/FlashOS.h
+413 Flash/FlashOS.h
+
+Copyright (c) 2010-2018 Arm Limited. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+376 Flash/LPC_IAP/FlashDev.c
+376 Flash/LPC_IAP/FlashPrg.c
+377 Flash/LPC_IAP/FlashDev.c
+377 Flash/LPC_IAP/FlashPrg.c
+378 Flash/LPC_IAP/FlashDev.c
+378 Flash/LPC_IAP/FlashPrg.c
+382 Flash/LPC_IAP/FlashDev.c
+382 Flash/LPC_IAP/FlashPrg.c
+
+Copyright (c) 2004 - 2014 ARM Ltd.
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+
+392 Flash/ATSAML22/FlashDev.c
+392 Flash/ATSAML22/FlashPrg.c
+397 Flash/ATSAMD09/FlashDev.c
+397 Flash/ATSAMD09/FlashPrg.c
+403 Flash/ATSAMDA0/FlashDev.c
+403 Flash/ATSAMDA0/FlashPrg.c
+404 arm_addon/flash/ATSAMDA1/FlashDev.c
+404 arm_addon/flash/ATSAMDA1/FlashPrg.c
+423 Flash/TMPM06x/FlashDev.c
+423 Flash/TMPM06x/FlashPrg.c
+424 Flash/TMPM381/FlashDev.c
+424 Flash/TMPM383/FlashDev.c
+425 Flash/TMPM470/FlashDev.c
+425 Flash/TMPM470/FlashPrg.c
+
+Copyright (c) 2015 ARM Ltd.
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+
+402 arm_addon/flash/ATSAMD51/FlashDev.c
+402 arm_addon/flash/ATSAMD51/FlashPrg.c
+405 arm_addon/flash/ATSAME51/FlashDev.c
+405 arm_addon/flash/ATSAME51/FlashPrg.c
+406 arm_addon/flash/ATSAME53/FlashDev.c
+406 arm_addon/flash/ATSAME53/FlashPrg.c
+407 arm_addon/flash/ATSAME54/FlashDev.c
+407 arm_addon/flash/ATSAME54/FlashPrg.c
+
+Copyright (c) 2017 ARM Ltd.
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+
+409 samha1a/keil/flash/ATSAMH/FlashDev.c
+409 samha1a/keil/flash/ATSAMH/FlashPrg.c
+409 samha1ab/keil/flash/ATSAMH/FlashDev.c
+409 samha1ab/keil/flash/ATSAMH/FlashPrg.c
+409 samha1b/keil/flash/ATSAMH/FlashDev.c
+409 samha1b/keil/flash/ATSAMH/FlashPrg.c
+
+Copyright (c) 2018 ARM Ltd.
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+
+425 Flash/TMPM46x/FlashDev.c
+425 Flash/TMPM46x/FlashPrg.c
+
+Copyright (c) 2014 - 2015 ARM Ltd.
+ *
+ * This software is provided 'as-is', without any express or implied warranty.
+ * In no event will the authors be held liable for any damages arising from
+ * the use of this software. Permission is granted to anyone to use this
+ * software for any purpose, including commercial applications, and to alter
+ * it and redistribute it freely, subject to the following restrictions:
+ *
+ * 1. The origin of this software must not be misrepresented; you must not
+ *    claim that you wrote the original software. If you use this software in
+ *    a product, an acknowledgment in the product documentation would be
+ *    appreciated but is not required.
+ *
+ * 2. Altered source versions must be plainly marked as such, and must not be
+ *    misrepresented as being the original software.
+ *
+ * 3. This notice may not be removed or altered from any source distribution.
+
+NXP mcux-devices-kinetis (source NXP)
+https://github.com/nxp-mcuxpresso/mcux-devices-kinetis/tree/711c6a17812d63f4f112236d5e4b4aaca0340e87
+
+Copyright 1997-2016 Freescale Semiconductor, Inc
+Copyright 2016-2024 NXP
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+may be used to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+Apache-2.0 (FlashOS.h)
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+
+023 ADuCM410.FLM | Analog Devices, Inc.
+Licensed solely for use with processors manufactured by or for ADI.
+
+Analog Devices, Inc. ("ADI")
+Source Code Software License Agreement
+20200713-LWSCI&K-CTSLA
+BEFORE YOU SELECT THE "I ACCEPT" BUTTON AT THE BOTTOM OF THIS WINDOW, CAREFULLY READ THE TERMS AND CONDITIONS SET FORTH BELOW.  BY SELECTING THE "I ACCEPT" BUTTON BELOW, OR DOWNLOADING, REPRODUCING, DISTRIBUTING OR OTHERWISE USING THE SOFTWARE, YOU AGREE TO BE BOUND BY THE TERMS AND CONDITIONS SET FORTH BELOW.  IF YOU DO NOT AGREE TO ALL OF THE TERMS AND CONDITIONS, SELECT THE 'I DO NOT ACCEPT' BUTTON AND YOU MUST NOT DOWNLOAD, INSTALL OR OTHERWISE USE THE SOFTWARE.
+
+DOWNLOADING, REPRODUCING, DISTRIBUTING OR OTHERWISE USING THE SOFTWARE CONSTITUTES ACCEPTANCE OF THIS LICENSE.  THE SOFTWARE MAY NOT BE USED EXCEPT AS EXPRESSLY AUTHORIZED UNDER THIS LICENSE.
+
+The software is protected by copyright law and international copyright treaties.
+
+1. License:  Subject to the terms and conditions of this license, the software may be reproduced, modified and distributed in source code and object code form.
+
+2. Conditions:
+(a) Any distribution of the software must include a complete copy of this license and retain all copyright and other proprietary notices.  The software that is distributed (including modified versions of the software) shall be subject to the terms and conditions of this license.
+(b) The software may not be combined or merged with other software in any manner that would cause the software to become subject to terms and conditions which differ from those of this license.
+(c) The software is licensed solely and exclusively for use with processors manufactured by or for ADI.
+(d) Licensee shall not use the name or any trademark of ADI (including those of its licensors) or any contributor to endorse or promote products without prior written consent of the owner of the name or trademark.  The term “contributor” means any person or entity that modifies or distributes the software.
+(e) Modified versions of the Software must be conspicuously marked as such.
+(f) Use of the software may or may not infringe patent rights of one or more patent holders.  This license does not alleviate the obligation to obtain separate licenses from patent holders to use the software.
+(g) All rights not expressly granted hereunder are reserved.
+(h) This license shall be governed by the laws of Massachusetts, without regard to its conflict of laws rules.  The software shall only be used in compliance with all applicable laws and regulations, including without limitation export control laws.
+
+3. WARRANTY DISCLAIMER: THE SOFTWARE AND ANY RELATED INFORMATION AND/OR ADVICE IS PROVIDED ON AN “AS IS” BASIS, WITHOUT REPRESENTATIONS, GUARANTEES OR WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, ORAL OR WRITTEN, INCLUDING WITHOUT LIMITATION, WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. There is no obligation to provide software support or updates.  The Software is not fault-tolerant and is not intended for use in high risk applications, including without limitation in the operation of nuclear facilities, aircraft navigation or control systems, air traffic control, life support machines, weapons systems, autonomous driving or other safety critical automotive applications, or any other application in which the failure of the software could lead to death, personal injury, or severe physical or environmental damages.  The software is not authorized to be used under such circumstances.
+
+4. LIMITATION OF LIABILITY: TO THE MAXIMUM EXTENT PERMITTED BY LAW ADI (INCLUDING ITS LICENSORS) AND CONTRIBUTORS SHALL NOT BE LIABLE FOR ANY DAMAGES ARISING FROM OR RELATED TO THE SOFTWARE, ITS USE OR ANY RELATED INFORMATION AND/OR SERVICES, INCLUDING BUT NOT LIMITED TO ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, PUNITIVE, EXEMPLARY, CONSEQUENTIAL OR ANALOGOUS DAMAGES (INCLUDING WITHOUT LIMITATION ANY DAMAGES RESULTING FROM LOSS OF USE, DATA, REVENUE, PROFITS, OR SAVINGS, COMPUTER DAMAGE OR ANY OTHER CAUSE), UNDER ANY LEGAL THEORY (INCLUDING WITHOUT LIMITATION CONTRACT, WARRANTY, TORT, NEGLIGENCE, STRICT OR PRODUCT LIABILITY), EVEN IF IT HAS BEEN INFORMED OF THE POSSIBILITY OF SUCH DAMAGES.  Some jurisdictions do not permit the exclusion or limitation of liability for consequential, incidental or other damages, and, as such, some portion of the above limitation may not apply.  In such jurisdictions, liability is limited to the greatest extent permitted by law.
+5.  Third Party Software:  The software may be accompanied by or include software made available by one or more third parties (“Third Party Software”).  Each portion of Third Party Software is subject to its own separate software license terms and conditions (“Third Party Licenses”).  The Third Party Licenses for Third Party Software delivered with the software are set forth or identified (by url or otherwise) in (i) Appendix A to this license (if any), (ii) the applicable software header or footer text, (iii) a text file located in the directory of the applicable Third Party Software component and/or (iv) such other location customarily used for licensing terms. The use of each portion of Third Party Software is subject to the Third Party Licenses, and you agree that your use of any Third Party Software is bound by the applicable Third Party License.  You agree to review and comply with all applicable Third Party Licenses prior to any use or distribution of any Third Party Software.  Third Party Software is provided on an “as is” basis without any representation, warranty or liability of any kind.  ADI (including its licensors) and contributors shall have no liability or responsibility for the operation or performance of the Third Party Software and shall not be liable for any damages, costs, or expenses, direct or indirect, arising out of the performance or failure to perform of the Third Party Software.  ADI (including its licensors) and contributors shall be entitled to the benefit of any and all limitations of liability and disclaimers of warranties contained in the Third Party Licenses. For the avoidance of doubt, this license does not alter, limit or expand the terms and conditions of, or rights granted to you pursuant to, Third Party Licenses.
+
+Appendix A - Third Party License
+
+
+IAR
+
+Download Page: https://www.iar.com/iar-embedded-workbench/#!?architecture=Arm
+
+IAR Source License
+
+The following license agreement applies to linker command files, example projects unless another license is explicitly stated, the cstartup code, low_level_init.c, and some other low-level runtime
+library files.
+
+Copyright 2012, IAR Systems AB.
+
+This source code is the property of IAR Systems. The source code may only be used together with the IAR Embedded Workbench. Redistribution and use in source and binary forms, with or without modification, is permitted provided that the following conditions are met:
+
+- Redistributions of source code, in whole or in part, must retain the above copyright notice, this list of conditions and the disclaimer below.
+
+- IAR Systems name may not be used to endorse or promote products derived from this software without specific prior written permission.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+KEIL CMSIS
+
+Download Page: https://www.keil.com/download/product/
+Online license: http://www.keil.com/pack/doc/CMSIS/General/html/LICENSE.txt
+
+Apache 2.0 License
+
+The following license agreement applies to linker command files, example projects unless another license is explicitly stated, the cstartup code, low_level_init.c, and some other low-level runtime
+library files.
+
+Copyright 2018 ARM Ltd and ARM Germany GmbH.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+                           Version 2.0, January 2004
+
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+
+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++

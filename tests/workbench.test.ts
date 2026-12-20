@@ -21,7 +21,7 @@ import { getThemeById, THEMES } from '../src/theme/themes';
 import { translate, MessageKey } from '../src/i18n';
 import { telemetryBus } from '../src/services/telemetryBus';
 import { computeActiveSourceFiles, computeDownloadPlan, useFirmwareStore } from '../src/stores/useFirmwareStore';
-import { computeCoreSlots, useSessionStore } from '../src/stores/useSessionStore';
+import { computeCoreSlots, useSessionStore, loadXpiOptions } from '../src/stores/useSessionStore';
 import { emptyElf } from '../src/engine/workbenchSnapshot';
 import type { ParsedElfImage, SourceFile } from '../src/types/debugger';
 
@@ -338,7 +338,7 @@ test('every HPMicro family exposes catalog ISA data and matching extension capab
 });
 
 test('popout sync sends ELF only on handshake and firmware replacement', async () => {
-  const { startMainWindowSyncHost } = await import('../src/services/windowSync');
+  const { startMainWindowSyncHost, windowSyncOwnerId } = await import('../src/services/windowSync');
   const messages: import('../src/services/windowSync').WindowSyncSnapshot[] = [];
   const { useDebugStore, useUiStore } = await import('../src/stores');
   const initial = useDebugStore.getState();
@@ -351,12 +351,14 @@ test('popout sync sends ELF only on handshake and firmware replacement', async (
   let bye = () => {};
   let flush: (() => void) | undefined;
   class Channel {
-    onmessage?: (event: { data: { kind: string; client: string; panel?: string } }) => void;
+    onmessage?: (event: { data: { kind: string; client: string; owner: string; panel?: string } }) => void;
     constructor() {
-      hello = panel => this.onmessage?.({ data: { kind: 'POPOUT_HELLO', client: 'test', panel } });
-      bye = () => this.onmessage?.({ data: { kind: 'POPOUT_BYE', client: 'test' } });
+      hello = panel => this.onmessage?.({ data: { kind: 'POPOUT_HELLO', owner: windowSyncOwnerId, client: 'test', panel } });
+      bye = () => this.onmessage?.({ data: { kind: 'POPOUT_BYE', owner: windowSyncOwnerId, client: 'test' } });
     }
-    postMessage(msg: typeof messages[number]) { messages.push(msg); }
+    postMessage(msg: import('../src/services/windowSync').SyncMessage) {
+      if (msg.kind === 'STATE_SNAPSHOT') messages.push(msg);
+    }
     close() {}
   }
   Object.defineProperty(globalThis, 'window', {configurable:true, value:{
@@ -426,6 +428,85 @@ test('popout sync sends ELF only on handshake and firmware replacement', async (
     useFirmwareStore.setState(fw);
     globalThis.BroadcastChannel = savedChannel;
     if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('detached tabs transfer ownership only after their own popup and return acknowledgement', async () => {
+  const { openPopoutPanelWindow, startMainWindowSyncHost, windowSyncOwnerId } = await import('../src/services/windowSync');
+  type SyncMessage = import('../src/services/windowSync').SyncMessage;
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevChannel = globalThis.BroadcastChannel;
+  let host: { onmessage?: (event: { data: SyncMessage }) => void } | undefined;
+  const messages: SyncMessage[] = [];
+  let opened = '';
+  let ready = 0;
+  let returned = 0;
+  let allowReturn = false;
+  let restoredAddress = 0;
+  let operations = 0;
+  const firmware = useFirmwareStore.getState();
+  class Channel {
+    onmessage?: (event: { data: SyncMessage }) => void;
+    constructor() { host = this; }
+    postMessage(msg: SyncMessage) { messages.push(msg); }
+    close() {}
+  }
+  Object.defineProperty(globalThis, 'window', {configurable: true, value: {
+    location: { origin: 'https://localhost', pathname: '/' },
+    setTimeout, clearTimeout,
+    open(url: string) { opened = url; return { closed: false, close() {} }; },
+  }});
+  globalThis.BroadcastChannel = Channel as unknown as typeof BroadcastChannel;
+  useFirmwareStore.setState({ elf: { ...firmware.elf, workspaceKey: 'detach-workspace-a' } });
+  const stop = startMainWindowSyncHost(() => { operations++; });
+  const detachId = 'panel-instance-test';
+  try {
+    const opening = openPopoutPanelWindow('memory-hex', 'Memory', { initialBaseAddr: 0x20000000 }, {
+      detachId, onReady: () => { ready++; },
+      onReturn: state => {
+        if (!allowReturn) return false;
+        returned++;
+        if (state?.panel === 'memory-hex') restoredAddress = state.address;
+      },
+    });
+    const url = new URL(opened);
+    assert.equal(url.searchParams.get('owner'), windowSyncOwnerId);
+    assert.equal(url.searchParams.get('detachId'), detachId);
+    const msg = { kind: 'POPOUT_HELLO' as const, owner: 'other-main-tab', client: 'popup', panel: 'memory-hex', detachId };
+    host?.onmessage?.({ data: msg });
+    assert.equal(ready, 0);
+    host?.onmessage?.({ data: { ...msg, owner: windowSyncOwnerId } });
+    assert.equal(ready, 0);
+    host?.onmessage?.({ data: { ...msg, owner: windowSyncOwnerId, kind: 'POPOUT_READY' } });
+    await opening;
+    assert.equal(ready, 1);
+    const rpc = { kind: 'POPOUT_RPC' as const, owner: windowSyncOwnerId, client: 'popup', command: { op: 'resetProfiling' as const } };
+    host?.onmessage?.({ data: rpc });
+    assert.equal(operations, 1);
+    useFirmwareStore.setState({ elf: { ...firmware.elf, workspaceKey: 'detach-workspace-b' } });
+    host?.onmessage?.({ data: rpc });
+    assert.equal(operations, 1, 'an inactive ELF window must not act on the new workspace');
+    host?.onmessage?.({ data: { ...msg, owner: windowSyncOwnerId, kind: 'POPOUT_RETURN', client: 'other-popup' } });
+    assert.equal(returned, 0);
+    const dockBack = { ...msg, owner: windowSyncOwnerId, kind: 'POPOUT_RETURN' as const, state: { panel: 'memory-hex' as const, address: 0x20002000 } };
+    host?.onmessage?.({ data: dockBack });
+    assert.equal(returned, 0);
+    assert.deepEqual(messages.at(-1), { kind: 'POPOUT_RETURN_ACK', owner: windowSyncOwnerId, client: 'popup', accepted: false });
+    allowReturn = true;
+    host?.onmessage?.({ data: dockBack });
+    assert.equal(returned, 1);
+    assert.equal(restoredAddress, 0x20002000);
+    assert.deepEqual(messages.at(-1), { kind: 'POPOUT_RETURN_ACK', owner: windowSyncOwnerId, client: 'popup', accepted: true });
+    // A lost ACK must not restore the panel a second time or strand a valid retry.
+    host?.onmessage?.({ data: { ...msg, owner: windowSyncOwnerId, kind: 'POPOUT_RETURN' } });
+    assert.equal(returned, 1);
+    assert.deepEqual(messages.at(-1), { kind: 'POPOUT_RETURN_ACK', owner: windowSyncOwnerId, client: 'popup', accepted: true });
+  } finally {
+    stop();
+    useFirmwareStore.setState(firmware);
+    globalThis.BroadcastChannel = prevChannel;
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
     else Reflect.deleteProperty(globalThis, 'window');
   }
 });
@@ -1225,7 +1306,7 @@ import { targetProfile } from '../src/engine/targetProfile';
 import { regionsFor } from '../src/engine/targetRegions';
 
 test('HPMicro product catalog separates part capabilities from board wiring and geometry', () => {
-  assert.deepEqual(vendors,['HPMicro']);
+  assert.deepEqual(vendors,['STMicroelectronics','HPMicro']);
   assert.deepEqual(chipFamilies('HPMicro'),[
     'HPM5100','HPM5300','HPM5E00','HPM6200','HPM6300','HPM6700/6400','HPM6800','HPM6E00','HPM6P00',
   ]);
@@ -1276,10 +1357,32 @@ test('HPMicro product catalog separates part capabilities from board wiring and 
   assert.equal(targetProfile('hpm5e00evk').xpiBanks?.length,2);
   assert.equal(computeCoreSlots('RISCV_RV32','hpm6750evk2').length,2);
   assert.equal(computeCoreSlots('RISCV_RV32','hpm6e00evk').length,2);
-  useSessionStore.getState().setXpiFlashOptions('hpm6750', { header: 0xfcf90002, opt0: 5, opt1: 0x100 });
-  assert.deepEqual(useSessionStore.getState().xpiFlashOverrides['hpm6750'], { header: 0xfcf90002, opt0: 5, opt1: 0x100 });
-  useSessionStore.getState().setXpiFlashOptions('hpm6750', null);
-  assert.equal(useSessionStore.getState().xpiFlashOverrides['hpm6750'], undefined);
+});
+
+test('XPI settings keep legacy primary values, validate both before saving and reset independently', () => {
+  const id = 'hpm6750xvmx';
+  const xpi0 = { header: 0xfcf90002 as const, opt0: 5, opt1: 0x100 };
+  const xpi1 = { header: 0xfcf90001 as const, opt0: 4, opt1: 0 };
+  const save = useSessionStore.getState().setXpiFlashOptions;
+  const read = () => useSessionStore.getState().xpiFlashOverrides[id];
+  assert.deepEqual(loadXpiOptions(null, JSON.stringify({ [id]: xpi0 })), { [id]: { xpi0 } });
+  const damaged = loadXpiOptions(JSON.stringify({
+    [id]: { enabled: 'xpi1', xpi1: { ...xpi1, opt0: -1 } },
+    hpm5e00evk: { enabled: 'xpi1' },
+    hpm6300evk: { enabled: 'xpi1', xpi1 },
+  }));
+  assert.deepEqual(damaged[id], { enabled: 'none' });
+  assert.deepEqual(damaged.hpm5e00evk, { enabled: 'none' });
+  assert.deepEqual(damaged.hpm6300evk, { enabled: 'xpi1', xpi1 });
+  assert.throws(() => save(id, { enabled: 'xpi0_hybrid' }), /Invalid XPI/);
+  save(id, { xpi0, xpi1 });
+  assert.deepEqual(read(), { xpi0, xpi1 });
+  assert.throws(() => save(id, { xpi1: { ...xpi1, opt0: -1 } }), /option0/);
+  assert.deepEqual(read(), { xpi0, xpi1 });
+  save(id, { enabled: 'xpi1', xpi1 });
+  assert.deepEqual(read(), { enabled: 'xpi1', xpi1 });
+  save(id, {});
+  assert.equal(read(), undefined);
 });
 
 test('unsupported platforms cannot enter via saved selection, raw transport or an incompatible ELF', () => {
@@ -1341,6 +1444,54 @@ test('disconnected workbench rejects execution and download without changing the
     }
   } finally {
     ui.setErrorBanner(ui.errorBanner);
+  }
+});
+
+test('XPI preview and confirmation follow the selected windows and option words', async () => {
+  const { useFirmwareStore, useUiStore } = await import('../src/stores');
+  const { programCurrentElf } = await import('../src/controllers/probeSessionController');
+  const elf = buildRiscvRv32gcbDemoElf();
+  elf.header.phNum = 1;
+  const ph = { ...elf.programHeaders[0]!, type: 1, filesz: 4, memsz: 4, paddr: 0x90000000 };
+  elf.programHeaders = [ph];
+  const id = 'hpm6750evk';
+  const plan = (chip: string, enabled?: 'xpi0' | 'xpi1' | 'both' | 'xpi0_hybrid') =>
+    computeDownloadPlan(elf, chip, false, false, null, { enabled });
+  assert.match(plan(id)?.error ?? '', /XPI1 未启用/);
+  assert.equal(plan(id, 'xpi1')?.kind, 'flash_xip');
+  ph.paddr = 0xb0000000;
+  assert.equal(plan('hpm5e00evk')?.kind, 'flash_xip');
+  assert.match(plan('hpm5e00evk', 'xpi0')?.error ?? '', /Hybrid/);
+  ph.paddr = 0x80000000;
+  assert.match(plan('hpm5e00evk', 'xpi0_hybrid')?.error ?? '', /XPI0 未启用/);
+  assert.match(plan('hpm5100evk', 'xpi1')?.error ?? '', /Invalid XPI/);
+  const original = telemetryBus.probexClient;
+  const session = useSessionStore.getState();
+  const fw = useFirmwareStore.getState();
+  const ui = useUiStore.getState();
+  try {
+    telemetryBus.probexClient = {
+      isConnected: () => true, getSession: () => ({ activeTransport: {} }),
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    useFirmwareStore.setState({ elf, diskElfPending: false, importFailed: false, isParsingElf: false, offlineCrashDump: null });
+    useSessionStore.setState({ selectedChipId: id, xpiFlashOverrides: {} });
+    await programCurrentElf(true, true);
+    const first = useUiStore.getState().confirmDownload;
+    assert.equal(first?.kind, 'flash_xip');
+    const updated = { enabled: 'both' as const, xpi0: { header: 0xfcf90001 as const, opt0: 4, opt1: 0 } };
+    useSessionStore.setState({ xpiFlashOverrides: { [id]: updated } });
+    await programCurrentElf(true, true, true);
+    assert.equal(useUiStore.getState().confirmDownload?.xpiOverrides, updated);
+    assert.notEqual(useUiStore.getState().confirmDownload, first);
+    useSessionStore.setState({ xpiFlashOverrides: { [id]: { enabled: 'xpi1' } } });
+    await programCurrentElf(true, true, true);
+    assert.equal(useUiStore.getState().confirmDownload, null);
+    assert.match(useUiStore.getState().errorBanner ?? '', /XPI0 未启用/);
+  } finally {
+    telemetryBus.probexClient = original;
+    useSessionStore.setState(session);
+    useFirmwareStore.setState(fw);
+    useUiStore.setState(ui);
   }
 });
 
@@ -1695,6 +1846,140 @@ test('persisted investigation evidence rejects malformed and tampered rows on lo
   assert.deepEqual(rows.map((r) => r.id), ['ok', 'cmp']);
   assert.equal(rows[1]!.comparison?.tasks[0]!.name, 'worker');
   assert.deepEqual(parseEvidenceRows('not-an-array'), []);
+});
+
+test('detached Fault Inspector routes its read to the current owner, not a child probe', async () => {
+  const { runProbeQuickAction } = await import('../src/controllers/debugExecutionController');
+  const { startPopoutWindowSyncClient, windowSyncOwnerId } = await import('../src/services/windowSync');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const oldChannel = globalThis.BroadcastChannel;
+  const oldClient = telemetryBus.probexClient;
+  const dbg = useDebugStore.getState();
+  const session = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const sent: import('../src/services/windowSync').SyncMessage[] = [];
+  type Msg = import('../src/services/windowSync').SyncMessage;
+  let incoming: ((msg: Msg) => void) | undefined;
+  class Channel {
+    onmessage?: (event: { data: Msg }) => void;
+    constructor() { incoming = data => this.onmessage?.({ data }); }
+    postMessage(msg: Msg) { sent.push(msg); }
+    close() {}
+  }
+  const owner = 'fault-worksheet-owner';
+  Object.defineProperty(globalThis, 'window', {configurable: true, value: {
+    location: { search: '?popout=fault-inspector&owner=' + owner + '&detachId=fault-1' },
+    addEventListener() {}, removeEventListener() {}, setInterval: () => 1,
+    clearInterval() {}, close() {},
+  }});
+  globalThis.BroadcastChannel = Channel as unknown as typeof BroadcastChannel;
+  telemetryBus.probexClient = null;
+  const stop = startPopoutWindowSyncClient();
+  try {
+    useDebugStore.setState({ status: 'halted' });
+    useSessionStore.setState({
+      probexSession: { link: 'tauri-usb', activeTransport: { arch: 'RISCV_RV32' } } as NonNullable<typeof session.probexSession>,
+      isFlashing: false,
+      gdbServerStatus: { ...session.gdbServerStatus, clientConnected: false },
+    });
+    const rpc = () => sent.filter(msg => msg.kind === 'POPOUT_RPC');
+    runProbeQuickAction('read-fault');
+    assert.equal(rpc().length, 0, 'unacknowledged owner cannot receive commands');
+    incoming?.({ kind: 'POPOUT_ACK', owner, client: windowSyncOwnerId, accepted: true });
+    runProbeQuickAction('read-fault');
+    assert.deepEqual(rpc(), [{
+      kind: 'POPOUT_RPC', owner, client: windowSyncOwnerId,
+      command: { op: 'runProbeQuickAction', action: 'read-fault' },
+    }]);
+    useDebugStore.setState({ status: 'running' });
+    runProbeQuickAction('read-fault');
+    assert.equal(rpc().length, 1, 'a running target does not dispatch a read');
+    incoming?.({ kind: 'HOST_CLOSED', owner });
+    useDebugStore.setState({ status: 'halted' });
+    runProbeQuickAction('read-fault');
+    assert.equal(rpc().length, 1, 'a departed owner cannot receive commands');
+  } finally {
+    stop();
+    telemetryBus.probexClient = oldClient;
+    useDebugStore.setState(dbg, true);
+    useUiStore.setState(ui, true);
+    useSessionStore.setState(session, true);
+    globalThis.BroadcastChannel = oldChannel;
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('fault CSR reads require a hardware halt and discard results from a superseded stop', async () => {
+  const { runProbeQuickAction } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const oldClient = telemetryBus.probexClient;
+  const oldEpoch = telemetryBus.controlEpoch;
+  const dbg = useDebugStore.getState();
+  const session = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const attached = { link: 'tauri-usb', activeTransport: { arch: 'RISCV_RV32' }, streaming: false } as NonNullable<typeof session.probexSession>;
+  const csr = {arch: 'RISCV_RV32', mcause: 2, mepc: 0x3380, mtval: 0, mstatus: 0, mtvec: 0, mie: 0, mip: 0} as const;
+  let physicalHalt = false;
+  let pollCalls = 0;
+  let readCalls = 0;
+  let finishRead: ((value: typeof csr) => void) | undefined;
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    useDebugStore.setState({ status: 'running', hardwareFaultReport: null });
+    useSessionStore.setState({
+      probexSession: attached,
+      isFlashing: false,
+      gdbServerStatus: { ...session.gdbServerStatus, clientConnected: false },
+    });
+    telemetryBus.probexClient = {
+      isConnected: () => true,
+      getSession: () => attached,
+      pollTargetHalted: async () => { pollCalls++; return { halted: physicalHalt }; },
+      readFaultRegisters: () => {
+        readCalls++;
+        return new Promise<typeof csr>(resolve => { finishRead = resolve; });
+      },
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+
+    runProbeQuickAction('read-fault');
+    useDebugStore.setState({ status: 'uncertain' });
+    runProbeQuickAction('read-fault');
+    assert.equal(pollCalls, 0, 'running/unknown state never touches the probe');
+
+    useDebugStore.setState({ status: 'halted' });
+    useSessionStore.setState({ probexSession: null });
+    runProbeQuickAction('read-fault');
+    assert.equal(pollCalls, 0, 'a disconnected workbench never touches the probe');
+    useSessionStore.setState({ probexSession: attached });
+    runProbeQuickAction('read-fault');
+    await settle();
+    assert.equal(pollCalls, 1);
+    assert.equal(readCalls, 0, 'a stale halted display cannot authorize CSR reads');
+
+    physicalHalt = true;
+    runProbeQuickAction('read-fault');
+    await settle();
+    assert.equal(readCalls, 1);
+    telemetryBus.controlEpoch++;
+    finishRead?.(csr);
+    await settle();
+    assert.equal(useDebugStore.getState().hardwareFaultReport, null);
+
+    runProbeQuickAction('read-fault');
+    await settle();
+    assert.equal(readCalls, 2);
+    finishRead?.(csr);
+    await settle();
+    assert.ok(useDebugStore.getState().hardwareFaultReport, 'valid fault report is published by its owner');
+  } finally {
+    telemetryBus.probexClient = oldClient;
+    telemetryBus.controlEpoch = oldEpoch;
+    useDebugStore.setState(dbg, true);
+    useUiStore.setState(ui, true);
+    useSessionStore.setState(session, true);
+  }
 });
 
 test('controlStep freshness guard discards queued work if the stop changed', async () => {
@@ -2156,6 +2441,520 @@ test('dockController spawns and vertically splits individual signal Dockview pan
   }
 });
 
+test('MCP Cortex-M session and step use the ARM debug state and complete', async () => {
+  const { cancelTaskRefresh } = await import('../src/controllers/debugExecutionController');
+  const oldCache = telemetryBus.snapshotCache;
+  const epoch = telemetryBus.controlEpoch;
+  const armElf = {
+    ...emptyElf,
+    fileName: 'arm.elf',
+    header: {
+      ...emptyElf.header,
+      architecture: 'ARM_CORTEX_M' as const,
+      machine: 40,
+      elfClass: 32 as const,
+      endianness: 'little' as const,
+    },
+    nativeImageId: 55,
+  };
+  telemetryBus.resetSnapshotCache(armElf);
+  const { performMcp, useMcp } = await import('../src/controllers/mcpController');
+  const { useDebugStore, useFirmwareStore, useSessionStore } = await import('../src/stores');
+  const prevDebug = useDebugStore.getState();
+  const prevFirmware = useFirmwareStore.getState();
+  const prevSession = useSessionStore.getState();
+  const original = telemetryBus.probexClient;
+  const active = () => true;
+  let pc = 0x0800_0100;
+  let revision = 5;
+  const registers = () => ({
+    R0: 0, R1: 0, R2: 0, R3: 0, R4: 0, R5: 0, R6: 0, R7: 0,
+    R8: 0, R9: 0, R10: 0, R11: 0, R12: 0, SP: 0x2000_1000, LR: 0xffff_ffff,
+    PC: pc, xPSR: 0x0100_0000, MSP: 0x2000_1000, PSP: 0, PRIMASK: 0,
+  });
+  const armSession = {
+    link: 'tauri-usb',
+    streaming: false,
+    activeTransport: { arch: 'ARM_CORTEX_M', kind: 0, clockHz: 1_000_000, name: 'SWD' },
+  };
+  try {
+    telemetryBus.probexClient = {
+      getLinkKind: () => 'tauri-usb',
+      isConnected: () => true,
+      getSession: () => armSession,
+      engineState: async () => ({ sessionId: 7, hart: 0, revision, target: 'halted' }),
+      supportsCapture: () => false,
+      canPipelineSteps: () => false,
+      hasRvTriggers: () => false,
+      getActiveCoreIndex: () => 0,
+      pollTargetHalted: async () => ({ halted: true, pc }),
+      stepContext: async () => ({ halted: true, pc }),
+      readCoreRegisters: async () => registers(),
+      step: async () => {
+        pc += 2;
+        revision++;
+        return { pc };
+      },
+      readMemory: async (_address: number, length: number) => new Uint8Array(length),
+      readHaltedRam: async () => undefined,
+      removeTemporaryBreakpoint: async () => undefined,
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    useFirmwareStore.setState({ ...prevFirmware, elf: armElf as never, diskElfPending: false, importFailed: false, isParsingElf: false, offlineCrashDump: null });
+    useSessionStore.setState({
+      ...prevSession, selectedChipId: 'stm32f103zet6', isFlashing: false,
+      gdbServerStatus: { running: false, clientConnected: false, port: 3333, threadCount: 0, packetsHandled: 0 },
+    });
+    const snapshot = telemetryBus.snapshotCache.getSnapshot();
+    useDebugStore.setState({
+      ...prevDebug, status: 'halted', disconnectedSnapshot: null,
+      snapshot: {
+        ...snapshot,
+        pc,
+        registers: [
+          { name: 'PC', value: pc, prevValue: pc, changed: false, group: 'core' },
+          { name: 'SP', value: 0x2000_1000, prevValue: 0x2000_1000, changed: false, group: 'core' },
+        ],
+      },
+    });
+    useMcp.setState({ control: true, ram: false });
+    const request = { id: 'arm-one', peer: '127.0.0.1', lan: false, args: { purpose: 'Check ARM PC' } };
+    const session = await performMcp({ ...request, name: 'insight_session' }, active);
+    assert.ok('stopId' in session && session.stopId);
+    assert.equal('status' in session ? session.status : undefined, 'halted');
+    const result = await performMcp({
+      ...request,
+      name: 'insight_step',
+      args: { ...request.args, mode: 'inst', stopId: session.stopId },
+    }, active);
+    assert.ok('pc' in result && result.pc === '0x08000102');
+    assert.ok('stepCompleted' in result && result.stepCompleted);
+    assert.ok('registers' in result && result.registers.PC === '0x08000102');
+    const afterStep = await performMcp({ ...request, name: 'insight_session' }, active);
+    assert.ok('stopId' in afterStep && afterStep.stopId);
+    const evaluate = await performMcp({
+      ...request,
+      name: 'insight_evaluate',
+      args: { ...request.args, stopId: afterStep.stopId, expressions: ['$sp', '*0x20000000'] },
+    }, active);
+    const evaluated = (evaluate as { items?: Array<{ ok?: boolean; value?: number }> }).items;
+    assert.equal(evaluated?.length, 2);
+    assert.equal(evaluated?.[0]?.ok, true);
+    assert.equal(evaluated?.[0]?.value, 0x2000_1000);
+    assert.equal(evaluated?.[1]?.ok, true);
+    assert.equal(evaluated?.[1]?.value, 0);
+  } finally {
+    cancelTaskRefresh();
+    telemetryBus.controlEpoch = epoch;
+    telemetryBus.snapshotCache = oldCache;
+    useMcp.setState({ control: false });
+    telemetryBus.probexClient = original;
+    useDebugStore.setState(prevDebug, true);
+    useFirmwareStore.setState(prevFirmware, true);
+    useSessionStore.setState(prevSession, true);
+  }
+});
+
+test('ARM hardware goal installs extra points and reports watchpoint events', async () => {
+  const { cancelTaskRefresh, runHardwareGoal } = await import('../src/controllers/debugExecutionController');
+  const oldCache = telemetryBus.snapshotCache;
+  const epoch = telemetryBus.controlEpoch;
+  const armElf = {
+    ...emptyElf,
+    fileName: 'arm.elf',
+    header: {
+      ...emptyElf.header,
+      architecture: 'ARM_CORTEX_M' as const,
+      machine: 40,
+      elfClass: 32 as const,
+      endianness: 'little' as const,
+    },
+    nativeImageId: 56,
+    instructions: [
+      { address: 0x0800_0100, size: 2 as const, mnemonic: 'str', operands: 'r0, [r1]', bytes: Uint8Array.of(0x08, 0x60), bytesHex: '0860' },
+      { address: 0x0800_0102, size: 2 as const, mnemonic: 'str', operands: 'r0, [r1]', bytes: Uint8Array.of(0x08, 0x60), bytesHex: '0860' },
+    ],
+  };
+  telemetryBus.resetSnapshotCache(armElf);
+  const { useDebugStore, useFirmwareStore, useSessionStore } = await import('../src/stores');
+  const prevDebug = useDebugStore.getState();
+  const prevFirmware = useFirmwareStore.getState();
+  const prevSession = useSessionStore.getState();
+  const original = telemetryBus.probexClient;
+  let pc = 0x0800_0100;
+  let revision = 7;
+  const bytes = new Map<number, number>();
+  const setWord = (address: number, value: number) => {
+    for (let i = 0; i < 4; i++) bytes.set(address + i, (value >>> (8 * i)) & 0xff);
+  };
+  setWord(0x2000_0000, 0x20);
+  setWord(0x2000_0010, 0x100);
+  setWord(0x2000_0020, 0x2000_0100);
+  const installedBreakpoints: number[] = [];
+  const removedBreakpoints: number[] = [];
+  const installedWatchpoints: number[] = [];
+  const removedWatchpoints: number[] = [];
+  let resumes = 0;
+  const registers = () => ({
+    R0: 0x30, R1: 0x2000_0000, R2: 0, R3: 0, R4: 0, R5: 0, R6: 0, R7: 0,
+    R8: 0, R9: 0, R10: 0, R11: 0, R12: 0, SP: 0x2000_1000, LR: 0xffff_ffff,
+    PC: pc, xPSR: 0x0100_0000, MSP: 0x2000_1000, PSP: 0, PRIMASK: 0,
+  });
+  const armSession = {
+    link: 'tauri-usb',
+    streaming: false,
+    activeTransport: { arch: 'ARM_CORTEX_M', kind: 0, clockHz: 1_000_000, name: 'SWD' },
+  };
+  try {
+    telemetryBus.probexClient = {
+      getLinkKind: () => 'tauri-usb',
+      isConnected: () => true,
+      getSession: () => armSession,
+      engineState: async () => ({ sessionId: 8, hart: 0, revision, target: 'halted' }),
+      supportsCapture: () => false,
+      canPipelineSteps: () => false,
+      hasRvTriggers: () => false,
+      getActiveCoreIndex: () => 0,
+      readCoreRegisters: async () => registers(),
+      readMemory: async (address: number, length: number) => {
+        const out = new Uint8Array(length);
+        for (let i = 0; i < length; i++) out[i] = bytes.get(address + i) ?? 0;
+        return out;
+      },
+      installBreakpoint: async (address: number, token: number) => {
+        installedBreakpoints.push(address, token);
+      },
+      removeBreakpoint: async (token: number) => {
+        removedBreakpoints.push(token);
+      },
+      installWatchpoint: async (address: number, size: number, _access: string, slot: number) => {
+        installedWatchpoints.push(address, size, slot);
+        setWord(0xe000_1028 + slot * 16, 6);
+      },
+      removeWatchpoint: async (slot: number) => {
+        removedWatchpoints.push(slot);
+        setWord(0xe000_1028 + slot * 16, 0);
+      },
+      resume: async () => {
+        resumes++;
+        setWord(0xe000_1028, (1 << 24) | 6);
+        if (resumes === 1) setWord(0x2000_0000, 0x10);
+        else {
+          setWord(0x2000_0000, 0x30);
+          setWord(0x2000_0010, 0x200);
+        }
+        pc = 0x0800_0100 + resumes * 2;
+        revision++;
+      },
+      pollTargetHalted: async () => ({ halted: true, pc, dfsr: 4 }),
+      halt: async () => ({ pc }),
+      readHaltedRam: async () => undefined,
+      removeTemporaryBreakpoint: async () => undefined,
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    useFirmwareStore.setState({
+      ...prevFirmware, elf: armElf as never, diskElfPending: false,
+      importFailed: false, isParsingElf: false, offlineCrashDump: null,
+    });
+    useSessionStore.setState({
+      ...prevSession, selectedChipId: 'stm32f103zet6', isFlashing: false,
+      gdbServerStatus: { running: false, clientConnected: false, port: 3333, threadCount: 0, packetsHandled: 0 },
+    });
+    const snapshot = telemetryBus.snapshotCache.getSnapshot();
+    useDebugStore.setState({
+      ...prevDebug, status: 'halted', disconnectedSnapshot: null,
+      snapshot: {
+        ...snapshot,
+        pc: 0x0800_0100,
+        registers: [
+          { name: 'PC', value: 0x0800_0100, prevValue: 0x0800_0100, changed: false, group: 'core' },
+          { name: 'SP', value: 0x2000_1000, prevValue: 0x2000_1000, changed: false, group: 'core' },
+        ],
+      },
+    });
+    const capture = await runHardwareGoal(0x2000_0000, revision, 4, 100, {
+      extra: [[0x2000_0010, 4]],
+      limit: 3,
+      condition: 'after > before',
+      mask: 0xffff_ffff,
+      value: 0x30,
+      task: 0x2000_0100,
+      current_tcb: 0x2000_0020,
+      sp_below: 0x2000_2000,
+    });
+    assert.deepEqual(installedWatchpoints, [0x2000_0000, 4, 0, 0x2000_0010, 4, 1]);
+    assert.equal(installedBreakpoints.length, 0);
+    assert.deepEqual(removedWatchpoints, [1, 0]);
+    assert.equal(resumes, 2);
+    assert.equal(capture.timed_out, false);
+    assert.equal(capture.write_completed, true);
+    assert.equal(capture.events?.length, 2);
+    assert.equal(capture.events?.[0]?.address, 0x2000_0000);
+    assert.equal(capture.events?.[0]?.matched, false);
+    assert.equal(capture.events?.[0]?.before, 0x20);
+    assert.equal(capture.events?.[0]?.after, 0x10);
+    assert.equal(capture.events?.[1]?.address, 0x2000_0000);
+    assert.equal(capture.events?.[1]?.matched, true);
+    assert.equal(capture.events?.[1]?.before, 0x10);
+    assert.equal(capture.events?.[1]?.after, 0x30);
+    assert.equal(capture.events?.[1]?.tcb, 0x2000_0100);
+    assert.equal(capture.events?.[1]?.sp, 0x2000_1000);
+    assert.equal(capture.events?.[0]?.writer?.[0], 0x0800_0100);
+    assert.equal(capture.events?.[1]?.writer?.[0], 0x0800_0102);
+    assert.equal(capture.writer?.[0], 0x0800_0102);
+  } finally {
+    cancelTaskRefresh();
+    telemetryBus.controlEpoch = epoch;
+    telemetryBus.snapshotCache = oldCache;
+    telemetryBus.probexClient = original;
+    useDebugStore.setState(prevDebug, true);
+    useFirmwareStore.setState(prevFirmware, true);
+    useSessionStore.setState(prevSession, true);
+  }
+});
+
+test('ARM multi-address source breakpoints install and remove every slot', async () => {
+  const { toggleBreakpoint, deleteBreakpoint } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore, useFirmwareStore, useSessionStore } = await import('../src/stores');
+  const prevDebug = useDebugStore.getState();
+  const prevFirmware = useFirmwareStore.getState();
+  const prevSession = useSessionStore.getState();
+  const original = telemetryBus.probexClient;
+  const installs: Array<[number, number]> = [];
+  const removals: number[] = [];
+  const path = '/proj/src/main.c';
+  const sourceFile = {
+    path,
+    name: 'main.c',
+    language: 'c' as const,
+    lines: Array.from({ length: 12 }, (_, index) => ({
+      line: index + 1,
+      file: path,
+      text: index === 9 ? '  a = 1; b = 2;' : '  ;',
+      addresses: [],
+    })),
+  };
+  const elf = {
+    ...emptyElf,
+    dwarfAddressLines: [[0x0800_0100, path, 10], [0x0800_0108, path, 10]] as Array<[number, string, number]>,
+    dwarfStatements: [0x0800_0100, 0x0800_0108],
+    instructions: [
+      { address: 0x0800_0100, size: 4 as const, mnemonic: 'mov', operands: 'r0, #1', bytes: new Uint8Array(4), bytesHex: '00000000' },
+      { address: 0x0800_0108, size: 4 as const, mnemonic: 'mov', operands: 'r1, #2', bytes: new Uint8Array(4), bytesHex: '00000000' },
+    ],
+  };
+  try {
+    telemetryBus.probexClient = {
+      isConnected: () => true,
+      getSession: () => ({
+        link: 'tauri-usb',
+        streaming: false,
+        activeTransport: { arch: 'ARM_CORTEX_M', kind: 0, clockHz: 1_000_000, name: 'SWD' },
+      }),
+      installBreakpoint: async (address: number, token: number) => { installs.push([address, token]); },
+      removeTemporaryBreakpoint: async (token: number) => { removals.push(token); },
+      removeBreakpoint: async (token: number) => { removals.push(token); },
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    telemetryBus.bpHwSlotMap.clear();
+    telemetryBus.bpExtraSlots.clear();
+    telemetryBus.bpHwSlotCounter = 1;
+    useSessionStore.setState({
+      ...prevSession,
+      gdbServerStatus: { running: false, clientConnected: false, port: 3333, threadCount: 0, packetsHandled: 0 },
+    });
+    useFirmwareStore.setState({ ...prevFirmware, elf: elf as never, pathRules: [] });
+    useDebugStore.setState({ ...prevDebug, breakpoints: [] });
+    toggleBreakpoint(0x0800_0100, 'main', 'main.c:10', sourceFile);
+    assert.deepEqual(installs, [[0x0800_0100, 1], [0x0800_0108, 2]]);
+    const breakpoint = useDebugStore.getState().breakpoints[0]!;
+    assert.deepEqual(breakpoint.extraAddresses, [0x0800_0108]);
+    deleteBreakpoint(breakpoint.id);
+    assert.deepEqual(removals.sort((a, b) => a - b), [1, 2]);
+  } finally {
+    telemetryBus.probexClient = original;
+    telemetryBus.bpHwSlotMap.clear();
+    telemetryBus.bpExtraSlots.clear();
+    telemetryBus.bpHwSlotCounter = 1;
+    useDebugStore.setState(prevDebug, true);
+    useFirmwareStore.setState(prevFirmware, true);
+    useSessionStore.setState(prevSession, true);
+  }
+});
+
+test('run to main preserves unsigned RV32 addresses and only strips the Thumb flag for ARM', async () => {
+  const { atMain } = await import('../src/controllers/probeSessionController');
+  assert.ok(atMain(0x80001000, 0x80001000, 'RISCV_RV32'));
+  assert.ok(!atMain(0x80001001, 0x80001000, 'RISCV_RV32'));
+  assert.ok(atMain(0x80001000, 0x80001001, 'ARM_CORTEX_M'));
+});
+
+test('Cortex-M RAM stays halted and DFP Flash releases debug before acquiring the lease', async () => {
+  const { registerImportedCortexTarget } = await import('../src/engine/cortexPackRegistry');
+  const { programCurrentElf, flashExternalFile } = await import('../src/controllers/probeSessionController');
+  const { cancelTaskRefresh } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const target = registerImportedCortexTarget('6'.repeat(64), {
+    vendor: 'Example', family: 'RAM', name: 'LoadOnly', core: 'Cortex-M4', processor: 'CM4', ap: 0, jtagDebug: false,
+    coreProfile: {
+      name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24,
+    },
+    ramRegions: [{ start: 0x2000_0000, size: 0x1000 }],
+    banks: [], hasScript: false, hasDfpFlash: false,
+  });
+  const rawBytes = new Uint8Array(256);
+  rawBytes.set([0x00, 0x10, 0x00, 0x20, 0x21, 0x00, 0x00, 0x20]);
+  const pc = 0x0800_1234;
+  const main = {
+    index: 1, name: 'main', value: 0x2000_0041, size: 4, type: 'FUNC' as const,
+    bind: 'GLOBAL' as const, sectionIndex: 1, sectionName: '.text',
+  };
+  const elf: ParsedElfImage = {
+    ...emptyElf, rawBytes, fileName: 'load-only.elf', fileSize: rawBytes.byteLength,
+    header: {
+      ...emptyElf.header, architecture: 'ARM_CORTEX_M', machine: 40,
+      elfClass: 32, endianness: 'little', phNum: 1, phEntSize: 32,
+    },
+    programHeaders: [{
+      index: 0, type: 1, typeName: 'LOAD', flags: 5, offset: 0,
+      paddr: 0x2000_0000, vaddr: 0x2000_0000, filesz: 256, memsz: 256, flagsText: 'R E', align: 4,
+    }],
+  };
+  const oldFirmware = useFirmwareStore.getState();
+  const oldSession = useSessionStore.getState();
+  const oldDebug = useDebugStore.getState();
+  const oldUi = useUiStore.getState();
+  const oldClient = telemetryBus.probexClient;
+  const oldCache = telemetryBus.snapshotCache;
+  let written = new Uint8Array(0);
+  let executionCalls = 0;
+  let halted = true;
+  let writeCalls = 0;
+  let ap = 0;
+  let session = 7;
+  let cleanups = 0;
+  const host = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
+  try {
+    telemetryBus.probexClient = {
+      isConnected: () => true,
+      targetId: target.id,
+      getDesktopSessionId: () => session,
+      getActiveCoreIndex: () => ap,
+      releaseTransport: async () => {
+        cleanups++;
+        assert.equal(useSessionStore.getState().isFlashing, true);
+        ap = 3;
+      },
+      getSession: () => ({ activeTransport: { arch: 'ARM_CORTEX_M' } }),
+      pollTargetHalted: async () => ({ halted, pc }),
+      writeMemory: async (address: number, bytes: Uint8Array) => {
+        assert.equal(address, 0x2000_0000);
+        written = new Uint8Array(bytes);
+        writeCalls++;
+      },
+      readMemory: async (address: number, length: number) =>
+        address === 0x2000_0000 ? written.slice(0, length) : new Uint8Array(length),
+      readCoreRegisters: async () => ({ PC: pc, SP: 0, LR: 0, xPSR: 0x0100_0000 }),
+      runToTemporaryBreakpoint: async () => { executionCalls++; return { pc }; },
+      resume: async () => { executionCalls++; },
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    useSessionStore.setState({ selectedChipId: target.id });
+    for (const symbols of [[main], []]) {
+      const image = { ...elf, symbols };
+      useFirmwareStore.setState({ elf: image, diskElfPending: false, offlineCrashDump: null, importFailed: false, isParsingElf: false });
+      telemetryBus.resetSnapshotCache(image);
+      const loaded = await programCurrentElf(true, true, false, true);
+      assert.ok(loaded && 'verified' in loaded && loaded.verified);
+      assert.equal('started' in loaded && loaded.started, false);
+      assert.deepEqual(written, rawBytes);
+      assert.equal(useSessionStore.getState().flashProgress?.stage, 'done');
+    }
+    halted = false;
+    assert.equal(await programCurrentElf(true, false, false, true), undefined);
+    assert.match(useUiStore.getState().errorBanner ?? '', /requires a confirmed halt/);
+    assert.equal(writeCalls, 2);
+    assert.equal(executionCalls, 0);
+    await programCurrentElf(true, true);
+    assert.equal(useUiStore.getState().confirmDownload?.kind, 'ram');
+    assert.equal(writeCalls, 2);
+    session++;
+    await programCurrentElf(true, true, true);
+    assert.equal(useUiStore.getState().confirmDownload?.session, session);
+    assert.equal(writeCalls, 2);
+    halted = true;
+    const fromUi = await programCurrentElf(true, true, true);
+    assert.ok(fromUi && 'started' in fromUi && fromUi.started === false);
+    assert.equal(writeCalls, 3);
+    assert.equal(executionCalls, 0);
+    assert.equal(useUiStore.getState().confirmDownload, null);
+    assert.equal(cleanups, 0);
+    const flash = { ...elf, programHeaders: [{ ...elf.programHeaders[0]!, paddr: 0x0800_0000 }] };
+    useFirmwareStore.setState({ elf: flash });
+    await programCurrentElf(true, true, false, true);
+    assert.match(useUiStore.getState().errorBanner ?? '', /Only RAM/);
+    assert.equal(writeCalls, 3);
+    await programCurrentElf(true, true);
+    assert.equal(useUiStore.getState().confirmDownload?.kind, 'flash');
+    ap = 3;
+    await programCurrentElf(true, true, true);
+    assert.match(useUiStore.getState().errorBanner ?? '', /AP0/);
+    assert.equal(cleanups, 0);
+    ap = 0;
+    await programCurrentElf(true, true, true);
+    assert.equal(cleanups, 1);
+    assert.match(useUiStore.getState().errorBanner ?? '', /DFP download session changed/);
+    assert.equal(useSessionStore.getState().isFlashing, false);
+
+    ap = 0;
+    const calls: string[] = [];
+    let attached = true;
+    const active = { arch: 'ARM_CORTEX_M', kind: 3, clockHz: 1_000_000 };
+    Object.assign(telemetryBus.probexClient, {
+      getSession: () => ({ activeTransport: attached ? active : null }),
+      releaseTransport: async () => { calls.push('release'); attached = false; },
+      programming: async (acquire: boolean) => { calls.push(acquire ? 'acquire' : 'unlock'); },
+      attachTransport: async (kind: number, hz: number) => {
+        assert.equal(kind, active.kind);
+        assert.equal(hz, active.clockHz);
+        calls.push('reattach');
+        attached = true;
+      },
+      resetHalt: async () => { calls.push('reset'); return { pc }; },
+      configureSession: async () => { calls.push('restore'); return true; },
+      runToTemporaryBreakpoint: async (address: number) => { calls.push('main'); return { pc: address & ~1 }; },
+    });
+    Object.defineProperty(globalThis, '__TAURI_INTERNALS__', {
+      configurable: true,
+      value: { invoke: async (command: string) => { calls.push(command); } },
+    });
+    useFirmwareStore.setState({ elf: { ...flash, symbols: [{ ...main, value: 0x0800_0041 }] } });
+    await programCurrentElf(true, true);
+    assert.deepEqual(calls, []);
+    const result = await programCurrentElf(true, true, true);
+    assert.deepEqual(calls, ['release', 'acquire', 'cortex_program', 'unlock', 'reattach', 'reset', 'restore', 'main']);
+    assert.ok(result?.verified);
+    assert.equal(useSessionStore.getState().isFlashing, false);
+    calls.length = 0;
+    await flashExternalFile(new File([Uint8Array.of(1, 2, 3)], 'update.bin'), 0x0800_0010, true, true);
+    const external = useUiStore.getState().confirmDownload?.external;
+    assert.equal(external?.name, 'update.bin');
+    assert.equal(external?.segments[0]?.address, 0x0800_0010);
+    assert.deepEqual(calls, []);
+    const bin = await programCurrentElf(true, true, true);
+    assert.equal(bin?.totalBytes, 3);
+    assert.deepEqual(calls, ['release', 'acquire', 'cortex_program', 'unlock', 'reattach', 'reset', 'restore']);
+    assert.equal(writeCalls, 3);
+  } finally {
+    if (host) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', host);
+    else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
+    cancelTaskRefresh();
+    telemetryBus.probexClient = oldClient;
+    telemetryBus.snapshotCache = oldCache;
+    useFirmwareStore.setState(oldFirmware);
+    useSessionStore.setState(oldSession);
+    useDebugStore.setState(oldDebug);
+    useUiStore.setState(oldUi);
+  }
+});
+
 test('target search crosses categories and preserves the preferred tab when both match', async () => {
   const { searchTargets } = await import('../src/engine/platform');
   const evk = searchTargets(' HPM5100evk ', 'chip');
@@ -2244,5 +3043,363 @@ test('probe selection drains the latest query and locks before awaiting discover
     useSessionStore.setState(before);
     useUiStore.setState(ui);
     Object.assign(telemetryBus, { probexClient, manualDisconnect });
+  }
+});
+
+test('Cortex-M Scope refreshes live watch values but preserves halt-only words and aliases', async () => {
+  const { scopeLayout, stoppedWatches } = await import('../src/engine/watchTypes');
+  const { handlePeriodicProbeBatch } = await import('../src/controllers/probeSessionController');
+  const { useDebugStore } = await import('../src/stores');
+  const { WaveformRingBuffer } = await import('../src/engine/waveformRingBuffer');
+  const previous = { ...telemetryBus };
+  const oldDebug = useDebugStore.getState();
+  const oldFirmware = useFirmwareStore.getState();
+  const oldSession = useSessionStore.getState();
+  try {
+    const elf = { ...emptyElf, header: { ...emptyElf.header, architecture: 'ARM_CORTEX_M' as const } };
+    const chip = 'stm32f103zet6';
+    useFirmwareStore.setState({ elf });
+    useSessionStore.setState({ selectedChipId: chip });
+    const cache = telemetryBus.resetSnapshotCache(elf);
+    cache.addWatchVariable('running', 0x20000000, 'u32', 0);
+    cache.addWatchVariable('held', 0x20000004, 'u32', 7);
+    cache.addWatchVariable('alias', 0x20000005, 'u8', 8);
+    cache.toggleHaltOnly(cache.getSnapshot().watchVariables[1]!.id, false);
+    const watches = cache.getSnapshot().watchVariables;
+    assert.deepEqual([...stoppedWatches(watches, chip, elf)], watches.slice(1).map(w => w.id));
+    useDebugStore.setState({ status: 'running', liveRunningWatch: true, snapshot: cache.getSnapshot() });
+    telemetryBus.probexClient = {
+      getSession: () => ({ activeTransport: { arch: 'ARM_CORTEX_M' } }),
+      getActiveCoreIndex: () => 0,
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    telemetryBus.waveformRing = new WaveformRingBuffer(16);
+    telemetryBus.sampleMetrics = { seq: undefined, gaps: 0, late: 0 };
+    telemetryBus.streamWatches = watches;
+    telemetryBus.streamLayout = scopeLayout(watches);
+    telemetryBus.lastLivePublish = -100;
+    handlePeriodicProbeBatch({
+      arch: 'ARM_CORTEX_M', timerHz: 1000, sampleBytes: 8,
+      records: [{ timestampMs: 1, data: Uint8Array.of(42, 0, 0, 0, 100, 101, 0, 0) }],
+    });
+    assert.deepEqual(useDebugStore.getState().snapshot.watchVariables.map(w => w.value), [42, 7, 8]);
+  } finally {
+    Object.assign(telemetryBus, previous);
+    useDebugStore.setState(oldDebug);
+    useSessionStore.setState(oldSession);
+    useFirmwareStore.setState(oldFirmware);
+  }
+});
+
+test('built-in BIN and HEX use the same confirmation, bank and reattach flow on Desktop and WebUSB', async t => {
+  const { BUILTIN_CORTEX, registerImportedCortexTarget } = await import('../src/engine/cortexPackRegistry');
+  const { programCurrentElf, flashExternalFile } = await import('../src/controllers/probeSessionController');
+  const { cancelTaskRefresh } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const { probexClient, snapshotCache } = telemetryBus;
+  const previousSession = useSessionStore.getState();
+  const previousUi = useUiStore.getState();
+  const previousFirmware = useFirmwareStore.getState();
+  const previousDebug = useDebugStore.getState();
+  t.after(() => {
+    cancelTaskRefresh();
+    Object.assign(telemetryBus, { probexClient, snapshotCache });
+    useSessionStore.setState(previousSession, true);
+    useUiStore.setState(previousUi, true);
+    useFirmwareStore.setState(previousFirmware, true);
+    useDebugStore.setState(previousDebug, true);
+  });
+  const target = registerImportedCortexTarget(BUILTIN_CORTEX, {
+    vendor: 'Example', family: 'Demo', name: 'Demo-M4', core: 'Cortex-M4', processor: 'CM4', ap: 3,
+    jtagDebug: false, hasScript: false, hasDfpFlash: false,
+    coreProfile: {
+      name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24,
+    },
+    banks: [{ name: 'BoardFlash', start: 0x08000000, size: 1024, default: true }],
+  }, 'disabled');
+  const calls: string[] = [];
+  const requests: import('../src/engine/cortexEngine').CortexProgramRequest[] = [];
+  const override = (object: object, key: string, value: unknown) => {
+    const old = Object.getOwnPropertyDescriptor(object, key);
+    Object.defineProperty(object, key, { value, configurable: true });
+    t.after(() => {
+      if (old) Object.defineProperty(object, key, old);
+      else Reflect.deleteProperty(object, key);
+    });
+  };
+  override(globalThis, '__TAURI_INTERNALS__', {
+    invoke: async (command: string, args: {request: typeof requests[number]}) => {
+      if (command === 'cortex_program') { requests.push(args.request); calls.push('program'); }
+    },
+  });
+  override(globalThis, 'fetch', async () => new Response(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)));
+  override(globalThis, 'Worker', class {
+    onmessage!: (event: { data: unknown }) => void;
+    postMessage(message: import('../src/engine/webCortex').WorkerCommand) {
+      if (message.kind === 'start') {
+        requests.push(message.request!);
+        this.onmessage({ data: { kind: 'exchange', frame: { tunnel: 3, opcode: 1, body: new Uint8Array(), timeout: 500 } } });
+      } else if (message.kind === 'reply') {
+        this.onmessage({ data: { kind: 'done', error: message.value instanceof Uint8Array && message.value[0] === 0 ? null : 'exchange failed' } });
+      }
+    }
+    terminate() {}
+  });
+  useSessionStore.setState({ selectedChipId: target.id, activeCoreIndex: 3 });
+  useFirmwareStore.setState({ elf: emptyElf, diskElfPending: false, offlineCrashDump: null, isParsingElf: false });
+  telemetryBus.resetSnapshotCache(emptyElf);
+  const bin = new File([Uint8Array.of(1, 2, 3, 4)], 'update.bin');
+  const hex = new File([':020000040800F2\n:0400100001020304E2\n:00000001FF\n'], 'update.hex');
+  let attached = true;
+  let active = { arch: 'ARM_CORTEX_M', kind: 3, clockHz: 1000000 };
+  let web = false;
+  telemetryBus.probexClient = {
+    targetId: target.id, isConnected: () => true, getActiveCoreIndex: () => 3,
+    getDesktopSessionId: () => web ? undefined : 7,
+    getSession: () => ({ link: web ? 'webusb' : 'tauri-usb', activeTransport: attached ? active : null }),
+    releaseTransport: async () => { calls.push('release'); attached = false; },
+    programming: async (acquire: boolean) => { calls.push(acquire ? 'acquire' : 'unlock'); },
+    cortexExchange: async () => { calls.push('program'); return {status: 0, body: new Uint8Array()}; },
+    attachTransport: async () => { calls.push('reattach'); attached = true; },
+    resetHalt: async () => { calls.push('reset'); return { pc: 0x08000010 }; },
+    configureSession: async () => { calls.push('restore'); return true; },
+    readCoreRegisters: async () => ({ PC: 0x08000010, SP: 0 }),
+    readMemory: async (_address: number, length: number) => new Uint8Array(length),
+  } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+  for (const file of [bin, hex]) {
+    web = file === hex;
+    if (web) {
+      await flashExternalFile(bin, 0x08000010, true, true);
+      active = { ...active };
+      await programCurrentElf(true, true, true);
+      assert.match(useUiStore.getState().errorBanner ?? '', /session changed/);
+      assert.equal(useUiStore.getState().confirmDownload, null);
+      override(WebAssembly, 'Suspending', undefined);
+      override(WebAssembly, 'promising', () => {});
+      await flashExternalFile(bin, 0x08000010, true, true);
+      await programCurrentElf(true, true, true);
+      assert.match(useUiStore.getState().errorBanner ?? '', /JSPI/);
+      assert.deepEqual(calls, []);
+      Object.defineProperty(WebAssembly, 'Suspending', { value: class {}, configurable: true });
+    }
+    await flashExternalFile(file, 0x08000010, true, true);
+    assert.equal(useUiStore.getState().confirmDownload?.external?.name, file.name);
+    assert.deepEqual(calls, []);
+    const result = await programCurrentElf(true, true, true);
+    assert.ok(result?.verified, useUiStore.getState().errorBanner ?? 'missing result');
+    assert.deepEqual(calls.splice(0), ['release', 'acquire', 'program', 'unlock', 'reattach', 'reset', 'restore']);
+    assert.equal(useSessionStore.getState().isFlashing, false);
+  }
+  const [desktop, browser] = requests;
+  assert.equal(desktop!.sessionId, 7);
+  assert.deepEqual(browser, { ...desktop, sessionId: 0 });
+  assert.equal(browser!.packId, undefined);
+  assert.equal(browser!.ap, 3);
+  assert.deepEqual(browser!.flashBank, { name: 'BoardFlash', start: 0x08000000 });
+  assert.deepEqual(browser!.segments, [{ address: 0x08000010, data: [1, 2, 3, 4] }]);
+});
+
+test('toolbar readiness follows the dispatcher until the last control releases its snapshot', () => {
+  const states: boolean[] = [];
+  const unsubscribe = telemetryBus.pendingControls.subscribe(count => states.push(count > 0));
+  const initial = telemetryBus.controlPending;
+  try {
+    assert.equal(initial, 0);
+    telemetryBus.controlPending++;
+    telemetryBus.controlPending++;
+    telemetryBus.controlPending--;
+    assert.equal(telemetryBus.backgroundPaused, true);
+    telemetryBus.controlPending--;
+    assert.equal(telemetryBus.pendingControls.getState(), 0);
+    assert.deepEqual(states, [true, true, true, false]);
+  } finally {
+    unsubscribe();
+    telemetryBus.controlPending = initial;
+  }
+});
+
+test('immediate WebUSB reconnect waits for the old session to finish closing', async t => {
+  const { ProbeXSessionClient, ProbeXWebUsbTransport } = await import('../src/engine/probexClient');
+  const { disconnectProbeX, connectProbeX } = await import('../src/controllers/probeSessionController');
+  const { useUiStore, useDebugStore } = await import('../src/stores');
+  const original = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const debug = useDebugStore.getState();
+  const { probexClient, manualDisconnect, snapshotCache } = telemetryBus;
+  const events: string[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  t.mock.method(ProbeXWebUsbTransport.prototype, 'open', async () => {
+    events.push('open');
+    throw Error('stop before hardware');
+  });
+  const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  try {
+    useSessionStore.setState({ selectedChipId: 'hpm5100evk', selectedProbeSerial: 'PXOB-TEST' });
+    telemetryBus.probexClient = { close: async () => {
+      events.push('release'); await pending; events.push('closed');
+    } } as unknown as InstanceType<typeof ProbeXSessionClient>;
+    const close = disconnectProbeX();
+    connectProbeX('webusb');
+    await tick();
+    assert.deepEqual(events, ['release']);
+    release();
+    await close;
+    await tick();
+    assert.deepEqual(events, ['release', 'closed', 'open']);
+  } finally {
+    release();
+    useSessionStore.setState(original);
+    useUiStore.setState(ui);
+    useDebugStore.setState(debug);
+    Object.assign(telemetryBus, { probexClient, manualDisconnect, snapshotCache });
+  }
+});
+
+test('automatic reconnect follows only the previously attached persistent USB probe', async t => {
+  const { ProbeXSessionClient } = await import('../src/engine/probexClient');
+  const { connectProbeX } = await import('../src/controllers/probeSessionController');
+  const { useUiStore, useDebugStore } = await import('../src/stores');
+  const original = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const debug = useDebugStore.getState();
+  const { probexClient, manualDisconnect, snapshotCache, reconnectTimer } = telemetryBus;
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const oldNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const timers: (() => void)[] = [];
+  Object.defineProperty(globalThis, 'window', {configurable:true, value:{
+    setTimeout(fn: () => void, ms: number) { if (ms === 1500) timers.push(fn); return 1; },
+    clearTimeout() {},
+  }});
+  Object.defineProperty(globalThis, 'navigator', { configurable:true, value:{} });
+  const attempts: string[] = [];
+  t.mock.method(ProbeXSessionClient.prototype, 'connectAndDiscover', async function(this: InstanceType<typeof ProbeXSessionClient>) {
+    const serial = Reflect.get(Reflect.get(this, 'transport'), 'preferredSerialNumber');
+    attempts.push(serial);
+    const callbacks = Reflect.get(this, 'callbacks');
+    callbacks.onSessionUpdate({ activeTransport: {}, firmware: { profileName: 'OB' } });
+    callbacks.onSessionUpdate(null);
+    callbacks.onDisconnected('link lost');
+    return new Promise(() => {});
+  });
+  try {
+    for (const link of ['webusb', 'tauri-usb'] as const) {
+      for (const serial of ['PXOB-TEST', 'WEBUSB-1', 'USB-1:2']) {
+        timers.length = 0;
+        attempts.length = 0;
+        telemetryBus.probexClient = null;
+        useSessionStore.setState({selectedChipId: 'hpm5100evk', selectedProbeSerial: serial, autoReconnect: true,
+          discoveredProbes: [], probexSession: null, probe: {...original.probe,status:'disconnected'}});
+        connectProbeX(link);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(attempts, [serial]);
+        assert.equal(timers.length, serial === 'PXOB-TEST' ? 1 : 0);
+        if (!timers.length) continue;
+        useSessionStore.setState({selectedProbeSerial:'OTHER'});
+        timers.shift()!();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(attempts, [serial]);
+      }
+    }
+  } finally {
+    if (oldWindow) Object.defineProperty(globalThis,'window',oldWindow);
+    else Reflect.deleteProperty(globalThis,'window');
+    if (oldNavigator) Object.defineProperty(globalThis,'navigator',oldNavigator);
+    else Reflect.deleteProperty(globalThis,'navigator');
+    useSessionStore.setState(original);
+    useUiStore.setState(ui);
+    useDebugStore.setState(debug);
+    Object.assign(telemetryBus, { probexClient, manualDisconnect, snapshotCache, reconnectTimer });
+  }
+});
+
+test('workbench keeps Auto and Software out of both hardware comparator banks', async t => {
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const { telemetryBus } = await import('../src/services/telemetryBus');
+  const { toggleBreakpoint, restoreHardwareDebugResources } = await import('../src/controllers/debugExecutionController');
+  const { buildCurrentWorkspaceProfile } = await import('../src/controllers/workspaceIoController');
+  const debug = useDebugStore.getState(), session = useSessionStore.getState(), ui = useUiStore.getState();
+  const oldSlots = new Map(telemetryBus.bpHwSlotMap);
+  const oldCounter = telemetryBus.bpHwSlotCounter;
+  t.after(() => {
+    useDebugStore.setState(debug, true);
+    useSessionStore.setState(session, true);
+    useUiStore.setState(ui, true);
+    telemetryBus.bpHwSlotMap.clear();
+    oldSlots.forEach((v, k) => telemetryBus.bpHwSlotMap.set(k, v));
+    telemetryBus.bpHwSlotCounter = oldCounter;
+  });
+  useSessionStore.setState({ selectedChipId: 'hpm5100evk' });
+  useDebugStore.setState({ status: 'halted', breakpoints: [], watchpoints: [], breakpointPolicy: 'HW' });
+  toggleBreakpoint(0x80003004);
+  useDebugStore.setState({ breakpointPolicy: 'SW' });
+  toggleBreakpoint(0x80003008);
+  toggleBreakpoint(0x2000);
+  assert.match(useUiStore.getState().errorBanner ?? '', /HPM XPI/);
+  useDebugStore.setState({ breakpointPolicy: 'Auto' });
+  toggleBreakpoint(0x8000300c);
+  toggleBreakpoint(0x2000);
+  assert.deepEqual(buildCurrentWorkspaceProfile().breakpoints.map(b => b.type), ['HW', 'SW', 'Auto', 'HW']);
+  for (const native of [true, false]) {
+    const installed: number[] = [];
+    const client = {
+      async configureSession(points: { address: number }[]) {
+        if (native) installed.push(...points.map(p => p.address));
+        return native;
+      },
+      async installBreakpoint(address: number) { installed.push(address); },
+    };
+    await restoreHardwareDebugResources(client as unknown as Parameters<typeof restoreHardwareDebugResources>[0]);
+    assert.deepEqual(installed, [0x80003004, 0x2000]);
+  }
+});
+
+test('mixed Flash stop preserves the execute hit across loader EBREAK and masks only its address', async t => {
+  const { useDebugStore } = await import('../src/stores');
+  const { resumeFlashRun, finishFlashRun, hasFlashStop } = await import('../src/controllers/flashPointController');
+  const debug = useDebugStore.getState();
+  t.after(() => useDebugStore.setState(debug, true));
+  const pc = 0x80003004;
+  useDebugStore.setState({
+    breakpoints: [
+      { id: 'code', type: 'HW', address: pc, extraAddresses: [pc + 4], enabled: true, hitCount: 0 },
+      { id: 'auto', type: 'Auto', address: pc + 20, enabled: true, hitCount: 0 },
+    ],
+    watchpoints: [{ id: 'data', address: 0x200000, size: 4, access: 'write', enabled: true, slot: 0 }],
+  });
+  for (const nativeSession of [undefined, {}]) {
+    const log: string[] = [];
+    let cause = 3;
+    const client = {
+      nativeSession,
+      targetId: 'hpm5100evk',
+      isConnected: () => true,
+      async readySession() { },
+      async pollTargetHalted() { return { halted: true, pc, cause }; },
+      async installBreakpoint() { log.push('arm auto'); },
+      async removeBreakpoint() { log.push('remove auto'); },
+      async readRv32Registers(regs: number[]) { return regs.map(r => r === 0x7b1 ? pc : cause << 6); },
+      async configureSession(points: { address: number }[]) {
+        assert.deepEqual(points.map(p => p.address), [cause === 1 ? pc + 4 : pc, 0x200000]);
+        return true;
+      },
+      async withoutRvTriggers(run: () => Promise<void>, safe: () => boolean, address: number) {
+        assert.equal(address, pc);
+        assert.ok(safe());
+        log.push('mask');
+        await run();
+        log.push('restore');
+      },
+      async step() { cause = 4; log.push('step'); },
+      async resume() { log.push('resume'); },
+    } as unknown as Parameters<typeof resumeFlashRun>[0];
+    await resumeFlashRun(client, () => true);
+    cause = 2;
+    await finishFlashRun(client);
+    assert.ok(hasFlashStop(client));
+    cause = 1;
+    await resumeFlashRun(client, () => true);
+    assert.deepEqual(log, ['arm auto', 'resume', 'remove auto', 'mask', 'step', 'restore', 'arm auto', 'resume']);
+    await finishFlashRun(client);
   }
 });

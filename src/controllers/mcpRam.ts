@@ -4,6 +4,7 @@ import { computeDownloadPlan, useFirmwareStore, useSessionStore, useDebugStore }
 import { telemetryBus } from '../services/telemetryBus';
 import { workspaceKey } from '../engine/workspaceCache';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
+import { targetProfile } from '../engine/targetProfile';
 import { programCurrentElf } from './probeSessionController';
 import { loadElfFile } from './workspaceIoController';
 
@@ -26,15 +27,16 @@ export function fingerprint(elf: Firmware['elf']) {
 function checkedRam(target: string) {
   const fw = useFirmwareStore.getState();
   const plan = computeDownloadPlan(fw.elf, target, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump);
+  const loadOnly = !!targetProfile(target).cortexEngine;
   if (
     fw.diskElfPending ||
     plan?.kind !== 'ram' ||
     !plan.segments ||
-    plan.main === undefined ||
+    (!loadOnly && plan.main === undefined) ||
     !fw.elf.nativeImageId ||
     !fingerprint(fw.elf)
   )
-    throw Error('Open a supported RAM ELF with main first');
+    throw Error(loadOnly ? 'Open a supported Cortex-M RAM ELF first' : 'Open a supported RAM ELF with main first');
   return fw;
 }
 export function pinRam() {
@@ -71,7 +73,7 @@ export async function restoreRam(
 ) {
   const client = telemetryBus.probexClient;
   const item = useRamImages.getState().images.find((i) => i.target === target && i.image === image);
-  if (!item || !client || !client.nativeSession)
+  if (!item || !client)
     throw Error('Select an approved RAM fingerprint from insight_capabilities');
   const [session, hart, revision] = stopId.split('/').map(Number);
   const current = useFirmwareStore.getState().elf;
@@ -113,13 +115,16 @@ export async function restoreRam(
     selectedSourcePath: null,
     openSourcePaths: [],
   });
-  const result = await programCurrentElf(true, true, false, true);
+  const result = await programCurrentElf(true, !targetProfile(target).cortexEngine, false, true);
   if (
     !active() ||
-    !result?.verified ||
+    !result || !('verified' in result) || !result.verified ||
     fw.elf !== useFirmwareStore.getState().elf ||
     client !== telemetryBus.probexClient
   )
     throw Error('RAM restore unconfirmed. Check Desktop before continuing');
-  return { bytes: result.totalBytes, verified: true, crc32: result.crc32 };
+  return {
+    bytes: result.totalBytes, verified: true, crc32: result.crc32,
+    ...('started' in result && result.started === false ? { started: false as const } : {}),
+  };
 }

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { supportedTarget } from '../engine/platform';
 import { targetProfile } from '../engine/targetProfile';
-import { findChipById } from '../engine/chipDatabase';
 import { rememberLink, persistentSerial, preferredLink } from '../engine/attachPreference';
 import { create } from 'zustand';
 import {
@@ -14,7 +13,8 @@ import { detectDesktopHost } from '../engine/desktopHost';
 import type { ProbeXDebugTransportRecord } from '../engine/probexProtocol';
 import { ProbeXDiscoveredSession } from '../engine/probexClient';
 import { FlashProgress } from '../engine/flashProgrammer';
-import { normalizeXpiFlashOptions, type HpmXpiFlashOptions } from '../engine/hpmXpiLoader';
+import { normalizeXpiFlashOptions, validateXpiSelection, type HpmXpiOverrides } from '../engine/hpmXpiLoader';
+import type { CortexPendingQuery } from '../engine/cortexEngine';
 
 export const STORAGE_WS_URL_KEY = 'probex.probe.wsUrl';
 const LEGACY_WS_URL_KEY = 'ozonex.probe.wsUrl';
@@ -24,10 +24,16 @@ export const STORAGE_PROBEX_WS_URL_KEY = 'probex.v2.wsUrl';
 
 export interface GdbServerStatusState {
   running: boolean;
+  recoveryRequired?: boolean;
   port: number;
   clientConnected: boolean;
   packetsHandled: number;
   threadCount: number;
+}
+
+export interface PendingCortexQueryState {
+  query: CortexPendingQuery;
+  resolve: (value: number | null) => void;
 }
 
 export interface SampleHealthState {
@@ -42,30 +48,39 @@ function readStorage(key: string): string | null {
 
 const targetKey = 'probex.manualTarget.v1';
 const serialKey = 'probex.selectedSerial.v1';
-const xpiOptionsKey = 'probex.xpiFlashOptions.v1';
+const xpiOptionsKey = 'probex.xpiFlashOptions.v2';
 
-function loadXpiOptions(): Record<string, HpmXpiFlashOptions> {
-  const raw = readStorage(xpiOptionsKey);
-  if (!raw) return {};
+function normalizeXpiSettings(id: string, options: HpmXpiOverrides): HpmXpiOverrides {
+  const result: HpmXpiOverrides = {};
+  const banks = targetProfile(id).xpiBanks;
+  if (banks?.length) validateXpiSelection(banks, options);
+  if (options.enabled !== undefined) result.enabled = options.enabled;
+  if (options.xpi0 !== undefined) result.xpi0 = normalizeXpiFlashOptions(options.xpi0);
+  if (options.xpi1 !== undefined) result.xpi1 = normalizeXpiFlashOptions(options.xpi1);
+  return result;
+}
+
+export function loadXpiOptions(
+  raw = readStorage(xpiOptionsKey),
+  legacy = readStorage('probex.xpiFlashOptions.v1'),
+): Record<string, HpmXpiOverrides> {
+  const valid: Record<string, HpmXpiOverrides> = {};
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return {};
-    const valid: Record<string, HpmXpiFlashOptions> = {};
-    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!value || typeof value !== 'object') continue;
-      const v = value as Record<string, unknown>;
-      if (typeof v.header === 'number' && typeof v.opt0 === 'number' && typeof v.opt1 === 'number') {
-        try {
-          valid[id] = normalizeXpiFlashOptions({ header: v.header, opt0: v.opt0, opt1: v.opt1 });
-        } catch {
-          // Ignore malformed persisted entries
-        }
+    const parsed = JSON.parse(raw ?? legacy ?? '{}');
+    for (const [id, value] of Object.entries(parsed)) {
+      try {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid XPI settings');
+        // v1 stored the primary controller's option words directly under the target ID.
+        valid[id] = raw === null
+          ? { xpi0: normalizeXpiFlashOptions(value as Parameters<typeof normalizeXpiFlashOptions>[0]) }
+          : normalizeXpiSettings(id, value);
+      } catch {
+        // Require a new selection instead of restoring XPI0 or both Hybrid windows.
+        if (targetProfile(id).xpiBanks?.length === 2) valid[id] = { enabled: 'none' };
       }
     }
-    return valid;
-  } catch {
-    return {};
-  }
+  } catch { /* Ignore invalid local storage. */ }
+  return valid;
 }
 
 function persistSelection(key: string, value: string) {
@@ -108,7 +123,7 @@ export function computeCoreSlots(
   selectedChipId: string
 ): TargetCoreSlot[] {
   const cores = targetProfile(selectedChipId).cores;
-  const architecture = (findChipById(selectedChipId)?.arch ?? arch) === 'ARM_CORTEX_M' ? 'ARM_CORTEX_M' : 'RISCV_RV32';
+  const architecture = (supportedTarget(selectedChipId)?.arch ?? arch) === 'ARM_CORTEX_M' ? 'ARM_CORTEX_M' : 'RISCV_RV32';
   if (cores) return cores.map(([apOrHart,label],index) => ({index,label,arch:architecture,apOrHart}));
   return [{index:0,label:architecture === 'RISCV_RV32' ? 'Hart 0' : 'AP0',arch:architecture,apOrHart:0}];
 }
@@ -126,13 +141,14 @@ interface SessionState {
   autoReconnect: boolean;
   isFlashing: boolean;
   flashProgress: FlashProgress | null;
+  cortexQuery: PendingCortexQueryState | null;
   gdbServerStatus: GdbServerStatusState;
   gpioPins: GpioPinState[];
   rttCtrlAddr: number;
   rttAutoDiscovered: boolean;
   rttAutoPoll: boolean;
   sampleHealth: SampleHealthState;
-  xpiFlashOverrides: Record<string, HpmXpiFlashOptions>;
+  xpiFlashOverrides: Record<string, HpmXpiOverrides>;
 
   setProbe: (
     next: ProbeConnectionState | ((prev: ProbeConnectionState) => ProbeConnectionState)
@@ -147,6 +163,8 @@ interface SessionState {
   toggleAutoReconnect: () => void;
   setIsFlashing: (v: boolean) => void;
   setFlashProgress: (p: FlashProgress | null) => void;
+  setCortexQuery: (query: PendingCortexQueryState | null) => void;
+  answerCortexQueryDialog: (value: number | null) => void;
   setGdbServerStatus: (
     st: GdbServerStatusState | ((prev: GdbServerStatusState) => GdbServerStatusState)
   ) => void;
@@ -154,13 +172,13 @@ interface SessionState {
   setRttCtrlAddr: (addr: number, autoDiscovered?: boolean) => void;
   setRttAutoPoll: (v: boolean | ((prev: boolean) => boolean)) => void;
   setSampleHealth: (h: SampleHealthState) => void;
-  setXpiFlashOptions: (chipId: string, options: HpmXpiFlashOptions | null) => void;
+  setXpiFlashOptions: (chipId: string, options: HpmXpiOverrides) => void;
 }
 
 const initialTarget = supportedTarget(readStorage(targetKey) ?? '')?.id ?? '';
 const initialSerial = readStorage(serialKey) ?? '';
 
-export const useSessionStore = create<SessionState>((set) => ({
+export const useSessionStore = create<SessionState>((set, get) => ({
   probe: createInitialProbeState(),
   probexSession: null,
   wireCaptureEnabled: false,
@@ -173,6 +191,7 @@ export const useSessionStore = create<SessionState>((set) => ({
   autoReconnect: true,
   isFlashing: false,
   flashProgress: null,
+  cortexQuery: null,
   gdbServerStatus: {
     running: false,
     port: 3333,
@@ -239,6 +258,12 @@ export const useSessionStore = create<SessionState>((set) => ({
   toggleAutoReconnect: () => set((s) => ({ autoReconnect: !s.autoReconnect })),
   setIsFlashing: (isFlashing) => set({ isFlashing }),
   setFlashProgress: (flashProgress) => set({ flashProgress }),
+  setCortexQuery: (cortexQuery) => set({ cortexQuery }),
+  answerCortexQueryDialog: (value) => {
+    const pending = get().cortexQuery;
+    set({ cortexQuery: null });
+    pending?.resolve(value);
+  },
   setGdbServerStatus: (st) =>
     set((s) => ({
       gdbServerStatus: typeof st === 'function' ? st(s.gdbServerStatus) : st,
@@ -256,7 +281,8 @@ export const useSessionStore = create<SessionState>((set) => ({
   setXpiFlashOptions: (chipId, options) =>
     set((s) => {
       const next = { ...s.xpiFlashOverrides };
-      if (options) next[chipId] = normalizeXpiFlashOptions(options);
+      const normalized = normalizeXpiSettings(chipId, options);
+      if (Object.keys(normalized).length) next[chipId] = normalized;
       else delete next[chipId];
       persistSelection(xpiOptionsKey, JSON.stringify(next));
       return { xpiFlashOverrides: next };

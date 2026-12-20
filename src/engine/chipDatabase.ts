@@ -10,6 +10,20 @@ import { ProbeXDebugTransportKind } from './probexProtocol';
  */
 const library: ChipTargetProfile[] = [
   {
+    id: 'stm32f103zet6',
+    vendor: 'STMicroelectronics',
+    name: 'STM32F103ZET6',
+    core: 'Cortex-M3 @ 72 MHz (high-density, 512 KiB Flash)',
+    arch: 'ARM_CORTEX_M',
+    flashBase: 0x0800_0000,
+    flashSizeKB: 512,
+    ramBase: 0x2000_0000,
+    ramSizeKB: 64,
+    defaultTransport: 'ArmSwd',
+    defaultClockHz: 4_000_000,
+    svdHint: 'STM32F103xx.svd',
+  },
+  {
     id: 'stm32f407vg',
     vendor: 'STMicroelectronics',
     name: 'STM32F407VG',
@@ -254,7 +268,10 @@ export type CatalogTarget = ChipTargetProfile & {
   cjtag?: boolean;
 };
 
+const verifiedFamilies: Record<string, string> = { stm32f103zet6: 'STM32F1' };
+
 function chipFamilyFor(part: ChipTargetProfile): string {
+  if (verifiedFamilies[part.id]) return verifiedFamilies[part.id]!;
   const entry = catalog[part.id as keyof typeof catalog];
   if (entry) return entry.family === 'HPM6700' ? 'HPM6700/6400' : entry.family;
   const m = part.name.match(/^([A-Z]+[0-9][A-Z0-9])/i);

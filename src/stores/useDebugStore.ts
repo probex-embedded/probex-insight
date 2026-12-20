@@ -27,6 +27,7 @@ interface DebugState {
   status: ExecutionStatus;
   snapshot: DebugSnapshot;
   gdbPoints: [number, number, number][];
+  breakpointPolicy: Breakpoint['type'];
   breakpoints: Breakpoint[];
   watchpoints: Watchpoint[];
   samples: WaveformSample[];
@@ -76,6 +77,7 @@ export const useDebugStore = create<DebugState>((set) => ({
   status: 'halted',
   snapshot: telemetryBus.snapshotCache.getSnapshot(),
   gdbPoints: [],
+  breakpointPolicy: 'HW',
   breakpoints: [],
   watchpoints: [],
   samples: [],

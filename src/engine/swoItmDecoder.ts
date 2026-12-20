@@ -15,16 +15,24 @@ export interface DecodedSwoResult {
   overflowCount: number;
 }
 
+export interface DecodedSwoPartial {
+  result: DecodedSwoResult;
+  /** Bytes of an incomplete trailing SWO/ITM packet to prepend to the next chunk. */
+  rest: Uint8Array;
+}
+
 /**
- * Decodes raw SWO/ITM binary bytes into per-port console strings and DWT PC samples.
+ * Decode all complete SWO/ITM packets and return an incomplete trailing packet.
+ * Sync preambles and multi-byte packets may cross serial/USB chunk boundaries.
  */
-export function decodeSwoItmStream(bytes: Uint8Array): DecodedSwoResult {
+export function decodeSwoItmStreamPartial(bytes: Uint8Array, decoders?: Map<number, TextDecoder>): DecodedSwoPartial {
   const portBuffers = new Map<number, number[]>();
   const pcSamples: number[] = [];
   let overflowCount = 0;
 
   let i = 0;
   while (i < bytes.byteLength) {
+    const start = i;
     const hdr = bytes[i++]!;
 
     // Sync packet: 5+ zero bytes followed by 0x80
@@ -34,7 +42,12 @@ export function decodeSwoItmStream(bytes: Uint8Array): DecodedSwoResult {
         zeros++;
         i++;
       }
-      if (zeros >= 5 && i < bytes.byteLength && bytes[i] === 0x80) {
+      if (i === bytes.byteLength) {
+        // Wait for a possible 0x80 continuation; keep only the trailing sync zeros.
+        i = Math.max(start, bytes.byteLength - 5);
+        break;
+      }
+      if (zeros >= 5 && bytes[i] === 0x80) {
         i++;
       }
       continue;
@@ -50,10 +63,18 @@ export function decodeSwoItmStream(bytes: Uint8Array): DecodedSwoResult {
     if ((hdr & 0x0f) === 0x00 || (hdr & 0x0f) === 0x04) {
       if ((hdr & 0x80) !== 0) {
         let cont = 0;
+        let complete = false;
         while (i < bytes.byteLength && cont < 4) {
           const b = bytes[i++]!;
           cont++;
-          if ((b & 0x80) === 0) break;
+          if ((b & 0x80) === 0) {
+            complete = true;
+            break;
+          }
+        }
+        if (!complete && i === bytes.byteLength) {
+          i = start;
+          break;
         }
       }
       continue;
@@ -61,7 +82,12 @@ export function decodeSwoItmStream(bytes: Uint8Array): DecodedSwoResult {
 
     const sizeCode = hdr & 0x03;
     const payloadLen = sizeCode === 1 ? 1 : sizeCode === 2 ? 2 : sizeCode === 3 ? 4 : 0;
-    if (payloadLen === 0 || i + payloadLen > bytes.byteLength) {
+    if (payloadLen === 0) {
+      // Unknown/reserved header without payload: skip it as before.
+      continue;
+    }
+    if (i + payloadLen > bytes.byteLength) {
+      i = start;
       break;
     }
 
@@ -90,16 +116,27 @@ export function decodeSwoItmStream(bytes: Uint8Array): DecodedSwoResult {
     }
   }
 
-  const decoder = new TextDecoder('utf-8');
   const portMessages: Array<{ port: number; text: string }> = [];
   for (const [port, arr] of portBuffers.entries()) {
-    const text = decoder.decode(new Uint8Array(arr));
+    const decoder = decoders?.get(port) ?? new TextDecoder('utf-8');
+    decoders?.set(port, decoder);
+    const text = decoder.decode(new Uint8Array(arr), { stream: !!decoders });
     if (text.length > 0) {
       portMessages.push({ port, text });
     }
   }
 
-  return { portMessages, pcSamples, overflowCount };
+  return {
+    result: { portMessages, pcSamples, overflowCount },
+    rest: bytes.slice(i),
+  };
+}
+
+/**
+ * Decodes complete raw SWO/ITM binary bytes into per-port console strings and DWT PC samples.
+ */
+export function decodeSwoItmStream(bytes: Uint8Array): DecodedSwoResult {
+  return decodeSwoItmStreamPartial(bytes).result;
 }
 
 /**

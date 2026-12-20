@@ -44,6 +44,10 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
   private rttOffset = 0;
   private virtualHalted = true;
   private virtualFlash = new Map<number, number>();
+  private readonly debugWords = new Map<number, number>([
+    [0xe0001000, 2 << 28], [0xe000edfc, 0], [0xe0001020, 0x20000200],
+    [0xe0001024, 1], [0xe0001028, 0], [0xe0001038, 5],
+  ]);
 
   constructor(getSim: () => McuSimulator) {
     this.getSim = getSim;
@@ -363,6 +367,11 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
       return;
     }
 
+    if (req.opcode === ProbeXArmOp.TRANSFER_SWD) {
+      this.ok(req, req.payload[4] === 6 ? Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0xf0) : Uint8Array.of(1, 0, 0, 0));
+      return;
+    }
+
     if (req.opcode === ProbeXArmOp.ATTACH_JTAG) {
       const dvIn = new DataView(req.payload.buffer, req.payload.byteOffset, req.payload.byteLength);
       this.activeKind = ProbeXDebugTransportKind.ArmJtag;
@@ -395,7 +404,7 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
           const wordAddr = (addr + i * 4) >>> 0;
           const val = this.virtualFlash.has(wordAddr)
             ? this.virtualFlash.get(wordAddr)!
-            : sim.readU32(wordAddr);
+            : this.debugWords.get(wordAddr) ?? sim.readU32(wordAddr);
           dvOut.setUint32(i * 4, val >>> 0, true);
         }
       }
@@ -410,7 +419,9 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
       for (let i = 0; i < words; i++) {
         const off = 12 + i * 4;
         if (off + 4 <= req.payload.byteLength) {
-          sim.writeU32(addr + i * 4, dvIn.getUint32(off, true));
+          const word = addr + i * 4;
+          if (this.debugWords.has(word)) this.debugWords.set(word, dvIn.getUint32(off, true));
+          else sim.writeU32(word, dvIn.getUint32(off, true));
         }
       }
       this.ok(req);
@@ -418,7 +429,7 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
     }
 
     if (req.opcode === ProbeXArmOp.NRESET) {
-      this.ok(req, new Uint8Array([0]));
+      this.ok(req, Uint8Array.of(Number(req.payload[0] === 1)));
       return;
     }
 
@@ -440,11 +451,15 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
         const writeVal = dvIn.getUint32(offIn + 2, true);
         const regName = selMap[sel];
         if (kind === 1 && regName) {
-          sim.editRegister(regName, writeVal);
+          // DCRSR selector 0x14 packs PRIMASK in bit 0.
+          if (sel === 0x14 && (writeVal & ~1) !== 0x03008000) throw Error('CFBP fields were overwritten');
+          sim.editRegister(regName, sel === 0x14 ? (writeVal & 1) : writeVal);
         }
         const latestSnap = sim.getSnapshot();
         const cur = latestSnap.registers.find((r) => r.name === regName);
-        const val = sel === 15 ? latestSnap.pc : cur?.value ?? 0;
+        const val = sel === 15
+          ? latestSnap.pc
+          : sel === 0x14 ? (0x03008000 | ((cur?.value ?? 0) & 1)) : cur?.value ?? 0;
         dvOut.setUint8(1 + i * 5, ProbeXStatus.OK);
         dvOut.setUint32(2 + i * 5, val >>> 0, true);
       }
@@ -456,9 +471,9 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
       const dvIn = new DataView(req.payload.buffer, req.payload.byteOffset, req.payload.byteLength);
       const action = dvIn.getUint8(0);
       const token = dvIn.getUint32(8, true);
-      if (action === 1) {
+      if (action === 2) {
         this.virtualHalted = true;
-      } else if (action === 2) {
+      } else if (action === 3) {
         // Check if target is launching a CMSIS .FLM RAM stub with LR -> BKPT #0 (0xBE00) in SRAM
         const curSnap = sim.getSnapshot();
         const getReg = (name: string) =>
@@ -497,11 +512,8 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
         } else {
           this.virtualHalted = false;
         }
-      } else if (action === 3) {
-        sim.step('inst', []);
-        this.virtualHalted = true;
       } else if (action === 4) {
-        sim.reset();
+        sim.step('inst', []);
         this.virtualHalted = true;
       }
       const nextSnap = sim.getSnapshot();
@@ -511,12 +523,12 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
       dv.setUint8(0, action);
       dv.setUint8(1, 0);
       dv.setUint8(2, 0);
-      dv.setUint8(3, 0);
+      dv.setUint8(3, isHalted ? 12 : 4);
       dv.setUint32(4, token, true);
       dv.setUint32(8, 0x410fc241, true); // Cortex-M4 r0p1 CPUID
       dv.setUint32(12, 1, true);
       dv.setUint32(16, isHalted ? 0x00020003 : 0x00000001, true); // DHCSR (bit17 S_HALT)
-      dv.setUint32(20, action === 3 ? 0x00000001 : 0x00000002, true); // DFSR
+      dv.setUint32(20, action === 4 ? 0x00000001 : 0x00000002, true); // DFSR
       dv.setUint32(24, nextSnap.pc >>> 0, true);
       dv.setUint32(28, 0, true);
       this.ok(req, p);

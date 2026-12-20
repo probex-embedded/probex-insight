@@ -36,7 +36,7 @@
 
 ### 1. 工业级可停靠工作台与多屏协同
 - **自由分屏与视角切换**：基于 Dockview 引擎，内置 **Debug**、**Trace & Scope**、**Hardware & Flash**、**Diagnostics** 四大工作视角，支持多实例 **Memory Viewer**。
-- **原生多屏弹窗（Pop-out）**：任意面板可一键弹出为独立操作系统窗口，跨屏保持全量状态与双向交互实时同步。
+- **多屏分离与回挂**：WebUI 和 Desktop 均可从面板组或标签页右键菜单分离面板。独立窗口共享主窗口的调试会话，支持单独回挂和批量收回。
 - **高密度与视觉护眼**：内置 5 套护眼主题（同步示波器与时间线配色）、标准 / 高密度排版切换、中 / 英双语界面与 `Ctrl+K` 全局命令/符号面板。
 
 ### 2. 源码、混合反汇编与优化代码调试
@@ -83,9 +83,12 @@
 | 功能 | 浏览器 WebUSB | Desktop |
 | --- | --- | --- |
 | 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与会话管理，支持原生单步采集 |
-| ELF 与源码 | 手动提供文件，使用 TypeScript 解析。DWARF 5 的 `strx`、`addrx` 索引和复杂变量位置可能无法还原 | 使用 object 和 gimli，支持授权目录内按需关联源码及优化变量求值 |
-| 调用栈 | 支持基础 CFI 回溯，优化代码的帧和局部变量可能不完整 | 原生回溯与任务上下文解析，支持更多位置表达式 |
-| 采集与外部工具 | RTT 取决于探针能力。无原生 SystemView 采集、内置 GDB 服务或本机 MCP | 支持符合条件的 SystemView 采集、GDB 服务及本机 MCP，LAN 禁用 |
+| Cortex-M 烧录 | 6,814 条内置器件与处理器记录，使用 WebAssembly JSPI 和 WebUSB，待实板验证 | 同一套内置算法与选择流程，另可导入 DFP，待实板验证 |
+| ELF 与源码 | 手动授权源码，build:web 使用共享 Rust/WASM 索引，保留 TypeScript 回退 | 使用 object 和 gimli，支持授权目录内按需关联源码及优化变量求值 |
+| 调用栈 | WASM 共享回溯，回退模式使用基础 CFI | 原生回溯与任务上下文解析 |
+| 采集与外部工具 | 支持符合条件的 HPM RTT/SystemView，可选本机只读 GDB/MCP 快照 | 支持符合条件的 SystemView 采集、GDB 服务及本机 MCP，LAN 禁用 |
+
+[WebUI 构建、只读 Bridge 与双端真机回归](docs/web-parity.md)
 
 两端都需要手动选择目标。具体能力取决于目标配置、固件和探针。
 
@@ -131,8 +134,9 @@ npm run tauri:dev
 npm run tauri:build
 
 # 4. 或仅启动 / 构建 WebUI 浏览器版（http://localhost:3000）
-npm run dev
-npm run build
+rustup target add wasm32-unknown-unknown
+npm run dev:web
+npm run build:web
 ```
 
 <details>
@@ -193,4 +197,5 @@ npm run build
 - ProbeX Insight 项目源码采用 [BSD 3-Clause License](LICENSE)。以下内置资源另附许可声明。
   - [ProbeX 目录数据许可声明](docs/PROBEX-SOLUTION-NOTICE.txt)
   - [内置 XPI Flash 加载器许可声明](public/loaders/LICENSE.txt)
+  - [Cortex-M 第 05 至 08 批算法许可及来源](public/dfp-flash-NOTICE.txt)
 - 欢迎通过 Issue 与 Pull Request 反馈问题、提交新芯片适配或参与功能开发，请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。

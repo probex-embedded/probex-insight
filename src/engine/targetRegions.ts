@@ -27,5 +27,17 @@ export function memoryProfile(chip: string) {
 }
 
 export function regionsFor(chip: string) {
+  const engine = targetProfile(chip).cortexEngine;
+  if (engine) {
+    const imported = engine.ramRegions ?? [];
+    const regions: Array<{ name: string; start: number; end: number; bus?: number[]; uncached: boolean }> =
+      imported.map((range) => ({
+        name: 'RAM',
+        start: range.start,
+        end: range.start + range.size,
+        uncached: false,
+      }));
+    return regions;
+  }
   return profiles.get(memoryProfile(chip) ?? '');
 }

@@ -50,6 +50,7 @@ import {
 } from '../engine/probexProtocol';
 import { ProbeXDiscoveredSession } from '../engine/probexClient';
 import { FlashProgress } from '../engine/flashProgrammer';
+import { cancelCortexProgram } from '../engine/cortexEngine';
 
 export type ProbeXQuickAction =
   'halt' | 'resume' | 'step' | 'reset' | 'read-regs' | 'read-mem' | 'read-fault' | 'poll-rtt';
@@ -88,6 +89,7 @@ interface ProbeBridgeViewProps {
   onToggleAutoReconnect: () => void;
   gdbServerStatus: {
     running: boolean;
+    recoveryRequired?: boolean;
     port: number;
     clientConnected: boolean;
     packetsHandled: number;
@@ -169,8 +171,15 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const tr = useWorkspaceText();
   const selectedChip = useMemo(() => supportedTarget(selectedChipId), [selectedChipId]);
   const caps = deviceCapabilities(selectedChipId, probexSession, activeCoreIndex);
+  const engineProfile = targetProfile(selectedChipId).cortexEngine;
   const halted = useDebugStore(s => s.status === 'halted');
   const managedDownload = !!selectedChip && (!!caps.loader || !!targetProfile(selectedChipId).memory);
+  const downloadMethod = engineProfile ? (engineProfile.builtin ? 'FLM' : 'DFP') : selectedChip?.arch === 'ARM_CORTEX_M' ? 'Flash' : caps.loader ? 'XPI' : 'RAM';
+  const downloadRequirement = engineProfile
+    ? (engineProfile.builtin ? tr('请连接 USB，停止采样并选择 AP') : tr('DFP 下载需要桌面端 USB 连接，请停止采样并选择 AP')) + engineProfile.ap
+    : selectedChip?.arch === 'ARM_CORTEX_M'
+    ? tr('请连接匹配的 Cortex-M 目标，选择核 0 并停止采样')
+    : tr("下载需要复位和 FENCE.I 支持，请选择核 0 并停止采样");
   const [streamPeriodUs, setStreamPeriodUs] = useState<number>(1000);
   const [templateTab, setTemplateTab] = useState<TemplateTab>('spec');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -410,9 +419,14 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
           </div>
           {selectedChip && (
             <div className="text-[11px] font-mono text-oz-muted break-words">
-              {selectedChip.family} · Flash {selectedChip.flashSizeKB ? `${selectedChip.flashSizeKB} KB` : tr("外置")} · 0x
-              {selectedChip.flashBase.toString(16).padStart(8, '0')}
+              {selectedChip.family} · Flash {engineProfile?.autoBanks
+                ? engineProfile.autoBanks.map(bank =>
+                  `${bank.name} · ${(bank.size ?? 0) / 1024} KiB @ 0x${bank.start.toString(16).padStart(8, '0')}`
+                ).join(' + ')
+                : <>{selectedChip.flashSizeKB ? `${selectedChip.flashSizeKB} KB` : tr("外置")} · 0x{selectedChip.flashBase.toString(16).padStart(8, '0')}</>}
               {selectedChip.connectUnderResetRecommended && ' ' + tr("· 建议在高级设置中使用复位下连接")}
+              {engineProfile?.flashBank && ' · ' + engineProfile.flashBank.name}
+              {engineProfile && ' · ' + tr(engineProfile.supportLevel === 'model' ? '模型验证 · 待实板' : '仅目录 · 待实板')}
             </div>
           )}
           {caps.attached && (
@@ -420,7 +434,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               {tr("可用功能")} · {[caps.runControl && tr("单步"), caps.reset && tr("复位"), caps.liveWatch && 'Live Watch',
                 caps.progbuf && 'Progbuf', caps.periodic && tr("周期采样"), caps.gdb && 'GDB',
                 caps.rttRead && 'RTT ↑', caps.rttWrite && 'RTT ↓', caps.systemView && 'SystemView',
-                caps.rtos && 'RTOS ABI', caps.canDownload && (caps.loader ? 'XPI' : 'RAM'), caps.swo && 'SWO'].filter(Boolean).join(' · ') || '—'}
+                caps.rtos && 'RTOS ABI', caps.canDownload && downloadMethod, caps.swo && 'SWO'].filter(Boolean).join(' · ') || '—'}
             </div>
           )}
         </section>
@@ -439,10 +453,11 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
             onChange={(e) => {
               const f = e.target.files?.[0];
               if (f) {
-                const parsedBase = Number.parseInt(binBaseAddrDraft.trim().replace(/^0x/i, ''), 16);
+                const base = binBaseAddrDraft.trim().replace(/^0x/i, '');
+                const parsedBase = /^[0-9a-f]{1,8}$/i.test(base) ? Number.parseInt(base, 16) : NaN;
                 onFlashExternalFile(
                   f,
-                  Number.isNaN(parsedBase) ? 0x08000000 : parsedBase >>> 0,
+                  parsedBase,
                   verifyAfterFlash,
                   resetAfterFlash,
                 );
@@ -480,7 +495,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               <div className="text-xs font-mono text-oz-text truncate" title={firmwareName}>
                 {firmwareName || tr("请在顶部工具栏打开 ELF")}
               </div>
-              {managedDownload && active && !caps.canDownload ? <div className="text-xs text-oz-muted">{tr("下载需要复位和 FENCE.I 支持，请选择核 0 并停止采样")}</div> : downloadSummary && (
+              {managedDownload && active && !caps.canDownload ? <div className="text-xs text-oz-muted">{downloadRequirement}</div> : downloadSummary && (
                 <div className="mt-1 text-xs text-oz-muted break-words">{downloadSummary}</div>
               )}
             </div>
@@ -507,9 +522,14 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                 >
                   {flashProgress.message}
                 </span>
-                <span className="text-oz-muted shrink-0 ml-2">
+                <span className="text-oz-muted shrink-0 ml-2 flex items-center gap-2">
                   {flashProgress.percent}%
                   {flashProgress.speedKBps > 0 ? ` · ${flashProgress.speedKBps.toFixed(1)} KB/s` : ''}
+                  {isFlashing && flashProgress.stage !== 'done' && flashProgress.stage !== 'error' && (
+                    <Button size="xs" variant="secondary" onClick={() => void cancelCortexProgram().catch(() => undefined)}>
+                      {tr('取消')}
+                    </Button>
+                  )}
                 </span>
               </div>
               <div className="h-1.5 w-full bg-oz-canvas border border-oz-border rounded-xs overflow-hidden">
@@ -727,7 +747,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                           gdbServerStatus.running ? 'text-oz-success-text' : 'text-oz-faint'
                         }`}
                       >
-                        {gdbServerStatus.running ? `LISTENING :${gdbServerStatus.port}` : 'IDLE'}
+                        {gdbServerStatus.recoveryRequired ? tr('需要恢复断点') : gdbServerStatus.running ? `LISTENING :${gdbServerStatus.port}` : 'IDLE'}
                       </span>
                     </div>
                     <p className="text-[11px] text-oz-muted leading-relaxed">
@@ -740,18 +760,18 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                         aria-label="GDB port"
                         value={gdbPortDraft}
                         onChange={(e) => setGdbPortDraft(e.target.value)}
-                        disabled={gdbServerStatus.running}
+                        disabled={gdbServerStatus.running || gdbServerStatus.recoveryRequired}
                         className="w-20"
                       />
                       <Button
-                        variant={gdbServerStatus.running ? 'danger' : 'primary'}
-                        disabled={!gdbServerStatus.running && (!caps.gdb || !halted || isFlashing)}
+                        variant={gdbServerStatus.running || gdbServerStatus.recoveryRequired ? 'danger' : 'primary'}
+                        disabled={!gdbServerStatus.running && !gdbServerStatus.recoveryRequired && (!caps.gdb || !halted || isFlashing)}
                         onClick={() => {
                           onToggleGdbServer(Number.parseInt(gdbPortDraft, 10) || 3333, canGdbFlash && allowGdbFlash);
                           setAllowGdbFlash(false);
                         }}
                       >
-                        {gdbServerStatus.running ? tr("停止服务") : tr("启动 GDB Server")}
+                        {gdbServerStatus.recoveryRequired ? tr("重试清理断点") : gdbServerStatus.running ? tr("停止服务") : tr("启动 GDB Server")}
                       </Button>
                     </div>
                     {canGdbFlash && !gdbServerStatus.running && (

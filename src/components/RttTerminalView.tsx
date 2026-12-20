@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { Download, RefreshCw, Search, Send, Trash2 } from 'lucide-react';
+import { rttPollPeriods } from '../engine/rttPoll';
 import React, { useMemo, useState } from 'react';
 import { useWorkspaceText } from '../i18n';
 import { RttLogEntry, SwoItmPacket, UiDensity } from '../types/debugger';
@@ -25,9 +26,10 @@ function LogTime({ ms }: { ms: number }) {
 interface Props {
   density: UiDensity;
   rttLogs: RttLogEntry[];
-  onSendRttCommand?: (cmd: string) => void;
+  onSendRttCommand?: (cmd: string, channel: 0 | 1) => void;
   onClearRttLogs: () => void;
-  onRttChannel: (channel: number) => void;
+  terminalChannel: 0 | 1;
+  onRttChannel: (channel: 0 | 1) => void;
   period: number;
   onPeriod: (period: number) => void;
   isHardwareAttached?: boolean;
@@ -36,6 +38,7 @@ interface Props {
   showSwo?: boolean;
   swoPackets?: SwoItmPacket[];
   onClearSwo?: () => void;
+  onSwoBytes?: (bytes: Uint8Array) => void;
 }
 
 export const RttTerminalView: React.FC<Props> = ({
@@ -43,6 +46,7 @@ export const RttTerminalView: React.FC<Props> = ({
   rttLogs,
   onSendRttCommand,
   onClearRttLogs,
+  terminalChannel,
   onRttChannel,
   period,
   onPeriod,
@@ -52,11 +56,14 @@ export const RttTerminalView: React.FC<Props> = ({
   showSwo = false,
   swoPackets = [],
   onClearSwo,
+  onSwoBytes,
 }) => {
   const tr = useWorkspaceText();
   const isCompact = density === 'compact';
   const [selection, setRttChannel] = useState<'ALL' | 'RTT0' | 'RTT1' | 'SWO' | 'SERIAL'>('ALL');
-  const rttChannel = !showSwo && selection === 'SWO' ? 'ALL' : selection;
+  const selectedRtt = terminalChannel === 1 ? 'RTT1' : 'RTT0';
+  const rttChannel = !showSwo && selection === 'SWO' ? 'ALL' :
+    selection === 'RTT0' || selection === 'RTT1' ? selectedRtt : selection;
   React.useEffect(() => {
     if (!showSwo && selection === 'SWO') setRttChannel('ALL');
   }, [showSwo, selection]);
@@ -73,6 +80,9 @@ export const RttTerminalView: React.FC<Props> = ({
   const [selectedNativePort, setSelectedNativePort] = useState<string>('');
   const [serialBaud, setSerialBaud] = useState<number>(115200);
   const [serialConnected, setSerialConnected] = useState<boolean>(false);
+  const [swoSerialDecode, setSwoSerialDecode] = useState<boolean>(false);
+  const swoSerialDecodeRef = React.useRef(false);
+  React.useEffect(() => { swoSerialDecodeRef.current = swoSerialDecode; }, [swoSerialDecode]);
   const [serialLines, setSerialLines] = useState<Array<{ id: number; ts: string; text: string }>>([]);
   const nativeSerialRef = React.useRef<NativeSerialSession | null>(null);
   const serialPortRef = React.useRef<{
@@ -147,6 +157,7 @@ export const RttTerminalView: React.FC<Props> = ({
           selectedNativePort,
           serialBaud,
           (chunk) => {
+            if (swoSerialDecodeRef.current) onSwoBytes?.(chunk);
             const textChunk = decoder.decode(chunk, { stream: true });
             const lines = textChunk.replace(/\r\n/g, '\n').split('\n').filter(Boolean);
             if (lines.length > 0) {
@@ -228,6 +239,7 @@ export const RttTerminalView: React.FC<Props> = ({
               const { value, done } = await reader.read();
               if (done) break;
               if (value && value.byteLength > 0) {
+                if (swoSerialDecodeRef.current) onSwoBytes?.(value);
                 const chunk = decoder.decode(value, { stream: true });
                 const lines = chunk.replace(/\r\n/g, '\n').split('\n').filter(Boolean);
                 if (lines.length > 0) {
@@ -290,7 +302,7 @@ export const RttTerminalView: React.FC<Props> = ({
     if (!onSendRttCommand || !rttMode) return;
     history.current = [...history.current.slice(-49), trimmed];
     historyIndex.current = history.current.length;
-    onSendRttCommand(trimmed);
+    onSendRttCommand(trimmed, terminalChannel);
     setCmdInput('');
   };
 
@@ -329,7 +341,7 @@ export const RttTerminalView: React.FC<Props> = ({
                 type="button"
                 onClick={() => {
                   setRttChannel(ch);
-                  onRttChannel(ch === 'RTT1' ? 1 : 0);
+                  if (ch === 'RTT0' || ch === 'RTT1') onRttChannel(ch === 'RTT1' ? 1 : 0);
                 }}
                 className={`px-1.5 py-0.5 text-[10px] font-mono rounded cursor-pointer ${
                   rttChannel === ch
@@ -386,6 +398,20 @@ export const RttTerminalView: React.FC<Props> = ({
                 <option value={921600}>921600</option>
                 <option value={2000000}>2000000</option>
               </Select>
+              {showSwo && onSwoBytes && (
+                <TextButton
+                  type="button"
+                  title={tr('将串口字节按 SWO/ITM 帧解码到 SWO 视图（SWO 引脚经串口桥接收时开启）')}
+                  onClick={() => setSwoSerialDecode((v) => !v)}
+                  className={`h-6 px-2 text-[10px] font-mono rounded border cursor-pointer whitespace-nowrap ${
+                    swoSerialDecode
+                      ? 'border-oz-success-border text-oz-success-text bg-oz-success-soft font-medium'
+                      : 'border-oz-border text-oz-muted hover:text-oz-text'
+                  }`}
+                >
+                  {swoSerialDecode ? tr('SWO 解码: 开') : tr('SWO 解码')}
+                </TextButton>
+              )}
               <TextButton
                 type="button"
                 onClick={() => void handleToggleWebSerial()}
@@ -422,7 +448,7 @@ export const RttTerminalView: React.FC<Props> = ({
               value={period}
               onChange={(e) => onPeriod(+e.target.value)}
             >
-              {[50, 100, 200, 500].map((v) => (
+              {rttPollPeriods.map((v) => (
                 <option key={v} value={v}>
                   {v} ms
                 </option>
@@ -553,7 +579,7 @@ export const RttTerminalView: React.FC<Props> = ({
           } border-t border-oz-border bg-oz-panel flex items-center gap-2 shrink-0`}
         >
           <span className="text-[11px] font-mono text-oz-accent-text shrink-0">
-            {rttChannel === 'SERIAL' ? 'UART >' : rttChannel === 'RTT1' ? 'RTT1 >' : 'RTT0 >'}
+            {rttChannel === 'SERIAL' ? 'UART >' : selectedRtt + ' >'}
           </span>
           <Input
             size="xs"

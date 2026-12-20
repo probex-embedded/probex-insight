@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import catalog from '../../src-tauri/src/hpm-catalog.json';
 import { findChipById, LEGACY_CHIP_ALIASES } from './chipDatabase';
+import { automaticBanks, BUILTIN_CORTEX, importedCortexTarget } from './cortexPackRegistry';
 
 export const xpiReferenceTarget = 'hpm5100evk';
 export type XpiBankConfig = {
@@ -12,7 +13,42 @@ export type XpiBankConfig = {
   readonly opt0: number;
   readonly opt1: number;
 };
+export type CortexMProfile = {
+  core: 'armv7-m';
+  flash: { base: number; size: number; pageSize: number };
+  ram: { base: number; size: number };
+  loader: 'stm32f1-512k-v1';
+  identity: {
+    dbgmcuIdcode: number;
+    deviceId: number;
+    flashSizeRegister: number;
+  };
+};
+export type CortexEngineProfile = {
+  packId: string;
+  builtin: boolean;
+  autoBanks?: ReturnType<typeof automaticBanks>;
+  flashBank?: { name: string; start: number; size: number | null; jtagBypassIrBits?: number };
+  deviceName: string;
+  vendor: string;
+  core: string;
+  processor?: string | null;
+  jtag: boolean;
+  ap: number;
+  securityState?: 'disabled' | 'secure' | 'non-secure';
+  trustZone: 'no' | 'optional' | 'yes' | 'unknown';
+  architecture: string;
+  dataWatchpoints: 'none' | 'limited' | 'full' | 'unknown';
+  flashRegions?: Array<{ start: number; size: number }>;
+  ramRegions?: Array<{ start: number; size: number }>;
+  supportPath?: string;
+  imagePath?: string;
+  swdTargetSel?: number;
+  supportLevel?: 'verified' | 'model' | 'catalog';
+};
 export type TargetProfile = {
+  cortexM?: CortexMProfile;
+  cortexEngine?: CortexEngineProfile;
   swo?: boolean;
   builtinFlash?: 'stm32h7' | 'stm32f4' | 'stm32g4' | 'stm32f1_ch32' | 'nrf52';
   memory?: string;
@@ -34,6 +70,21 @@ const profiles: Record<string, TargetProfile> = {
     loader: 'xpi-v1',
     xpiBanks: catalog.hpm6750xvmx.xpiBanks,
     rtosAbi: 'andes-rv32',
+  },
+  // Qualified from probex-host-tools' STM32F103ZE board record: device ID
+  // 0x414, 512 KiB Flash, 2 KiB erase pages and 64 KiB SRAM.
+  stm32f103zet6: {
+    cortexM: {
+      core: 'armv7-m',
+      flash: { base: 0x0800_0000, size: 512 * 1024, pageSize: 2048 },
+      ram: { base: 0x2000_0000, size: 64 * 1024 },
+      loader: 'stm32f1-512k-v1',
+      identity: {
+        dbgmcuIdcode: 0xe004_2000,
+        deviceId: 0x414,
+        flashSizeRegister: 0x1fff_f7e0,
+      },
+    },
   },
   stm32f407vg: { swo: true, builtinFlash: 'stm32f4' },
   stm32h743vi: { swo: true, builtinFlash: 'stm32h7' },
@@ -104,9 +155,74 @@ for (const [id, part] of Object.entries(catalog)) {
 const familyMemory: TargetProfile = { memory: 'hpm6750xvmx' };
 const generic: TargetProfile = {};
 export function targetProfile(chip = ''): TargetProfile {
+  const imported = importedCortexTarget(chip);
+  if (imported) {
+    const { device, packId } = imported;
+    return {
+      cortexEngine: {
+        packId,
+        builtin: packId === BUILTIN_CORTEX,
+        flashBank: imported.flashBank,
+        autoBanks: imported.autoFlash ? automaticBanks(device, imported.securityState) : undefined,
+        deviceName: device.name,
+        vendor: device.vendor,
+        core: device.core,
+        processor: device.processor,
+        jtag: device.jtagDebug === true,
+        ap: device.ap,
+        securityState: imported.securityState,
+        trustZone: device.coreProfile.trustZone,
+        architecture: device.coreProfile.architecture,
+        dataWatchpoints: device.coreProfile.dataWatchpoints,
+        flashRegions: [...(device.flashRegions ?? []),
+          ...device.banks.flatMap(({ start, size }) => size ? [{ start, size }] : [])],
+        ramRegions: device.ramRegions,
+        supportPath: imported.supportPath,
+        imagePath: imported.imagePath,
+        swdTargetSel: imported.swdTargetSel,
+        supportLevel: device.supportLevel,
+      },
+      cores: imported.cores?.length
+        ? imported.cores
+        : [[device.ap, `${device.processor ?? device.core} · ${device.name}`]],
+    };
+  }
   const id = chip.toLowerCase();
   if (Object.hasOwn(profiles, id)) return profiles[id]!;
   return /^hpm(?:67|64)[a-z0-9]{2}$/.test(id) ? familyMemory : generic;
+}
+
+/** Resolve the CoreSight AP for the active core slot or imported device. */
+export function cortexTargetAp(profile: TargetProfile, activeCoreIndex?: number): number {
+  if (profile.cores?.length) {
+    return activeCoreIndex !== undefined && profile.cores.some(([id]) => id === activeCoreIndex)
+      ? activeCoreIndex
+      : profile.cores[0]![0];
+  }
+  return profile.cortexEngine?.ap ?? activeCoreIndex ?? 0;
+}
+
+/** Only grant external writes to RAM declared for this AP. */
+export function cortexGdbRamRanges(profile: TargetProfile, ap: number): Array<[number, number]> {
+  const engine = profile.cortexEngine;
+  if (!engine) {
+    const ram = profile.cortexM?.ram;
+    return ram && ap === 0 ? [[ram.base, ram.base + ram.size]] : [];
+  }
+  if (engine.ap !== ap) return [];
+  return (engine.ramRegions ?? []).flatMap(({ start, size }) => {
+    const end = start + size;
+    if (!Number.isInteger(start) || !Number.isInteger(size) || start < 0 || size <= 0 || end > 0x1_0000_0000)
+      return [];
+    let ranges: Array<[number, number]> = [[start, end]];
+    for (const flash of engine.flashRegions ?? []) {
+      const flashEnd = flash.start + flash.size;
+      ranges = ranges.flatMap(([lo, hi]) =>
+        flash.start >= hi || flashEnd <= lo ? [[lo, hi]]
+          : ([[lo, flash.start], [flashEnd, hi]] as Array<[number, number]>).filter(([a, b]) => a < b));
+    }
+    return ranges;
+  });
 }
 
 // Target trace hardware and the active debug transport must both permit ITM.

@@ -11,7 +11,9 @@ type Stop = { pc: number; registers: RegisterInfo[] };
 
 function stopContext(elf: ParsedElfImage, stop: Stop) {
   const regs: Record<string, number> = Object.fromEntries(stop.registers.map((r) => [r.name, r.value]));
-  const { mcause = NaN, mepc = NaN, mtval = NaN, mstatus = NaN, mtvec = NaN, mie = NaN, mip = NaN, x2: sp } = regs;
+  const { mcause = NaN, mepc = NaN, mtval = NaN, mstatus = NaN, mtvec = NaN, mie = NaN, mip = NaN } = regs;
+  const arm = elf.header.architecture === 'ARM_CORTEX_M';
+  const sp = arm ? regs.SP : regs.x2;
   const csr = { mcause, mepc, mtval, mstatus, mtvec, mie, mip };
   const available = elf.header.architecture === 'RISCV_RV32' && Object.values(csr).every(Number.isInteger);
   const interrupt = !!(mcause >>> 31);
@@ -24,7 +26,7 @@ function stopContext(elf: ParsedElfImage, stop: Stop) {
       stop.pc < s.value + s.size &&
       /(^|_)(exception|trap|fault|irq|isr)(_(handler|entry|vector|trap))?$/i.test(s.name),
   );
-  const inHandler = !!handler || (Number.isInteger(mtvec) && !!mtvec && stop.pc === (mtvec & ~3) >>> 0);
+  const inHandler = arm ? !!((regs.xPSR ?? 0) & 0x1ff) : !!handler || (Number.isInteger(mtvec) && !!mtvec && stop.pc === (mtvec & ~3) >>> 0);
   return { regs, csr, sp, handler, inHandler, available, interrupt };
 }
 

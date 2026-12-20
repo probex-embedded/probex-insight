@@ -49,6 +49,8 @@ function withCurrentOption(values: number[], current: number): number[] {
 
 export function HpmXpiFlashConfig({
   bank,
+  controllers,
+  enabled,
   draft,
   isCustom,
   error,
@@ -56,6 +58,8 @@ export function HpmXpiFlashConfig({
   onReset,
 }: {
   bank: XpiBankConfig;
+  controllers?: React.ReactNode;
+  enabled: boolean;
   draft: XpiFlashDraft;
   isCustom: boolean;
   error: string | null;
@@ -100,12 +104,14 @@ export function HpmXpiFlashConfig({
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <SlidersHorizontal className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
           <span className="font-semibold text-oz-text">4 · {tr('XPI Flash 参数')}</span>
-          <Badge tone={isCustom ? 'accent' : 'neutral'}>
+          {!controllers && <Badge tone={isCustom ? 'accent' : 'neutral'}>
             {isCustom ? tr('自定义参数') : tr('默认参数')}
-          </Badge>
+          </Badge>}
           <span className="font-mono text-[11px] text-oz-muted">
-            {bank.name.toUpperCase()} @ {hex32(bank.controllerBase)} · Flash {hex32(bank.flashBase)}
+            {bank.name === 'xpi0_hybrid' ? 'XPI0' : bank.name.toUpperCase()} @ {hex32(bank.controllerBase)}
+            {!controllers && ` · Flash ${hex32(bank.flashBase)}`}
           </span>
+          {controllers && <span className="text-[11px] text-oz-muted">{enabled ? (en ? 'Probe when used' : '按需探测') : (en ? 'Disabled' : '未启用')}</span>}
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
           <Button
@@ -118,7 +124,7 @@ export function HpmXpiFlashConfig({
             {tr('原始十六进制')}
           </Button>
           {isCustom && (
-            <Button size="xs" variant="ghost" onClick={onReset}>
+            <Button size="xs" variant="ghost" data-xpi-reset onClick={onReset}>
               <RotateCcw className="w-3 h-3" />
               {tr('恢复默认')}
             </Button>
@@ -126,8 +132,9 @@ export function HpmXpiFlashConfig({
         </div>
       </div>
 
+      {controllers}
       {/* Decoded live summary bar */}
-      <div className="px-3 py-1.5 bg-oz-canvas/70 border-b border-oz-divider flex flex-wrap items-center justify-between gap-2 text-[11px]">
+      <div className="px-3 py-1.5 border-b border-oz-divider flex flex-wrap items-center justify-between gap-2 text-[11px]">
         <span className="text-oz-text font-medium truncate" data-xpi-summary>
           {summary}
         </span>

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { FlashRun, flashPointRange, instructionPatch, validateFlashJournal } from '../src/engine/flashBreakpoints';
+import { TriggerBankFull } from '../src/engine/session/riscvDebug';
+import type { Breakpoint } from '../src/types/debugger';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -14,7 +17,7 @@ import {
   ProbeXRiscvOp, ProbeXTunnel, rv32TriggerArgs, rv32RemovalArgs, rv32StepPastArgs, parseRv32StepPast,
 } from '../src/engine/probexProtocol';
 import { extractElfFlashSegments, programAndVerifyTarget, massEraseTargetChip } from '../src/engine/flashProgrammer';
-import { checkBytes, hpmImageKind, hpmSectors, normalizeXpiFlashOptions, overlaySector, programHpmXpi, resolveXpiBank, SECTOR_SIZE, verifiedHpmLoader, XPI_BASE, XPI_SIZE, XpiExecutionUnknown, type HpmXpiFlashOptions } from '../src/engine/hpmXpiLoader';
+import { checkBytes, hpmImageKind, hpmSectors, normalizeXpiFlashOptions, overlaySector, programHpmXpi, resolveXpiBank, SECTOR_SIZE, verifiedHpmLoader, XPI_BASE, XPI_SIZE, XpiExecutionUnknown, type HpmXpiOverrides } from '../src/engine/hpmXpiLoader';
 
 const bytes = (hex: string) => new Uint8Array(Buffer.from(hex.replaceAll(' ', ''), 'hex'));
 const callbacks = { onWireLog() {}, onSessionUpdate() {}, onMetricsDelta() {}, onDisconnected() {}, onPeriodicBatch() {} };
@@ -204,6 +207,18 @@ test('HPM load map preserves physical zero, sector edges and sparse holes, rejec
   await assert.rejects(massEraseTargetChip(client, 'hpm5100evk', () => {}), /不支持/);
 });
 
+test('HPM ELF uses physical load addresses for both XPI windows, preserving the gap', () => {
+  const elf = buildRiscvRv32gcbDemoElf();
+  elf.programHeaders = [0x90001000, 0x80001000].map((paddr, i) => ({
+    ...elf.programHeaders[0]!, type: 1, paddr, vaddr: 0x200000 + i * 4, offset: i * 4, filesz: 4,
+  }));
+  elf.header.phNum = 2;
+  const parts = extractElfFlashSegments(elf, 'hpm6750evk');
+  assert.equal(hpmImageKind(parts, 'hpm6750evk'), 'flash_xip');
+  assert.deepEqual(hpmSectors(parts, 'hpm6750evk'), [0x80001000, 0x90001000]);
+  assert.equal(parts.reduce((bytes, part) => bytes + part.data.length, 0), 8);
+});
+
 test('packaged XPI loader is pinned and a single-bit change is rejected', async () => {
   const image = readFileSync('public/loaders/hpm_xpi_flash.bin');
   assert.equal((await verifiedHpmLoader(image)).length, 4176);
@@ -235,122 +250,196 @@ test('a disconnected OB after XPI RESUME must not overwrite a potentially execut
   assert.deepEqual(writes, [loader.length]);
 });
 
+function xpiFixture(options: {
+  targetId: string;
+  segments: { address: number; name: string; data: Uint8Array }[];
+  probedTotalSize: number;
+  secondarySize?: number;
+  shortRead?: number;
+  failCalls?: number[];
+  failProgramAt?: number;
+  erases?: number[];
+  probedPageSize?: number;
+  probedSectorSize?: number;
+  progbufMethod?: boolean;
+  xpiOverrides?: HpmXpiOverrides;
+}) {
+  const bank = resolveXpiBank(options.targetId, [options.segments[0]!]);
+  const pageSize = options.probedPageSize ?? 256;
+  const sectorSize = options.probedSectorSize ?? 4096;
+  const ilm = new Uint8Array(0x50a0);
+  const nor = new Map<number, number>();
+  let regs = new Map<number, number>([[0x7b0, 0x40000003], [0x300, 0]]);
+  let initArgs: number[] | undefined;
+  const calls: { pc: number; a0: number; a1: number; a2: number; a3: number; a4: number }[] = [];
+  let progbufReads = 0, progbufWrites = 0, memReads = 0, memWrites = 0, sbaReads = 0;
+
+  function readBuf(addr: number, len: number) {
+    if (addr + len <= ilm.length) return ilm.slice(addr, addr + len - (len === options.shortRead ? 1 : 0));
+    const out = new Uint8Array(len).fill(0xff);
+    for (let i = 0; i < len; i++) {
+      const b = nor.get(addr + i);
+      if (b !== undefined) out[i] = b;
+    }
+    return out;
+  }
+  function writeBuf(addr: number, data: Uint8Array) {
+    assert(addr + data.length <= ilm.length, `unexpected RAM write @ 0x${addr.toString(16)}`);
+    ilm.set(data, addr);
+  }
+
+  const client = {
+    targetId: options.targetId,
+    getSession: () => ({
+      link: 'tauri-usb',
+      firmware: { profileId: 99 },
+      activeTransport: {
+        arch: 'RISCV_RV32',
+        rv: { resetTransaction: true, fenceI: true, sba: true, progbuf: true, progbufMethod: options.progbufMethod ?? false },
+        kind: ProbeXDebugTransportKind.RiscvJtag,
+        idcodeOrDpidr: 0x1000563d,
+      },
+    }),
+    getActiveCoreIndex: () => 0,
+    hasRvTriggers: () => false,
+    async halt() {},
+    async fenceI() {},
+    async readRv32Registers(regnos: number[]) {
+      return regnos.map((r) => regs.get(r) ?? 0);
+    },
+    async writeRv32Registers(items: [number, number][]) {
+      for (const [r, v] of items) regs.set(r, v >>> 0);
+    },
+    async readMemory(addr: number, len: number) {
+      memReads++;
+      return readBuf(addr, len);
+    },
+    async writeMemory(addr: number, data: Uint8Array) {
+      memWrites++;
+      writeBuf(addr, data);
+    },
+    async readProgbuf(addr: number, len: number) {
+      progbufReads++;
+      return readBuf(addr, len);
+    },
+    async writeProgbuf(addr: number, data: Uint8Array) {
+      progbufWrites++;
+      writeBuf(addr, data);
+    },
+    async readSba(addr: number, len: number) {
+      sbaReads++;
+      return readBuf(addr, len);
+    },
+    async resume() {
+      const pc = regs.get(0x7b1) ?? 0;
+      const a0 = regs.get(0x100a) ?? 0;
+      const a1 = regs.get(0x100b) ?? 0;
+      const a2 = regs.get(0x100c) ?? 0;
+      const a3 = regs.get(0x100d) ?? 0;
+      const a4 = regs.get(0x100e) ?? 0;
+      calls.push({ pc, a0, a1, a2, a3, a4 });
+      if (pc === 0) {
+        initArgs = [a0, a1, a2, a3, a4];
+      } else if (pc === 24) {
+        const dv = new DataView(ilm.buffer, a1, 16);
+        dv.setUint32(0, a0 === 0x90000000 ? options.secondarySize ?? options.probedTotalSize : options.probedTotalSize, true);
+        dv.setUint32(4, pageSize, true);
+        dv.setUint32(8, sectorSize, true);
+        dv.setUint32(12, 65536, true);
+      } else if (pc === 18) {
+        for (let i = 0; i < a3; i++) {
+          ilm[a1 + i] = nor.get(a0 + a2 + i) ?? 0xff;
+        }
+      } else if (pc === 6) {
+        options.erases?.push(a0 + a1);
+        for (let i = 0; i < a2; i++) nor.set(a0 + a1 + i, 0xff);
+      } else if (pc === 12) {
+        for (let i = 0; i < a3; i++) nor.set(a0 + a1 + i, ilm[a2 + i]!);
+      } else if (pc !== 36) {
+        assert.fail(`Unexpected flashloader entry pc=${pc}`);
+      }
+      regs.set(0x7b1, pc + 4);
+      regs.set(0x7b0, ((regs.get(0x7b0) ?? 0) & ~(7 << 6)) | (1 << 6));
+      regs.set(0x100a, options.failCalls?.includes(pc) || (pc === 12 && a0 === options.failProgramAt) ? 1 : 0);
+    },
+    async pollTargetHalted() {
+      return { halted: true, pc: regs.get(0x7b1) };
+    },
+  } as unknown as ProbeXSessionClient;
+
+  return { client, bank, nor, calls, get initArgs() { return initArgs; },
+    stats: () => ({progbufReads, progbufWrites, memReads, memWrites, sbaReads}) };
+}
+
 test('unified HPM XPI loader passes target-specific flash_init arguments, auto-probes geometry, and uses progbuf RAM', async () => {
   const loader = readFileSync('public/loaders/hpm_xpi_flash.bin');
 
-  async function runUnifiedFlash(options: {
-    targetId: string;
-    segments: { address: number; name: string; data: Uint8Array }[];
-    probedTotalSize: number;
-    probedPageSize?: number;
-    probedSectorSize?: number;
-    progbufMethod?: boolean;
-    xpiOverride?: HpmXpiFlashOptions;
-  }) {
-    const bank = resolveXpiBank(options.targetId, options.segments);
-    const pageSize = options.probedPageSize ?? 256;
-    const sectorSize = options.probedSectorSize ?? 4096;
-    const ilm = new Uint8Array(0x50a0);
-    const nor = new Map<number, number>();
-    let regs = new Map<number, number>([[0x7b0, 0x40000003], [0x300, 0]]);
-    let initArgs: number[] | undefined;
-    const calls: { pc: number; a0: number; a1: number; a2: number; a3: number; a4: number }[] = [];
-    let progbufReads = 0, progbufWrites = 0, memReads = 0, memWrites = 0, sbaReads = 0;
+  async function runUnifiedFlash(options: Parameters<typeof xpiFixture>[0]) {
+    const fixture = xpiFixture(options);
+    const {client, bank, calls} = fixture;
+    const changed = await programHpmXpi(client, options.segments, () => {}, loader, options.xpiOverrides);
+    return { bank, changed, initArgs: fixture.initArgs, calls, ...fixture.stats() };
+  }
 
-    function readBuf(addr: number, len: number) {
-      if (addr + len <= ilm.length) return ilm.slice(addr, addr + len);
-      const out = new Uint8Array(len).fill(0xff);
-      for (let i = 0; i < len; i++) {
-        const b = nor.get(addr + i);
-        if (b !== undefined) out[i] = b;
-      }
-      return out;
+  const dual = [
+    { address: 0x90001004, name: 'assets', data: bytes('aabb') },
+    { address: 0x80001004, name: 'code', data: bytes('1234') },
+  ];
+  for (const id of ['hpm6300evk', 'hpm6360xpax', 'hpm6750xvmx', 'hpm6750evk', 'hpm6750evk2', 'hpm6750evkmini']) {
+    assert.equal(hpmImageKind(dual, id), 'flash_xip');
+    assert.throws(() => hpmImageKind([...dual, { ...dual[0]!, address: 0x88000000 }], id));
+  }
+  assert.throws(() => hpmImageKind(dual, 'hpm5100evk'));
+  const native = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
+  Object.defineProperty(globalThis, '__TAURI_INTERNALS__', { configurable: true, value: {
+    async invoke(cmd: string, { windows, spans }: { windows: number[][]; spans: number[][] }) {
+      assert.equal(cmd, 'plan_flash');
+      assert.deepEqual(windows, [[0x80000000, 0x1000000, 0x80000000], [0x90000000, 0x2000000, 0x90000000]]);
+      assert.deepEqual(spans, [[0x80001004, 2], [0x90001004, 2]]);
+      return spans.map(([, length], input) => ({ bank: input, input, offset: 0, length }));
+    },
+  } });
+  try {
+    const options = { targetId: 'hpm6300evk', segments: dual, probedTotalSize: 0x1000000,
+      xpiOverrides: { enabled: 'both' as const, xpi0: { header: 0xfcf90002 as const, opt0: 5, opt1: 0x100 } } };
+    const erases: number[] = [];
+    await assert.rejects(runUnifiedFlash({ ...options, erases, xpiOverrides: {} }), /XPI1 未启用/);
+    await assert.rejects(runUnifiedFlash({ ...options, erases, xpiOverrides: { enabled: 'xpi1' } }), /XPI0 未启用/);
+    await assert.rejects(runUnifiedFlash({ ...options, erases, segments: [dual[0]!], xpiOverrides: {} }), /XPI1 未启用/);
+    assert.deepEqual(erases, []);
+    await assert.rejects(runUnifiedFlash({ ...options, erases, secondarySize: 4096 }), /exceeds probed/);
+    assert.deepEqual(erases, []);
+    const result = await runUnifiedFlash({ ...options, erases });
+    assert.equal(result.changed, 2);
+    assert.deepEqual(erases, [0x80001000, 0x90001000]);
+    const init = result.calls.filter(c => c.pc === 0).map(c => [c.a0, c.a1, c.a2, c.a3, c.a4]);
+    const primary = [0x80000000, 0xfcf90002, 5, 0x100, 0xf3040000];
+    const secondary = [0x90000000, 0xfcf90001, 7, 0, 0xf3044000];
+    assert.deepEqual(init, [primary, secondary, primary, secondary]);
+    assert.equal(result.sbaReads, 2);
+    const only = await runUnifiedFlash({ ...options, segments: [dual[0]!] });
+    assert.deepEqual(only.initArgs, secondary);
+    assert.equal(only.calls.filter(c => c.pc === 0).length, 1);
+    const xpi1 = { header: 0xfcf90002 as const, opt0: 4, opt1: 0x10e };
+    const custom = [0x90000000, xpi1.header, 4, 0x10e, 0xf3044000];
+    const both = await runUnifiedFlash({ ...options, xpiOverrides: { ...options.xpiOverrides, xpi1 } });
+    assert.deepEqual(both.calls.filter(c => c.pc === 0).map(c => [c.a0, c.a1, c.a2, c.a3, c.a4]),
+      [primary, custom, primary, custom]);
+    const single = await runUnifiedFlash({ ...options, segments: [dual[0]!], xpiOverrides: { enabled: 'xpi1', xpi1 } });
+    assert.deepEqual(single.initArgs, custom);
+    for (const failure of [0x80000000, 0x90000000]) {
+      const touched: number[] = [];
+      await assert.rejects(runUnifiedFlash({ ...options, erases: touched, failProgramAt: failure }),
+        failure === 0x80000000 ? /XPI0.*0 sectors updated.*program returned/ : /XPI1.*1 sectors updated.*program returned/);
+      assert.deepEqual(touched, failure === 0x80000000 ? [0x80001000] : [0x80001000, 0x90001000]);
     }
-    function writeBuf(addr: number, data: Uint8Array) {
-      assert(addr + data.length <= ilm.length, `unexpected RAM write @ 0x${addr.toString(16)}`);
-      ilm.set(data, addr);
-    }
-
-    const client = {
-      targetId: options.targetId,
-      getSession: () => ({
-        link: 'tauri-usb',
-        firmware: { profileId: 99 },
-        activeTransport: {
-          arch: 'RISCV_RV32',
-          rv: { resetTransaction: true, fenceI: true, sba: true, progbuf: true, progbufMethod: options.progbufMethod ?? false },
-          kind: ProbeXDebugTransportKind.RiscvJtag,
-          idcodeOrDpidr: 0x1000563d,
-        },
-      }),
-      getActiveCoreIndex: () => 0,
-      hasRvTriggers: () => false,
-      async halt() {},
-      async fenceI() {},
-      async readRv32Registers(regnos: number[]) {
-        return regnos.map((r) => regs.get(r) ?? 0);
-      },
-      async writeRv32Registers(items: [number, number][]) {
-        for (const [r, v] of items) regs.set(r, v >>> 0);
-      },
-      async readMemory(addr: number, len: number) {
-        memReads++;
-        return readBuf(addr, len);
-      },
-      async writeMemory(addr: number, data: Uint8Array) {
-        memWrites++;
-        writeBuf(addr, data);
-      },
-      async readProgbuf(addr: number, len: number) {
-        progbufReads++;
-        return readBuf(addr, len);
-      },
-      async writeProgbuf(addr: number, data: Uint8Array) {
-        progbufWrites++;
-        writeBuf(addr, data);
-      },
-      async readSba(addr: number, len: number) {
-        sbaReads++;
-        return readBuf(addr, len);
-      },
-      async resume() {
-        const pc = regs.get(0x7b1) ?? 0;
-        const a0 = regs.get(0x100a) ?? 0;
-        const a1 = regs.get(0x100b) ?? 0;
-        const a2 = regs.get(0x100c) ?? 0;
-        const a3 = regs.get(0x100d) ?? 0;
-        const a4 = regs.get(0x100e) ?? 0;
-        calls.push({ pc, a0, a1, a2, a3, a4 });
-        if (pc === 0) {
-          initArgs = [a0, a1, a2, a3, a4];
-        } else if (pc === 24) {
-          const dv = new DataView(ilm.buffer, a1, 16);
-          dv.setUint32(0, options.probedTotalSize, true);
-          dv.setUint32(4, pageSize, true);
-          dv.setUint32(8, sectorSize, true);
-          dv.setUint32(12, 65536, true);
-        } else if (pc === 18) {
-          for (let i = 0; i < a3; i++) {
-            ilm[a1 + i] = nor.get(a0 + a2 + i) ?? 0xff;
-          }
-        } else if (pc === 6) {
-          for (let i = 0; i < a2; i++) nor.set(a0 + a1 + i, 0xff);
-        } else if (pc === 12) {
-          for (let i = 0; i < a3; i++) nor.set(a0 + a1 + i, ilm[a2 + i]!);
-        } else if (pc !== 36) {
-          assert.fail(`Unexpected flashloader entry pc=${pc}`);
-        }
-        regs.set(0x7b1, pc + 4);
-        regs.set(0x7b0, ((regs.get(0x7b0) ?? 0) & ~(7 << 6)) | (1 << 6));
-        regs.set(0x100a, 0);
-      },
-      async pollTargetHalted() {
-        return { halted: true, pc: regs.get(0x7b1) };
-      },
-    } as unknown as ProbeXSessionClient;
-
-    const changed = await programHpmXpi(client, options.segments, () => {}, loader, options.xpiOverride);
-    return { bank, changed, initArgs, calls, progbufReads, progbufWrites, memReads, memWrites, sbaReads };
+    const rejected: number[] = [];
+    await assert.rejects(runUnifiedFlash({ ...options, erases: rejected,
+      xpiOverrides: { enabled: 'both', xpi1: { ...xpi1, opt1: -1 } } }), /option1/);
+    assert.deepEqual(rejected, []);
+  } finally {
+    if (native) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', native);
+    else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
   }
 
   // HPM6750EVK: 16 MB NOR @ 0x80000000, controller 0xF3040000, header 0xFCF90001, opt0=7, opt1=0
@@ -378,12 +467,39 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
   assert.deepEqual(evk6800.initArgs, [0x80000000, 0xfcf90001, 7, 0, 0xf3000000]);
   assert.equal(evk6800.calls.find((c) => c.pc === 6)?.a2, 8192);
 
+  const fault = { targetId: 'hpm5100evk', probedTotalSize: 1 << 20, erases: [] as number[],
+    segments: [{ address: XPI_BASE, name: 'partial', data: bytes('1234') }] };
+  await assert.rejects(runUnifiedFlash({ ...fault, probedTotalSize: 0x80001000 }), /Unexpected XPI geometry/);
+  for (const shortRead of [0x50a0, 4096, 16]) {
+    await assert.rejects(runUnifiedFlash({ ...fault, shortRead }), /Short XPI RAM read/);
+  }
+  await assert.rejects(runUnifiedFlash({ ...fault, probedSectorSize: 65536, shortRead: 12288 }), /Short XPI RAM read/);
+  await assert.rejects(runUnifiedFlash({ ...fault, failCalls: [24, 36] }), /info returned.*cleanup failed.*deinit returned/);
+  assert.deepEqual(fault.erases, []);
+  assert.throws(() => hpmSectors(fault.segments, fault.targetId, 2 << 20), /exceeds the selected bank/);
+
   // HPM5E00EVK hybrid bank @ 0xB0000000: controller 0xF3000000, header 0xFCF90002, opt0=5, opt1=0x1000
   const evk5e = await runUnifiedFlash({
     targetId: 'hpm5e00evk',
     segments: [{ address: 0xb0000100, name: 'hybrid', data: bytes('01020304') }],
     probedTotalSize: 4 * 1024 * 1024,
   });
+  const hybrid = { address: 0xb0000100, name: 'hybrid', data: bytes('01020304') };
+  const normal = { ...hybrid, address: 0x80000100 };
+  const shared = { header: 0xfcf90001 as const, opt0: 4, opt1: 0 };
+  for (const targetId of ['hpm5e00evk', 'hpm5e31xgnx']) {
+    const args = { targetId, probedTotalSize: 4 * 1024 * 1024, erases: [] as number[] };
+    await assert.rejects(runUnifiedFlash({ ...args, segments: [hybrid, normal] }), /mixed/);
+    await assert.rejects(runUnifiedFlash({ ...args, segments: [hybrid],
+      xpiOverrides: { xpi1: { header: 0xfcf90001, opt0: 5, opt1: 0 } } }), /secondary options/);
+    await assert.rejects(runUnifiedFlash({ ...args, segments: [hybrid], xpiOverrides: { enabled: 'xpi0' } }), /Hybrid/);
+    await assert.rejects(runUnifiedFlash({ ...args, segments: [normal], xpiOverrides: { enabled: 'xpi0_hybrid' } }), /XPI0/);
+    assert.deepEqual(args.erases, []);
+    for (const segment of [normal, hybrid]) {
+      const result = await runUnifiedFlash({ ...args, segments: [segment], xpiOverrides: { xpi0: shared } });
+      assert.deepEqual(result.initArgs, [segment.address - 0x100, shared.header, 4, 0, 0xf3000000]);
+    }
+  }
   assert.equal(evk5e.changed, 1);
   assert.deepEqual(evk5e.initArgs, [0xb0000000, 0xfcf90002, 5, 0x1000, 0xf3000000]);
 
@@ -409,7 +525,7 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
     targetId: 'hpm6750',
     segments: [{ address: 0x80000000, name: 'custom-chb', data: bytes('cafebabe') }],
     probedTotalSize: 8 * 1024 * 1024,
-    xpiOverride: { header: 0xfcf90002, opt0: 5, opt1: 0x100 },
+    xpiOverrides: { xpi0: { header: 0xfcf90002, opt0: 5, opt1: 0x100 } },
   });
   assert.equal(custom6750.changed, 1);
   assert.deepEqual(custom6750.initArgs, [0x80000000, 0xfcf90002, 5, 0x100, 0xf3040000]);
@@ -797,6 +913,9 @@ test('SystemView binary parser handles sync, split varints and nested ISR return
   const trace = new TraceArchive();
   const wire = [99,...Array(10).fill(0),10,1,24,8,192,132,61,192,132,61,0,0,0,
     9,128,1,1,1,65,0,4,128,1,0,2,7,50,2,8,5,3,10,3,5,1,3,10,4,128,1,20,5,10,11,1];
+  for (const byte of wire) trace.feed(Uint8Array.of(byte), -1);
+  assert.equal(trace.total, 0);
+  assert.equal(trace.lanes[0]?.name, 'A');
   for(const byte of wire)trace.feed(Uint8Array.of(byte),1);
   const {segments, events} = await trace.range(0, 200);
   assert.deepEqual(segments.map(s=>[s.label,s.endUs-s.startUs]),
@@ -1545,8 +1664,8 @@ test('target capability intersection follows the attached link, not a debugger m
     const caps = deviceCapabilities(id, { ...session, activeTransport: {
       ...activeTransport, idcodeOrDpidr: targetProfile(id).idcode!, rv: { ...rv, progbufMethod: true },
     } });
-    assert.equal(caps.gdbFlash, id !== 'hpm6750evk', id);
-    assert.equal(caps.gdbFlashExperimental, !['hpm5100evk', 'hpm6750evk'].includes(id), id);
+    assert.equal(caps.gdbFlash, true, id);
+    assert.equal(caps.gdbFlashExperimental, id !== 'hpm5100evk', id);
   }
   assert.equal(deviceCapabilities('hpm5151',session).canDownload,true);
   assert.equal(deviceCapabilities('hpm5100evk',session,1).canDownload,false);
@@ -1598,6 +1717,9 @@ test('all HPMicro catalog chips and boards are supported with unified target pro
     const caps = deviceCapabilities(target.id, session);
     assert.ok(caps.attached && caps.runControl && caps.reset, target.id);
     assert.ok(caps.rtos && caps.gdb && caps.systemView, target.id);
+    const web = deviceCapabilities(target.id, {...session, link: "webusb"});
+    assert.deepEqual(web, {...caps, gdb: false, gdbFlash: false, gdbFlashExperimental: false}, target.id);
+    assert.equal(deviceCapabilities(target.id, {...session, link: "virtual-v2"}).systemView, false);
     assert.ok(caps.canDownload, target.id);
   }
   assert.equal(deviceCapabilities('hpm6e00evk',session).switchCore,true);
@@ -1725,13 +1847,14 @@ test('cancelled RTT descriptor lookup never consumes target ring data', async ()
   assert.equal(consumes, 0);
 });
 
-test('WebUSB stall closes the session once, rejects pending requests and ignores stale completions', async () => {
+test('WebUSB identifies the claimed serial and closes a stalled session once', async () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const reads: ((res: {status:string; data?:DataView}) => void)[] = [];
   const writes: number[] = [];
   const closed: string[] = [];
   let releases = 0;
   const device = {
+    productName: 'ProbeX OB', serialNumber: 'PXOB-TEST',
     configuration: {interfaces:[]}, async open() {}, async claimInterface() {},
     async releaseInterface() { releases++; }, async close() {},
     transferIn: () => new Promise(resolve => reads.push(resolve)),
@@ -1746,6 +1869,7 @@ test('WebUSB stall closes the session once, rejects pending requests and ignores
   try {
     const opening = client.connectAndDiscover();
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(transport.label, 'ProbeX OB · PXOB-TEST (WebUSB 34B7:8003)');
     assert.equal(writes.length, 1);
     reads.shift()!({status:'stall'});
     await assert.rejects(opening, /Bulk IN: stall/);
@@ -2266,4 +2390,148 @@ test('FreeRTOS recovers heap bounds even when live SP is below the allocation', 
   const registers = [{ name: 'x2', value: sp }] as import('../src/types/debugger').RegisterInfo[];
   const result = inspectTaskStacks(image, { pc: 0, registers }, snapshot, {});
   assert.equal(result.alerts[0]?.margin, -32);
+});
+
+test('WebUSB SysView streams binary RTT exclusively and stops on a malformed read', async () => {
+  const failures: string[] = [];
+  const client = new ProbeXSessionClient(new ProbeXVirtualTransport(() => new McuSimulator(buildRiscvRv32gcbDemoElf())), {
+    ...callbacks, targetChipId: () => 'hpm5100evk', onSamplingError: msg => failures.push(msg),
+  });
+  const session = await client.connectAndDiscover();
+  session.firmware.profileId = 99;
+  const link = await client.attachTransport(ProbeXDebugTransportKind.RiscvJtag, 10000000);
+  link.idcodeOrDpidr = 0x1000563d;
+  client.getSession()!.link = 'webusb';
+  const ctrl = 0x20083c;
+  client.readSba = async (address, length) => {
+    if (address === ctrl) {
+      const header = new Uint8Array(24);
+      header.set(new TextEncoder().encode('SEGGER RTT'));
+      header[16] = header[20] = 1;
+      return header;
+    }
+    if (address === 0x200900) return new TextEncoder().encode('SysView\0');
+    assert.ok(address === ctrl + 24 || address === ctrl + 48);
+    return bytes('00092000 e40c2000 10000000 00000000 00000000 00000000').slice(0, length);
+  };
+  const commands: number[] = [];
+  const packets: number[][] = [];
+  const reads = ['0100 00000000 00000000 99', '0000 00000000 00000000',
+    '0200 00000000 00000000 ff00', '0300 00000000 00000000 00'];
+  const send = client.request.bind(client);
+  client.request = async (tunnelId, opcode, data, ...rest) => {
+    if (opcode === ProbeXRiscvOp.RTT_WRITE_DOWN_SBA) commands.push(data!.at(-1)!);
+    else if (opcode !== ProbeXRiscvOp.RTT_READ_UP_SBA) return send(tunnelId, opcode, data, ...rest);
+    const payload = bytes(opcode === ProbeXRiscvOp.RTT_WRITE_DOWN_SBA ? '0100 00000000 00000000' : reads.shift()!);
+    return {tunnelId, opcode, payload, aux:0, flags:0, tag:0};
+  };
+  try {
+    client.startSystemView(ctrl, (data, channel) => packets.push([channel, ...data]));
+    assert.throws(() => client.startSystemView(ctrl, () => {}));
+    for (let i=0; i<100 && client.getSession()?.streaming; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.deepEqual(commands, [2,1,2]);
+    assert.deepEqual(packets, [[-1,153],[0,255,0]]);
+    assert.match(failures.join(' '), /Invalid SystemView RTT length/);
+    assert.equal(client.getSession()?.streaming, false);
+    commands.length = 0;
+    client.startSystemView(ctrl, () => assert.fail('cancelled capture'));
+    await client.stopPeriodicSampling();
+    assert.ok(!commands.includes(1));
+    assert.equal(client.getSession()?.streaming, false);
+  } finally { await client.close(); }
+});
+
+function bp(address: number, type: Breakpoint['type']): Breakpoint {
+  return { id: String(address), address, type, enabled: true, hitCount: 0 };
+}
+
+test('SW accepts only complete RV32 instructions in an enabled XPI range', () => {
+  assert.deepEqual(instructionPatch(bytes('0100')), bytes('0290'));
+  assert.deepEqual(instructionPatch(bytes('13000000')), bytes('73001000'));
+  for (const bad of ['ff', 'ffff', '1300', '0290', '73001000']) assert.throws(() => instructionPatch(bytes(bad)));
+  for (const address of [0, 0x80000001, 0x800ffffe, 0x80100000])
+    assert.throws(() => flashPointRange('hpm5100evk', address, 4, {}));
+  assert.throws(() => flashPointRange('hpm6750evk', 0x90001000, 2, { enabled: 'xpi0' }));
+  flashPointRange('hpm6750evk', 0x90001000, 2, { enabled: 'both' });
+});
+
+test('Auto uses available slots and only falls back on a clean capacity rejection', async () => {
+  const slots = new Map<number, number>();
+  const client = {
+    targetId: 'hpm5100evk',
+    async installBreakpoint(address: number, id: number) {
+      if (address === XPI_BASE + 10) throw Error('timeout');
+      if (slots.size) throw new TriggerBankFull();
+      slots.set(id, address);
+    },
+    async removeBreakpoint(id: number) { assert.ok(slots.delete(id)); },
+  } as unknown as ProbeXSessionClient;
+  const run = new FlashRun(client, 'test', {});
+  await run.allocate([bp(XPI_BASE, 'HW'), bp(XPI_BASE + 2, 'Auto'), bp(XPI_BASE + 4, 'Auto'),
+  bp(XPI_BASE + 6, 'SW'), { ...bp(XPI_BASE + 8, 'SW'), enabled: false }]);
+  assert.deepEqual([...slots.values()], [XPI_BASE + 2]);
+  assert.deepEqual([...run.software], [XPI_BASE + 4, XPI_BASE + 6]);
+  await run.releaseHardware();
+  assert.equal(slots.size, 0);
+  await assert.rejects(run.allocate([bp(XPI_BASE + 10, 'Auto')]), /timeout/);
+  await assert.rejects(run.allocate([bp(XPI_BASE, 'HW'), bp(XPI_BASE, 'SW')]), /Duplicate/);
+});
+
+test('FlashRun groups patches by erase sector, preserves adjacent bytes and verifies recovery', async t => {
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const storage = new Map<string, string>();
+  let full = false;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true, value: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { if (full) throw Error('storage full'); storage.set(k, v); },
+      removeItem: (k: string) => storage.delete(k),
+    }
+  });
+  t.after(() => { if (old) Object.defineProperty(globalThis, 'localStorage', old); else Reflect.deleteProperty(globalThis, 'localStorage'); });
+  const a = XPI_BASE + 0x3000;
+  const erases: number[] = [];
+  const { client, nor } = xpiFixture({
+    targetId: 'hpm5100evk', probedTotalSize: XPI_SIZE, erases,
+    segments: [{ name: 'test', address: a, data: bytes('0100') }]
+  });
+  const loader = readFileSync('public/loaders/hpm_xpi_flash.bin');
+  const fresh = () => new FlashRun(client, 'journal', {}, loader);
+  const data = bytes('aabb010013000000ccdd');
+  data.forEach((v, i) => nor.set(a + i, v));
+  const points = [bp(a + 2, 'SW'), bp(a + 4, 'SW')];
+  const run = fresh();
+  await run.allocate(points);
+  await run.arm();
+  assert.deepEqual(erases, [a]);
+  assert.deepEqual(await client.readSba(a, 10), bytes('aabb029073001000ccdd'));
+  const record = JSON.parse(storage.get('journal')!);
+  record.sectors[0].original[9] = 1;
+  assert.throws(() => validateFlashJournal(record, client.targetId), /Invalid saved/);
+  record.ready = false;
+  assert.throws(() => validateFlashJournal(record, client.targetId), /Interrupted/);
+  nor.set(a, 0x55);
+  await assert.rejects(fresh().restore(true), /Flash changed/);
+  assert.equal(storage.size, 1);
+  assert.deepEqual(erases, [a]);
+  nor.set(a, 0xaa);
+  await fresh().restore(true);
+  assert.deepEqual(await client.readSba(a, 10), data);
+  assert.deepEqual(erases, [a, a]);
+  assert.equal(storage.size, 0);
+  full = true;
+  const blocked = fresh();
+  await blocked.allocate(points);
+  await assert.rejects(blocked.arm(), /storage full/);
+  assert.deepEqual(erases, [a, a]);
+  full = false;
+  const crossing = a + 4094;
+  bytes('13000000').forEach((v, i) => nor.set(crossing + i, v));
+  const pair = fresh();
+  await pair.allocate([bp(crossing, 'SW')]);
+  await pair.arm();
+  assert.deepEqual(await client.readSba(crossing, 4), bytes('73001000'));
+  await fresh().restore(true);
+  assert.deepEqual(await client.readSba(crossing, 4), bytes('13000000'));
+  assert.deepEqual(erases.slice(-4), [a, a + 4096, a, a + 4096]);
 });
