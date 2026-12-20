@@ -100,7 +100,7 @@ export function inspectStop(
     (!list.closed ||
       list.visited !== list.accepted ||
       (list.expected !== undefined && list.expected !== list.accepted));
-  const state: 'inconsistent' | 'unavailable' | 'partial' | 'available' = invalid ? 'inconsistent' : !rtos ? 'unavailable' : walk.partial ? 'partial' : 'available';
+  const state: 'inconsistent' | 'unavailable' | 'partial' | 'available' = invalid || walk.issue ? 'inconsistent' : !rtos ? 'unavailable' : walk.partial ? 'partial' : 'available';
   const kernel = {
     name: rtos?.kernel ?? walk.kernel ?? null,
     tick: rtos?.tickCount ?? walk.tick ?? null,
@@ -114,6 +114,7 @@ export function inspectStop(
     },
     currentTcb: current?.tcbAddr ?? walk.current ?? null,
     list,
+    issue: walk.issue,
     tasks,
     objects: rtos?.syncObjects ?? [],
     timers: rtos?.timers ?? [],
@@ -134,6 +135,15 @@ export function inspectStop(
         ' ' +
         (report.faultSource ?? ''),
     });
+  const issue = walk.issue;
+  if (issue) {
+    const evidence = issue.code === 'unsupported_tcb_layout'
+      ? 'OS_TCB layout unavailable or inconsistent with ELF symbols'
+      : 'TCB=' + hex(issue.address) + (issue.code === 'invalid_tcb_signature'
+        ? ' signature=' + hex(issue.signature)
+        : ' stackBase=' + hex(issue.stackBase) + ' stackSize=' + issue.stackSize);
+    findings.push({ code: issue.code, evidence });
+  }
   if (invalid)
     findings.push({
       code: 'task_list_inconsistent',
