@@ -27,6 +27,13 @@ import {
   writeRegister,
 } from './debugExecutionController';
 
+export function clearTerminalLogs(source: 'RTT' | 'SWO'): void {
+  if (dispatchPopoutRpc({ op: 'clearTerminalLogs', source })) return;
+  const debug = useDebugStore.getState();
+  if (source === 'RTT') debug.setRttLogs([]);
+  if (source === 'SWO') debug.setSwoPackets([]);
+}
+
 export function setRttPolling(settings: Omit<Extract<PopoutRpcCommand, { op: 'setRttPolling' }>, 'op'>): void {
   if (dispatchPopoutRpc({ op: 'setRttPolling', ...settings })) return;
   const { enabled, channel, period } = settings;
@@ -76,6 +83,8 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
     case 'sendTerminal':
       sendTerminal(cmd.cmd, cmd.channel);
       break;
+    case 'clearTerminalLogs':
+      return clearTerminalLogs(cmd.source);
     case 'setRttPolling':
       return setRttPolling(cmd);
     case 'jumpToAddress':

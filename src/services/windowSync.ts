@@ -31,6 +31,7 @@ export type PopoutRpcCommand =
   | { op: 'writeRegister'; name: string; value: number }
   | { op: 'writeBytes'; addr: number; bytes: number[] }
   | { op: 'requestHardwareMemoryPage'; baseAddr: number; explicit?: boolean }
+  | { op: 'clearTerminalLogs'; source: 'RTT' | 'SWO' }
   | { op: 'sendTerminal'; cmd: string; channel: 0 | 1 }
   | { op: 'setRttPolling'; enabled?: boolean; channel?: 0 | 1; period?: number }
   | { op: 'jumpToAddress'; addr: number; isData: boolean }
@@ -569,7 +570,7 @@ export function startMainWindowSyncHost(
       const subscriber = activeSubscriber(msg.client);
       if (!subscriber) return;
       const op = msg.command?.op;
-      if ((op === 'setRttPolling' || op === 'sendTerminal') && subscriber.panel !== 'rtt-terminal') return;
+      if ((op === 'setRttPolling' || op === 'sendTerminal' || op === 'clearTerminalLogs') && subscriber.panel !== 'rtt-terminal') return;
       if (op) onRemoteRpc?.(msg.command);
       return;
     }

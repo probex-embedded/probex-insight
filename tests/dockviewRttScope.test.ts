@@ -97,6 +97,29 @@ test('detached Scope and RTT share the owning workbench state and fence other pa
     assert.ok(sync?.kind === 'STATE_SNAPSHOT');
     assert.deepEqual([sync.rttAutoPoll, sync.terminalChannel, sync.terminalPeriod], [false, 1, 50]);
 
+    await Promise.resolve(); // Flush the command echo before clearing.
+    const logs = [{ id: 1, timestampMs: 0, channel: 'RTT1', level: 'INFO', message: 'old' }] as const;
+    const packets = [{ id: 2, timestampMs: 1, port: 0, kind: 'itm', text: 'trace' }] as const;
+    useDebugStore.setState({ rttLogs: [...logs], swoPackets: [...packets] });
+    const snapshot = () => {
+      const start = sent.length;
+      input({ kind: 'POPOUT_HELLO', ...rttFull.meta });
+      const update = sent.slice(start).find(msg => msg.kind === 'STATE_SNAPSHOT');
+      assert.ok(update?.kind === 'STATE_SNAPSHOT');
+      return update.debug;
+    };
+    rpc(scopeFull, { op: 'clearTerminalLogs', source: 'RTT' });
+    assert.deepEqual(useDebugStore.getState().rttLogs, logs);
+    rpc(rttFull, { op: 'clearTerminalLogs', source: 'RTT' });
+    const cleared = snapshot();
+    assert.deepEqual(cleared.rttLogs, []);
+    assert.deepEqual(cleared.swoPackets, packets);
+    useDebugStore.getState().setRttLogs([...logs]);
+    rpc(rttFull, { op: 'clearTerminalLogs', source: 'SWO' });
+    const next = snapshot();
+    assert.deepEqual(next.rttLogs, logs);
+    assert.deepEqual(next.swoPackets, []);
+
     const add = (sender: ReturnType<typeof detach>, id: number, value: string) =>
       input({ kind: 'SCOPE_ADD_REQUEST', ...sender.meta, id, input: value, valueType: 'u32' });
     add(rttFull, 1, '0x20000008');
@@ -112,6 +135,8 @@ test('detached Scope and RTT share the owning workbench state and fence other pa
     await Promise.resolve();
     for (const sender of [scopeFull, rttFull]) input({ kind: 'POPOUT_RETURN', ...sender.meta });
     rpc(rttFull, { op: 'setRttPolling', enabled: true });
+    rpc(rttFull, { op: 'clearTerminalLogs', source: 'RTT' });
+    assert.deepEqual(useDebugStore.getState().rttLogs, logs);
     assert.equal(useSessionStore.getState().rttAutoPoll, false, 'returned child cannot mutate state');
   } finally {
     end();
