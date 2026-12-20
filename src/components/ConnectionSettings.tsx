@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { useEffect, useMemo, useState } from 'react';
 import { supportedTarget, supportsTransport } from '../engine/platform';
-import { pickSupportedClockHz, preferredLink, rememberLink, transportFrequenciesHz } from '../engine/attachPreference';
+import { pickSupportedClockHz, preferredLink, rememberLink, resolveProbeLink, transportFrequenciesHz } from '../engine/attachPreference';
 import { mapChipDefaultTransport } from '../engine/chipDatabase';
 import { PROBEX_TRANSPORT_KIND_META, formatHzShort, ProbeXDebugTransportKind } from '../engine/probexProtocol';
 import { useSessionStore } from '../stores/useSessionStore';
@@ -14,53 +14,39 @@ export function useLinkSettings() {
   const selectedChip = supportedTarget(selectedChipId);
   const probexSession = useSessionStore(s => s.probexSession);
   const connecting = useSessionStore(s => s.probe.status === 'connecting');
-  const [selectedKind, setSelectedKind] = useState<ProbeXDebugTransportKind>(() =>
-    ProbeXDebugTransportKind.RiscvJtag,
-  );
-  const [selectedFreqHz, setSelectedFreqHz] = useState<number>(10_000_000);
   const serial = useSessionStore(s => s.selectedProbeSerial);
   const probedTransports = useSessionStore(s => s.probeTransportsBySerial[s.selectedProbeSerial]);
   const saved = useSessionStore(s => s.savedAttach);
   const preference = useMemo(() => preferredLink(serial, selectedChipId, saved), [serial, selectedChipId, saved]);
   const preselect = !probexSession && !!serial && !!selectedChip;
   const knownTransports = probexSession?.transports ?? probedTransports;
+  // Only an attached session has unapplied edits. Disconnected selectors share
+  // the probe/target preference synchronously, even when switching probes rapidly.
+  const [draft, setDraft] = useState<{ kind: ProbeXDebugTransportKind; clockHz: number }>();
+  const active = probexSession?.activeTransport;
+  useEffect(() => setDraft(undefined), [active, knownTransports, serial, selectedChipId]);
+  const resolved = knownTransports && resolveProbeLink(selectedChipId, knownTransports, preference);
+  const selected = (probexSession && draft) || active || resolved || preference;
+  const selectedKind = selected?.kind ?? (selectedChip ? mapChipDefaultTransport(selectedChip) :
+    ProbeXDebugTransportKind.RiscvJtag);
+  const activeTransportRecord = knownTransports?.find(t =>
+    t.kind === selectedKind && supportsTransport(selectedChipId, t.kind)) ?? null;
+  const freqChoices = transportFrequenciesHz(activeTransportRecord);
+  const requestedHz = selected?.clockHz ?? selectedChip?.defaultClockHz ?? 10_000_000;
+  const selectedFreqHz = pickSupportedClockHz(freqChoices, requestedHz) ?? requestedHz;
+
   const choose = (kind: ProbeXDebugTransportKind, clockHz: number) => {
-    setSelectedKind(kind);
-    setSelectedFreqHz(clockHz);
-    if (preselect && !connecting) {
+    if (connecting) return;
+    if (preselect) {
       const savedAttach = { serial, chip: selectedChipId, kind, clockHz };
       rememberLink(savedAttach);
       useSessionStore.setState({ savedAttach });
+    } else if (probexSession) {
+      setDraft({ kind, clockHz });
     }
   };
 
-  // Use only the explicit target and the probe-specific preference.
-  useEffect(() => {
-    if (probexSession?.activeTransport) {
-      setSelectedKind(probexSession.activeTransport.kind);
-      setSelectedFreqHz(probexSession.activeTransport.clockHz);
-      return;
-    }
-    const preferred = preference?.kind ?? (selectedChip ? mapChipDefaultTransport(selectedChip) :
-      ProbeXDebugTransportKind.RiscvJtag);
-    const available = knownTransports?.filter(t => t.available && supportsTransport(selectedChipId, t.kind));
-    setSelectedKind(available?.find(t => t.kind === preferred)?.kind ?? available?.[0]?.kind ?? preferred);
-    setSelectedFreqHz(preference?.clockHz ?? selectedChip?.defaultClockHz ?? 10_000_000);
-  }, [selectedChipId, selectedChip, preference, probexSession?.activeTransport, knownTransports]);
-
-  const activeTransportRecord = useMemo(() => {
-    return knownTransports?.find((t) => t.kind === selectedKind && supportsTransport(selectedChipId, t.kind)) ?? null;
-  }, [knownTransports, selectedKind, selectedChipId]);
-
-  const freqChoices = useMemo(() => transportFrequenciesHz(activeTransportRecord), [activeTransportRecord]);
-
-  useEffect(() => {
-    if (!freqChoices.length || freqChoices.includes(selectedFreqHz)) return;
-    const preferred = pickSupportedClockHz(freqChoices, selectedFreqHz);
-    if (preferred !== undefined) setSelectedFreqHz(preferred);
-  }, [freqChoices, selectedFreqHz]);
-
-  const transports = knownTransports?.filter(t => t.available && supportsTransport(selectedChipId, t.kind)) ??
+  const transports = knownTransports?.filter(t => transportFrequenciesHz(t).length && supportsTransport(selectedChipId, t.kind)) ??
     Object.entries(PROBEX_TRANSPORT_KIND_META).filter(([kind]) => supportsTransport(selectedChipId, Number(kind)))
       .map(([kind, meta]) => ({ kind: Number(kind), name: meta.name }));
 

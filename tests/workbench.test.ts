@@ -2155,3 +2155,94 @@ test('dockController spawns and vertically splits individual signal Dockview pan
     dockController.detachApi();
   }
 });
+
+test('target search crosses categories and preserves the preferred tab when both match', async () => {
+  const { searchTargets } = await import('../src/engine/platform');
+  const evk = searchTargets(' HPM5100evk ', 'chip');
+  assert.equal(evk.category, 'board');
+  assert.deepEqual([...evk.matches], ['hpm5100evk']);
+  assert.equal(searchTargets('HPM5151xN5x', 'board').category, 'chip');
+  for (const category of ['chip', 'board'] as const) {
+    assert.equal(searchTargets('HPM5100', category).category, category);
+    assert.equal(searchTargets('', category).category, category);
+    assert.equal(searchTargets('no_such_device', category).matches.size, 0);
+  }
+});
+
+test('link resolution requires a compatible interface and a firmware-supported clock', async () => {
+  const { resolveProbeLink } = await import('../src/engine/attachPreference');
+  const jtag = { kind: 1, name: 'JTAG', flags: 0, available: true, maxHz: 10000000,
+    freqBitmap: [0, 0, 0, 0] as [number, number, number, number], supportedFrequenciesHz: [20000000, 5000000] };
+  const cjtag = { ...jtag, kind: 2, name: 'cJTAG' };
+  const pref = { chip: 'hpm5100evk', serial: 'A', kind: 1, clockHz: 10000000 };
+  assert.deepEqual(resolveProbeLink(pref.chip, [cjtag, jtag], pref), { kind: 1, clockHz: 5000000 });
+  assert.deepEqual(resolveProbeLink(pref.chip, [{ ...jtag, available: false }, cjtag], pref),
+    { kind: 2, clockHz: 5000000 });
+  assert.equal(resolveProbeLink(pref.chip, [{ ...jtag, supportedFrequenciesHz: [] }], pref), undefined);
+  assert.equal(resolveProbeLink('hpm6750evkmini', [cjtag]), undefined);
+});
+
+test('probe selection drains the latest query and locks before awaiting discovery', async t => {
+  const { ProbeXSessionClient, ProbeXTauriUsbTransport } = await import('../src/engine/probexClient');
+  const { ensureProbeTransports, connectProbeX } = await import('../src/controllers/probeSessionController');
+  const before = useSessionStore.getState();
+  const { useUiStore } = await import('../src/stores/useUiStore');
+  const ui = useUiStore.getState();
+  const { probexClient, manualDisconnect } = telemetryBus;
+  const devices = ['A', 'B', 'C'].map(serialNumber => ({
+    serialNumber, id: serialNumber, source: 'tauri-usb' as const, vid: 0x34b7, pid: 0x8003, productName: 'ProbeX',
+  }));
+  const queried: string[] = [];
+  const releases: (() => void)[] = [];
+  const clients: string[] = [];
+  const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  t.mock.method(ProbeXSessionClient.prototype, 'discoverTransportsOnly', async function (this: InstanceType<typeof ProbeXSessionClient>) {
+    const serial = Reflect.get(Reflect.get(this, 'transport'), 'preferredSerialNumber');
+    queried.push(serial);
+    await new Promise<void>(resolve => releases.push(resolve));
+    return [{ name: serial, kind: 1, available: true, flags: 0, maxHz: 10000000,
+      freqBitmap: [0, 0, 0, 0], supportedFrequenciesHz: [5000000, 10000000] }];
+  });
+  t.mock.method(ProbeXTauriUsbTransport.prototype, 'open', async function (this: InstanceType<typeof ProbeXTauriUsbTransport>) {
+    clients.push(Reflect.get(this, 'preferredSerialNumber'));
+    throw Error('test stop before USB');
+  });
+  try {
+    useSessionStore.setState({ selectedChipId: 'hpm5100evk', selectedProbeSerial: 'A',
+      discoveredProbes: devices, probeTransportsBySerial: {} });
+    ensureProbeTransports('A');
+    for (const sn of ['B', 'C']) {
+      before.setSelectedProbeSerial(sn);
+      ensureProbeTransports(sn);
+    }
+    before.setDiscoveredProbes(devices.slice(1));
+    releases.shift()!();
+    await tick();
+    assert.deepEqual(queried, ['A', 'C']);
+    assert.equal(useSessionStore.getState().probeTransportsBySerial.A, undefined);
+    releases.shift()!();
+    await tick();
+    assert.equal(useSessionStore.getState().probeTransportsBySerial.C?.[0]?.name, 'C');
+    before.setDiscoveredProbes(devices.slice(1, 2));
+    assert.equal(useSessionStore.getState().probeTransportsBySerial.C, undefined);
+    before.setSelectedProbeSerial('B');
+    ensureProbeTransports('B');
+    connectProbeX('tauri-usb');
+    assert.equal(useSessionStore.getState().probe.status, 'connecting');
+    before.setSelectedProbeSerial('A');
+    before.setSelectedChipId('hpm5300evk');
+    connectProbeX('tauri-usb');
+    assert.equal(useSessionStore.getState().selectedProbeSerial, 'B');
+    assert.equal(useSessionStore.getState().selectedChipId, 'hpm5100evk');
+    releases.shift()!();
+    await tick();
+    assert.deepEqual(clients, ['B']);
+    assert.equal(useSessionStore.getState().probe.status, 'error');
+  } finally {
+    before.setSelectedProbeSerial(before.selectedProbeSerial);
+    before.setSelectedChipId(before.selectedChipId);
+    useSessionStore.setState(before);
+    useUiStore.setState(ui);
+    Object.assign(telemetryBus, { probexClient, manualDisconnect });
+  }
+});

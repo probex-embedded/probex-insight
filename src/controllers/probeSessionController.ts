@@ -7,12 +7,12 @@ import { dispatchPopoutRpc } from '../services/windowSync';
 import { ramRange } from '../engine/inspection';
 import { isLiveScalarSymbol, stoppedWatches, scopeLayout, watchSpan, widthOf, readScalar } from '../engine/watchTypes';
 import { bindWebUsbSelection } from '../stores/useSessionStore';
-import { persistentSerial, pickSupportedClockHz, preferredLink, supportsLink, transportFrequenciesHz } from '../engine/attachPreference';
+import { persistentSerial, preferredLink, resolveProbeLink, supportsLink } from '../engine/attachPreference';
 import { TraceArchive } from '../engine/traceArchive';
 import { WaveformSample } from '../types/debugger';
 import { selectProbe } from '../engine/hardwareSession';
 import { createGdbLog } from '../engine/probeBridge';
-import { findChipById, mapChipDefaultTransport } from '../engine/chipDatabase';
+import { findChipById } from '../engine/chipDatabase';
 import { InitScriptLineResult, runTargetInitScript } from '../engine/initScriptRunner';
 import {
   massEraseTargetChip,
@@ -138,7 +138,7 @@ export function updateProbexWsUrl(url: string): void {
 
 let scanning = false;
 let transportQueryPending: Promise<void> | null = null;
-const transportQueryTried = new Set<string>();
+let connectionAttempt = 0;
 
 /**
  * Queries the selected ProbeX's firmware (`HELLO` + `ENUM_DEBUG_TRANSPORTS`) while
@@ -146,7 +146,7 @@ const transportQueryTried = new Set<string>();
  * instead of a hardcoded list.
  */
 export function ensureProbeTransports(serial: string): void {
-  if (!serial || transportQueryPending || transportQueryTried.has(serial)) return;
+  if (!serial || transportQueryPending) return;
   const state = useSessionStore.getState();
   if (
     state.probexSession ||
@@ -159,7 +159,6 @@ export function ensureProbeTransports(serial: string): void {
   }
   const device = state.discoveredProbes.find((d) => d.serialNumber === serial);
   if (!device) return;
-  transportQueryTried.add(serial);
   const task = (async () => {
     const transport =
       device.source === 'webusb'
@@ -175,17 +174,22 @@ export function ensureProbeTransports(serial: string): void {
     });
     try {
       const transports = await client.discoverTransportsOnly();
-      if (transports.length > 0) {
+      if (transports.length && useSessionStore.getState().discoveredProbes.includes(device)) {
         useSessionStore.getState().setProbeTransports(serial, transports);
       }
     } catch {
-      // Allow a retry if the probe was momentarily busy or unplugged.
-      transportQueryTried.delete(serial);
+      // Leave the cache empty so a later scan can retry.
     }
   })();
   transportQueryPending = task;
   void task.finally(() => {
-    if (transportQueryPending === task) transportQueryPending = null;
+    if (transportQueryPending !== task) return;
+    transportQueryPending = null;
+    // Selection or enumeration may have changed while USB was busy.
+    const latest = useSessionStore.getState();
+    if (latest.selectedProbeSerial !== serial || !latest.discoveredProbes.includes(device)) {
+      ensureProbeTransports(latest.selectedProbeSerial);
+    }
   });
 }
 
@@ -196,7 +200,10 @@ export function scanProbes(): void {
   void listProbeXUsbDevices()
     .then((list) => {
       const state = useSessionStore.getState();
-      if (JSON.stringify(list) === JSON.stringify(state.discoveredProbes)) return;
+      if (JSON.stringify(list) === JSON.stringify(state.discoveredProbes)) {
+        ensureProbeTransports(state.selectedProbeSerial);
+        return;
+      }
       setDiscoveredProbes(list);
       setSelectedProbeSerial((old) => selectProbe(list, old));
       appendRttInfo(`ProbeX USB 扫描完成：发现 ${list.length} 台设备`);
@@ -229,6 +236,7 @@ export function requestWebUsbProbe(): void {
 }
 
 export async function disconnectProbeX(): Promise<void> {
+  connectionAttempt++;
   useUiStore.getState().setConfirmDownload(null);
   clearTarget();
   telemetryBus.manualDisconnect = true;
@@ -266,7 +274,7 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void 
     useUiStore.getState().setErrorBanner('请先选择目标设备');
     return;
   }
-  if (sessState.probe.status === 'connecting' || sessState.probexSession) return;
+  if (sessState.probe.status === 'connecting' || sessState.probexSession || sessState.isFlashing) return;
   if (link === 'tauri-usb' && !sessState.selectedProbeSerial) {
     useUiStore.getState().setErrorBanner('请按序列号选择 USB 调试器');
     return;
@@ -278,32 +286,31 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void 
     telemetryBus.reconnectTimer = null;
   }
 
+  const attempt = ++connectionAttempt;
+  const { setProbe, setProbexSession, selectedChipId: chipId } = sessState;
+  const preferredSn = sessState.selectedProbeSerial || undefined;
+  const preference = preferredLink(sessState.selectedProbeSerial, chipId, sessState.savedAttach);
+  const cached = preferredSn && sessState.probeTransportsBySerial[preferredSn];
+  const displayed = cached && resolveProbeLink(chipId, cached, preference);
+  const { setErrorBanner } = useUiStore.getState();
+  setProbe(prev => ({ ...prev, status: 'connecting', errorMessage: undefined }));
+  setErrorBanner(null);
+
   void (async () => {
-    if (transportQueryPending) {
-      await transportQueryPending.catch(() => undefined);
-    }
-    const { setErrorBanner } = useUiStore.getState();
-    const { setProbe, setProbexSession } = useSessionStore.getState();
-    setErrorBanner(null);
-
+    if (transportQueryPending) await transportQueryPending.catch(() => undefined);
+    if (attempt !== connectionAttempt) return;
     if (telemetryBus.probexClient) {
-      await telemetryBus.probexClient.close().catch((err) => setErrorBanner(String(err)));
+      const previous = telemetryBus.probexClient;
       telemetryBus.probexClient = null;
+      await previous.close().catch(err => setErrorBanner(String(err)));
+      if (attempt !== connectionAttempt) return;
     }
 
-    setProbe((prev) => ({
-      ...prev,
-      status: 'connecting',
-      errorMessage: undefined,
-    }));
-
-    const currentSess = sessState;
-    const preferredSn = currentSess.selectedProbeSerial.trim() || undefined;
     const transport =
       link === 'webusb'
         ? new ProbeXWebUsbTransport(preferredSn)
         : link === 'ws-usb-daemon'
-        ? new ProbeXWsBridgeTransport(currentSess.probe.probexWsUrl)
+        ? new ProbeXWsBridgeTransport(sessState.probe.probexWsUrl)
         : new ProbeXTauriUsbTransport(preferredSn);
 
     // Keep individual USB frames off React's render path. Publish all counts
@@ -312,7 +319,7 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void 
     let pendingMetrics = false;
     let attached = false;
     const client = new ProbeXSessionClient(transport, {
-      targetChipId: () => useSessionStore.getState().selectedChipId,
+      targetChipId: () => chipId,
       onWireLog: (ev) => {
         useSessionStore.getState().setProbe((prev) => ({
           ...prev,
@@ -421,7 +428,7 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void 
     if (transport instanceof ProbeXTauriUsbTransport) {
       transport.onExternal = state => reflectExternalExecution(client, state);
     }
-    client.setWireLoggingEnabled(currentSess.wireCaptureEnabled);
+    client.setWireLoggingEnabled(sessState.wireCaptureEnabled);
     telemetryBus.probexClient = client;
 
     try {
@@ -431,36 +438,20 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore = 0): void 
       );
 
       if (telemetryBus.probexClient !== client) return;
-      const { selectedChipId: chipId, selectedProbeSerial } = useSessionStore.getState();
-      const preference = preferredLink(selectedProbeSerial, chipId, currentSess.savedAttach);
-      const device = findChipById(chipId);
-      const attach = preference ??
-        (device
-          ? { kind: mapChipDefaultTransport(device), clockHz: device.defaultClockHz }
-          : null);
-      if (attach) {
-        if (!supportsTransport(chipId, attach.kind)) {
-          setErrorBanner('调试器不支持所选接口或时钟，请在 Hardware & Flash 中重新选择并连接目标。');
-          return;
-        }
-        let clockHz = attach.clockHz;
-        if (!supportsLink(sess.transports, attach)) {
-          const rec = sess.transports.find((t) => t.kind === attach.kind && t.available);
-          const fallbackHz = pickSupportedClockHz(transportFrequenciesHz(rec), attach.clockHz);
-          if (!fallbackHz) {
-            setErrorBanner('调试器不支持所选接口或时钟，请在 Hardware & Flash 中重新选择并连接目标。');
-            return;
-          }
-          clockHz = fallbackHz;
-        }
-        await client.attachTransport(attach.kind, clockHz);
-        if (resumeCore !== client.getActiveCoreIndex()) await client.selectTargetCore(resumeCore);
-        useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
-        await restoreHardwareDebugResources(client);
-        const st = await client.pollTargetHalted();
-        useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
-        if (st.halted) await syncHardwareSnapshotOnHalt(client, st.pc);
+      // Never silently substitute a different link if the probe changed since preview.
+      const attach = displayed || resolveProbeLink(chipId, sess.transports, preference);
+      if (!attach || !supportsLink(sess.transports, attach)) {
+        setErrorBanner('调试器不支持所选接口或时钟，请在 Hardware & Flash 中重新选择并连接目标。');
+        return;
       }
+      await client.attachTransport(attach.kind, attach.clockHz);
+      if (telemetryBus.probexClient !== client) return;
+      if (resumeCore !== client.getActiveCoreIndex()) await client.selectTargetCore(resumeCore);
+      useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
+      await restoreHardwareDebugResources(client);
+      const st = await client.pollTargetHalted();
+      useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
+      if (st.halted) await syncHardwareSnapshotOnHalt(client, st.pc);
     } catch (err) {
       await client.close().catch(() => undefined);
       if (telemetryBus.probexClient !== client) return;

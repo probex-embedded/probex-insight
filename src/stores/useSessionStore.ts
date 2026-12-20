@@ -218,7 +218,11 @@ export const useSessionStore = create<SessionState>((set) => ({
       persistSelection(targetKey, selectedChipId);
       return {selectedChipId, activeCoreIndex: selectedChipId === s.selectedChipId ? s.activeCoreIndex : 0};
     }),
-  setDiscoveredProbes: (discoveredProbes) => set({ discoveredProbes }),
+  setDiscoveredProbes: (discoveredProbes) => set(s => ({
+    discoveredProbes,
+    probeTransportsBySerial: Object.fromEntries(Object.entries(s.probeTransportsBySerial)
+      .filter(([serial]) => discoveredProbes.some(d => d.serialNumber === serial))),
+  })),
   setProbeTransports: (serial, transports) =>
     set((s) => ({
       probeTransportsBySerial: { ...s.probeTransportsBySerial, [serial]: transports },
