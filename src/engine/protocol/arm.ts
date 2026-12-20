@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { PeriodicSampleRecord } from './frame';
+import { type PeriodicSampleRecord, PROBEX_MAX_PAYLOAD_BYTES } from './frame';
 
 // ============================================================================
 // Arm CoreSight Tunnel (0x03 v1.1) Payloads & Decoders (§7)
@@ -133,7 +133,7 @@ export interface ArmNativeDebugReceipt {
 }
 
 export function buildArmNativeDebugPayload(params: {
-  action: number; // 1=HALT, 2=RESUME, 3=STEP, 4=RESET_HALT, 5=RESET_RUN, 6=STATUS, 7=INSTALL_BP, 8=REMOVE_BP, 9=CLEAR_ALL
+  action: number; // 1=SNAPSHOT, 2=HALT, 3=RESUME, 4=STEP, 5=WAIT, 6=INVENTORY, 7=INSTALL, 8=REMOVE, 9=RESULT
   clockHz: number;
   ap?: number;
   option?: number;
@@ -156,12 +156,17 @@ export function buildArmNativeDebugPayload(params: {
   return buf;
 }
 
+export class ArmDebugFailure extends Error {
+  constructor(readonly receipt: ArmNativeDebugReceipt) {
+    super(`Cortex-M debug failed (${receipt.primary}, cleanup ${receipt.cleanup})`);
+  }
+}
+
 export function parseArmNativeDebugResponse(payload: Uint8Array, expectedAction?: number): ArmNativeDebugReceipt {
   if (payload.length !== 32 || (expectedAction !== undefined && payload[0] !== expectedAction))
     throw Error('Invalid Cortex-M debug receipt');
-  if (payload[1] || payload[2]) throw Error(`Cortex-M debug failed (${payload[1]}, cleanup ${payload[2]})`);
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  return {
+  const receipt = {
     action: dv.getUint8(0),
     primary: dv.getUint8(1),
     cleanup: dv.getUint8(2),
@@ -174,6 +179,8 @@ export function parseArmNativeDebugResponse(payload: Uint8Array, expectedAction?
     pc: dv.getUint32(24, true),
     detail: dv.getUint32(28, true),
   };
+  if (receipt.primary || receipt.cleanup) throw new ArmDebugFailure(receipt);
+  return receipt;
 }
 
 export interface ArmStrictDumpRegion {
@@ -189,7 +196,20 @@ export function buildArmStrictDumpPayload(params: {
   samplesPerFrame: number;
   regions: ArmStrictDumpRegion[];
 }): Uint8Array {
-  const regions = params.regions.slice(0, 16);
+  const { regions, periodUs, samples, samplesPerFrame } = params;
+  if (!regions.length || regions.length > 16 || !Number.isInteger(periodUs) || periodUs < 1 || periodUs > 250000 ||
+      ![samples, samplesPerFrame].every(n => Number.isInteger(n) && n >= 0 && n <= 0xffff)) {
+    throw Error('Invalid ARM sampling configuration');
+  }
+  // A firmware slot holds one or more records with an eight-byte timestamp.
+  let stride = 8;
+  for (const { addr, bytes } of regions) {
+    stride += bytes;
+    if (!Number.isInteger(addr) || !Number.isInteger(bytes) || addr < 0 || bytes <= 0 ||
+        ((addr | bytes) & 3) || addr + bytes > 0x100000000 || stride > 4096) {
+      throw Error('Invalid ARM sampling region');
+    }
+  }
   const buf = new Uint8Array(13 + regions.length * 6);
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, params.clockHz >>> 0, true);
@@ -224,9 +244,10 @@ export function parseArmStrictDumpStream(payload: Uint8Array): DecodedArmStrictD
   const deadlineOrigin = dv.getBigUint64(12, true);
   const records: PeriodicSampleRecord[] = [];
   const stride = 8 + sampleBytes;
+  if (!timerHz || !count || !sampleBytes || sampleBytes % 4 || count * stride > 4096 ||
+      payload.byteLength !== 20 + count * stride) return null;
   for (let i = 0; i < count; i++) {
     const off = 20 + i * stride;
-    if (off + stride > payload.byteLength) break;
     const timestampTicks = dv.getBigUint64(off, true);
     const data = payload.slice(off + 8, off + stride);
     records.push({ timestampTicks, data });
@@ -243,7 +264,13 @@ export function buildArmRttPayload(params: {
   isDown?: boolean;
   downData?: Uint8Array;
 }): Uint8Array {
-  const downLen = params.isDown && params.downData ? params.downData.byteLength : 0;
+  const { ctrlAddr, channel = 0, limit } = params;
+  const downLen = params.downData?.byteLength ?? 0;
+  // Header plus at most 16 up and 16 down descriptors, each 24 bytes.
+  if (!Number.isInteger(ctrlAddr) || ctrlAddr <= 0 || (ctrlAddr & 3) || ctrlAddr + 24 * 33 > 0x100000000 ||
+      !Number.isInteger(channel) || channel < 0 || channel > 15) throw Error('Invalid ARM RTT channel or control block');
+  if (!Number.isInteger(limit) || limit < 1 || limit > PROBEX_MAX_PAYLOAD_BYTES - 12 ||
+      downLen !== (params.isDown ? limit : 0)) throw Error('Invalid ARM RTT transfer length');
   const buf = new Uint8Array(12 + downLen);
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, params.ctrlAddr >>> 0, true);
@@ -264,6 +291,7 @@ export function parseArmRttResponse(payload: Uint8Array): {
   nextOff: number;
   data: Uint8Array;
 } {
+  if (payload.length < 12) throw Error('Invalid ARM RTT receipt');
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   return {
     confirmed: dv.getUint16(0, true),

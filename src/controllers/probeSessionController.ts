@@ -687,6 +687,7 @@ async function withProgrammingLease<T>(
   run: () => Promise<T>,
   progress: boolean,
   afterRelease?: (result: T) => Promise<void>,
+  beforeLease?: () => Promise<void>,
 ) {
   const session = useSessionStore.getState();
   const ui = useUiStore.getState();
@@ -697,6 +698,7 @@ async function withProgrammingLease<T>(
   session.setIsFlashing(true);
   let released = false;
   try {
+    if (beforeLease) await beforeLease();
     await client.programming(true);
     let result: T;
     try {
@@ -753,6 +755,16 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
 
   const engine = targetProfile(sess.selectedChipId).cortexEngine;
   if (engine && fw.elf && !fw.importFailed && !fw.isParsingElf) {
+    const core = client.getActiveCoreIndex();
+    const usbSession = client.getDesktopSessionId();
+    if (core !== engine.ap) {
+      ui.setErrorBanner(`请先切换到该 DFP 镜像配置的内核 AP${engine.ap}`);
+      return;
+    }
+    if (sess.isFlashing || sess.gdbServerStatus.running || telemetryBus.controlPending || telemetryBus.executingStep) {
+      ui.setErrorBanner('调试操作尚未结束');
+      return;
+    }
     let segments;
     try {
       segments = extractElfFlashSegments(fw.elf, sess.selectedChipId);
@@ -769,13 +781,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       const plan = computeDownloadPlan(
         fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump,
       );
-      const core = client.getActiveCoreIndex();
-      const usbSession = client.getDesktopSessionId();
       // The Cortex memory bridge performs word RMW for unaligned ranges.
-      if (core !== engine.ap) {
-        ui.setErrorBanner('请先切换到为该 DFP 镜像配置 RAM 的内核');
-        return;
-      }
       if (plan?.kind !== 'ram' || !segments.every(({ address, data }) => {
         const start = (address & ~3) >>> 0;
         const end = Math.ceil((address + data.byteLength) / 4) * 4;
@@ -848,10 +854,16 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       return;
     }
     ui.setConfirmDownload(null);
-    // Restore target-side breakpoints while the normal session still owns the
-    // USB handle; the programming lease rejects debug exchanges.
-    await client.clearCortexDebugPoints();
+    const checkTarget = () => {
+      const firmware = useFirmwareStore.getState();
+      if (client !== telemetryBus.probexClient || client.getDesktopSessionId() !== usbSession ||
+          client.getActiveCoreIndex() !== core || useSessionStore.getState().selectedChipId !== sess.selectedChipId ||
+          firmware.elf !== fw.elf || firmware.diskElfPending || !client.getSession()?.activeTransport) {
+        throw Error('DFP download session changed');
+      }
+    };
     return withProgrammingLease(client, async () => {
+      checkTarget();
       const active = client.getSession()?.activeTransport;
       const sessionId = client.getDesktopSessionId();
       if (sessionId === undefined) throw Error('Cortex 引擎需要桌面端 USB 会话');
@@ -923,6 +935,11 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       } else if (st.halted) {
         await syncHardwareSnapshotOnHalt(client, st.pc);
       }
+    }, async () => {
+      // Lock the UI first. The programming lease itself rejects debug exchanges.
+      if (usbSession === undefined) throw Error('Cortex 引擎需要桌面端 USB 会话');
+      await client.clearCortexDebugPoints();
+      checkTarget();
     });
   }
   const downloadPlan = computeDownloadPlan(
@@ -1080,7 +1097,7 @@ export function unlockChipRdp(): void {
 async function switchCore(client: ProbeXSessionClient, index: number) {
   const session = useSessionStore.getState();
   if (client.getSession()?.streaming) throw Error('切换内核前请先停止周期采样');
-  if (telemetryBus.backgroundPaused || session.isFlashing || session.gdbServerStatus.clientConnected)
+  if (telemetryBus.switchingCore || telemetryBus.backgroundPaused || session.isFlashing || session.gdbServerStatus.running)
     throw Error('调试操作进行中，请稍后切换内核');
   telemetryBus.switchingCore = true;
   telemetryBus.controlPending++;
@@ -1095,14 +1112,21 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
     }
     let state: { halted: boolean } | undefined;
     if (arm) {
-      // Debug points belong to the previously active core. Remove them while
-      // that AP is selected, then reinstall on the new core after halting it.
-      for (const watch of useDebugStore.getState().watchpoints) {
-        if (watch.enabled) await client.removeWatchpoint(watch.slot).catch(() => undefined);
+      try {
+        await client.selectTargetCore(index);
+      } catch (error) {
+        if (client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch) {
+          if (client.getSession()?.reconnectRequired) dbg.setStatus('uncertain');
+          else {
+            dbg.setStatus('halted');
+            await restoreHardwareDebugResources(client);
+            await syncHardwareSnapshotOnHalt(client);
+          }
+        }
+        throw error;
       }
-      await client.clearCortexDebugPoints();
-      await client.selectTargetCore(index);
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
+      session.setActiveCoreIndex(client.getActiveCoreIndex());
       state = await client.halt(false).then(
         () => ({ halted: true }),
         async () => {

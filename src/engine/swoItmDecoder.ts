@@ -25,7 +25,7 @@ export interface DecodedSwoPartial {
  * Decode all complete SWO/ITM packets and return an incomplete trailing packet.
  * Sync preambles and multi-byte packets may cross serial/USB chunk boundaries.
  */
-export function decodeSwoItmStreamPartial(bytes: Uint8Array): DecodedSwoPartial {
+export function decodeSwoItmStreamPartial(bytes: Uint8Array, decoders?: Map<number, TextDecoder>): DecodedSwoPartial {
   const portBuffers = new Map<number, number[]>();
   const pcSamples: number[] = [];
   let overflowCount = 0;
@@ -116,10 +116,11 @@ export function decodeSwoItmStreamPartial(bytes: Uint8Array): DecodedSwoPartial 
     }
   }
 
-  const decoder = new TextDecoder('utf-8');
   const portMessages: Array<{ port: number; text: string }> = [];
   for (const [port, arr] of portBuffers.entries()) {
-    const text = decoder.decode(new Uint8Array(arr));
+    const decoder = decoders?.get(port) ?? new TextDecoder('utf-8');
+    decoders?.set(port, decoder);
+    const text = decoder.decode(new Uint8Array(arr), { stream: !!decoders });
     if (text.length > 0) {
       portMessages.push({ port, text });
     }

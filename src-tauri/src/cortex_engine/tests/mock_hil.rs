@@ -55,6 +55,7 @@ struct MockState {
     csw: u32,
     csw_writes: Vec<u32>,
     reset_st: bool,
+    fail_dfsr: bool,
     ignore_reset: bool,
     loader: LoaderShape,
     init_calls: usize,
@@ -79,6 +80,7 @@ impl Default for MockState {
             csw: 0x6300_0052,
             csw_writes: Vec::new(),
             reset_st: false,
+            fail_dfsr: false,
             ignore_reset: false,
             loader: LoaderShape::default(),
             init_calls: 0,
@@ -105,6 +107,7 @@ impl MockState {
             csw: 0x6300_0052,
             csw_writes: Vec::new(),
             reset_st: false,
+            fail_dfsr: false,
             ignore_reset: false,
             loader: LoaderShape {
                 init: loader.init,
@@ -371,6 +374,9 @@ impl ArmExchange for MockFirmware {
             0x04 => {
                 let address = le32(body, 4);
                 let len = u16::from_le_bytes(body[8..10].try_into().unwrap()) as usize * 4;
+                if address == DFSR && state.fail_dfsr {
+                    return Err("DFSR unavailable".into());
+                }
                 state.write_memory(address, &body[12..12 + len]);
             }
             0x05 => out.push(1),
@@ -796,6 +802,28 @@ fn mock_hil_reset_halt_requires_reset_evidence_and_restores_demcr() {
     drop(arm);
 
     let state = bind_state();
+    state.lock().unwrap().fail_dfsr = true;
+    state
+        .lock()
+        .unwrap()
+        .write_ram(0xe000_edfc, &0x1000000u32.to_le_bytes());
+    let mut arm = probex_cortex::programmer::Arm::from_wire(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: state.clone(),
+        })),
+        1_000_000,
+        ArmLink::Swd,
+        0,
+        None,
+    );
+    assert!(arm_reset_halt(&mut arm, std::time::Duration::from_millis(5)).is_err());
+    assert_eq!(
+        state.lock().unwrap().read_ram(0xe000_edfc, 4),
+        0x1000000u32.to_le_bytes()
+    );
+    drop(arm);
+
+    let state = bind_state();
     state.lock().unwrap().ignore_reset = true;
     let mut arm = probex_cortex::programmer::Arm::from_wire(
         Box::new(CortexWireBridge::new(MockFirmware {
@@ -832,13 +860,25 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
     );
     // I-cache or D-cache enabled: readback is not an instruction-fetch receipt.
     for bit in [16, 17] {
-        state.lock().unwrap().write_ram(0xe000_ed14, &(1u32 << bit).to_le_bytes());
-        assert!(arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000)
-            .unwrap_err().contains("disabled Cortex-M caches"));
+        state
+            .lock()
+            .unwrap()
+            .write_ram(0xe000_ed14, &(1u32 << bit).to_le_bytes());
+        assert!(
+            arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000)
+                .unwrap_err()
+                .contains("disabled Cortex-M caches")
+        );
         assert!(arm_points(9).is_empty());
-        assert_eq!(state.lock().unwrap().read_ram(0x2000_0100, 2), vec![0x34, 0x12]);
+        assert_eq!(
+            state.lock().unwrap().read_ram(0x2000_0100, 2),
+            vec![0x34, 0x12]
+        );
     }
-    state.lock().unwrap().write_ram(0xe000_ed14, &0u32.to_le_bytes());
+    state
+        .lock()
+        .unwrap()
+        .write_ram(0xe000_ed14, &0u32.to_le_bytes());
     let installed = arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000).unwrap();
     assert_eq!(installed["software"], true);
     assert_eq!(

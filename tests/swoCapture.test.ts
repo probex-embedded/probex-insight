@@ -45,3 +45,14 @@ test('stateful SWO decoder preserves multi-byte and PC packets split across chun
   assert.equal(collected[0]?.port, 0);
   assert.equal(collected[1]?.text, 'PC=0x08001234');
 });
+
+test('UTF-8 carries across ITM chunks independently per port and resets', () => {
+  const bytes = encodeSwoItmText(0, '中');
+  const stream = new SwoItmStreamDecoder();
+  assert.deepEqual(stream.push(bytes.slice(0, 2)), []);
+  assert.equal(stream.push(encodeSwoItmText(1, '好'))[0]?.text, '好');
+  assert.equal(stream.push(bytes.slice(2))[0]?.text, '中');
+  stream.push(bytes.slice(0, 2));
+  stream.reset();
+  assert.equal(stream.push(encodeSwoItmText(0, 'A'))[0]?.text, 'A');
+});

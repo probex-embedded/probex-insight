@@ -101,7 +101,8 @@ export interface FaultDecodeContext {
   scenarioId?: string;
 }
 
-function hex32(v: number): string {
+function hex32(v: number | null): string {
+  if (v === null) return 'N/A';
   return '0x' + (v >>> 0).toString(16).padStart(8, '0');
 }
 
@@ -384,17 +385,19 @@ export function decodeArmFault(
         : null;
   const faultAddressLabel = sfarValid ? 'SFAR' : bfarValid ? 'BFAR' : mmarValid ? 'MMFAR' : 'N/A';
 
-  const faultPc = regs.stackedFrame.pc >>> 0;
-  const returnAddr = regs.stackedFrame.lr >>> 0;
-  const sp = regs.stackedFrame.sp >>> 0;
+  const faultPc = regs.stackedFrame?.pc ?? null;
+  const returnAddr = regs.stackedFrame?.lr ?? null;
+  const sp = regs.stackedFrame?.sp ?? null;
 
   const activeTask = ctx.rtos?.tasks.find((t) => t.id === ctx.rtos?.activeTaskId);
   const stackOverflowSuspected =
     ((mmfsr >>> 4) & 1) === 1 ||
     ((bfsr >>> 4) & 1) === 1 ||
-    (activeTask !== undefined && sp < activeTask.stackBase);
+    // Nested exceptions stack handler state on MSP, outside the task's PSP.
+    (activeTask !== undefined && regs.excReturn !== null && (regs.excReturn & 0xc) === 0xc &&
+      sp !== null && sp < activeTask.stackBase);
 
-  const symInfo = lookupSymbolAndInstruction(ctx.elf, faultPc);
+  const symInfo = faultPc === null ? {} : lookupSymbolAndInstruction(ctx.elf, faultPc);
 
   let exceptionName = 'No Active Fault';
   let exceptionCode = 'Nominal';
@@ -534,7 +537,7 @@ export function decodeArmFault(
       title: '函数指针 Thumb 位 (bit 0) 丢失或 xPSR 损坏 (INVSTATE)',
       confidence: 'High',
       category: 'Interrupt / State',
-      evidence: `CFSR.UFSR.INVSTATE = 1 · Stacked xPSR = ${hex32(regs.stackedFrame.xpsr)} (T=${(regs.stackedFrame.xpsr >>> 24) & 1})`,
+      evidence: !regs.stackedFrame ? 'CFSR.UFSR.INVSTATE = 1' : `CFSR.UFSR.INVSTATE = 1 · Stacked xPSR = ${hex32(regs.stackedFrame.xpsr)} (T=${(regs.stackedFrame.xpsr >>> 24) & 1})`,
       explanation:
         'ARM Cortex-M 仅支持 Thumb 指令集，所有通过 BX/BLX 跳转的目标函数地址 bit[0] 必须为 1。若强转偶数地址为函数指针、中断向量表条目缺少 | 1、或栈覆盖破坏了出栈的 xPSR，将清空 EPSR.T 位立即触发 INVSTATE。',
       remediation: [
@@ -658,7 +661,7 @@ export function decodeArmFault(
     activeTaskName: activeTask?.name,
     stackPointer: sp,
     stackOverflowSuspected,
-    excReturnDecoded: decodeExcReturn(regs.excReturn),
+    excReturnDecoded: regs.excReturn === null ? undefined : decodeExcReturn(regs.excReturn),
     armRegs: regs,
     secureFault: sfsr !== 0 ? summarizeSecureFault(sfsr, sfar) : undefined,
     flags,

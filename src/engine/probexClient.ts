@@ -149,6 +149,7 @@ export class ProbeXSessionClient extends RiscvDebug {
         buildArmProbeSwdPayload(clockHz)
       );
       const parsed = parseArmProbeSwdResponse(res.payload);
+      if (parsed.ack !== 1) throw Error('SWD probe was not acknowledged');
       idcodeOrDpidr = parsed.dpidr;
     } else if (kind === ProbeXDebugTransportKind.ArmJtag) {
       const res = await this.request(
@@ -217,30 +218,31 @@ export class ProbeXSessionClient extends RiscvDebug {
     const meta = PROBEX_TRANSPORT_KIND_META[kind];
 
     if (meta.arch === 'ARM_CORTEX_M') {
-      // 1. Assert nRST low (mode=1 = assert)
+      this.validateLink(kind, safeClockHz);
+      if (this.session?.activeTransport) await this.releaseTransport();
+      const resetPin = async (asserted: boolean) => {
+        const { payload } = await this.request(
+          ProbeXTunnel.ArmCoreSight, ProbeXArmOp.NRESET, Uint8Array.of(asserted ? 1 : 2),
+        );
+        if (payload.length !== 1 || payload[0] !== Number(asserted))
+          throw Error('Unexpected nRST state');
+      };
+      let demcr: number | undefined;
       try {
-        await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.NRESET, new Uint8Array([1, 20, 0]));
-      } catch {
-        // Probe firmware may handle reset inside NATIVE_DEBUG
+        let active;
+        try {
+          await resetPin(true);
+          active = await this.attachTransport(kind, safeClockHz);
+          demcr = await this.armWord(0xe000edfc);
+          await this.armWriteWord(0xe000edfc, demcr | 1);
+        } finally {
+          await resetPin(false);
+        }
+        await this.halt();
+        return active;
+      } finally {
+        if (demcr !== undefined) await this.armWriteWord(0xe000edfc, demcr);
       }
-      // 2. Attach SWD/JTAG while nRST is held low
-      const active = await this.attachTransport(kind, safeClockHz);
-      // 3. Arm DEMCR.VC_CORERESET (bit 0) + TRCENA (bit 24) so CPU halts immediately on reset release
-      try {
-        const demcr = new Uint8Array(4);
-        new DataView(demcr.buffer).setUint32(0, 0x01000001, true);
-        await this.writeMemory(0xe000edfc, demcr);
-      } catch {
-        // ignore if DP not yet powered
-      }
-      // 4. Release nRST (mode=2 = deassert) and execute halt check
-      try {
-        await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.NRESET, new Uint8Array([2, 10, 0]));
-      } catch {
-        await this.resetHalt();
-      }
-      await this.halt();
-      return active;
     }
 
     const active = await this.attachTransport(kind, safeClockHz);
@@ -405,10 +407,22 @@ export class ProbeXSessionClient extends RiscvDebug {
 
     if (active.arch === 'ARM_CORTEX_M') {
       if (this.session?.streaming) throw Error('切换内核前请先停止周期采样');
-      if (idx !== this.armAp()) await this.clearArmWatches();
+      const previous = this.armAp();
+      if (idx !== previous) await this.clearCortexDebugPoints();
       const engine = this.desktopCortexDebug<Record<string, unknown>>('select_ap', { ap: idx });
       if (engine) {
-        await engine;
+        try {
+          await engine;
+          await this.desktopCortexDebug('status', { ap: idx });
+        } catch (error) {
+          try {
+            await this.desktopCortexDebug('select_ap', { ap: previous });
+            await this.desktopCortexDebug('status', { ap: previous });
+          } catch (rollback) {
+            throw this.requireReconnect(new AggregateError([error, rollback], 'Core selection rollback failed'));
+          }
+          throw error;
+        }
       } else {
         const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD,
           buildArmDpSelectPayload(active.clockHz, idx));
@@ -420,10 +434,6 @@ export class ProbeXSessionClient extends RiscvDebug {
       state = await this.selectHart(idx);
     }
     this.activeCoreIndex = idx;
-    if (active.arch === 'ARM_CORTEX_M') {
-      const sync = this.desktopCortexDebug<unknown>('status', { ap: idx });
-      if (sync) await sync;
-    }
 
     this.callbacks.onWireLog({
       direction: 'SYS',
@@ -455,6 +465,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     const demcrBytes = await this.readMemory(0xe000edfc, 4);
     const curDemcr = new DataView(demcrBytes.buffer, demcrBytes.byteOffset, 4).getUint32(0, true);
     await writeWord(0xe000edfc, (curDemcr | 0x01000000) >>> 0);
+    this.retainSwoTrace();
     // 2. TPIU Async Clock Prescaler & Selected Pin Protocol (2 = NRZ UART)
     await writeWord(0xe0040010, prescaler);
     await writeWord(0xe00400f0, 0x00000002);

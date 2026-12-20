@@ -17,6 +17,7 @@
     "tauri": "node scripts/tauri-cli.mjs",
     "tauri:dev": "node scripts/tauri-cli.mjs dev",
     "tauri:build": "node scripts/tauri-cli.mjs build",
+    "hil:cortex": "cargo build --locked --manifest-path src-tauri/Cargo.toml --example probex_ob && tsx scripts/hil-cortex.ts",
     "hil:ob": "tsx scripts/hil-hpm5100evk.ts"
   },
   "dependencies": {

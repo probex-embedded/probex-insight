@@ -404,6 +404,25 @@ impl Target for ArmReplayTarget {
                 }
                 if address == 0xe000_edf0 {
                     self.running.store(body[12] == 1, Ordering::Relaxed);
+                    // GNU GDB can implement stepi by placing a temporary FPB v2
+                    // breakpoint on the next Thumb instruction and continuing.
+                    if body[12] == 1 {
+                        let mut regs = self.regs.lock().unwrap();
+                        let mut memory = self.memory.lock().unwrap();
+                        let word = |addr: u32| {
+                            u32::from_le_bytes(std::array::from_fn(|i| {
+                                memory.get(&(addr + i as u32)).copied().unwrap_or_default()
+                            }))
+                        };
+                        let next = regs[15].wrapping_add(2);
+                        if word(0xe000_2000) & 0xf000_0001 == 0x1000_0001
+                            && word(0xe000_2008) == (next | 1)
+                        {
+                            regs[15] = next;
+                            memory.insert(0xe000_ed30, 2);
+                            self.running.store(false, Ordering::Relaxed);
+                        }
+                    }
                     if body[12] & 4 != 0 {
                         self.regs.lock().unwrap()[15] += 2;
                         self.memory.lock().unwrap().insert(0xe000_ed30, 1);
@@ -553,6 +572,13 @@ async fn arm_points_restore_only_owned_comparators_and_retain_failed_removal() {
     };
     set(0xe000_2000, 0x10000011);
     set(0xe000_2008, 0x10);
+    set(0xe000_edfc, 2);
+    let unavailable = "Z2,20000000,4";
+    assert_eq!(
+        handle_gdb_command(unavailable, unavailable.as_bytes(), &target, &mut ctx).await,
+        "E0E"
+    );
+    assert_eq!(arm_read_u32(&target, 0xe000_edfc).await.unwrap(), 2);
     set(0xe000_1000, 0x20000000);
     set(0xe000_1028, 6);
     set(0xe000_1030, 0xabc);
@@ -597,6 +623,7 @@ async fn arm_points_restore_only_owned_comparators_and_retain_failed_removal() {
     assert_eq!(arm_read_u32(&target, 0xe000_2008).await.unwrap(), 0x10);
     assert_eq!(arm_read_u32(&target, 0xe000_1028).await.unwrap(), 6);
     assert_eq!(arm_read_u32(&target, 0xe000_1030).await.unwrap(), 0xabc);
+    assert_eq!(arm_read_u32(&target, 0xe000_edfc).await.unwrap(), 2);
 }
 
 #[tokio::test]
@@ -784,4 +811,102 @@ fn arm_write_policy_requires_a_single_containing_ram_range_after_alignment() {
         1
     ));
     assert!(!arm_ram_writable(&[(0xffff_fffc, 1 << 32)], u32::MAX, 2));
+}
+
+#[tokio::test]
+async fn dwt_trace_is_shared_until_last_removal_and_restored_on_failure() {
+    for original in [1, 0x01000001] {
+        let target = ArmReplayTarget::default();
+        let mut ctx = GdbSessionContext::default();
+        let demcr = 0xe000_edfc;
+        arm_write_u32(&target, demcr, original).await.unwrap();
+        let first = "Z2,20000000,4";
+        assert_eq!(
+            handle_gdb_command(first, first.as_bytes(), &target, &mut ctx).await,
+            "E0E"
+        );
+        assert_eq!(arm_read_u32(&target, demcr).await.unwrap(), original);
+        arm_write_u32(&target, 0xe000_1000, 2 << 28).await.unwrap();
+        for cmd in [first, "Z2,20000004,4", "z2,20000000,4"] {
+            assert_eq!(
+                handle_gdb_command(cmd, cmd.as_bytes(), &target, &mut ctx).await,
+                "OK"
+            );
+            assert_eq!(
+                arm_read_u32(&target, demcr).await.unwrap(),
+                original | (1 << 24)
+            );
+        }
+        assert!(ctx.clean_points(&target).await);
+        assert_eq!(arm_read_u32(&target, demcr).await.unwrap(), original);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires GNU GDB with ARM support and loopback TCP"]
+async fn live_arm_gnu_gdb() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cmd = std::process::Command::new(
+        std::env::var("ARM_GDB").unwrap_or_else(|_| "gdb-multiarch".into()),
+    );
+    cmd.env("LC_ALL", "C")
+        .args(["-nx", "-batch", "-iex", "set auto-load off"]);
+    if let Ok(file) = std::env::var("RSP_LOG") {
+        cmd.args(["-ex", &format!("set remotelogfile {file}")]);
+    }
+    for line in [
+        "set architecture arm",
+        "set remotetimeout 3",
+        &format!("target remote {addr}"),
+        "info threads",
+        r#"thread apply all printf "REG %x %x\n", $pc, $sp"#,
+        "thread 1",
+        r#"printf "XPSR %x\n", $xpsr"#,
+        "maintenance packet Z1,8000100,2",
+        "maintenance packet z1,8000100,2",
+        "maintenance packet Z2,20000000,4",
+        "maintenance packet z2,20000000,4",
+        "stepi",
+        r#"printf "STEP %x\n", $pc"#,
+        "detach",
+    ] {
+        cmd.args(["-ex", line]);
+    }
+    let target = ArmReplayTarget::default();
+    arm_write_u32(&target, 0xe000_2000, 0x10000011)
+        .await
+        .unwrap();
+    arm_write_u32(&target, 0xe000_1000, 1 << 28).await.unwrap();
+    let state = server();
+    let gdb = tokio::task::spawn_blocking(move || cmd.output().unwrap());
+    let serve = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        assert!(serve_session(stream, &target, &state).await);
+    };
+    let ((), out) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(serve, gdb) })
+            .await
+            .unwrap();
+    let out = out.unwrap();
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    println!("{log}");
+    assert!(out.status.success());
+    for expected in [
+        "Main",
+        "Worker",
+        "REG 8000100 20001000",
+        "REG 200 1000",
+        "XPSR 1000000",
+        "STEP 8000102",
+    ] {
+        assert!(log.contains(expected), "missing {expected}");
+    }
+    assert_eq!(log.matches("received: \"OK\"").count(), 4);
+    assert_eq!(arm_read_u32(&target, 0xe000_edfc).await.unwrap(), 0);
 }

@@ -225,3 +225,99 @@ test('writer evidence uses post-store registers and rejects ambiguous predecesso
   assert.equal(writer('r0, [r1]', 0x20000010, 2), undefined);
   assert.equal(writer('r0, [r1]', 0x20000010, 1, 0x100), undefined);
 });
+
+test('step out refuses EXC_RETURN and FNC_RETURN before installing a temporary point', async () => {
+  const { stepSourceOut } = await import('../src/engine/session/targetControl');
+  const elf = { header: { architecture: 'ARM_CORTEX_M' } } as Parameters<typeof stepSourceOut>[4];
+  for (const lr of [0xfffffffd, 0xffffffe1, 0xffffffb0, 0xfefefefd, 0xfefefffd]) {
+    await assert.rejects(stepSourceOut({
+      step: async () => assert.fail(),
+      runToTemporaryBreakpoint: async () => assert.fail(),
+    }, () => false, lr, false, elf, 0x8000000), /No reliable caller/);
+  }
+});
+
+test('fault evidence uses the interrupted frame on PSP or MSP, never live handler registers', async () => {
+  const { readArmFaultFrame } = await import('../src/engine/armFaultFrame');
+  const { decodeArmFault } = await import('../src/engine/faultEngine');
+  const fault = { cfsr: 1 << 25, hfsr: 0, shcsr: 0, dfsr: 0, bfar: 0, mmfar: 0, afsr: 0 };
+  const regs = { LR: 0xfffffffd, PC: 0x8000200, xPSR: 0x1000003, MSP: 0x20000100, PSP: 0x20000200 };
+  let address = 0;
+  const bytes = new Uint8Array(108);
+  const view = new DataView(bytes.buffer);
+  [10, 11, 12, 13, 14, 0x8000301, 0x8000400, 0x1000200].forEach((v, i) => view.setUint32(i * 4, v, true));
+  const client = {
+    targetId: 'stm32f103zet6', getActiveCoreIndex: () => 0,
+    armStackBank: async () => assert.fail(),
+    readMemory: async (addr: number) => { address = addr; return bytes; },
+  };
+  for (const lr of [0xfffffffd, 0xffffffe9]) {
+    const frame = await readArmFaultFrame(client, { ...regs, LR: lr }, fault);
+    const report = decodeArmFault({ ...fault, ...frame });
+    assert.equal(address, lr & 4 ? regs.PSP : regs.MSP);
+    assert.equal(report.faultPc, 0x8000400);
+    assert.equal(report.returnAddr, 0x8000301);
+    assert.equal(frame.stackedFrame?.r12, 14);
+    assert.equal(report.stackPointer, address);
+  }
+  const invalid = [
+    await readArmFaultFrame(client, { ...regs, LR: 0x8000101 }, fault),
+    await readArmFaultFrame(client, { ...regs, xPSR: 0x1000000 }, fault),
+    await readArmFaultFrame(client, regs, { cfsr: 0x1000 }),
+    await readArmFaultFrame(client, { ...regs, PSP: 0x40000000 }, fault),
+    await readArmFaultFrame({ ...client, readMemory: async () => bytes.slice(0, 32) }, regs, fault),
+    await readArmFaultFrame({ ...client, readMemory: async () => { throw Error('read'); } }, regs, fault),
+  ];
+  for (const frame of invalid) {
+    const report = decodeArmFault({ ...fault, ...frame });
+    assert.equal(report.hasFault, true);
+    assert.equal(report.faultPc, null);
+    assert.equal(report.stackPointer, null);
+    assert.equal(report.faultInstruction, undefined);
+    assert.equal(report.stackOverflowSuspected, false);
+  }
+});
+
+test('Cortex RTOS checks thread SP, skips out-of-stack reads and excludes handler MSP', async () => {
+  const { readPausedContexts } = await import('../src/engine/hardwareRtosParser');
+  const { inspectTaskStacks } = await import('../src/engine/stopDiagnostics');
+  const elf = { header: { architecture: 'ARM_CORTEX_M' }, symbols: [], sections: [] } as unknown as ParsedElfImage;
+  const reader = { chip: 'stm32f103zet6', hart: 0, readMemory: async () => assert.fail('unexpected read') } as unknown as Parameters<typeof readPausedContexts>[0];
+  const task = { id: 't', tcbAddr: 1, name: 'task', state: 'Running', stackBase: 0x20000400, stackSize: 512, sp: 0x20000500 };
+  const snap = { activeTaskId: 't', tasks: [task] } as Parameters<typeof readPausedContexts>[2];
+  const regs = { SP: task.stackBase - 16, xPSR: 0x1000000 };
+  const inspect = () => inspectTaskStacks(elf, {
+    pc: 0x08000000, registers: Object.entries(regs).map(([name, value]) => ({ name, value })) as import('../src/types/debugger').RegisterInfo[],
+  }, snap, {});
+  await readPausedContexts(reader, elf, snap, regs, 0x08000000);
+  assert.equal(inspect().alerts[0]?.margin, -16);
+  regs.xPSR |= 3;
+  assert.equal(inspect().margin, null);
+  await readPausedContexts(reader, elf, snap, regs, 0x08000000);
+  assert.equal(task.state, 'Interrupted');
+  assert.equal(snap.activeTaskId, '');
+  assert.deepEqual(inspect().alerts, []);
+});
+
+test('nested exception MSP does not imply an overflow of the interrupted task PSP', async () => {
+  const { decodeArmFault } = await import('../src/engine/faultEngine');
+  const rtos = { activeTaskId: 't', tasks: [{ id: 't', stackBase: 0x20000400 }] } as unknown as import('../src/types/debugger').RtosSnapshot;
+  const registers = {
+    cfsr: 1 << 25, hfsr: 0, shcsr: 0, dfsr: 0, bfar: 0, mmfar: 0, afsr: 0,
+    stackedFrame: { r0: 0, r1: 0, r2: 0, r3: 0, r12: 0, lr: 0, pc: 0x8000400, xpsr: 0x1000003, sp: 0x20000380 },
+  };
+  assert.equal(decodeArmFault({ ...registers, excReturn: 0xfffffff1 }, { rtos }).stackOverflowSuspected, false);
+  assert.equal(decodeArmFault({ ...registers, excReturn: 0xfffffffd,
+    stackedFrame: { ...registers.stackedFrame, xpsr: 0x1000000 } }, { rtos }).stackOverflowSuspected, true);
+});
+
+test('TrustZone exception unwinding never falls back to the live stack on bank read failure', async () => {
+  const { armFrameStack } = await import('../src/engine/armFaultFrame');
+  const regs = { SP: 0x20002000, MSP: 0x20002000, PSP: 0x20001000 };
+  const client = { armStackBank: async (secure: boolean, process: boolean) =>
+    (secure ? 0x30000000 : 0x20000000) + (process ? 0x100 : 0) };
+  assert.equal(await armFrameStack(client, { ...regs, LR: 0xffffffbd }, secured), 0x20000100);
+  assert.equal(await armFrameStack(client, { ...regs, LR: 0xfffffff9 }, secured), 0x30000000);
+  assert.equal(await armFrameStack({ armStackBank: async () => { throw Error('unavailable'); } },
+    { ...regs, LR: 0xfffffffd }, secured), 0);
+});

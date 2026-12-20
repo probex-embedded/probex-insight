@@ -269,13 +269,13 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       return {
         ...before,
         fault,
-        summary: report ? report.exceptionName + ' @ ' + hex(report.faultPc) : fault.state,
+        summary: report ? report.exceptionName + (report.faultPc === null ? '' : ' @ ' + hex(report.faultPc)) : fault.state,
         evidence: report
           ? evidence
           : [fault.state, fault.csr && 'mcause=' + hex(fault.csr.mcause)].filter(Boolean).join(' · '),
       };
     }
-    if (report?.faultInstruction) {
+    if (report?.faultInstruction && report.faultPc !== null) {
       dbg.setFocusAddress(report.faultPc);
       reveal('code-disasm');
     } else reveal('rtos-tasks');

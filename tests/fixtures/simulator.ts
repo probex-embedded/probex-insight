@@ -1347,7 +1347,7 @@ export class McuSimulator {
       timestampMs: this.elapsedMs,
       channel: 'RTT0',
       level: 'ERR',
-      message: `FAULT CAPTURED · ${this.faultReport.exceptionName} (${this.faultReport.exceptionCode}) @ PC=0x${this.faultReport.faultPc.toString(16).padStart(8, '0')}${
+      message: `FAULT CAPTURED · ${this.faultReport.exceptionName} (${this.faultReport.exceptionCode}) @ PC=${this.faultReport.faultPc === null ? 'N/A' : '0x' + this.faultReport.faultPc.toString(16).padStart(8, '0')}${
         this.faultReport.faultAddress !== null
           ? ` · ${this.faultReport.faultAddressLabel}=0x${this.faultReport.faultAddress.toString(16).padStart(8, '0')}`
           : ''

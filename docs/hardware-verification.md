@@ -24,6 +24,13 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib \
   gdb_server::replay::live_gnu_gdb -- --ignored --exact
 ```
 
+安装支持 ARM 的 `gdb-multiarch` 或用 `ARM_GDB` 指定可执行文件后，可运行 ARM 回放。GDB 通过本机 TCP 连接模拟目标。
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib \
+  gdb_server::replay::live_arm_gnu_gdb -- --ignored --exact
+```
+
 这些检查**不解锁真实探针、不访问目标**，不能替代实板验证。
 
 ### 1.1 Cortex-M 无硬件验证范围（模型 / Mock HIL）
@@ -35,6 +42,17 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib \
 - TS/Rust 协议向量一致（`tests/fixtures/arm-protocol-vectors.json`）、ARM 异常帧共享向量（`tests/fixtures/arm-unwind-vectors.json`）、Secure Fault/TrustZone 解码、SWO/ITM 与 Semihosting 解码、DFP 包管理与目标注册支持级别标记。
 
 **上述结果不等同于实板通过**。真实 ProbeX 固件、真实 Cortex-M 板卡与厂商 DFP 包上的 SWO 硬件线采集、TrustZone 安全调试解锁与 Secure Flash 烧录仍需按第 3 节手工回归并在 `docs/targets.md` 记录为“已验证”。
+
+### 1.2 ProbeX Lite 与 Cortex-M 单 DP、AP0 连接验证
+
+Linux 下使用探针的完整序列号。第一条只查询探针固件、SWD 时钟支持和 VTref。第二条需要接入已供电的目标板。
+
+```bash
+npm run hil:cortex -- --probe PXLITE-<serial> --probe-only
+npm run hil:cortex -- --probe PXLITE-<serial> --clock 1000000
+```
+
+将 `PXLITE-<serial>` 整体替换为设备序列号。VTref 超出探针声明的范围时，第二条命令会在 SWD 连接前退出。连接后检查 DPIDR、CPUID、非对齐读取和运行状态；目标已经暂停时，额外核对 PC、SP 和 xPSR。脚本不会主动暂停、运行、复位或写入 RAM 和 Flash。请将输出的 CPUID 与实际芯片核对。探针发现成功只说明 USB 通信正常。
 
 ## 2. 实板验证前预检
 

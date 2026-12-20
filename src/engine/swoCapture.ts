@@ -25,6 +25,7 @@ function packetsFromDecoded(decoded: DecodedSwoResult, timestampMs: number): Swo
 
 /** Stateful SWO/ITM decoder that preserves packets split across byte chunks. */
 export class SwoItmStreamDecoder {
+  private readonly decoders = new Map<number, TextDecoder>();
   private pending = new Uint8Array(0);
 
   push(bytes: Uint8Array, timestampMs = Date.now()): SwoItmPacket[] {
@@ -32,12 +33,13 @@ export class SwoItmStreamDecoder {
     const merged = new Uint8Array(this.pending.byteLength + bytes.byteLength);
     merged.set(this.pending, 0);
     merged.set(bytes, this.pending.byteLength);
-    const { result, rest } = decodeSwoItmStreamPartial(merged);
+    const { result, rest } = decodeSwoItmStreamPartial(merged, this.decoders);
     this.pending = new Uint8Array(rest);
     return packetsFromDecoded(result, timestampMs);
   }
 
   reset(): void {
+    this.decoders.clear();
     this.pending = new Uint8Array(0);
   }
 }

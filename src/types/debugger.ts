@@ -723,8 +723,8 @@ export interface ArmFaultRegisters {
   sfsr?: number;
   sfar?: number;
   currentSecurity?: 'secure' | 'non-secure' | 'unknown';
-  excReturn: number;
-  stackedFrame: {
+  excReturn: number | null;
+  stackedFrame: null | {
     r0: number;
     r1: number;
     r2: number;
@@ -798,8 +798,8 @@ export interface FaultDiagnosticReport {
   escalatedFrom?: string;
   capturedAtMs: number;
   scenarioId?: string;
-  faultPc: number;
-  returnAddr: number;
+  faultPc: number | null;
+  returnAddr: number | null;
   faultAddress: number | null;
   faultAddressValid: boolean;
   faultAddressLabel: string;
@@ -807,7 +807,7 @@ export interface FaultDiagnosticReport {
   faultSource?: string;
   faultInstruction?: string;
   activeTaskName?: string;
-  stackPointer: number;
+  stackPointer: number | null;
   stackOverflowSuspected: boolean;
   excReturnDecoded?: string;
   armRegs?: ArmFaultRegisters;

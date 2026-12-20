@@ -28,6 +28,7 @@ type CaptureClient = Pick<ProbeXSessionClient, 'targetId' | 'getActiveCoreIndex'
 
 export class PeriodicCapture {
   activeStreamTag: number | null = null;
+  private armSampleBytes = 0;
   private stopPending?: Promise<void>;
 
   constructor(
@@ -43,6 +44,7 @@ export class PeriodicCapture {
   private set session(value: ProbeXDiscoveredSession) { this.setSession(value); }
 
   resetStream() {
+    this.armSampleBytes = 0;
     this.activeStreamTag = null;
     this.transport.setStreaming?.(false);
   }
@@ -63,6 +65,7 @@ export class PeriodicCapture {
     const arm = frame.tunnelId === ProbeXTunnel.ArmCoreSight && frame.opcode === ProbeXArmOp.STRICT_DUMP;
     const rv = frame.tunnelId === ProbeXTunnel.RiscvDebug && frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP;
     if ((!arm && !rv) || frame.tag !== this.activeStreamTag) return;
+    if (arm !== (this.armSampleBytes > 0)) return;
     const final = !(frame.flags & ProbeXFlags.MORE);
     if (frame.flags & ProbeXFlags.ERROR) {
       // The firmware replies to STOP separately and ends the original ARM
@@ -73,6 +76,14 @@ export class PeriodicCapture {
     }
 
     const armData = arm ? parseArmStrictDumpStream(frame.payload) : null;
+    if (arm && !(final && !frame.payload.length) && armData?.sampleBytes !== this.armSampleBytes) {
+      // Keep the tag while STOP is in flight so a restart cannot race the probe.
+      if (final) this.finishStream();
+      else if (!this.stopPending) void this.stopPeriodicSampling().catch(error =>
+        this.callbacks.onSamplingError?.(String(error)));
+      this.callbacks.onSamplingError?.('Invalid ARM sampling frame');
+      return;
+    }
     const rvData = rv ? parseRiscvPeriodicDumpStream(frame.payload) : null;
     const data = armData ?? rvData;
     let received = 0;
@@ -160,6 +171,7 @@ export class PeriodicCapture {
       raw: formatHexPreview(encoded, 28),
       summary: `${describeProbeXFrame(frame)} (Continuous SignalWave)`,
     });
+    this.armSampleBytes = active.arch === 'ARM_CORTEX_M' ? regions.reduce((sum, r) => sum + r.bytes, 0) : 0;
     this.activeStreamTag = tag;
     if (this.session) {
       this.session = { ...this.session, streaming: true };

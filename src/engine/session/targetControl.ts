@@ -84,6 +84,11 @@ export async function stepSourceOver(
  * Sets a temporary HW breakpoint at the caller return address (LR / ra), resumes, and waits for halt.
  */
 export async function stepSourceOut(client: StepTarget, cancelled: () => boolean, returnAddr: number, native = false, elf?: ParsedElfImage, pc?: number): Promise<StepResult> {
+  if (elf?.header.architecture === 'ARM_CORTEX_M') {
+    const lr = returnAddr >>> 0;
+    if (lr >= 0xff000000 || lr === 0xfefefefd || lr === 0xfefefffd)
+      throw Error('No reliable caller address for Cortex-M exception or function return');
+  }
   if (elf?.nativeImageId && pc !== undefined) {
     const target = (await sourcePlan(elf.nativeImageId, pc, returnAddr)).out;
     if (cancelled()) throw Error('Source step cancelled');

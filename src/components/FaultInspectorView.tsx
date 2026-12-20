@@ -34,7 +34,8 @@ interface FaultInspectorViewProps {
   onJumpToMemory: (addr: number) => void;
 }
 
-function hex32(val: number): string {
+function hex32(val: number | null): string {
+  if (val === null) return 'N/A';
   return '0x' + (val >>> 0).toString(16).padStart(8, '0');
 }
 
@@ -288,7 +289,8 @@ export const FaultInspectorView: React.FC<FaultInspectorViewProps> = ({
               <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => onJumpToCode(report.faultPc)}
+                  disabled={report.faultPc === null}
+                  onClick={() => report.faultPc !== null && onJumpToCode(report.faultPc)}
                   className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-oz-text bg-oz-canvas hover:bg-oz-elevated border border-oz-border-strong rounded cursor-pointer whitespace-nowrap"
                 >
                   <Crosshair className="w-3.5 h-3.5 text-oz-accent-text" />
@@ -306,7 +308,8 @@ export const FaultInspectorView: React.FC<FaultInspectorViewProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() => onJumpToMemory(report.stackPointer)}
+                  disabled={report.stackPointer === null}
+                  onClick={() => report.stackPointer !== null && onJumpToMemory(report.stackPointer)}
                   className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-oz-secondary bg-oz-canvas hover:bg-oz-elevated border border-oz-border rounded cursor-pointer whitespace-nowrap"
                 >
                   {tr('查看栈帧 SP')}
@@ -408,7 +411,9 @@ export const FaultInspectorView: React.FC<FaultInspectorViewProps> = ({
               </span>
             </div>
 
-            {report.armRegs ? (
+            {report.armRegs && !report.armRegs.stackedFrame ? (
+              <p className="p-3 text-oz-secondary">{tr('无法确认异常栈帧')}</p>
+            ) : report.armRegs?.stackedFrame ? (
               <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-oz-divider font-mono text-xs tabular-nums">
                 {(
                   [

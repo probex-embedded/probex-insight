@@ -522,6 +522,7 @@ export const workspaceEnglish = {
   参考线索: 'Hint',
   '依据:': 'Evidence:',
   建议排查步骤: 'Suggested steps',
+  '无法确认异常栈帧': 'Exception frame unavailable',
   '异常硬件自动压栈现场 (Stacked Exception Frame)': 'Stacked Exception Frame',
   'Trap 现场上下文寄存器 (Saved Machine Context)': 'Saved Machine Trap Context',
   'SCB 硬件异常寄存器': 'SCB Hardware Fault Registers',

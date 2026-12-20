@@ -64,10 +64,10 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     rttWrite: !!rv?.rttWrite || (attached && active?.arch === 'ARM_CORTEX_M'),
     systemView: !!rv?.rttRead && rv.rttWrite && session?.link === 'tauri-usb' && !!profile.memory,
     swo: !!target && supportsSwo(id, active?.arch),
+    gdb: attached && session?.link === 'tauri-usb' && (!!profile.memory || !!engine) && runControl,
+    rtos: attached && (!!profile.rtosAbi || active?.arch === 'ARM_CORTEX_M'),
     gdbFlash,
     // Newly added catalog profiles remain experimental until hardware qualification.
     gdbFlashExperimental: gdbFlash && id !== 'hpm5100evk',
-    gdb: attached && session?.link === 'tauri-usb' && (!!profile.memory || !!engine) && runControl,
-    rtos: attached && (!!profile.rtosAbi || active?.arch === 'ARM_CORTEX_M'),
   };
 }

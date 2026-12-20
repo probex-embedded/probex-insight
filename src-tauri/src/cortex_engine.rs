@@ -241,7 +241,9 @@ fn restore_arm_breakpoint(
 fn require_uncached_code_patch(arm: &mut probex_cortex::programmer::Arm<'_>) -> Result<(), String> {
     // MEM-AP readback alone cannot prove CPU fetch sees the patched instruction.
     if arm.word(0xe000_ed14)? & ((1 << 16) | (1 << 17)) != 0 {
-        return Err("RAM software breakpoints require disabled Cortex-M caches; use hardware FPB".into());
+        return Err(
+            "RAM software breakpoints require disabled Cortex-M caches; use hardware FPB".into(),
+        );
     }
     Ok(())
 }
@@ -437,38 +439,46 @@ fn arm_reset_halt(
     timeout: std::time::Duration,
 ) -> Result<u32, String> {
     let demcr = arm.word(0xe000_edfc)?;
-    arm.write_word(0xe000_edfc, demcr | 1)?; // VC_CORERESET
-    arm.write_word(0xe000_ed30, 0x1f)?; // clear DFSR
-    let _ = arm.word(0xe000_edf0); // read clears sticky S_RESET_ST
-    let reset_write = arm.write_word(0xe000_ed0c, 0x05fa_0004); // AIRCR SYSRESETREQ
-    let deadline = std::time::Instant::now() + timeout;
-    let mut saw_reset = false;
-    let mut reset_error = None;
-    loop {
-        match arm.word(0xe000_edf0) {
-            Ok(dhcsr) => {
-                if dhcsr & (1 << 25) != 0 {
-                    saw_reset = true;
-                    break;
+    let reset = (|| -> Result<(), String> {
+        arm.write_word(0xe000_edfc, demcr | 1)?; // VC_CORERESET
+        arm.write_word(0xe000_ed30, 0x1f)?; // clear DFSR
+        let _ = arm.word(0xe000_edf0); // read clears sticky S_RESET_ST
+        let reset_write = arm.write_word(0xe000_ed0c, 0x05fa_0004); // AIRCR SYSRESETREQ
+        let deadline = std::time::Instant::now() + timeout;
+        let mut saw_reset = false;
+        let mut reset_error = None;
+        loop {
+            match arm.word(0xe000_edf0) {
+                Ok(dhcsr) => {
+                    if dhcsr & (1 << 25) != 0 {
+                        saw_reset = true;
+                        break;
+                    }
                 }
+                Err(error) => reset_error = Some(error),
             }
-            Err(error) => reset_error = Some(error),
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        if std::time::Instant::now() >= deadline {
-            break;
+        if !saw_reset {
+            let detail = reset_write
+                .err()
+                .or(reset_error)
+                .unwrap_or_else(|| "DHCSR.S_RESET_ST did not assert".into());
+            return Err(format!("Cortex reset did not complete: {detail}"));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        Ok(())
+    })();
+    let restore = arm.write_word(0xe000_edfc, demcr);
+    match (reset, restore) {
+        (Err(primary), Err(cleanup)) => {
+            return Err(format!("{primary}; DEMCR restore failed: {cleanup}"))
+        }
+        (Err(error), _) | (_, Err(error)) => return Err(error),
+        _ => {}
     }
-    let restored = arm.write_word(0xe000_edfc, demcr);
-    if !saw_reset {
-        let _ = restored;
-        let detail = reset_write
-            .err()
-            .or(reset_error)
-            .unwrap_or_else(|| "DHCSR.S_RESET_ST did not assert".into());
-        return Err(format!("Cortex reset did not complete: {detail}"));
-    }
-    restored?;
     arm.halt()?;
     arm_pc(arm)
 }

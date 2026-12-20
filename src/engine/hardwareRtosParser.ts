@@ -422,7 +422,15 @@ async function readArmCortexMContexts(
   const state = await readArmSecurityState(client);
   for (const task of snapshot.tasks) task.securityState = 'unknown';
   const active = snapshot.tasks.find((t) => t.state === 'Running');
-  if (active) {
+  if (active && ((regs.xPSR ?? 0) & 0x1ff)) {
+    // The handler runs on MSP. The TCB may still hold a stale context.
+    active.state = 'Interrupted';
+    snapshot.activeTaskId = '';
+    active.sp = 0;
+    active.pc = 0;
+    active.savedContext = undefined;
+    active.stackFrames = [];
+  } else if (active) {
     active.securityState = state;
     active.pc = (pc & ~1) >>> 0;
     active.sp = (regs.SP ?? 0) >>> 0;
@@ -443,7 +451,7 @@ async function readArmCortexMContexts(
         // CM4F may save R14, S16-S31, an extended frame and alignment padding.
         const base = task.sp;
         const region = taskRam(client, base, 0x40)!;
-        if (task.stackSize && base < task.stackBase) continue;
+        if (base < task.stackBase) continue;
         const end = Math.min(region.end, task.stackSize ? task.stackBase + task.stackSize : region.end);
         const length = Math.min(0xf8, end - base);
         if (length < 0x40) continue;
@@ -464,7 +472,8 @@ async function readArmCortexMContexts(
   }
   const contexts: (FrameContext & { task: RtosTaskInfo })[] = [];
   for (const task of snapshot.tasks) {
-    if (!task.pc || !task.sp) continue;
+    if (!task.pc || !task.sp || task.sp < task.stackBase ||
+        (task.stackSize && task.sp >= task.stackBase + task.stackSize)) continue;
     const length = task.stackSize && task.stackSize > 0
       ? Math.min(256, task.stackBase + task.stackSize - task.sp)
       : 256;

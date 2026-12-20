@@ -27,6 +27,7 @@ import {
   parseRv32StepPast,
   formatHexPreview,
   parseArmCoreRegBatchResponse,
+  ArmDebugFailure,
   parseArmNativeDebugResponse,
   parseRiscvCsrBatchResponse,
   parseRiscvHartStatusResponse,
@@ -48,16 +49,86 @@ export abstract class RiscvDebug extends SessionState {
     return cortexTargetAp(targetProfile(this.targetId), this.activeCoreIndex);
   }
 
+  private readonly webBreakpoints = new Map<number, Map<number, number>>();
+  private readonly pendingArmRemovals = new Map<number, number>();
+  private readonly watchTraceEnabled = new Set<number>();
+
+  protected forgetCortexPoints() {
+    this.webBreakpoints.clear();
+    this.pendingArmRemovals.clear();
+    this.armWatches.clear();
+    this.watchTraceEnabled.clear();
+  }
+
+  // SWO now needs TRCENA independently of any active watchpoints.
+  protected retainSwoTrace() {
+    this.watchTraceEnabled.delete(this.armAp());
+  }
+
+  private async releaseWatchTrace() {
+    const ap = this.armAp();
+    if (!this.watchTraceEnabled.has(ap) || [...this.armWatches.keys()].some(key => key >> 8 === ap)) return;
+    const demcr = await this.armWord(0xe000edfc);
+    await this.armWriteWord(0xe000edfc, demcr & ~(1 << 24));
+    if ((await this.armWord(0xe000edfc)) & (1 << 24)) throw Error('DEMCR restore failed');
+    this.watchTraceEnabled.delete(ap);
+  }
+
   private readonly armWatches = new Map<number, {
     address: number; mask: number; fn: number; before: number[]; v8: boolean;
   }>();
 
-  private async armWord(address: number) {
+  // Firmware uses a monotonically increasing transaction token. For INSTALL
+  // that token also becomes the point ID, independent of the UI slot.
+  private async webArmCommand(action: 1 | 2 | 3 | 4 | 7 | 8, argument = 0) {
+    const active = this.session?.activeTransport;
+    if (!active) throw Error('No active Cortex-M transport');
+    const ap = this.armAp();
+    const clockHz = active.clockHz;
+    const token = action === 1 ? 0 : ++this.operationId;
+    if (token > 0xffffffff) throw Error('ARM operation token exhausted');
+    const send = (payload: Uint8Array) => this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.NATIVE_DEBUG, payload);
+    let response;
+    try {
+      response = await send(buildArmNativeDebugPayload({
+        action, ap, clockHz, token, argument,
+        option: action >= 2 && action <= 4 ? 20 : 0,
+        extraArg: action === 7 ? 0x00020001 : undefined, // execute, reserved, u16 width
+      }));
+    } catch (error) {
+      if (!token || !(error instanceof ProbeXTimeout)) throw error;
+      // RESULT returns the cached original receipt. Never replay a mutation.
+      response = await send(buildArmNativeDebugPayload({ action: 9, ap, clockHz, token }));
+    }
+    let receipt;
+    try {
+      receipt = parseArmNativeDebugResponse(response.payload, action);
+    } catch (error) {
+      // Firmware retains the point ID if installation succeeded but resume
+      // failed, or rollback left a dirty comparator. Only trust a matching receipt.
+      if (action === 7 && error instanceof ArmDebugFailure && error.receipt.token === token &&
+          (error.receipt.detail & 0xff) === 1 && this.armAp() === ap && this.session?.activeTransport === active) {
+        try {
+          await this.webArmCommand(8, token);
+        } catch (cleanup) {
+          this.pendingArmRemovals.set(token, ap);
+          throw new AggregateError([error, cleanup], 'ARM breakpoint cleanup pending', { cause: cleanup });
+        }
+      }
+      throw error;
+    }
+    if (receipt.token !== token || ap !== this.armAp()) throw Error('Mismatched ARM command receipt');
+    if (action < 7 && (!(receipt.flags & 4) || ((receipt.dhcsr & (1 << 17)) && !(receipt.flags & 8))))
+      throw Error('Missing ARM core or PC evidence');
+    return receipt;
+  }
+
+  protected async armWord(address: number) {
     const data = await this.readMemory(address, 4);
     return new DataView(data.buffer, data.byteOffset, 4).getUint32(0, true);
   }
 
-  private async armWriteWord(address: number, value: number) {
+  protected async armWriteWord(address: number, value: number) {
     const bytes = new Uint8Array(4);
     new DataView(bytes.buffer).setUint32(0, value, true);
     await this.writeMemory(address, bytes);
@@ -78,9 +149,20 @@ export abstract class RiscvDebug extends SessionState {
     await this.clearArmWatches();
     const engine = this.desktopCortexDebug<Record<string, unknown>>('clear_breakpoints');
     if (engine) await engine;
+    else {
+      for (const [token, ap] of this.pendingArmRemovals) {
+        if (ap !== this.armAp()) continue;
+        await this.webArmCommand(8, token);
+        this.pendingArmRemovals.delete(token);
+      }
+      const tokens = this.webBreakpoints.get(this.armAp());
+      if (tokens) for (const id of tokens.keys()) await this.removeBreakpoint(id);
+    }
+    await this.releaseWatchTrace();
   }
 
   protected desktopCortexDebug<T>(action: string, args: Record<string, unknown> = {}): Promise<T> | undefined {
+    if (this.session?.reconnectRequired) throw Error('Disconnect and reconnect before continuing');
     if (!(this.transport instanceof ProbeXTauriUsbTransport)) return undefined;
     const sessionId = this.transport.usbSessionId;
     const active = this.session?.activeTransport;
@@ -114,12 +196,7 @@ export abstract class RiscvDebug extends SessionState {
     if (active.arch === 'ARM_CORTEX_M') {
       const engine = this.desktopCortexDebug<{ pc: number }>('halt');
       if (engine) return { pc: (await engine).pc };
-      const res = await this.request(
-        ProbeXTunnel.ArmCoreSight,
-        ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 1, ap: this.armAp(), clockHz: active.clockHz })
-      );
-      const receipt = parseArmNativeDebugResponse(res.payload, 1);
+      const receipt = await this.webArmCommand(2);
       if (!(receipt.dhcsr & (1 << 17))) throw Error('Cortex-M halt failed');
       return { pc: receipt.pc };
     }
@@ -179,12 +256,7 @@ export abstract class RiscvDebug extends SessionState {
     if (active.arch === 'ARM_CORTEX_M') {
       const engine = this.desktopCortexDebug<{ halted: boolean }>('resume');
       if (engine) { await engine; return; }
-      const reply = await this.request(
-        ProbeXTunnel.ArmCoreSight,
-        ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 2, ap: this.armAp(), clockHz: active.clockHz })
-      );
-      const status = parseArmNativeDebugResponse(reply.payload, 2);
+      const status = await this.webArmCommand(3);
       if ((status.dhcsr & (1 << 17)) && !(status.dfsr & 0x1f)) throw Error('Cortex-M resume failed');
       return;
     }
@@ -199,12 +271,7 @@ export abstract class RiscvDebug extends SessionState {
     if (active.arch === 'ARM_CORTEX_M') {
       const engine = this.desktopCortexDebug<{ pc: number }>('step');
       if (engine) return { pc: (await engine).pc };
-      const res = await this.request(
-        ProbeXTunnel.ArmCoreSight,
-        ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 3, ap: this.armAp(), clockHz: active.clockHz })
-      );
-      const receipt = parseArmNativeDebugResponse(res.payload, 3);
+      const receipt = await this.webArmCommand(4);
       if (!(receipt.dhcsr & (1 << 17))) throw Error('Cortex-M target did not stop');
       return { pc: receipt.pc };
     }
@@ -233,14 +300,22 @@ export abstract class RiscvDebug extends SessionState {
     if (active.arch === 'ARM_CORTEX_M') {
       const engine = this.desktopCortexDebug<{ pc: number }>('reset_halt');
       if (engine) return { pc: (await engine).pc };
-      const res = await this.request(
-        ProbeXTunnel.ArmCoreSight,
-        ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 4, ap: this.armAp(), clockHz: active.clockHz })
-      );
-      const receipt = parseArmNativeDebugResponse(res.payload, 4);
-      if (!(receipt.dhcsr & (1 << 17))) throw Error('Cortex-M target did not stop');
-      return { pc: receipt.pc };
+      // NATIVE_DEBUG action 4 is STEP. Use SYSRESETREQ with vector catch.
+      const demcr = await this.armWord(0xe000edfc);
+      try {
+        await this.armWriteWord(0xe000edfc, demcr | 1);
+        await this.armWriteWord(0xe000ed30, 0x1f);
+        await this.armWord(0xe000edf0);
+        await this.armWriteWord(0xe000ed0c, 0x05fa0004);
+        const until = performance.now() + 3000;
+        while (!((await this.armWord(0xe000edf0)) & (1 << 25))) {
+          if (performance.now() > until) throw Error('Missing Cortex-M reset evidence');
+          await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        return await this.halt();
+      } finally {
+        await this.armWriteWord(0xe000edfc, demcr);
+      }
     }
     if (targetProfile(this.targetId).reset === 'ndm') {
       if (!this.features.resetTransaction) throw Error('固件不支持目标所需的系统复位事务');
@@ -503,14 +578,7 @@ export abstract class RiscvDebug extends SessionState {
         const status = await engine;
         return { halted: status.halted, pc: status.pc, dfsr: status.dfsr };
       }
-      const res = await this.request(
-        ProbeXTunnel.ArmCoreSight,
-        ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 6, ap: this.armAp(), clockHz: active.clockHz }),
-        0,
-        1500
-      );
-      const receipt = parseArmNativeDebugResponse(res.payload, 6);
+      const receipt = await this.webArmCommand(1);
       const halted = (receipt.dhcsr & (1 << 17)) !== 0; // DHCSR.S_HALT
       return { halted, pc: receipt.pc, dfsr: receipt.dfsr };
     }
@@ -820,33 +888,53 @@ export abstract class RiscvDebug extends SessionState {
     }));
   }
 
+  private armTransfer(addr: number, length: number, operation: 'read' | 'write') {
+    if (!Number.isInteger(addr) || addr < 0 || addr > 0xffffffff ||
+        !Number.isSafeInteger(length) || length < 0 || addr + length > 0x100000000) {
+      throw Error(`Invalid Cortex-M ${operation} range`);
+    }
+    const active = this.session?.activeTransport;
+    const ap = this.armAp();
+    return () => {
+      if (this.session?.activeTransport !== active || this.armAp() !== ap)
+        throw Error('Cortex-M memory transfer target changed');
+      return ap;
+    };
+  }
+
   public async readMemory(addr: number, byteLen: number): Promise<Uint8Array> {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
-      if (!Number.isSafeInteger(byteLen) || byteLen < 0 || (addr >>> 0) + byteLen > 0x1_0000_0000)
-        throw Error('Invalid Cortex-M read range');
+      const checkTarget = this.armTransfer(addr, byteLen, 'read');
       if (!byteLen) return new Uint8Array();
       const engine = this.desktopCortexDebug<number[]>('read_memory', {
         address: addr >>> 0,
         length: byteLen,
       });
-      if (engine) return Uint8Array.from(await engine).subarray(0, byteLen);
+      if (engine) {
+        const data = await engine;
+        checkTarget();
+        if (data.length !== byteLen) throw Error('Incomplete Cortex-M memory read');
+        return Uint8Array.from(data);
+      }
       const aligned = (addr & ~3) >>> 0;
       const offset = addr & 3;
       const words = Math.ceil((offset + byteLen) / 4);
       if (words > 2042) {
         const bytes = new Uint8Array(byteLen);
         for (let at = 0; at < byteLen; at += 8160) {
-          bytes.set(await this.readMemory((addr >>> 0) + at, Math.min(8160, byteLen - at)), at);
+          checkTarget();
+          bytes.set(await this.readMemory(addr + at, Math.min(8160, byteLen - at)), at);
         }
         return bytes;
       }
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.MEM_READ,
-        buildArmMemReadPayload(active.clockHz, aligned, words, this.armAp())
+        buildArmMemReadPayload(active.clockHz, aligned, words, checkTarget())
       );
+      checkTarget();
       if (res.payload.length !== words * 4) throw Error('Incomplete Cortex-M memory read');
       return res.payload.subarray(offset, offset + byteLen);
     }
@@ -909,8 +997,8 @@ export abstract class RiscvDebug extends SessionState {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
+      const checkTarget = this.armTransfer(addr, data.byteLength, 'write');
       if (!data.byteLength) return;
-      if ((addr >>> 0) + data.byteLength > 0x1_0000_0000) throw Error('Invalid Cortex-M write range');
       const engine = this.desktopCortexDebug<Record<string, never>>('write_memory', {
         address: addr >>> 0,
         data: Array.from(data),
@@ -920,8 +1008,10 @@ export abstract class RiscvDebug extends SessionState {
       const offset = addr & 3;
       const words = Math.ceil((offset + data.byteLength) / 4);
       if (words > 2040) {
-        for (let at = 0; at < data.byteLength; at += 8156)
-          await this.writeMemory((addr >>> 0) + at, data.subarray(at, at + 8156));
+        for (let at = 0; at < data.byteLength; at += 8156) {
+          checkTarget();
+          await this.writeMemory(addr + at, data.subarray(at, at + 8156));
+        }
         return;
       }
       let bytes = new Uint8Array(words * 4);
@@ -929,16 +1019,16 @@ export abstract class RiscvDebug extends SessionState {
         const current = await this.request(
           ProbeXTunnel.ArmCoreSight,
           ProbeXArmOp.MEM_READ,
-          buildArmMemReadPayload(active.clockHz, aligned, words, this.armAp())
+          buildArmMemReadPayload(active.clockHz, aligned, words, checkTarget())
         );
-        if (current.payload.byteLength < words * 4) throw new Error('Short ARM read-modify-write reply');
+        if (current.payload.byteLength !== words * 4) throw new Error('Short ARM read-modify-write reply');
         bytes.set(current.payload.subarray(0, words * 4));
       }
       bytes.set(data, offset);
       await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.MEM_WRITE,
-        buildArmMemWritePayload(active.clockHz, aligned, bytes, this.armAp())
+        buildArmMemWritePayload(active.clockHz, aligned, bytes, checkTarget())
       );
       return;
     }
@@ -1034,19 +1124,12 @@ export abstract class RiscvDebug extends SessionState {
         token: id,
       });
       if (engine) { await engine; return; }
-      const result = await this.request(
-        ProbeXTunnel.ArmCoreSight,
-        ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({
-          action: 7,
-          ap: this.armAp(),
-          clockHz: active.clockHz,
-          token: id,
-          argument: (addr & ~1) >>> 0,
-          extraArg: 0,
-        })
-      );
-      parseArmNativeDebugResponse(result.payload, 7);
+      const ap = this.armAp();
+      const tokens = this.webBreakpoints.get(ap) ?? new Map<number, number>();
+      if (tokens.has(id)) await this.removeBreakpoint(id);
+      const receipt = await this.webArmCommand(7, (addr & ~1) >>> 0);
+      tokens.set(id, receipt.token);
+      this.webBreakpoints.set(ap, tokens);
       return;
     }
     await this.installRvTrigger('bp:' + id, addr, 4, 0);
@@ -1092,12 +1175,11 @@ export abstract class RiscvDebug extends SessionState {
     if (active.arch === 'ARM_CORTEX_M') {
       const engine = this.desktopCortexDebug<Record<string, unknown>>('remove_breakpoint', { token: id });
       if (engine) { await engine; return; }
-      const result = await this.request(
-        ProbeXTunnel.ArmCoreSight,
-        ProbeXArmOp.NATIVE_DEBUG,
-        buildArmNativeDebugPayload({ action: 8, ap: this.armAp(), clockHz: active.clockHz, token: id })
-      );
-      parseArmNativeDebugResponse(result.payload, 8);
+      const tokens = this.webBreakpoints.get(this.armAp());
+      const installed = tokens?.get(id);
+      if (installed === undefined) return;
+      await this.webArmCommand(8, installed);
+      tokens!.delete(id);
       return;
     }
     await this.removeRvTrigger('bp:' + id);
@@ -1142,23 +1224,26 @@ export abstract class RiscvDebug extends SessionState {
             : `当前 Cortex-M 内核仅提供 ${watchpointSlots} 个 DWT 数据观察点`,
         );
       }
-      const demcr = await this.armWord(0xe000edfc);
-      if (!(demcr & (1 << 24))) await this.armWriteWord(0xe000edfc, demcr | (1 << 24));
-      const count = (await this.armWord(0xe0001000)) >>> 28;
-      if (slot >= count) throw Error('DWT comparator unavailable');
       const key = (this.armAp() << 8) | slot;
       if (this.armWatches.has(key)) await this.removeWatchpoint(slot);
-      const base = 0xe0001020 + slot * 16;
-      const original = await this.armWord(base + 8);
-      if (original & 15) throw Error('DWT comparator is already in use');
-      const v8 = engine?.architecture.replaceAll('-', '').startsWith('armv8') ?? false;
-      const before = [await this.armWord(base), v8 ? 0 : await this.armWord(base + 4), original];
-      const mask = Math.log2(size);
-      const fn = v8
-        ? (mask << 10) | 0x10 | (access === 'read' ? 6 : access === 'write' ? 5 : 4)
-        : access === 'read' ? 5 : access === 'write' ? 6 : 7;
-      this.armWatches.set(key, { address: addr >>> 0, mask, fn, before, v8 });
       try {
+        const demcr = await this.armWord(0xe000edfc);
+        if (!(demcr & (1 << 24))) {
+          this.watchTraceEnabled.add(this.armAp());
+          await this.armWriteWord(0xe000edfc, demcr | (1 << 24));
+        }
+        const count = (await this.armWord(0xe0001000)) >>> 28;
+        if (slot >= count) throw Error('DWT comparator unavailable');
+        const base = 0xe0001020 + slot * 16;
+        const original = await this.armWord(base + 8);
+        if (original & 15) throw Error('DWT comparator is already in use');
+        const v8 = engine?.architecture.replaceAll('-', '').startsWith('armv8') ?? false;
+        const before = [await this.armWord(base), v8 ? 0 : await this.armWord(base + 4), original];
+        const mask = Math.log2(size);
+        const fn = v8
+          ? (mask << 10) | 0x10 | (access === 'read' ? 6 : access === 'write' ? 5 : 4)
+          : access === 'read' ? 5 : access === 'write' ? 6 : 7;
+        this.armWatches.set(key, { address: addr >>> 0, mask, fn, before, v8 });
         if (!v8) {
           await this.armWriteWord(base + 4, mask);
           if (await this.armWord(base + 4) !== mask) throw Error('Unsupported DWT mask');
@@ -1168,7 +1253,12 @@ export abstract class RiscvDebug extends SessionState {
         await this.armWriteWord(base + 8, fn);
         if (((await this.armWord(base + 8)) & (v8 ? 0xc3f : 15)) !== fn) throw Error('DWT configuration rejected');
       } catch (error) {
-        await this.removeWatchpoint(slot);
+        try {
+          if (this.armWatches.has(key)) await this.removeWatchpoint(slot);
+          else await this.releaseWatchTrace();
+        } catch (cleanup) {
+          throw new AggregateError([error, cleanup], 'DWT setup and rollback failed', { cause: cleanup });
+        }
         throw error;
       }
       return;
@@ -1212,6 +1302,7 @@ export abstract class RiscvDebug extends SessionState {
         throw Error('DWT restore failed');
       }
       this.armWatches.delete(key);
+      await this.releaseWatchTrace();
       return;
     }
 

@@ -94,7 +94,7 @@ test('Cortex-M WebUSB AP changes follow the firmware wire format and require a v
   for (const kind of [Link.ArmSwd, Link.ArmJtag]) {
     const { client, sent, reply } = mockCortexSession(kind);
     const selecting = client.selectTargetCore(3);
-    await Promise.resolve(); // clearArmWatches before issuing DP SELECT
+    await new Promise(resolve => setTimeout(resolve, 0)); // wait for debug point cleanup
     const request = sent[0]!;
     assert.equal(request.tunnelId, ProbeXTunnel.ArmCoreSight);
     assert.equal(request.opcode, ProbeXArmOp.TRANSFER_SWD);
@@ -105,7 +105,7 @@ test('Cortex-M WebUSB AP changes follow the firmware wire format and require a v
     await selecting;
     assert.equal(client.getActiveCoreIndex(), 3);
     const rejected = assert.rejects(client.selectTargetCore(0), /not acknowledged/);
-    await Promise.resolve();
+    await new Promise(resolve => setTimeout(resolve, 0));
     reply(sent[1]!, Uint8Array.of(0, 0, 0, 0));
     await rejected;
     assert.equal(client.getActiveCoreIndex(), 3);
@@ -116,7 +116,7 @@ test('Cortex-M Scope pins AP3 and ignores stale data, errors and final frames ac
   const { client, sent, streamDepth, batches, errors, reply } = mockCortexSession();
   const regions = [{ addr: 0x20000000, bytes: 4 }];
   const select = client.selectTargetCore(3);
-  await Promise.resolve();
+  await new Promise(resolve => setTimeout(resolve, 0));
   reply(sent[0]!, Uint8Array.of(1, 0, 0, 0));
   await select;
   await client.startPeriodicSampling(regions, 250);
@@ -197,4 +197,243 @@ test('Cortex-M Scope discards ownership on peripheral and wire session resets', 
   assert.equal(client.getSession()?.activeTransport, null);
   assert.deepEqual(errors, ['ProbeX SESSION_FAULT (LENGTH_MISMATCH). Disconnect and reconnect.']);
   assert.equal(streamDepth.at(-1), false);
+});
+test('WebUSB restores owned breakpoints before DP SELECT', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const receipt = (action: number) => {
+    const ok = new Uint8Array(32);
+    ok[0] = action;
+    ok.set(sent.at(-1)!.payload.slice(8, 12), 4);
+    reply(sent.at(-1)!, ok);
+  };
+  const install = client.installBreakpoint(0x8000100, 12);
+  await Promise.resolve();
+  receipt(7);
+  await install;
+  const sw = client.selectTargetCore(3);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual([...sent[0]!.payload.slice(16)], [1, 0, 2, 0]);
+  assert.equal(sent[0]!.payload[8], 1);
+  assert.equal(sent[1]!.payload[0], 8);
+  assert.equal(sent[1]!.payload[1], 0);
+  assert.equal(sent[1]!.payload[8], 2);
+  assert.equal(sent[1]!.payload[12], 1);
+  receipt(8);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(sent[2]!.opcode, ProbeXArmOp.TRANSFER_SWD);
+  reply(sent[2]!, Uint8Array.of(1, 0, 0, 0));
+  await sw;
+});
+
+test('failed AP status sync rolls back AP or invalidates transport', async () => {
+  const { client } = mockCortexSession();
+  Object.assign(client, { desktopCortexDebug: async (action: string, args: { ap: number }) => {
+    if (action === 'status' && args.ap === 3) throw Error('status failed');
+    return {};
+  }});
+  await assert.rejects(client.selectTargetCore(3));
+  if (client.getSession()?.activeTransport) assert.equal(client.getActiveCoreIndex(), 0);
+});
+
+test('unavailable watchpoint does not leave trace enabled', async () => {
+  const { client } = mockCortexSession();
+  const mem = new Map<number, number>();
+  Object.assign(client, {
+    armWord: async (a: number) => mem.get(a) ?? 0,
+    armWriteWord: async (a: number, v: number) => mem.set(a, v),
+  });
+  await assert.rejects(client.installWatchpoint(0x20000000, 4, 'write'));
+  assert.equal(mem.get(0xe000edfc) ?? 0, 0);
+});
+
+test('DWT preserves other DEMCR bits and shares TRCENA with other slots and SWO', async () => {
+  for (const swo of [false, true]) {
+    const { client } = mockCortexSession();
+    const demcr = 0xe000edfc;
+    const mem = new Map([[demcr, 2], [0xe0001000, 2 << 28]]);
+    Object.assign(client, {
+      armWord: async (a: number) => mem.get(a) ?? 0,
+      armWriteWord: async (a: number, v: number) => mem.set(a, v),
+    });
+    await client.installWatchpoint(0x20000000, 4, 'write', 0);
+    await client.installWatchpoint(0x20000004, 4, 'read', 1);
+    await client.removeWatchpoint(0);
+    assert.equal(mem.get(demcr), 0x1000002);
+    if (swo) client['retainSwoTrace']();
+    await client.removeWatchpoint(1);
+    assert.equal(mem.get(demcr), swo ? 0x1000002 : 2);
+  }
+});
+
+test('AP rollback failure blocks further operations until reconnect', async () => {
+  const { client } = mockCortexSession();
+  const calls: number[] = [];
+  const debug = client['desktopCortexDebug'].bind(client);
+  Object.assign(client, { desktopCortexDebug: async (action: string, args?: { ap: number }) => {
+    if (action === 'select_ap') calls.push(args!.ap);
+    if (action === 'status') throw Error('no status');
+  }});
+  await assert.rejects(client.selectTargetCore(3), /reconnect/);
+  assert.deepEqual(calls, [3, 0]);
+  assert.equal(client.getSession()?.reconnectRequired, true);
+  assert.throws(() => debug('status'), /reconnect/);
+});
+
+test('WebUSB SNAPSHOT, HALT, RESUME and STEP follow firmware actions and one-shot tokens', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  for (const [action, token, run] of [
+    [1, 0, () => client.pollTargetHalted()],
+    [2, 1, () => client.halt()],
+    [4, 2, () => client.step()],
+    [3, 3, () => client.resume()],
+  ] as const) {
+    const pending = run();
+    const frame = sent.at(-1)!;
+    assert.equal(frame.opcode, ProbeXArmOp.NATIVE_DEBUG);
+    assert.equal(frame.payload[0], action);
+    assert.equal(frame.payload[8], token);
+    const result = new Uint8Array(32);
+    result[0] = action;
+    result[3] = action === 3 ? 4 : 12;
+    result[4] = token;
+    if (action !== 3) result[18] = 2;
+    reply(frame, result);
+    await pending;
+  }
+});
+
+test('connect under reset releases the physical pin after a failed attach', async () => {
+  const { client } = mockCortexSession();
+  const operations: number[][] = [];
+  Object.assign(client, {
+    validateLink() {}, releaseTransport: async () => {},
+    attachTransport: async () => { throw Error('attach failed'); },
+    request: async (_: number, op: number, payload: Uint8Array) => {
+      assert.equal(op, ProbeXArmOp.NRESET);
+      operations.push([...payload]);
+      return { payload: Uint8Array.of(Number(payload[0] === 1)) };
+    },
+  });
+  client.getSession()!.transports = [];
+  await assert.rejects(client.connectUnderReset(Link.ArmSwd, 1_000_000), /attach failed/);
+  assert.deepEqual(operations, [[1], [2]]);
+});
+
+test('WebUSB reset checks SYSRESETREQ evidence and restores DEMCR without stepping', async () => {
+  const { client } = mockCortexSession();
+  const words = new Map([[0xe000edfc, 0x1000002]]);
+  Object.assign(client, {
+    armWord: async (addr: number) => words.get(addr) ?? 0,
+    armWriteWord: async (addr: number, value: number) => {
+      if (addr === 0xe000ed0c) words.set(0xe000edf0, 1 << 25);
+      words.set(addr, value);
+    },
+    halt: async () => ({ pc: 0x8000020 }),
+  });
+  assert.equal((await client.resetHalt()).pc, 0x8000020);
+  assert.equal(words.get(0xe000ed0c), 0x05fa0004);
+  assert.equal(words.get(0xe000edfc), 0x1000002);
+});
+
+test('ARM RTT rejects channel wrap, truncated reads and partial writes without retry', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const address = 0x20000100;
+  await assert.rejects(client.writeRttDown(address, 'x', 16), /channel/);
+  await assert.rejects(client.pollRttUp(address + 1), /control block/);
+  await assert.rejects(client.writeRttDown(address, 'x'.repeat(8168)), /length/);
+  assert.equal(sent.length, 0);
+  const receipt = new Uint8Array(12);
+  receipt[0] = 1;
+  const read = client.pollRttUp(address, 15);
+  assert.equal(sent[0]!.payload[11], 15);
+  reply(sent[0]!, receipt);
+  await assert.rejects(read, /read length/);
+  const write = client.writeRttDown(address, '中', 15);
+  assert.equal(sent[1]!.payload[11], 0x8f);
+  reply(sent[1]!, receipt);
+  await assert.rejects(write, /short write: 1\/4/);
+  assert.equal(sent.length, 2);
+  const full = client.writeRttDown(address, '中');
+  receipt[0] = 4;
+  reply(sent[2]!, receipt);
+  await full;
+});
+
+test('ARM sampling rejects excess regions and never publishes partial or wrong-width frames', async () => {
+  const { client, sent, reply, batches, errors } = mockCortexSession();
+  const region = { addr: 0x20000000, bytes: 4 };
+  for (const regions of [[], Array(17).fill(region), [{ ...region, bytes: 4092 }],
+    [{ addr: 0xfffffffc, bytes: 8 }], [{ ...region, bytes: 2 }]]) {
+    await assert.rejects(client.startPeriodicSampling(regions), /sampling/);
+  }
+  assert.equal(sent.length, 0);
+  await client.startPeriodicSampling([region]);
+  const payload = new Uint8Array(32);
+  const view = new DataView(payload.buffer);
+  view.setUint32(0, 1000000, true);
+  view.setUint16(4, 4, true);
+  view.setUint16(8, 2, true);
+  client.receive({ ...sent[0]!, flags: ProbeXFlags.STREAM_MORE, payload });
+  await Promise.resolve();
+  assert.equal(sent[1]!.payload.length, 0);
+  reply(sent[1]!);
+  await client.stopPeriodicSampling();
+  await client.startPeriodicSampling([{ ...region, bytes: 8 }]);
+  view.setUint16(8, 1, true);
+  client.receive({ ...sent[2]!, flags: ProbeXFlags.STREAM, payload });
+  assert.equal(errors.length, 2);
+  assert.equal(batches.length, 0);
+  assert.equal(client.getSession()?.streaming, false);
+});
+
+test('Cortex memory never wraps invalid addresses or writes a partial word to a different AP', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  for (const addr of [-1, 0.5, NaN, 0xffffffff, 0x100000000]) {
+    await assert.rejects(client.readMemory(addr, 2), /read range/);
+    await assert.rejects(client.writeMemory(addr, new Uint8Array(2)), /write range/);
+  }
+  assert.equal(sent.length, 0);
+  const write = client.writeMemory(0x20000001, Uint8Array.of(0x55));
+  assert.equal(sent[0]!.opcode, ProbeXArmOp.MEM_READ);
+  const change = client.selectTargetCore(3);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  reply(sent[1]!, Uint8Array.of(1, 0, 0, 0));
+  await change;
+  reply(sent[0]!, new Uint8Array(4));
+  await assert.rejects(write, /target changed/);
+  assert.equal(sent.length, 2);
+});
+
+test('Cortex split reads stop if the original transport is replaced', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const read = client.readMemory(0x20000000, 8192);
+  client.setAttachedArm();
+  reply(sent[0]!, new Uint8Array(8160));
+  await assert.rejects(read, /target changed/);
+  assert.equal(sent.length, 1);
+});
+
+test('failed WebUSB installation retains the dirty point ID until firmware confirms cleanup', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const receipt = (action: number, token: number, status: number, detail: number) => {
+    const bytes = new Uint8Array(32);
+    bytes.set([action, status, 0, 4, token]);
+    bytes[28] = detail;
+    reply(sent.at(-1)!, bytes);
+  };
+  const install = client.installBreakpoint(0x8000100, 42);
+  receipt(7, 1, 1, 1);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(sent[1]!.payload[0], 8);
+  assert.equal(sent[1]!.payload[12], 1);
+  receipt(8, 2, 1, 1);
+  await assert.rejects(install, /cleanup pending/);
+  const cleanup = client.clearCortexDebugPoints();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(sent[2]!.payload[0], 8);
+  assert.equal(sent[2]!.payload[12], 1);
+  receipt(8, 3, 0, 1);
+  await cleanup;
+  await client.clearCortexDebugPoints();
+  assert.equal(sent.length, 3);
 });

@@ -568,6 +568,7 @@ enum ArmPoint {
 async fn arm_prepare_point(
     usb: &impl Target,
     (kind, addr, size): Point,
+    trace_owned: &mut bool,
 ) -> Result<ArmPoint, String> {
     if kind <= 1 {
         if !matches!(size, 2 | 4) {
@@ -606,6 +607,7 @@ async fn arm_prepare_point(
     }
     let demcr = arm_read_u32(usb, 0xe000_edfc).await?;
     if demcr & (1 << 24) == 0 {
+        *trace_owned = true;
         arm_write_u32(usb, 0xe000_edfc, demcr | (1 << 24)).await?;
     }
     let v2 = usb.arm_config().is_some_and(|cfg| cfg.dwt_v2);
@@ -748,13 +750,14 @@ struct ArmPointRecord {
 
 #[derive(Clone)]
 pub(crate) struct ArmRecovery {
+    trace_owned: bool,
     pub(crate) arm: ArmGdb,
     points: HashMap<Point, ArmPointRecord>,
 }
 
 impl ArmRecovery {
     pub(crate) fn count(&self) -> usize {
-        self.points.len()
+        self.points.len() + usize::from(self.trace_owned && self.points.is_empty())
     }
 
     pub(crate) fn ap(&self) -> u8 {
@@ -772,16 +775,19 @@ impl ArmRecovery {
             recovering: true,
         };
         let mut ctx = GdbSessionContext {
+            trace_owned: self.trace_owned,
             arm_points: std::mem::take(&mut self.points),
             ..Default::default()
         };
         ctx.clean_points(&target).await;
+        self.trace_owned = ctx.trace_owned;
         self.points = ctx.arm_points;
     }
 }
 
 #[derive(Default)]
 struct GdbSessionContext {
+    trace_owned: bool,
     rv_points: HashMap<(u8, u32, u32), Vec<u8>>,
     arm_points: HashMap<Point, ArmPointRecord>,
     awaiting_stop: bool,
@@ -794,7 +800,30 @@ struct GdbSessionContext {
 }
 
 impl GdbSessionContext {
+    fn trace_cleanup_pending(&self) -> bool {
+        self.trace_owned
+            && !self
+                .arm_points
+                .values()
+                .any(|r| matches!(r.point, ArmPoint::Dwt { .. }))
+    }
+
+    async fn release_trace(&mut self, usb: &impl Target) -> Result<(), String> {
+        if self.trace_cleanup_pending() {
+            let demcr = arm_read_u32(usb, 0xe000_edfc).await?;
+            arm_write_u32(usb, 0xe000_edfc, demcr & !(1 << 24)).await?;
+            if arm_read_u32(usb, 0xe000_edfc).await? & (1 << 24) != 0 {
+                return Err("DEMCR restore failed".into());
+            }
+            self.trace_owned = false;
+        }
+        Ok(())
+    }
+
     fn arm_recovery_required(&self) -> bool {
+        if self.trace_cleanup_pending() {
+            return true;
+        }
         self.arm_points.values().any(|point| !point.confirmed)
     }
 
@@ -805,7 +834,7 @@ impl GdbSessionContext {
             record.confirmed = false;
         }
         self.rv_points.retain(|_, remove| !remove.is_empty());
-        if (!self.rv_points.is_empty() || !self.arm_points.is_empty())
+        if (self.trace_owned || !self.rv_points.is_empty() || !self.arm_points.is_empty())
             && (!usb.current().await
                 || (!matches!(usb.control(6).await, Ok(true))
                     && !matches!(usb.control(1).await, Ok(true))))
@@ -822,7 +851,9 @@ impl GdbSessionContext {
                 self.rv_points.remove(&key);
             }
         }
-        self.arm_points.is_empty() && self.rv_points.is_empty()
+        self.release_trace(usb).await.is_ok()
+            && self.arm_points.is_empty()
+            && self.rv_points.is_empty()
     }
 
     async fn stop_reply(&self, usb: &impl Target, signal: u8) -> String {
@@ -1127,10 +1158,14 @@ async fn handle_gdb_command(
                     return "E0E".into();
                 }
                 ctx.arm_points.remove(&key);
-                return "OK".into();
             }
             if !install {
-                return "OK".into();
+                return if ctx.release_trace(usb).await.is_ok() {
+                    "OK"
+                } else {
+                    "E0E"
+                }
+                .into();
             }
             if ctx.arm_recovery_required() {
                 return "E0E".into();
@@ -1138,7 +1173,8 @@ async fn handle_gdb_command(
             if kind <= 1 && ctx.arm_points.keys().any(|(k, a, _)| *k <= 1 && *a == addr) {
                 return "E0E".into();
             }
-            let Ok(point) = arm_prepare_point(usb, key).await else {
+            let Ok(point) = arm_prepare_point(usb, key, &mut ctx.trace_owned).await else {
+                let _ = ctx.release_trace(usb).await;
                 return "E0E".into();
             };
             ctx.arm_points.insert(
@@ -1151,6 +1187,7 @@ async fn handle_gdb_command(
             if point.apply(usb, addr, true).await.is_err() {
                 if point.apply(usb, addr, false).await.is_ok() {
                     ctx.arm_points.remove(&key);
+                    let _ = ctx.release_trace(usb).await;
                 }
                 return "E0E".into();
             }
@@ -1446,9 +1483,10 @@ async fn serve_session(
         }
     }
     let clean = ctx.clean_points(usb).await;
-    if !ctx.arm_points.is_empty() {
+    if ctx.trace_owned || !ctx.arm_points.is_empty() {
         if let Some(arm) = usb.arm_config() {
             usb.retain_arm_recovery(ArmRecovery {
+                trace_owned: ctx.trace_owned,
                 arm,
                 points: ctx.arm_points,
             })
@@ -1458,6 +1496,7 @@ async fn serve_session(
     clean && !ctx.flash_failed
 }
 
+#[allow(clippy::too_many_arguments)] // Named Tauri IPC fields for both architectures.
 #[tauri::command]
 pub async fn probex_gdb_server_start(
     flash: Option<hpm_vflash::Request>,

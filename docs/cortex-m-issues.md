@@ -122,3 +122,30 @@
 - 真实目标上的 Reset-Halt `DHCSR.S_RESET_ST` 时序与多 AP 切换后的外设状态恢复。
 
 这些项目缺少硬件、固件与厂商包，按 P2 要求保留 `model` / `catalog` / “待实板”标记，未写入已验证记录。
+
+## 2026-12-20 合入 main 后的复核
+
+分支基线为 `880f43f`，同步到 `main` 的 `f5bceec`。下表记录代码检查和自动回归覆盖的范围。WebUSB 报文与 `probex-firmware` 的 `027136d` 中 `tunnel_arm_native.c` 和 `tunnel_arm.c` 对照过。固件须启用 ARM native debug 才能执行相应操作。
+
+| 路径 | 检查结果与预期行为 | 回归位置 |
+| --- | --- | --- |
+| 多 AP | 新 AP 状态同步完成后才更新客户端索引。回滚也失败时要求重连。 | `tests/armProtocolVectors.test.ts` |
+| WebUSB 执行断点 | 安装操作的事务序号标识断点。移除时发送新序号，参数指向原序号，切核前先移除旧 AP 上的断点。 | `tests/armProtocolVectors.test.ts` |
+| Fault Inspector | 手动与自动诊断共用异常栈帧读取逻辑。无法确认 EXC_RETURN、RAM 边界或帧布局时保留 SCB 证据，故障 PC、LR 和 SP 为空。 | `tests/armExceptionFrames.test.ts` |
+| DWT 与 GDB | 只撤销本次设置的 TRCENA，保留其他位。覆盖无空闲比较器、多个观察点、已有跟踪和清理重试。 | `tests/armProtocolVectors.test.ts`、`src-tauri/src/gdb_server/replay.rs` |
+| 异常步出 | 拒绝把 EXC_RETURN 或 FNC_RETURN 当作临时断点地址。 | `tests/armExceptionFrames.test.ts` |
+| 复位与连接 | DFSR 写失败时仍尝试恢复 DEMCR。nRST 请求体为一个字节，连接失败后仍请求释放。WebUSB 复位使用 SYSRESETREQ 并检查复位证据。 | `src-tauri/src/cortex_engine/tests/mock_hil.rs`、`tests/armProtocolVectors.test.ts` |
+| SWO | 每个 ITM 端口单独保存 UTF-8 解码状态，流重置时清空。 | `tests/swoCapture.test.ts` |
+| RTOS | 用 SP 和 xPSR 区分线程与异常处理现场。越界 SP 不参与栈展开，异常处理期间避免将 MSP 当成任务 SP。 | `tests/armExceptionFrames.test.ts` |
+| DFP 下载 | 检查主 AP 约束、清理断点期间的会话变化、RAM 回读及保持暂停行为。 | `tests/workbench.test.ts` |
+| RTT | 检查控制块和通道范围，拒绝截断上行包。下行部分写入报告确认字节数，避免重发已有内容。 | `tests/armProtocolVectors.test.ts` |
+| Scope | 检查 16 个区域和 4096 字节记录槽限制。宽度不符和截断帧不发布，连续流请求停止。 | `tests/armProtocolVectors.test.ts` |
+| 内存 | 拒绝 32 位地址回绕。分段传输和非对齐读改写期间核对 AP 与连接。 | `tests/armProtocolVectors.test.ts` |
+| ARM GDB | GNU GDB 连接模拟目标，验证多线程寄存器、FPB、DWT、单步及分离。 | `src-tauri/src/gdb_server/replay.rs` |
+
+### 仍需验证的边界
+
+- 多点 SWD 的 TARGETSEL 已传递给 DFP 编程序列。普通连接和编程后重新连接走单独的 SWD probe 路径，当前请求只包含时钟。需用多点目标确认选中的 DP 在两条路径上一致。
+- 普通界面下载和 MCP 的 RAM 载入路径不同。`programCurrentElf` 的 `ramOnly` 分支执行 RAM 写入和回读，普通确认下载会调用 DFP 引擎。应使用同一 RAM ELF 分别验证下载目的地、最终 PC 和是否运行。
+- TrustZone 安全态与非安全态的栈指针读取、附加状态签名和嵌套异常仅有模型覆盖。处理函数修改 MSP 或 LR 后，可能无法从当前寄存器确定原始栈帧。
+- GNU GDB 回放覆盖 RV32 和 ARM 模拟目标。仍需连接真实 Cortex-M 板，验证硬件停机及比较器恢复。

@@ -424,7 +424,7 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
     }
 
     if (req.opcode === ProbeXArmOp.NRESET) {
-      this.ok(req, new Uint8Array([0]));
+      this.ok(req, Uint8Array.of(Number(req.payload[0] === 1)));
       return;
     }
 
@@ -466,9 +466,9 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
       const dvIn = new DataView(req.payload.buffer, req.payload.byteOffset, req.payload.byteLength);
       const action = dvIn.getUint8(0);
       const token = dvIn.getUint32(8, true);
-      if (action === 1) {
+      if (action === 2) {
         this.virtualHalted = true;
-      } else if (action === 2) {
+      } else if (action === 3) {
         // Check if target is launching a CMSIS .FLM RAM stub with LR -> BKPT #0 (0xBE00) in SRAM
         const curSnap = sim.getSnapshot();
         const getReg = (name: string) =>
@@ -507,11 +507,8 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
         } else {
           this.virtualHalted = false;
         }
-      } else if (action === 3) {
-        sim.step('inst', []);
-        this.virtualHalted = true;
       } else if (action === 4) {
-        sim.reset();
+        sim.step('inst', []);
         this.virtualHalted = true;
       }
       const nextSnap = sim.getSnapshot();
@@ -521,12 +518,12 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
       dv.setUint8(0, action);
       dv.setUint8(1, 0);
       dv.setUint8(2, 0);
-      dv.setUint8(3, 0);
+      dv.setUint8(3, isHalted ? 12 : 4);
       dv.setUint32(4, token, true);
       dv.setUint32(8, 0x410fc241, true); // Cortex-M4 r0p1 CPUID
       dv.setUint32(12, 1, true);
       dv.setUint32(16, isHalted ? 0x00020003 : 0x00000001, true); // DHCSR (bit17 S_HALT)
-      dv.setUint32(20, action === 3 ? 0x00000001 : 0x00000002, true); // DFSR
+      dv.setUint32(20, action === 4 ? 0x00000001 : 0x00000002, true); // DFSR
       dv.setUint32(24, nextSnap.pc >>> 0, true);
       dv.setUint32(28, 0, true);
       this.ok(req, p);

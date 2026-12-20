@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { readArmFaultFrame } from '../engine/armFaultFrame';
 import { asyncCallback } from '../engine/asyncCallback';
 import { matchesPoint } from '../engine/sourceBreakpoints';
 import { stopLabel } from '../engine/codeNavigation';
@@ -168,33 +169,12 @@ function observeSession() {
           const faultRegs = await client.readFaultRegisters();
           if (faultRegs.arch === 'ARM_CORTEX_M') {
             if ((faultRegs.cfsr | faultRegs.hfsr | (faultRegs.sfsr ?? 0)) !== 0) {
-              const report = decodeArmFault(
-                {
-                  hfsr: faultRegs.hfsr,
-                  cfsr: faultRegs.cfsr,
-                  mmfar: faultRegs.mmfar,
-                  bfar: faultRegs.bfar,
-                  shcsr: faultRegs.shcsr,
-                  dfsr: faultRegs.dfsr,
-                  afsr: faultRegs.afsr,
-                  sfsr: faultRegs.sfsr,
-                  sfar: faultRegs.sfar,
-                  currentSecurity: faultRegs.currentSecurity,
-                  excReturn: regs.LR ?? 0xfffffffd,
-                  stackedFrame: {
-                    r0: regs.R0 ?? 0,
-                    r1: regs.R1 ?? 0,
-                    r2: regs.R2 ?? 0,
-                    r3: regs.R3 ?? 0,
-                    r12: regs.R12 ?? 0,
-                    lr: regs.LR ?? 0,
-                    pc: st.pc ?? regs.PC ?? lastSnap.pc,
-                    xpsr: regs.xPSR ?? 0x01000000,
-                    sp: regs.SP ?? 0,
-                  },
-                },
-                { elf, rtos: lastSnap.rtos, capturedAtMs: Date.now() }
-              );
+              if (!current()) return;
+              const frame = await readArmFaultFrame(client, regs, faultRegs);
+              if (!current()) return;
+              const report = decodeArmFault({ ...faultRegs, ...frame }, {
+                elf, rtos: lastSnap.rtos, capturedAtMs: Date.now(),
+              });
               useDebugStore.getState().setHardwareFaultReport(report);
               useDebugStore.getState().setStatus('fault');
               return;

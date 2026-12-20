@@ -40,6 +40,7 @@ import { RequestQueue } from './requestQueue';
 export abstract class SessionState extends RequestQueue {
   abstract releaseTransport(): Promise<void>;
   abstract supportsCapture(action: CaptureAction): boolean;
+  protected abstract forgetCortexPoints(): void;
   protected abstract supportsPast(): boolean;
 
   protected activeCoreIndex = 0;
@@ -53,7 +54,7 @@ export abstract class SessionState extends RequestQueue {
       this.session = { ...this.session, reconnectRequired: true };
       this.callbacks.onSessionUpdate(this.session);
     }
-    return Error('Temporary breakpoint cleanup unconfirmed. Disconnect and reconnect. ' + String(error));
+    return Error((error instanceof AggregateError ? error.message : 'Temporary breakpoint cleanup unconfirmed') + '. Disconnect and reconnect. ' + String(error));
   }
 
   protected configPending?: Promise<void>;
@@ -167,6 +168,7 @@ export abstract class SessionState extends RequestQueue {
       (reason) => {
         this.rejectAllPending(new Error(reason || 'Transport disconnected'));
         this.resetPeriodicStream();
+        this.forgetCortexPoints();
         this.session = null;
         this.callbacks.onSessionUpdate(null);
         this.callbacks.onDisconnected(reason);
@@ -258,6 +260,7 @@ export abstract class SessionState extends RequestQueue {
       this.rejectAllPending(new Error('Client closed'));
       this.resetPeriodicStream();
       this.session = null;
+      this.forgetCortexPoints();
       this.rvTriggers.clear();
       try {
         await this.transport.close();

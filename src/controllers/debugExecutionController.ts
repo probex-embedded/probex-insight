@@ -28,7 +28,7 @@ import { canReadSvdRegister, canWriteSvdRegister, extractFieldValue } from '../e
 import { decodeArmFault, decodeRiscvFault } from '../engine/faultEngine';
 import { stopLabel } from '../engine/codeNavigation';
 import { hardwareFrames } from '../engine/nativeDebug';
-import { classifyArmExceptionReturn } from '../engine/stackUnwinder';
+import { armFrameStack, armUnwindContext, readArmFaultFrame } from '../engine/armFaultFrame';
 import { findArmStoreWriter } from '../engine/armStoreEvidence';
 import { targetProfile } from '../engine/targetProfile';
 import { readHardwareRtosSnapshot, readPausedContexts, type HaltedTaskReader, type RtosWalkEvidence } from '../engine/hardwareRtosParser';
@@ -225,28 +225,6 @@ export function watchedSpans(live = false) {
     else spans.push(range);
   }
   return spans.slice(0,10);
-}
-
-function armUnwindContext(chip: string) {
-  const profile = targetProfile(chip).cortexEngine;
-  return profile && {
-    armv8m: profile.architecture.replaceAll('-', '').startsWith('armv8'),
-    trustZone: profile.trustZone === 'optional' || profile.trustZone === 'yes',
-  };
-}
-
-async function armFrameStack(
-  client: ProbeXSessionClient, regs: Record<string, number>, context: ReturnType<typeof armUnwindContext>,
-) {
-  const sp = (regs.SP ?? regs.sp ?? 0) >>> 0;
-  const excReturn = (regs.LR ?? regs.lr ?? 0) >>> 0;
-  const frame = classifyArmExceptionReturn(excReturn, context);
-  if (frame !== 'basic' && frame !== 'extended-fpu') return sp;
-  const process = !!(excReturn & 4);
-  if (context?.armv8m && context.trustZone) {
-    return client.armStackBank(!!(excReturn & 0x40), process).catch(() => 0);
-  }
-  return process ? regs.PSP ?? 0 : regs.MSP ?? sp;
 }
 
 export async function syncHardwareSnapshotOnHalt(
@@ -570,10 +548,13 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
         const session = useSessionStore.getState();
         const capture = !session.gdbServerStatus.running
           ? await client.tryObCapture('reset') : undefined;
+        const arm = client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M';
+        if (arm) await client.clearCortexDebugPoints();
         const res = capture ? { pc: capture.registers[32] } : await client.resetHalt();
         if (!current()) return;
         dbg.setStatus('halted');
         clearTemporaryBreakpoints();
+        if (arm) await restoreHardwareDebugResources(client);
         await syncHardwareSnapshotOnHalt(client, res.pc, capture ?? undefined, 'reset');
       } else if (action === 'read-regs') {
         await syncHardwareSnapshotOnHalt(client);
@@ -590,33 +571,13 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
         const f = await client.readFaultRegisters();
         const curSnap = telemetryBus.snapshotCache.getSnapshot();
         if (f.arch === 'ARM_CORTEX_M') {
-          const report = decodeArmFault(
-            {
-              hfsr: f.hfsr,
-              cfsr: f.cfsr,
-              mmfar: f.mmfar,
-              bfar: f.bfar,
-              shcsr: f.shcsr,
-              dfsr: f.dfsr,
-              afsr: f.afsr,
-              sfsr: f.sfsr,
-              sfar: f.sfar,
-              currentSecurity: f.currentSecurity,
-              excReturn: 0xfffffffd,
-              stackedFrame: {
-                r0: curSnap.registers.find((r) => r.name === 'R0')?.value ?? 0,
-                r1: curSnap.registers.find((r) => r.name === 'R1')?.value ?? 0,
-                r2: curSnap.registers.find((r) => r.name === 'R2')?.value ?? 0,
-                r3: curSnap.registers.find((r) => r.name === 'R3')?.value ?? 0,
-                r12: curSnap.registers.find((r) => r.name === 'R12')?.value ?? 0,
-                lr: curSnap.registers.find((r) => r.name === 'LR')?.value ?? 0,
-                pc: curSnap.pc,
-                xpsr: curSnap.registers.find((r) => r.name === 'xPSR')?.value ?? 0x01000000,
-                sp: curSnap.registers.find((r) => r.name === 'SP')?.value ?? 0,
-              },
-            },
-            { elf, rtos: curSnap.rtos, capturedAtMs: Date.now() }
-          );
+          const regs = await client.readCoreRegisters();
+          if (!current()) return;
+          const frame = await readArmFaultFrame(client, regs, f);
+          if (!current()) return;
+          const report = decodeArmFault({ ...f, ...frame }, {
+            elf, rtos: curSnap.rtos, capturedAtMs: Date.now(),
+          });
           dbg.setHardwareFaultReport(report);
           if (report.hasFault) dbg.setStatus('fault');
           appendRttInfo(

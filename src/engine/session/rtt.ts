@@ -134,6 +134,7 @@ export class RttChannel {
         })
       );
       const parsed = parseArmRttResponse(res.payload);
+      if (parsed.confirmed !== parsed.data.length || parsed.confirmed > 512) throw Error('Invalid RTT read length');
       return new TextDecoder().decode(parsed.data);
     }
     if (!active.rv?.rttRead) throw Error('调试器不支持 RTT 上行');
@@ -159,7 +160,7 @@ export class RttChannel {
     const data = new TextEncoder().encode(text.endsWith('\n') ? text : `${text}\n`);
     if (active.arch === 'ARM_CORTEX_M') {
       const ap = cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex());
-      await this.client.request(
+      const res = await this.client.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.RTT,
         buildArmRttPayload({
@@ -172,6 +173,9 @@ export class RttChannel {
           ap,
         })
       );
+      const receipt = parseArmRttResponse(res.payload);
+      if (receipt.data.length || receipt.confirmed > data.length) throw Error('Invalid ARM RTT write receipt');
+      if (receipt.confirmed !== data.length) throw Error(`RTT short write: ${receipt.confirmed}/${data.length} bytes`);
       return;
     }
     if (!active.rv?.rttWrite) throw Error('调试器不支持 RTT 下行');
