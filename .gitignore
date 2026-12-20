@@ -30,3 +30,6 @@ coverage/
 .codex/
 .agents/
 .aws/
+
+/web-debug/target/
+/public/probex-debug.wasm

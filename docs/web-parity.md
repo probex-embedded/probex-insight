@@ -1,0 +1,39 @@
+# WebUI 与 Desktop 对照验证
+
+## 构建
+
+首次准备 Rust 目标后，构建带共享调试引擎的浏览器版本。
+
+```sh
+rustup target add wasm32-unknown-unknown
+npm run build:web
+npm run test:web
+```
+
+开发时使用 `npm run dev:web`。Web Worker 从同源加载 `probex-debug.wasm`，复用 Desktop 的 ELF32 索引、DWARF 行表、单步计划、栈回溯和局部变量恢复。应用仍需用户授权源码目录。停机状态下的 RV32 表达式使用快照中的寄存器和内存，不额外访问目标。缺失的内存、部分表达式和不支持的镜像会回退到 TypeScript。只有 Desktop 执行原生调试事务。普通 Vite 构建不会自行编译 Rust，若 public 中已有 WASM 文件会一同打包。加载成功后 ELF 按钮提示包含 Rust/WASM。修改共享 Rust 模块后需重新运行 build:web 或 dev:web。
+
+在支持 RTT 双向 SBA 的 HPM 目标上，WebUSB 可从 ELF 的 `_SEGGER_RTT` 定位 SysView 通道。运行后在 Trace Timeline 开始或停止采集。浏览器串行读取二进制数据，保留最近 65536 条事件。完整文件归档使用桌面端。浏览器后台节流和目标环形缓冲区容量会影响采集。
+
+## 可选本机只读快照
+
+在仓库根目录构建 WebUI 后运行以下命令。直接启动 Node 可避免 npm 日志干扰 MCP stdio。
+
+```sh
+node scripts/snapshot-bridge.mjs --gdb
+```
+
+进程只在 127.0.0.1 提供预览。用独立 Chrome 窗口打开 stderr 中的配对链接，确认共享后再连接 WebUSB。链接包含本次进程的配对信息，请勿转发。每 500 ms 发布一次已暂停的 RV32 寄存器和当前内存窗口的前 4096 字节。两秒未刷新后不再接受新的快照读取。关闭配对页面停止发布，退出进程关闭服务。普通 WebUI 页面不自动配对。
+
+- 可选的 `--gdb` 打开随机本机端口。仅在信任本机其他用户时开启，端口不要求额外认证。暂停后用带 RV32 ELF 的 GDB 执行 `target remote 127.0.0.1:端口`。连接固定读取当时的快照，切换停点需 detach 后重新连接。允许读取寄存器和已发布内存，禁止写入、运行控制和 Flash。
+- MCP 客户端使用 stdio 启动同一命令，工作目录设为仓库根目录。通过进程 stderr 获取配对链接。支持 `insight_session` 和 `insight_snapshot`。完整实时控制仍需 Desktop。
+
+## HPM5100EVK 双端回归
+
+使用 Node 22、Linux WebKitWebDriver 和单独的 Chrome 测试配置，避免覆盖日常工作区。测试会修改两个配置中的语言、板型、探针选择和 ELF，并向目标 RAM 下载固件。只连接指定的 OB，测试中不要操作目标。此脚本不会确认 Flash 写入。
+
+1. 构建上述 WebUI，然后运行 `cargo build --locked --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol --bin probex-insight`。
+2. 在独立配置目录下设置 `TAURI_WEBVIEW_AUTOMATION=true`，启动 `WebKitWebDriver --host=127.0.0.1 --port=17444`。另用 `python3 -m http.server 38121 --bind 127.0.0.1 -d dist` 提供 WebUI。
+3. 用全新用户目录和 `--remote-debugging-port=38122` 启动 Chrome，打开 `http://127.0.0.1:38121/`，通过工具栏授权 ProbeX OB，保持断开。只在测试环境使用该调试端口。
+4. 设置环境变量 `DESKTOP` 为上述二进制的绝对路径，`SERIAL` 为 OB 序列号，`SDK` 为 HPM SDK 绝对路径，`ELF` 为测试 RAM hello_world.elf。运行 `npm run hil:parity`。该固定样例要求 main、F10、F11、Shift+F11 分别为 0x2c44、0x2c48、0x3680、0x2c4c。脚本还会对照源码行、混合视图和实际引擎。若主动测试 TypeScript 回退，使用不包含 WASM 的构建并设置 `WEB_ENGINE=typescript`。
+5. 使用 SystemView 固件时指定对应 ELF 和十六进制 main 地址，例如 `TRACE=1 PC=3358 npm run hil:parity`。对照两端事件是否持续增长，以及停机后任务列表中的名称。采样时间和事件总量可能不同。
+6. 可选的 `XIP_CONFIRM=1` 模式使用 XIP ELF，比对两端确认框中的探针序列号和写入范围并取消。该模式只验证确认流程。结束后关闭测试进程。

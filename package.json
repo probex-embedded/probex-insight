@@ -18,7 +18,12 @@
     "tauri:dev": "node scripts/tauri-cli.mjs dev",
     "tauri:build": "node scripts/tauri-cli.mjs build",
     "hil:cortex": "cargo build --locked --manifest-path src-tauri/Cargo.toml --example probex_ob && tsx scripts/hil-cortex.ts",
-    "hil:ob": "tsx scripts/hil-hpm5100evk.ts"
+    "hil:ob": "tsx scripts/hil-hpm5100evk.ts",
+    "build:web": "node scripts/build-web-debug.mjs && vite build",
+    "dev:web": "node scripts/build-web-debug.mjs && npm run dev",
+    "hil:parity": "node scripts/hil-ui-parity.mjs",
+    "bridge": "node scripts/snapshot-bridge.mjs",
+    "test:web": "node scripts/build-web-debug.mjs && tsx --test tests/webDebug.test.ts tests/snapshotBridge.test.mjs"
   },
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.3.1",

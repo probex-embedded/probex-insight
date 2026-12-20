@@ -81,6 +81,7 @@ export class TraceArchive {
   duration = 0;
   private pages: Page[] = [];
   private tail: Row[] = [];
+  private boot = {decoder: new SystemViewDecoder(), base: 0, shift: 0};
   private decoder = new SystemViewDecoder();
   private hz = 0;
   private ticks = 0;
@@ -112,14 +113,14 @@ export class TraceArchive {
     if (channel < 0) {
       // A target started at boot may only publish names during task creation.
       // Do not add these pre-session events to the capture.
-      let base = 0,
-        shift = 0;
-      new SystemViewDecoder().feed(data, (p) => {
+      // A WebUSB read can end in the middle of a task-info record.
+      const boot = this.boot;
+      boot.decoder.feed(data, (p) => {
         if (p.id === 24) {
-          base = p.args[2] ?? 0;
-          shift = p.args[3] ?? 0;
+          boot.base = p.args[2] ?? 0;
+          boot.shift = p.args[3] ?? 0;
         }
-        if (p.id === 9) this.lane((base + p.args[0]! * 2 ** shift) >>> 0, p.text, p.args[1]);
+        if (p.id === 9) this.lane((boot.base + p.args[0]! * 2 ** boot.shift) >>> 0, p.text, p.args[1]);
       });
       return;
     }

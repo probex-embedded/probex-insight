@@ -592,7 +592,7 @@ export function togglePeriodicStream(enable: boolean, periodUs: number): void {
     const caps = deviceCapabilities(selectedChipId, client.getSession());
     if (activeView === 'rtos-trace') {
       if (!caps.systemView || useSessionStore.getState().gdbServerStatus.running)
-        throw Error('SystemView 需要 Desktop RTT 上下行支持，并且 GDB 服务已停止');
+        throw Error('SystemView 需要 USB RTT 上下行支持，并且 GDB 服务已停止');
       const rtt = findRttSymbolAddress(elf);
       if (!rtt.autoDiscovered || !memoryProfile(selectedChipId)) {
         throw Error('需要已配置 RAM 的目标和包含 _SEGGER_RTT 的 SystemView ELF');

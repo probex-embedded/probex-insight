@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { webDebug, webIndex, finishWebImage } from './webDebug';
 import type { ParsedElfImage, StackFrame } from '../types/debugger';
 import { unwindHardwareCallStack, type ArmUnwindContext } from './stackUnwinder';
 
@@ -29,12 +30,14 @@ interface Host { invoke<T>(cmd: string, args: unknown): Promise<T> }
 const host = () => (globalThis as { __TAURI_INTERNALS__?: Host }).__TAURI_INTERNALS__;
 
 export function indexElf(bytes: Uint8Array) {
-  return host()?.invoke<NativeMetadata>('probex_index_elf', bytes);
+  return host()?.invoke<NativeMetadata>('probex_index_elf', bytes) ?? webIndex(bytes);
 }
 export async function finishElf(id: number | undefined, activate: boolean) {
+  if (!host()) return finishWebImage(id, activate);
   if (id) await host()!.invoke('probex_finish_elf', { id, activate });
 }
 export function sourcePlan(id: number, pc: number, ra?: number) {
+  if (id < 0) return webDebug<SourcePlan>(id, 'plan', {pc, ra});
   return host()!.invoke<SourcePlan>('probex_source_plan', { id, pc, ra });
 }
 
@@ -50,7 +53,7 @@ export async function hardwareFrameBatch(
   unwindContext?: ArmUnwindContext,
 ): Promise<StackFrame[][]> {
   if (!batch.length) return [];
-  const id = elf.nativeImageId;
+  const id = elf.nativeImageId ?? elf.wasmImageId;
   if (!id) return batch.map(({ registers, sp, bytes }) =>
     unwindHardwareCallStack(elf, registers, sp, bytes, 12, unwindContext));
   const arm = elf.header.architecture === 'ARM_CORTEX_M';
@@ -62,12 +65,14 @@ export async function hardwareFrameBatch(
     if (arm) regs[14] = registers.LR ?? null;
     return { pc: pc >>> 0, regs, stack: Array.from(bytes) };
   });
-  const stops = await host()!.invoke<NativeStop[]>('probex_debug_stops', {
+  const stops = id < 0
+    ? await webDebug<NativeStop[]>(id, 'unwind', {contexts, context: unwindContext})
+    : await host()!.invoke<NativeStop[]>('probex_debug_stops', {
     id,
     contexts,
     context: unwindContext,
   });
-  if (stops.length !== contexts.length || stops.some((s, i) => s.id !== id || s.pc !== contexts[i]!.pc))
+  if (stops.length !== contexts.length || stops.some((s, i) => s.id !== Math.max(0, id) || s.pc !== contexts[i]!.pc))
     throw Error('Unwind context mismatch');
   return stops.map(stop => stop.frames);
 }

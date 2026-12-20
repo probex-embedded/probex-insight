@@ -83,9 +83,11 @@ See [docs/targets.md](docs/targets.md) for the supported SoC list, capability ma
 | Feature | Browser WebUSB | Desktop |
 | --- | --- | --- |
 | Connection and debugging | Requires WebUSB, a secure context and device permission. Run control, registers and memory depend on the target | Native USB discovery, session management and native step capture |
-| ELF and source | Supply files manually. The TypeScript reader may leave DWARF 5 `strx` and `addrx` references or complex locations unresolved | object and gimli, on-demand source lookup in authorized directories and optimized variable evaluation |
-| Call stacks | Basic CFI unwinding. Optimized frames and locals may be incomplete | Native unwinding, task contexts and broader location expression support |
-| Capture and integrations | RTT depends on probe capabilities. No native SystemView capture, built-in GDB server or local MCP | SystemView on supported targets, GDB server and loopback MCP. LAN is disabled |
+| ELF and source | Authorize source files manually. build:web uses the shared Rust/WASM index with a TypeScript fallback | object and gimli, on-demand source lookup in authorized directories and optimized variable evaluation |
+| Call stacks | Shared WASM unwinder with basic CFI fallback | Native unwinding and task contexts |
+| Capture and integrations | HPM RTT/SystemView on supported probes, optional read-only local GDB/MCP snapshots | SystemView on supported targets, GDB server and loopback MCP. LAN is disabled |
+
+[WebUI builds, read-only bridge and hardware comparisons (Chinese)](docs/web-parity.md)
 
 Select the target manually in both environments. Features depend on the target profile, firmware and probe.
 

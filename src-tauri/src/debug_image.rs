@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Immutable, image-scoped DWARF indexes. No target I/O or WebView callbacks.
+#[path = "debug_image/entry.rs"]
 mod entry;
+#[path = "debug_image/location.rs"]
 mod location;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::probex_usb::ProbeXUsbState;
 use gimli::{self as g, LittleEndian, UnwindSection};
 use location::{Snapshot, Storage};
@@ -15,6 +18,7 @@ use std::{
         Arc, Mutex,
     },
 };
+#[cfg(not(target_arch = "wasm32"))]
 use tauri::State;
 
 type R<'a> = g::EndianSlice<'a, LittleEndian>;
@@ -69,6 +73,7 @@ pub struct Image {
     inline_sites: HashMap<String, Vec<InlineSite>>,
     exidx: BTreeMap<u32, u32>,
 }
+#[cfg(not(target_arch = "wasm32"))]
 #[tauri::command]
 pub async fn probex_index_elf(
     request: tauri::ipc::Request<'_>,
@@ -94,6 +99,7 @@ pub async fn probex_index_elf(
     pending.insert(id, Arc::new(image));
     Ok(meta)
 }
+#[cfg(not(target_arch = "wasm32"))]
 #[tauri::command]
 pub fn probex_finish_elf(
     id: u64,
@@ -154,7 +160,10 @@ fn andes_rv32(data: &[u8]) -> object::read::Result<bool> {
     Ok(false)
 }
 
-fn parse(bytes: &[u8], id: u64) -> Result<(Image, Metadata), Box<dyn std::error::Error>> {
+pub(crate) fn parse(
+    bytes: &[u8],
+    id: u64,
+) -> Result<(Image, Metadata), Box<dyn std::error::Error>> {
     let obj = object::File::parse(bytes)?;
     if !obj.is_little_endian() || obj.is_64() {
         return Err("Expected little-endian ELF32".into());
@@ -1682,7 +1691,14 @@ pub struct Context {
     stack: Vec<u8>,
 }
 
+impl Context {
+    pub(crate) fn evaluate(self, image: &Image, unwind: ArmUnwindContext) -> Stop {
+        image.stop_with_context(self.pc, self.regs, &self.stack, unwind)
+    }
+}
+
 // A complete RTOS refresh takes one IPC round trip, independent of task count.
+#[cfg(not(target_arch = "wasm32"))]
 #[tauri::command]
 pub async fn probex_debug_stops(
     id: u64,
@@ -1694,11 +1710,12 @@ pub async fn probex_debug_stops(
     let unwind = context.unwrap_or_default();
     Ok(contexts
         .into_iter()
-        .map(|ctx| image.stop_with_context(ctx.pc, ctx.regs, &ctx.stack, unwind))
+        .map(|ctx| ctx.evaluate(&image, unwind))
         .collect())
 }
 // The source identity comes from the current line table. A directory
 // substitution may relocate it but may not change its file name.
+#[cfg(not(target_arch = "wasm32"))]
 #[tauri::command]
 pub async fn probex_source_file(
     id: u64,
@@ -1726,6 +1743,7 @@ pub async fn probex_source_file(
     Ok(selection)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tauri::command]
 pub fn probex_source_plan(
     id: u64,

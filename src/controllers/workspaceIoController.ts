@@ -275,13 +275,13 @@ export async function loadElfFile(file: File & {disk?: DiskFile}, expectedKey?: 
     if (expectedKey && key !== expectedKey) throw Error('ELF 缓存校验失败，请重新打开文件');
     const parsed = await parseElfAsync(bytes, file.name);
     if (!supportedImage(parsed)) {
-      await finishElf(parsed.nativeImageId, false);
+      await finishElf(parsed.nativeImageId ?? parsed.wasmImageId, false);
       throw Error('当前版本不支持此 ELF 架构或格式');
     }
     parsed.disk = file.disk;
     if (!expectedKey) parsed.modified = file.lastModified;
     if (rebuild && ((!verifyAttachedSwitch && busyTarget()) || parsed.header.architecture !== useFirmwareStore.getState().elf.header.architecture)) {
-      await finishElf(parsed.nativeImageId, false);
+      await finishElf(parsed.nativeImageId ?? parsed.wasmImageId, false);
       throw Error('目标状态或 ELF 架构改变，请重新打开 ELF');
     }
     parsed.restoredFromCache = !!expectedKey;
@@ -296,10 +296,10 @@ export async function loadElfFile(file: File & {disk?: DiskFile}, expectedKey?: 
       const c = telemetryBus.probexClient;
       if (seq === telemetryBus.importSeq && c?.getSession()?.streaming) await c.stopPeriodicSampling();
     } catch (error) {
-      await finishElf(parsed.nativeImageId, false);
+      await finishElf(parsed.nativeImageId ?? parsed.wasmImageId, false);
       throw error;
     }
-    await finishElf(parsed.nativeImageId, seq === telemetryBus.importSeq);
+    await finishElf(parsed.nativeImageId ?? parsed.wasmImageId, seq === telemetryBus.importSeq);
     if (seq !== telemetryBus.importSeq) return;
     const old = useFirmwareStore.getState().elf;
     const preserveSession = rebuild || (!!key && old.workspaceKey === key) || (!saved && sameBuildFamily(old, parsed));

@@ -136,7 +136,7 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 
 ### RTOS Trace（SEGGER SystemView）
 
-若固件集成了 SEGGER SystemView，目标运行时直接在 **RTOS Trace** 面板点击 **开始采集**：桌面端自动从 ELF 定位 `_SEGGER_RTT` 并发现名为 `SysView` 的双向通道，实时绘制任务/ISR 调度甘特图与事件流，支持窗口缩放、筛选与 CSV 导出。
+若固件集成了 SEGGER SystemView，目标运行时直接在 **RTOS Trace** 面板点击 **开始采集**：桌面端和支持双向 RTT 的 HPM WebUSB 会话可从 ELF 定位 `_SEGGER_RTT` 并发现名为 `SysView` 的双向通道，实时绘制任务/ISR 调度甘特图与事件流，支持窗口缩放和筛选。完整 CSV 归档使用桌面端。详见 [WebUI 能力与验证](web-parity.md)。
 
 ---
 

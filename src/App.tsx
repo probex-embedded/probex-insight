@@ -193,8 +193,9 @@ export default function App() {
               variant="secondary"
               mono
               onClick={() => openWorkspaceFiles('elf', fileInputRef.current)}
+              data-debug-engine={fw.elf.fileSize ? (fw.elf.nativeImageId ? 'native' : fw.elf.wasmImageId ? 'wasm' : 'typescript') : undefined}
               title={fw.elf.restoredFromCache ? tr("本机缓存副本，未检查磁盘更新。点击重新选择 ELF。") :
-                fw.elf.fileSize ? tr("切换 ELF 固件") + ' · ' + fw.elf.fileName : t('nav.openElf')}
+                fw.elf.fileSize ? tr("切换 ELF 固件") + ' · ' + fw.elf.fileName + (fw.elf.wasmImageId ? ' · Rust/WASM' : '') : t('nav.openElf')}
               className="max-w-[168px]"
             >
               <FileCode2 className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />

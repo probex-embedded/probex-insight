@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { publishStops } from './controllers/webSnapshot';
 import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/jetbrains-mono/500.css';
 import '@fontsource/jetbrains-mono/600.css';
@@ -30,6 +31,7 @@ if (validPanel) {
   );
 } else {
   const stop = startStopMonitor();
+  publishStops();
   import.meta.hot?.dispose(stop);
   const root = document.getElementById('root')!;
   root.textContent = '正在恢复调试工作区…';

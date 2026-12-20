@@ -83,9 +83,11 @@
 | 功能 | 浏览器 WebUSB | Desktop |
 | --- | --- | --- |
 | 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与会话管理，支持原生单步采集 |
-| ELF 与源码 | 手动提供文件，使用 TypeScript 解析。DWARF 5 的 `strx`、`addrx` 索引和复杂变量位置可能无法还原 | 使用 object 和 gimli，支持授权目录内按需关联源码及优化变量求值 |
-| 调用栈 | 支持基础 CFI 回溯，优化代码的帧和局部变量可能不完整 | 原生回溯与任务上下文解析，支持更多位置表达式 |
-| 采集与外部工具 | RTT 取决于探针能力。无原生 SystemView 采集、内置 GDB 服务或本机 MCP | 支持符合条件的 SystemView 采集、GDB 服务及本机 MCP，LAN 禁用 |
+| ELF 与源码 | 手动授权源码，build:web 使用共享 Rust/WASM 索引，保留 TypeScript 回退 | 使用 object 和 gimli，支持授权目录内按需关联源码及优化变量求值 |
+| 调用栈 | WASM 共享回溯，回退模式使用基础 CFI | 原生回溯与任务上下文解析 |
+| 采集与外部工具 | 支持符合条件的 HPM RTT/SystemView，可选本机只读 GDB/MCP 快照 | 支持符合条件的 SystemView 采集、GDB 服务及本机 MCP，LAN 禁用 |
+
+[WebUI 构建、只读 Bridge 与双端真机回归](docs/web-parity.md)
 
 两端都需要手动选择目标。具体能力取决于目标配置、固件和探针。
 

@@ -318,8 +318,8 @@ export class ProbeXSessionClient extends RiscvDebug {
   private systemView?: { stop: boolean; done: Promise<void> };
 
   public startSystemView(ctrl: number, receive: (data: Uint8Array, channel:number)=>void) {
-    if(!this.session?.activeTransport || this.session.streaming || this.getLinkKind()!=='tauri-usb')
-      throw Error('SystemView 需要桌面端 USB 连接且无其他采集任务');
+    if(!this.session?.activeTransport || this.session.streaming || !['tauri-usb', 'webusb'].includes(this.session.link))
+      throw Error('SystemView 需要 USB 连接且无其他采集任务');
     const rv = this.session.activeTransport.rv;
     if (!rv?.rttRead || !rv.rttWrite) throw Error('SystemView 需要 RTT 上下行能力');
     const stream={stop:false,done:Promise.resolve()};

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { webDebug } from '../engine/webDebug';
 import { matchesPoint, makeSourceAnchor, statementLocations } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
@@ -1662,6 +1663,18 @@ export async function evaluateExpression(expr: string): Promise<EvalResult> {
       return value;
     } catch (e) {
       return { ok: false, error: String(e), value: NaN, isFloat: false, formatted: '—', hex: '', watchType: 'u32' };
+    }
+  }
+  if (elf.wasmImageId && !offlineCrashDump && status === 'halted' && elf.header.architecture !== 'ARM_CORTEX_M') {
+    const registers = new Map(displayedRegisters.map(r => [r.name, r.value >>> 0]));
+    const regs = Array.from({length: 32}, (_, i) => registers.get('x' + i));
+    if (regs.every(v => v !== undefined)) {
+      const result = await webDebug<EvalResult | null>(elf.wasmImageId, 'evaluate', {
+        expr, regs: [...regs, snapshot.pc],
+        memory: displayedMemoryRegions.map(r => [r.baseAddr, Array.from(r.data)]),
+      }).catch(() => null);
+      if (result && useDebugStore.getState().snapshot === snapshot && useDebugStore.getState().status === status &&
+          elf === useFirmwareStore.getState().elf) return result;
     }
   }
   return evaluateCExpression(expr, {

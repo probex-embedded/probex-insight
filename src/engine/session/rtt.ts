@@ -28,10 +28,11 @@ export class RttChannel {
   private get session() { return this.client.getSession(); }
 
   async readSystemView(ctrl:number,receive:(data:Uint8Array,channel:number)=>void,stopped:()=>boolean){
-    const host = (window as Window & { __TAURI_INTERNALS__?: TauriInternalsLike }).__TAURI_INTERNALS__;
-    if (!host) throw Error('SystemView requires Desktop');
+    const web = this.session?.link === 'webusb';
+    const host = (globalThis as typeof globalThis & { __TAURI_INTERNALS__?: TauriInternalsLike }).__TAURI_INTERNALS__;
+    if (!web && !host) throw Error('Missing SystemView transport');
     const sessionId = this.transport instanceof ProbeXTauriUsbTransport ? this.transport.usbSessionId : undefined;
-    const invoke=async(op:string,route:number[]=[])=>new Uint8Array(await host.invoke<ArrayBuffer>('trace_rtt',{op,route,sessionId}));
+    const invoke=async(op:string,route:number[]=[])=>new Uint8Array(await host!.invoke<ArrayBuffer>('trace_rtt',{op,route,sessionId}));
     const header=await this.client.readSba(this.rttAddress(ctrl,24),24);
     const dv=new DataView(header.buffer,header.byteOffset);
     const up=dv.getUint32(16,true), down=dv.getUint32(20,true);
@@ -53,11 +54,45 @@ export class RttChannel {
     const command=async(code:number)=>{
       const reply=await this.client.request(ProbeXTunnel.RiscvDebug,ProbeXRiscvOp.RTT_WRITE_DOWN_SBA,
         buildRiscvRttSbaPayload({...tx,channel,limit:1,downData:Uint8Array.of(code)}));
-      if(parseRiscvRttSbaResponse(reply.payload).confirmed!==1)throw Error('SystemView 命令未写入');
+      if(reply.payload.length !== 10 || parseRiscvRttSbaResponse(reply.payload).confirmed!==1)throw Error('SystemView 命令未写入');
     };
     const limit=Math.min(4096,this.session!.hello.probePayloadMax-10,this.session!.limits.respMax-10);
-    const route=Array.from(buildRiscvRttSbaPayload({...rx,channel,limit}));
+    if (limit < 1) throw Error('Invalid SystemView payload limit');
+    const payload = buildRiscvRttSbaPayload({...rx, channel, limit});
+    if (stopped()) return;
     await command(2);
+    if (web) {
+      const read = async () => {
+        const reply = await this.client.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.RTT_READ_UP_SBA, payload);
+        const { data, confirmed } = parseRiscvRttSbaResponse(reply.payload);
+        if (confirmed !== data.length || confirmed > limit) throw Error('Invalid SystemView RTT length');
+        return data;
+      };
+      // Drain the previous recording. Never interleave reads or queue unbounded USB work.
+      const active = () => !stopped() && this.session?.streaming;
+      await new Promise(resolve => setTimeout(resolve, 80));
+      let drained = 0;
+      while (active()) {
+        const bytes = await read();
+        if (!bytes.length) break;
+        drained += bytes.length;
+        if (drained > rx.cap) throw Error('SystemView failed to stop');
+        receive(bytes, -1);
+      }
+      if (!active()) return;
+      try {
+        await command(1);
+        while (active()) {
+          const bytes = await read();
+          if (bytes.length) receive(bytes, channel);
+          else await new Promise(resolve => setTimeout(resolve, 4));
+        }
+      } finally {
+        if (this.session?.activeTransport) await command(2);
+      }
+      return;
+    }
+    const route = Array.from(payload);
     await invoke('start',route);
     try{
       // Drain pre-session bytes before requesting a fresh Sync/Init record.

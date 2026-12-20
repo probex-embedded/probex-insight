@@ -261,6 +261,7 @@ export interface ParsedElfImage {
   workspaceKey?: string;
   restoredFromCache?: boolean;
   nativeImageId?: number;
+  wasmImageId?: number;
   modified?: number;
   sourceVersions?: Record<string, { md5?: string; size: number; timestamp: number }>;
   noncacheable?: [number, number][];

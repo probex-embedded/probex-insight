@@ -797,6 +797,9 @@ test('SystemView binary parser handles sync, split varints and nested ISR return
   const trace = new TraceArchive();
   const wire = [99,...Array(10).fill(0),10,1,24,8,192,132,61,192,132,61,0,0,0,
     9,128,1,1,1,65,0,4,128,1,0,2,7,50,2,8,5,3,10,3,5,1,3,10,4,128,1,20,5,10,11,1];
+  for (const byte of wire) trace.feed(Uint8Array.of(byte), -1);
+  assert.equal(trace.total, 0);
+  assert.equal(trace.lanes[0]?.name, 'A');
   for(const byte of wire)trace.feed(Uint8Array.of(byte),1);
   const {segments, events} = await trace.range(0, 200);
   assert.deepEqual(segments.map(s=>[s.label,s.endUs-s.startUs]),
@@ -1598,6 +1601,9 @@ test('all HPMicro catalog chips and boards are supported with unified target pro
     const caps = deviceCapabilities(target.id, session);
     assert.ok(caps.attached && caps.runControl && caps.reset, target.id);
     assert.ok(caps.rtos && caps.gdb && caps.systemView, target.id);
+    const web = deviceCapabilities(target.id, {...session, link: "webusb"});
+    assert.deepEqual(web, {...caps, gdb: false, gdbFlash: false, gdbFlashExperimental: false}, target.id);
+    assert.equal(deviceCapabilities(target.id, {...session, link: "virtual-v2"}).systemView, false);
     assert.ok(caps.canDownload, target.id);
   }
   assert.equal(deviceCapabilities('hpm6e00evk',session).switchCore,true);
@@ -1725,13 +1731,14 @@ test('cancelled RTT descriptor lookup never consumes target ring data', async ()
   assert.equal(consumes, 0);
 });
 
-test('WebUSB stall closes the session once, rejects pending requests and ignores stale completions', async () => {
+test('WebUSB identifies the claimed serial and closes a stalled session once', async () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const reads: ((res: {status:string; data?:DataView}) => void)[] = [];
   const writes: number[] = [];
   const closed: string[] = [];
   let releases = 0;
   const device = {
+    productName: 'ProbeX OB', serialNumber: 'PXOB-TEST',
     configuration: {interfaces:[]}, async open() {}, async claimInterface() {},
     async releaseInterface() { releases++; }, async close() {},
     transferIn: () => new Promise(resolve => reads.push(resolve)),
@@ -1746,6 +1753,7 @@ test('WebUSB stall closes the session once, rejects pending requests and ignores
   try {
     const opening = client.connectAndDiscover();
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(transport.label, 'ProbeX OB · PXOB-TEST (WebUSB 34B7:8003)');
     assert.equal(writes.length, 1);
     reads.shift()!({status:'stall'});
     await assert.rejects(opening, /Bulk IN: stall/);
@@ -2266,4 +2274,53 @@ test('FreeRTOS recovers heap bounds even when live SP is below the allocation', 
   const registers = [{ name: 'x2', value: sp }] as import('../src/types/debugger').RegisterInfo[];
   const result = inspectTaskStacks(image, { pc: 0, registers }, snapshot, {});
   assert.equal(result.alerts[0]?.margin, -32);
+});
+
+test('WebUSB SysView streams binary RTT exclusively and stops on a malformed read', async () => {
+  const failures: string[] = [];
+  const client = new ProbeXSessionClient(new ProbeXVirtualTransport(() => new McuSimulator(buildRiscvRv32gcbDemoElf())), {
+    ...callbacks, targetChipId: () => 'hpm5100evk', onSamplingError: msg => failures.push(msg),
+  });
+  const session = await client.connectAndDiscover();
+  session.firmware.profileId = 99;
+  const link = await client.attachTransport(ProbeXDebugTransportKind.RiscvJtag, 10000000);
+  link.idcodeOrDpidr = 0x1000563d;
+  client.getSession()!.link = 'webusb';
+  const ctrl = 0x20083c;
+  client.readSba = async (address, length) => {
+    if (address === ctrl) {
+      const header = new Uint8Array(24);
+      header.set(new TextEncoder().encode('SEGGER RTT'));
+      header[16] = header[20] = 1;
+      return header;
+    }
+    if (address === 0x200900) return new TextEncoder().encode('SysView\0');
+    assert.ok(address === ctrl + 24 || address === ctrl + 48);
+    return bytes('00092000 e40c2000 10000000 00000000 00000000 00000000').slice(0, length);
+  };
+  const commands: number[] = [];
+  const packets: number[][] = [];
+  const reads = ['0100 00000000 00000000 99', '0000 00000000 00000000',
+    '0200 00000000 00000000 ff00', '0300 00000000 00000000 00'];
+  const send = client.request.bind(client);
+  client.request = async (tunnelId, opcode, data, ...rest) => {
+    if (opcode === ProbeXRiscvOp.RTT_WRITE_DOWN_SBA) commands.push(data!.at(-1)!);
+    else if (opcode !== ProbeXRiscvOp.RTT_READ_UP_SBA) return send(tunnelId, opcode, data, ...rest);
+    const payload = bytes(opcode === ProbeXRiscvOp.RTT_WRITE_DOWN_SBA ? '0100 00000000 00000000' : reads.shift()!);
+    return {tunnelId, opcode, payload, aux:0, flags:0, tag:0};
+  };
+  try {
+    client.startSystemView(ctrl, (data, channel) => packets.push([channel, ...data]));
+    assert.throws(() => client.startSystemView(ctrl, () => {}));
+    for (let i=0; i<100 && client.getSession()?.streaming; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.deepEqual(commands, [2,1,2]);
+    assert.deepEqual(packets, [[-1,153],[0,255,0]]);
+    assert.match(failures.join(' '), /Invalid SystemView RTT length/);
+    assert.equal(client.getSession()?.streaming, false);
+    commands.length = 0;
+    client.startSystemView(ctrl, () => assert.fail('cancelled capture'));
+    await client.stopPeriodicSampling();
+    assert.ok(!commands.includes(1));
+    assert.equal(client.getSession()?.streaming, false);
+  } finally { await client.close(); }
 });

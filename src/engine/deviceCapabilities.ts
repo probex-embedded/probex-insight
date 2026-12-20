@@ -62,7 +62,7 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     periodic: !!rv?.periodic || (attached && active?.arch === 'ARM_CORTEX_M'),
     rttRead: !!rv?.rttRead || (attached && active?.arch === 'ARM_CORTEX_M'),
     rttWrite: !!rv?.rttWrite || (attached && active?.arch === 'ARM_CORTEX_M'),
-    systemView: !!rv?.rttRead && rv.rttWrite && session?.link === 'tauri-usb' && !!profile.memory,
+    systemView: !!rv?.rttRead && rv.rttWrite && (session?.link === 'tauri-usb' || session?.link === 'webusb') && !!profile.memory,
     swo: !!target && supportsSwo(id, active?.arch),
     gdb: attached && session?.link === 'tauri-usb' && (!!profile.memory || !!engine) && runControl,
     rtos: attached && (!!profile.rtosAbi || active?.arch === 'ARM_CORTEX_M'),
