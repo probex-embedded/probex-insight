@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useStore } from 'zustand';
+import { telemetryBus } from '../services/telemetryBus';
 import { asyncCallback } from '../engine/asyncCallback';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import {
@@ -130,6 +132,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
   const flashing = useSessionStore(s => s.isFlashing);
   const progress = useSessionStore(s => s.flashProgress);
   const waiting = useDebugStore(s => s.waitingForStep);
+  const pending = useStore(telemetryBus.pendingControls, count => count > 0);
   const needsHalt = connected && !offlineDumpActive && (waiting || status === 'running' || status === 'uncertain');
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const desktopCacheAvailable = useSessionStore(s => s.probe.hostEnvironment === 'tauri');
@@ -184,7 +187,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
         {!needsHalt ? (
           <Button
             variant="success"
-            disabled={!connected || !caps.runControl || offlineDumpActive}
+            disabled={pending || !connected || !caps.runControl || offlineDumpActive}
             onClick={onRun}
             title={`${t('toolbar.run')} (F5)`}
           >
@@ -202,7 +205,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
 
         <Button
           variant="ghost"
-          disabled={needsHalt || !connected || !caps.runControl || offlineDumpActive}
+          disabled={pending || needsHalt || !connected || !caps.runControl || offlineDumpActive}
           onClick={onStepOver}
           title={`${t('toolbar.stepOver')} (F10)`}
           className="px-2 text-oz-text"
@@ -213,7 +216,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
 
         <Button
           variant="ghost"
-          disabled={needsHalt || !connected || !caps.runControl || offlineDumpActive}
+          disabled={pending || needsHalt || !connected || !caps.runControl || offlineDumpActive}
           onClick={onStepInto}
           title={`${t('toolbar.stepInto')} (F11)`}
           className="px-2 text-oz-text"
@@ -224,7 +227,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
 
         <Button
           variant="ghost"
-          disabled={needsHalt || !connected || !caps.runControl || offlineDumpActive}
+          disabled={pending || needsHalt || !connected || !caps.runControl || offlineDumpActive}
           onClick={onStepOut}
           title={`${t('toolbar.stepOut')} (Shift+F11)`}
           className="px-2 text-oz-text"
@@ -235,7 +238,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
 
         <Button
           variant="ghost"
-          disabled={needsHalt || !connected || !caps.runControl || offlineDumpActive}
+          disabled={pending || needsHalt || !connected || !caps.runControl || offlineDumpActive}
           onClick={onInstStep}
           title={t('toolbar.inst')}
           className="px-2"
@@ -248,7 +251,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
 
         <Button
           variant="ghost"
-          disabled={!connected || !caps.reset || offlineDumpActive}
+          disabled={pending || !connected || !caps.reset || offlineDumpActive}
           onClick={onReset}
           title={t('toolbar.reset')}
           className="px-2 text-oz-muted hover:text-oz-text"
@@ -291,7 +294,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
             </span>
           )}
           <span aria-hidden="true">·</span>
-          <ToolbarPc hidden={(!connected && !offlineDumpActive) || needsHalt} />
+          <ToolbarPc hidden={!offlineDumpActive && (!connected || needsHalt || pending)} />
           <span>BP {breakpointCount}</span>
         </div>
 

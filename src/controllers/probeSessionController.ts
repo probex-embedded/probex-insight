@@ -8,6 +8,7 @@ import { dispatchPopoutRpc } from '../services/windowSync';
 import { ramRange } from '../engine/inspection';
 import { isLiveScalarSymbol, stoppedWatches, scopeLayout, watchSpan, widthOf, readScalar } from '../engine/watchTypes';
 import { bindWebUsbSelection } from '../stores/useSessionStore';
+import { finishFlashRun, flashUncertain, forgetFlashStop, flashBusy, hasFlashRun, recoverFlashRun } from './flashPointController';
 import { persistentSerial, preferredLink, resolveProbeLink, supportsLink } from '../engine/attachPreference';
 import { TraceArchive } from '../engine/traceArchive';
 import { WaveformSample } from '../types/debugger';
@@ -144,6 +145,9 @@ export function updateProbexWsUrl(url: string): void {
 let scanning = false;
 let transportQueryPending: Promise<void> | null = null;
 let connectionAttempt = 0;
+// A new client owns a different transport instance, but the same physical
+// interface. Wait for RELEASE and close even when the UI has already detached.
+let closingSession: Promise<void> | undefined;
 
 /**
  * Queries the selected ProbeX's firmware (`HELLO` + `ENUM_DEBUG_TRANSPORTS`) while
@@ -151,7 +155,7 @@ let connectionAttempt = 0;
  * instead of a hardcoded list.
  */
 export function ensureProbeTransports(serial: string): void {
-  if (!serial || transportQueryPending) return;
+  if (!serial || transportQueryPending || closingSession) return;
   const state = useSessionStore.getState();
   if (
     state.probexSession ||
@@ -241,8 +245,16 @@ export function requestWebUsbProbe(): void {
 }
 
 export async function disconnectProbeX(): Promise<void> {
-  connectionAttempt++;
   const client = telemetryBus.probexClient;
+  if (client && flashBusy(client)) return;
+  if (client && hasFlashRun(client) && client.isConnected() && !flashUncertain(client)) {
+    telemetryBus.controlEpoch++;
+    try {
+      await finishFlashRun(client,true);
+      useDebugStore.getState().setStatus('halted');
+    } catch (err) { useUiStore.getState().setErrorBanner(String(err)); return; }
+  }
+  connectionAttempt++;
   const { running, recoveryRequired } = useSessionStore.getState().gdbServerStatus;
   if (running || recoveryRequired) {
     try {
@@ -264,7 +276,8 @@ export async function disconnectProbeX(): Promise<void> {
   }
   telemetryBus.probexClient = null;
   clearTemporaryBreakpoints();
-  const closing = client?.close();
+  const closing = client?.close().catch((err) => useUiStore.getState().setErrorBanner(String(err)));
+  if (closing) closingSession = closing;
   const sess = useSessionStore.getState();
   sess.setGdbServerStatus(prev => ({ ...prev, running: false, clientConnected: false, recoveryRequired: false, threadCount: 0 }));
   sess.setProbexSession(null);
@@ -280,7 +293,11 @@ export async function disconnectProbeX(): Promise<void> {
       createGdbLog(telemetryBus.packetIdSeq++, 'SYS', 'CLOSE', 'ProbeX USB V2.0 session closed'),
     ],
   }));
-  await closing?.catch((err) => useUiStore.getState().setErrorBanner(String(err)));
+  try {
+    await closing;
+  } finally {
+    if (closingSession === closing) closingSession = undefined;
+  }
 }
 
 export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): void {
@@ -314,6 +331,7 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): 
   setErrorBanner(null);
 
   void (async () => {
+    if (closingSession) await closingSession;
     if (transportQueryPending) await transportQueryPending.catch(() => undefined);
     if (attempt !== connectionAttempt) return;
     if (telemetryBus.probexClient) {
@@ -396,7 +414,7 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): 
         const previous = useSessionStore.getState();
         const serial = previous.selectedProbeSerial;
         if (!attached || telemetryBus.manualDisconnect || !previous.autoReconnect ||
-            link !== 'tauri-usb' || !persistentSerial(serial)) return;
+            (link !== 'tauri-usb' && link !== 'webusb') || !persistentSerial(serial)) return;
 
         appendRttInfo(`调试器断连 (${reason || 'link lost'})，等待 ${serial} 重新上线`, 'WARN');
         const core = client.getActiveCoreIndex();
@@ -468,6 +486,8 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): 
         ? resumeCore : coreIds?.[0] ?? client.getActiveCoreIndex();
       if (desiredCore !== client.getActiveCoreIndex()) await client.selectTargetCore(desiredCore);
       useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
+      await recoverFlashRun(client, transport instanceof ProbeXWebUsbTransport
+        ? transport.serialNumber ?? '' : link === 'tauri-usb' ? preferredSn ?? '' : '');
       await restoreHardwareDebugResources(client);
       const st = await client.pollTargetHalted();
       useDebugStore.getState().setStatus(st.halted ? 'halted' : 'running');
@@ -489,6 +509,7 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): 
 }
 
 export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number): void {
+  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
   const client = telemetryBus.probexClient;
   if (!client) return;
   if (!supportsTransport(useSessionStore.getState().selectedChipId, kind)) {
@@ -525,6 +546,7 @@ export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number)
 }
 
 export function releaseTransport(): void {
+  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
   const client = telemetryBus.probexClient;
   if (!client) return;
   clearTarget();
@@ -537,6 +559,7 @@ export function releaseTransport(): void {
 }
 
 export function connectUnderReset(kind: ProbeXDebugTransportKind, clockHz: number): void {
+  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
   const client = telemetryBus.probexClient;
   if (!client) return;
   void client
@@ -570,6 +593,7 @@ export function setVoltagePreset(preset: ProbeXVoltagePreset): void {
 }
 
 export function togglePeriodicStream(enable: boolean, periodUs: number, trace?: boolean): void {
+  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
   if (dispatchPopoutRpc({ op: 'togglePeriodicStream', enable, periodUs, trace })) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
@@ -693,7 +717,7 @@ async function withProgrammingLease<T>(
 ) {
   const session = useSessionStore.getState();
   const ui = useUiStore.getState();
-  if (session.isFlashing || telemetryBus.executingStep || telemetryBus.controlPending) {
+  if (hasFlashRun(client) || session.isFlashing || telemetryBus.executingStep || telemetryBus.controlPending) {
     ui.setErrorBanner('调试操作尚未结束');
     return;
   }
@@ -979,6 +1003,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     return;
   }
 
+  forgetFlashStop(client);
   // Consume the confirmation only after matching both the client and the image.
   ui.setConfirmDownload(null);
   const targetElf = fw.elf;
@@ -1127,7 +1152,7 @@ export function unlockChipRdp(): void {
 async function switchCore(client: ProbeXSessionClient, index: number) {
   const session = useSessionStore.getState();
   if (client.getSession()?.streaming) throw Error('切换内核前请先停止周期采样');
-  if (telemetryBus.switchingCore || telemetryBus.backgroundPaused || session.isFlashing || session.gdbServerStatus.running)
+  if (hasFlashRun(client) || telemetryBus.switchingCore || telemetryBus.backgroundPaused || session.isFlashing || session.gdbServerStatus.running)
     throw Error('调试操作进行中，请稍后切换内核');
   telemetryBus.switchingCore = true;
   telemetryBus.controlPending++;
@@ -1212,6 +1237,7 @@ function desktopGdb() {
 }
 
 export function toggleGdbServer(port: number, allowFlash = false): void {
+  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
   const tauriInternals = desktopGdb();
 
   const { gdbServerStatus, setGdbServerStatus } = useSessionStore.getState();

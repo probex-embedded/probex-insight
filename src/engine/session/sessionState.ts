@@ -122,7 +122,7 @@ export abstract class SessionState extends RequestQueue {
   get features() { return rvCapabilities(this.rvCaps, this.session?.nativeCaps?.rv32Actions); }
 
   protected rvCaps = { caps0: 0, caps1: 0 };
-  protected rvTriggers = new Map<string, { address: number; kind: number; size: number; remove: Uint8Array }>();
+  protected rvTriggers = new Map<string, { address: number; kind: 1 | 2 | 3 | 4; size: 0 | 1 | 2 | 4; remove: Uint8Array }>();
 
   async engineState() {
     if (this.transport instanceof ProbeXTauriUsbTransport) return this.transport.engineState();

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { managedPoint, flashPointRange } from '../engine/flashBreakpoints';
+import { findXpiBankForRange } from '../engine/hpmXpiLoader';
+import { stepFromFlashStop, hasFlashStop, forgetFlashStop, finishFlashRun, flashBusy, hasFlashRun, resumeFlashRun, submitSession } from './flashPointController';
 import { webDebug } from '../engine/webDebug';
 import { matchesPoint, makeSourceAnchor, statementLocations } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
@@ -161,17 +164,14 @@ export function clearTemporaryBreakpoints(): void {
   });
 }
 
-export function submitSession(client: ProbeXSessionClient, reset = false) {
-  const { breakpoints, watchpoints, snapshot, liveRunningWatch } = useDebugStore.getState();
-  return client.configureSession([...breakpoints, ...watchpoints], snapshot.watchVariables, reset, liveRunningWatch);
-}
+export { submitSession };
 
 export async function restoreHardwareDebugResources(client: ProbeXSessionClient): Promise<void> {
   if (await submitSession(client)) return;
   const { breakpoints, watchpoints } = useDebugStore.getState();
   const { setErrorBanner } = useUiStore.getState();
   for (const bp of breakpoints) {
-    if (!bp.enabled) continue;
+    if (!bp.enabled || managedPoint(bp)) continue;
     const extras = bp.extraAddresses ?? [];
     const slot = telemetryBus.bpHwSlotMap.get(bp.id) ?? telemetryBus.bpHwSlotCounter++;
     telemetryBus.bpHwSlotMap.set(bp.id, slot);
@@ -487,6 +487,8 @@ export function reflectExternalExecution(client: ProbeXSessionClient, state: Eng
 
 export function resumeHardware(client: ProbeXSessionClient, current: () => boolean, cursor = false) {
   const session = useSessionStore.getState();
+  if (hasFlashStop(client) || useDebugStore.getState().breakpoints.some(bp => bp.enabled && managedPoint(bp)))
+    return resumeFlashRun(client, current);
   if (session.gdbServerStatus.running) return client.resume(current);
   return client.resumeMonitored(current, () =>
     useDebugStore.getState().breakpoints.flatMap(bp => compileNativeRule(bp) ?? []), cursor);
@@ -512,6 +514,7 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
   if (telemetryBus.switchingCore) return;
   if (action === 'step') return void controlStep('inst');
   const control = ['resume', 'reset', 'halt'].includes(action);
+  if (telemetryBus.probexClient && flashBusy(telemetryBus.probexClient)) return;
   if (control) {
     if (action === 'halt' || (action === 'reset' && steps.busy && !telemetryBus.controlPending)) steps.cancel();
     else if (telemetryBus.executingStep || telemetryBus.controlPending) return;
@@ -542,6 +545,7 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
       if (client.getSession()?.streaming) await client.stopPeriodicSampling();
 
       if (control && !current()) return;
+      if ((action === 'halt' || action === 'reset') && hasFlashRun(client)) await finishFlashRun(client,true);
       if (action === 'reset' && steps.busy) {
         // F6 supersedes any in-flight native source run. Wait until the old
         // owner has verified comparator removal before issuing RESET.
@@ -564,6 +568,7 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
         await resumeHardware(client, current);
         if (current()) dbg.setStatus('running');
       } else if (action === 'reset') {
+        forgetFlashStop(client);
         const session = useSessionStore.getState();
         const capture = !session.gdbServerStatus.running
           ? await client.tryObCapture('reset') : undefined;
@@ -646,7 +651,9 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
       }
       setProbe((prev) => ({ ...prev, errorMessage: undefined }));
     } catch (err) {
-      if (control) await reconcileFailure(client, epoch);
+      if (control && hasFlashRun(client)) useDebugStore.getState().setStatus('uncertain');
+      else if (control) await reconcileFailure(client, epoch);
+      if (action === 'resume' || action === 'halt') useUiStore.getState().setErrorBanner(String(err));
       if (!current() || (action === 'read-fault' && !currentFault())) return;
       setProbe((prev) => ({
         ...prev,
@@ -1153,8 +1160,10 @@ export async function controlStep(
   try {
     await steps.submit(
       mode,
-      execute,
-      !fresh && nativeAllowed() && c.canPipelineSteps() ? {
+      (kind, count, input) => hasFlashStop(c)
+        ? stepFromFlashStop(c, () => execute(kind, count, input))
+        : execute(kind, count, input),
+      !hasFlashStop(c) && !fresh && nativeAllowed() && c.canPipelineSteps() ? {
         async send(count, chain, input) {
           if (!valid() || !nativeAllowed()) throw Error('Step session changed');
           cancelTaskRefresh();
@@ -1246,6 +1255,10 @@ export function sendTerminal(cmd: string, channel: 0 | 1): void {
 }
 
 function pointsLocked(): boolean {
+  if (hasFlashRun(telemetryBus.probexClient) || (telemetryBus.probexClient && flashBusy(telemetryBus.probexClient))) {
+    useUiStore.getState().setErrorBanner('Halt before editing active Flash breakpoints');
+    return true;
+  }
   if (!useSessionStore.getState().gdbServerStatus.clientConnected) return false;
   useUiStore.getState().setErrorBanner(workspaceNotice(useI18nStore.getState().locale,
     'GDB 已接管调试，请断开客户端后再编辑断点和观察点'));
@@ -1268,6 +1281,16 @@ export function toggleBreakpoint(
   const line = index?.lineAt.get(pc);
   const sourceAnchor = sourceFile && raw && line ? makeSourceAnchor(sourceFile, raw, line) : undefined;
   const [clean = pc, ...extraAddresses] = sourceAnchor ? statementLocations(elf, sourceAnchor.path, sourceAnchor.line) : [pc];
+  const debug = useDebugStore.getState();
+  const session = useSessionStore.getState();
+  const chip = session.selectedChipId;
+  const type = debug.breakpointPolicy === 'Auto' && !findXpiBankForRange(chip,clean,clean+2) ? 'HW' : debug.breakpointPolicy;
+  if (type !== 'HW' && !debug.breakpoints.some(b=>matchesPoint(b,pc)||matchesPoint(b,clean))) {
+    try {
+      if (session.gdbServerStatus.running || debug.status === 'running') throw Error('Stop GDB Server and halt before adding Flash breakpoints');
+      for (const a of [clean,...extraAddresses]) flashPointRange(chip,a,2,session.xpiFlashOverrides[chip] ?? {});
+    } catch (error) { useUiStore.getState().setErrorBanner(String(error)); return; }
+  }
   useDebugStore.getState().setBreakpoints((prev) => {
     const exists = prev.find(b => matchesPoint(b, pc) || matchesPoint(b, clean));
     if (exists) {
@@ -1275,7 +1298,7 @@ export function toggleBreakpoint(
       return prev.filter((b) => b.id !== exists.id);
     }
     const id = `bp-${clean.toString(16)}-${Date.now()}`;
-    if (hwAttached && client) {
+    if (type === 'HW' && hwAttached && client) {
       const slot = telemetryBus.bpHwSlotCounter++;
       telemetryBus.bpHwSlotMap.set(id, slot);
       const extraTokens = breakpointTokens(id, extraAddresses.length);
@@ -1301,7 +1324,7 @@ export function toggleBreakpoint(
         symbolOffset: anchor.symbolOffset,
         sourceLocation: sourceLocation ?? anchor.sourceLocation,
         ...(sourceAnchor && { sourceAnchor, extraAddresses }),
-        type: 'HW',
+        type,
       },
     ];
   });
@@ -1322,7 +1345,7 @@ export function toggleBreakpointEnabled(id: string): void {
     prev.map((b) => {
       if (b.id !== id || b.unresolved) return b;
       const nextEnabled = !b.enabled;
-      if (hwAttached && client) {
+      if (!managedPoint(b) && hwAttached && client) {
         if (nextEnabled) {
           const slot = telemetryBus.bpHwSlotMap.get(id) ?? telemetryBus.bpHwSlotCounter++;
           telemetryBus.bpHwSlotMap.set(id, slot);

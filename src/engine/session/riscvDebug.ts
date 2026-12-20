@@ -44,6 +44,8 @@ import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
 import { SessionState } from './sessionState';
 import { ProbeXResponseError, ProbeXTimeout } from './requestQueue';
 
+export class TriggerBankFull extends Error {}
+
 export abstract class RiscvDebug extends SessionState {
   protected armAp(): number {
     return cortexTargetAp(targetProfile(this.targetId), this.activeCoreIndex);
@@ -1154,6 +1156,21 @@ export abstract class RiscvDebug extends SessionState {
     await this.installRvTrigger('bp:' + id, addr, 4, 0);
   }
 
+  // The XPI loader borrows ILM, stack and CPU registers. Watchpoints and
+  // execution triggers must be quiescent for the entire programming lease.
+  async withoutRvTriggers<T>(run: () => Promise<T>, safe: () => boolean, executeAt?: number): Promise<T> {
+    const saved = [...this.rvTriggers].filter(([, trigger]) =>
+      executeAt === undefined || (trigger.kind === 4 && trigger.address === executeAt));
+    try {
+      for (const [key] of saved) await this.removeRvTrigger(key);
+      return await run();
+    } finally {
+      if (safe()) {
+        for (const [key, t] of saved) await this.installRvTrigger(key, t.address, t.kind, t.size);
+      }
+    }
+  }
+
   public hasRvTriggers(): boolean {
     return this.rvTriggers.size !== 0 || !!this.nativeSession?.armed.length || !!this.configPending;
   }
@@ -1183,7 +1200,10 @@ export abstract class RiscvDebug extends SessionState {
     }
     const p = response.payload;
     if (p.length < 12 || p[0] || p[1]) {
-      throw new Error(`RV32 trigger: ${statusName(p[0]!)}, cleanup: ${statusName(p[1]!)}`);
+      const message = `RV32 trigger: ${statusName(p[0]!)}, cleanup: ${statusName(p[1]!)}`;
+      if (action === 1 && p.length >= 12 && p[0] === ProbeXStatus.RESOURCE_CONFLICT && p[1] === ProbeXStatus.OK)
+        throw new TriggerBankFull(message);
+      throw new Error(message);
     }
     return p;
   }

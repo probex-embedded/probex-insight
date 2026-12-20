@@ -3198,3 +3198,208 @@ test('built-in BIN and HEX use the same confirmation, bank and reattach flow on 
   assert.deepEqual(browser!.flashBank, { name: 'BoardFlash', start: 0x08000000 });
   assert.deepEqual(browser!.segments, [{ address: 0x08000010, data: [1, 2, 3, 4] }]);
 });
+
+test('toolbar readiness follows the dispatcher until the last control releases its snapshot', () => {
+  const states: boolean[] = [];
+  const unsubscribe = telemetryBus.pendingControls.subscribe(count => states.push(count > 0));
+  const initial = telemetryBus.controlPending;
+  try {
+    assert.equal(initial, 0);
+    telemetryBus.controlPending++;
+    telemetryBus.controlPending++;
+    telemetryBus.controlPending--;
+    assert.equal(telemetryBus.backgroundPaused, true);
+    telemetryBus.controlPending--;
+    assert.equal(telemetryBus.pendingControls.getState(), 0);
+    assert.deepEqual(states, [true, true, true, false]);
+  } finally {
+    unsubscribe();
+    telemetryBus.controlPending = initial;
+  }
+});
+
+test('immediate WebUSB reconnect waits for the old session to finish closing', async t => {
+  const { ProbeXSessionClient, ProbeXWebUsbTransport } = await import('../src/engine/probexClient');
+  const { disconnectProbeX, connectProbeX } = await import('../src/controllers/probeSessionController');
+  const { useUiStore, useDebugStore } = await import('../src/stores');
+  const original = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const debug = useDebugStore.getState();
+  const { probexClient, manualDisconnect, snapshotCache } = telemetryBus;
+  const events: string[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  t.mock.method(ProbeXWebUsbTransport.prototype, 'open', async () => {
+    events.push('open');
+    throw Error('stop before hardware');
+  });
+  const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  try {
+    useSessionStore.setState({ selectedChipId: 'hpm5100evk', selectedProbeSerial: 'PXOB-TEST' });
+    telemetryBus.probexClient = { close: async () => {
+      events.push('release'); await pending; events.push('closed');
+    } } as unknown as InstanceType<typeof ProbeXSessionClient>;
+    const close = disconnectProbeX();
+    connectProbeX('webusb');
+    await tick();
+    assert.deepEqual(events, ['release']);
+    release();
+    await close;
+    await tick();
+    assert.deepEqual(events, ['release', 'closed', 'open']);
+  } finally {
+    release();
+    useSessionStore.setState(original);
+    useUiStore.setState(ui);
+    useDebugStore.setState(debug);
+    Object.assign(telemetryBus, { probexClient, manualDisconnect, snapshotCache });
+  }
+});
+
+test('automatic reconnect follows only the previously attached persistent USB probe', async t => {
+  const { ProbeXSessionClient } = await import('../src/engine/probexClient');
+  const { connectProbeX } = await import('../src/controllers/probeSessionController');
+  const { useUiStore, useDebugStore } = await import('../src/stores');
+  const original = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const debug = useDebugStore.getState();
+  const { probexClient, manualDisconnect, snapshotCache, reconnectTimer } = telemetryBus;
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const oldNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const timers: (() => void)[] = [];
+  Object.defineProperty(globalThis, 'window', {configurable:true, value:{
+    setTimeout(fn: () => void, ms: number) { if (ms === 1500) timers.push(fn); return 1; },
+    clearTimeout() {},
+  }});
+  Object.defineProperty(globalThis, 'navigator', { configurable:true, value:{} });
+  const attempts: string[] = [];
+  t.mock.method(ProbeXSessionClient.prototype, 'connectAndDiscover', async function(this: InstanceType<typeof ProbeXSessionClient>) {
+    const serial = Reflect.get(Reflect.get(this, 'transport'), 'preferredSerialNumber');
+    attempts.push(serial);
+    const callbacks = Reflect.get(this, 'callbacks');
+    callbacks.onSessionUpdate({ activeTransport: {}, firmware: { profileName: 'OB' } });
+    callbacks.onSessionUpdate(null);
+    callbacks.onDisconnected('link lost');
+    return new Promise(() => {});
+  });
+  try {
+    for (const link of ['webusb', 'tauri-usb'] as const) {
+      for (const serial of ['PXOB-TEST', 'WEBUSB-1', 'USB-1:2']) {
+        timers.length = 0;
+        attempts.length = 0;
+        telemetryBus.probexClient = null;
+        useSessionStore.setState({selectedChipId: 'hpm5100evk', selectedProbeSerial: serial, autoReconnect: true,
+          discoveredProbes: [], probexSession: null, probe: {...original.probe,status:'disconnected'}});
+        connectProbeX(link);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(attempts, [serial]);
+        assert.equal(timers.length, serial === 'PXOB-TEST' ? 1 : 0);
+        if (!timers.length) continue;
+        useSessionStore.setState({selectedProbeSerial:'OTHER'});
+        timers.shift()!();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(attempts, [serial]);
+      }
+    }
+  } finally {
+    if (oldWindow) Object.defineProperty(globalThis,'window',oldWindow);
+    else Reflect.deleteProperty(globalThis,'window');
+    if (oldNavigator) Object.defineProperty(globalThis,'navigator',oldNavigator);
+    else Reflect.deleteProperty(globalThis,'navigator');
+    useSessionStore.setState(original);
+    useUiStore.setState(ui);
+    useDebugStore.setState(debug);
+    Object.assign(telemetryBus, { probexClient, manualDisconnect, snapshotCache, reconnectTimer });
+  }
+});
+
+test('workbench keeps Auto and Software out of both hardware comparator banks', async t => {
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const { telemetryBus } = await import('../src/services/telemetryBus');
+  const { toggleBreakpoint, restoreHardwareDebugResources } = await import('../src/controllers/debugExecutionController');
+  const { buildCurrentWorkspaceProfile } = await import('../src/controllers/workspaceIoController');
+  const debug = useDebugStore.getState(), session = useSessionStore.getState(), ui = useUiStore.getState();
+  const oldSlots = new Map(telemetryBus.bpHwSlotMap);
+  const oldCounter = telemetryBus.bpHwSlotCounter;
+  t.after(() => {
+    useDebugStore.setState(debug, true);
+    useSessionStore.setState(session, true);
+    useUiStore.setState(ui, true);
+    telemetryBus.bpHwSlotMap.clear();
+    oldSlots.forEach((v, k) => telemetryBus.bpHwSlotMap.set(k, v));
+    telemetryBus.bpHwSlotCounter = oldCounter;
+  });
+  useSessionStore.setState({ selectedChipId: 'hpm5100evk' });
+  useDebugStore.setState({ status: 'halted', breakpoints: [], watchpoints: [], breakpointPolicy: 'HW' });
+  toggleBreakpoint(0x80003004);
+  useDebugStore.setState({ breakpointPolicy: 'SW' });
+  toggleBreakpoint(0x80003008);
+  toggleBreakpoint(0x2000);
+  assert.match(useUiStore.getState().errorBanner ?? '', /HPM XPI/);
+  useDebugStore.setState({ breakpointPolicy: 'Auto' });
+  toggleBreakpoint(0x8000300c);
+  toggleBreakpoint(0x2000);
+  assert.deepEqual(buildCurrentWorkspaceProfile().breakpoints.map(b => b.type), ['HW', 'SW', 'Auto', 'HW']);
+  for (const native of [true, false]) {
+    const installed: number[] = [];
+    const client = {
+      async configureSession(points: { address: number }[]) {
+        if (native) installed.push(...points.map(p => p.address));
+        return native;
+      },
+      async installBreakpoint(address: number) { installed.push(address); },
+    };
+    await restoreHardwareDebugResources(client as unknown as Parameters<typeof restoreHardwareDebugResources>[0]);
+    assert.deepEqual(installed, [0x80003004, 0x2000]);
+  }
+});
+
+test('mixed Flash stop preserves the execute hit across loader EBREAK and masks only its address', async t => {
+  const { useDebugStore } = await import('../src/stores');
+  const { resumeFlashRun, finishFlashRun, hasFlashStop } = await import('../src/controllers/flashPointController');
+  const debug = useDebugStore.getState();
+  t.after(() => useDebugStore.setState(debug, true));
+  const pc = 0x80003004;
+  useDebugStore.setState({
+    breakpoints: [
+      { id: 'code', type: 'HW', address: pc, extraAddresses: [pc + 4], enabled: true, hitCount: 0 },
+      { id: 'auto', type: 'Auto', address: pc + 20, enabled: true, hitCount: 0 },
+    ],
+    watchpoints: [{ id: 'data', address: 0x200000, size: 4, access: 'write', enabled: true, slot: 0 }],
+  });
+  for (const nativeSession of [undefined, {}]) {
+    const log: string[] = [];
+    let cause = 3;
+    const client = {
+      nativeSession,
+      targetId: 'hpm5100evk',
+      isConnected: () => true,
+      async readySession() { },
+      async pollTargetHalted() { return { halted: true, pc, cause }; },
+      async installBreakpoint() { log.push('arm auto'); },
+      async removeBreakpoint() { log.push('remove auto'); },
+      async readRv32Registers(regs: number[]) { return regs.map(r => r === 0x7b1 ? pc : cause << 6); },
+      async configureSession(points: { address: number }[]) {
+        assert.deepEqual(points.map(p => p.address), [cause === 1 ? pc + 4 : pc, 0x200000]);
+        return true;
+      },
+      async withoutRvTriggers(run: () => Promise<void>, safe: () => boolean, address: number) {
+        assert.equal(address, pc);
+        assert.ok(safe());
+        log.push('mask');
+        await run();
+        log.push('restore');
+      },
+      async step() { cause = 4; log.push('step'); },
+      async resume() { log.push('resume'); },
+    } as unknown as Parameters<typeof resumeFlashRun>[0];
+    await resumeFlashRun(client, () => true);
+    cause = 2;
+    await finishFlashRun(client);
+    assert.ok(hasFlashStop(client));
+    cause = 1;
+    await resumeFlashRun(client, () => true);
+    assert.deepEqual(log, ['arm auto', 'resume', 'remove auto', 'mask', 'step', 'restore', 'arm auto', 'resume']);
+    await finishFlashRun(client);
+  }
+});

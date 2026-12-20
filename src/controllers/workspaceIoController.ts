@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { hasFlashRun } from './flashPointController';
 import { asyncCallback } from '../engine/asyncCallback';
 import { breakpointSources } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
@@ -73,6 +74,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   const sess = useSessionStore.getState();
   const ui = useUiStore.getState();
 
+  if (hasFlashRun(telemetryBus.probexClient)) throw Error('Halt before replacing ELF');
   if (!supportedImage(nextElf)) throw Error('当前版本不支持此 ELF 架构或格式');
   const prevArch = fw.elf.header.architecture;
   const prevBps = dbg.breakpoints.filter(b => !b.temporary);
@@ -151,7 +153,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
     const client = telemetryBus.probexClient;
     if (client && !client.nativeSession && client.isConnected() && client.getSession()?.activeTransport) {
       for (const bp of bpRes.breakpoints) {
-        if (!bp.enabled) continue;
+        if (!bp.enabled || bp.type !== 'HW') continue;
         const slot = telemetryBus.bpHwSlotCounter++;
         telemetryBus.bpHwSlotMap.set(bp.id, slot);
         void client.installBreakpoint(bp.address, slot).catch(() => undefined);
@@ -200,7 +202,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
             condition: b.condition,
             hitCondition: b.hitCondition,
             logMessage: b.logMessage,
-            type: 'HW',
+            type: b.type === 'Auto' || b.type === 'SW' ? b.type : 'HW',
           }));
           dbg.setBreakpoints(relocateBreakpointsOnElf(hydrated, nextElf).breakpoints);
         }
@@ -525,6 +527,7 @@ export function buildCurrentWorkspaceProfile(): WorkspaceProfile {
     rttCtrlAddr: sess.rttCtrlAddr,
     breakpoints: dbg.breakpoints.filter(b => !b.temporary).map((b) => ({
       address: b.address >>> 0,
+      type: b.type,
       enabled: b.enabled,
       symbolName: b.symbolName,
       symbolOffset: b.symbolOffset,
@@ -592,6 +595,7 @@ export function exportProfile(): void {
 }
 
 export async function importProfile(file: File): Promise<void> {
+  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt before importing breakpoints');
   try {
     const parsed = parseProjectWorkspaceJson(await file.text());
     if (parsed.architecture !== 'RISCV_RV32') throw Error('当前版本仅支持 HPMicro RV32 工作区');
@@ -629,7 +633,8 @@ export async function importProfile(file: File): Promise<void> {
       const rawBps: Breakpoint[] = parsed.breakpoints.map((b, i) => ({
         id: `bp-imp-${i}-${(b.address >>> 0).toString(16)}`,
         address: b.address >>> 0,
-        enabled: b.enabled !== false,
+        // Importing another person's project cannot consent to NOR writes.
+        enabled: b.enabled !== false && b.type !== 'SW' && b.type !== 'Auto',
         hitCount: 0,
         symbolName: b.symbolName,
         symbolOffset: b.symbolOffset,
@@ -637,7 +642,7 @@ export async function importProfile(file: File): Promise<void> {
         condition: b.condition,
         hitCondition: b.hitCondition,
         logMessage: b.logMessage,
-        type: 'HW',
+        type: b.type === 'Auto' || b.type === 'SW' ? b.type : 'HW',
       }));
       const sources = await breakpointSources(fw.elf, rawBps, useFirmwareStore.getState().pathRules);
       if (fw.elf !== useFirmwareStore.getState().elf) throw Error('ELF 已切换，请重新导入工程');

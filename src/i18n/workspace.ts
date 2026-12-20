@@ -388,9 +388,13 @@ export const workspaceEnglish = {
   '断点地址 0x2000001c': 'Breakpoint address 0x2000001c',
   清零所有断点命中计数: 'Reset all hit counts',
   清零计数: 'Reset counts',
-  '暂无代码断点。点击代码行号槽或在上方输入地址添加硬件断点。':
+  '暂无代码断点。点击代码行号槽或在上方输入地址添加断点。':
     'No code breakpoints. Click the gutter or enter an address above.',
   '编辑条件表达式 / 命中计数门控 / 非停机 Logpoint': 'Edit condition, hit count or logpoint',
+  新断点策略: 'New breakpoints',
+  '硬件资源用尽时使用 Flash 软件断点。': 'Use Flash when hardware slots run out. ',
+  '仅支持 HPM XPI Flash。': 'HPM XPI Flash only. ',
+  '继续运行会擦写 Flash，停机后恢复。请勿断电。': 'Run rewrites Flash. Halt restores it. Keep power connected.',
   删除断点: 'Delete breakpoint',
   '非停机日志: #{hit} r0={R0}': 'Logpoint: #{hit} r0={R0}',
   存: 'Save',

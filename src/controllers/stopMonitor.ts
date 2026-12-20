@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { finishFlashRun, flashBusy, hasFlashRun } from './flashPointController';
 import { readArmFaultFrame } from '../engine/armFaultFrame';
 import { asyncCallback } from '../engine/asyncCallback';
 import { matchesPoint } from '../engine/sourceBreakpoints';
@@ -21,7 +22,7 @@ export function startStopMonitor() {
   const off = [
     useDebugStore.subscribe((s, prev) => {
       const client = telemetryBus.probexClient;
-      if (!client?.nativeSession || !client.isConnected()) return;
+      if (!client?.nativeSession || !client.isConnected() || flashBusy(client)) return;
       const next = s.snapshot.watchVariables, old = prev.snapshot.watchVariables;
       const pointsChanged = s.breakpoints !== prev.breakpoints || s.watchpoints !== prev.watchpoints;
       if (!pointsChanged && s.liveRunningWatch === prev.liveRunningWatch && (next === old || (next.length === old.length && next.every((w, i) =>
@@ -65,20 +66,20 @@ function observeSession() {
   const poll = async () => {
     let evaluating = false;
     try {
-      if (cancelled || telemetryBus.switchingCore || client.getSession()?.streaming || !client.isConnected()) return;
+      if (cancelled || flashBusy(client) || telemetryBus.switchingCore || client.getSession()?.streaming || !client.isConnected()) return;
       const epoch = telemetryBus.controlEpoch;
       const current = () => !cancelled && client === telemetryBus.probexClient &&
         telemetryBus.controlEpoch === epoch && useDebugStore.getState().status === 'running' &&
         !useSessionStore.getState().isFlashing && useFirmwareStore.getState().elf === elf;
       const original = useDebugStore.getState().breakpoints;
-      const native = !gdbServerRunning && client.supportsCapture('monitor');
+      const native = !hasFlashRun(client) && !gdbServerRunning && client.supportsCapture('monitor');
       const pending = client.takeStop();
       const plan = !pending && native && !client.nativeSession && original.length
         ? client.monitorPlan(original.flatMap(bp => compileNativeRule(bp) ?? [])) : undefined;
-      evaluating = !!plan || !!pending || !!client.nativeSession;
+      evaluating = hasFlashRun(client) || !!plan || !!pending || !!client.nativeSession;
       const capture = pending ? await pending : native
         ? await client.tryObCapture('monitor', undefined, plan) : undefined;
-      evaluating = false;
+      evaluating = hasFlashRun(client);
       if (client !== telemetryBus.probexClient) return;
       if (capture?.session) {
         for (const message of capture.messages ?? []) appendRttInfo(message, 'INFO');
@@ -103,6 +104,19 @@ function observeSession() {
         : await client.pollTargetHalted();
       if (!current()) return;
       if (st.halted) {
+        let stop;
+        if (hasFlashRun(client)) {
+          try { stop = await finishFlashRun(client); }
+          catch (error) {
+            if (current()) {
+              useDebugStore.getState().setStatus('uncertain');
+              useUiStore.getState().setErrorBanner(String(error));
+            }
+            return;
+          }
+        }
+        if (!current()) return;
+        if (stop) { st.pc = stop.pc; st.cause = stop.cause; }
         const before = useDebugStore.getState().snapshot;
         await syncHardwareSnapshotOnHalt(client, st.pc, capture);
         if (!current()) return;
@@ -124,7 +138,7 @@ function observeSession() {
           .breakpoints.find(
             (b) => b.enabled && matchesPoint(b, (haltedPc & ~1) >>> 0)
           );
-        if (!capture?.session && matchedBp && (st.cause === undefined || st.cause === 2)) {
+        if (!capture?.session && matchedBp && (stop?.software || st.cause === undefined || st.cause === 2)) {
           const decision = capture?.accepted && original.includes(matchedBp)
             ? { shouldHalt: true, nextHitCount: matchedBp.hitCount + 1 }
             : evaluateBreakpointHit(matchedBp, {
@@ -155,13 +169,13 @@ function observeSession() {
 
         useDebugStore.setState({
           focusAddress: haltedPc, followPc: true, selectedFrame: null,
-          stopLabel: capture ? useDebugStore.getState().stopLabel : stopLabel(st.cause, !!matchedBp),
+          stopLabel: stop?.software ? 'Flash SW · EBREAK' : capture ? useDebugStore.getState().stopLabel : stopLabel(st.cause, !!matchedBp),
         });
         clearTemporaryBreakpoints();
 
         // A confirmed execute trigger is not an exception. mcause can still
         // contain an unrelated, already handled exception from much earlier.
-        if (capture?.stop_notice || ((matchedBp || capture?.session) && st.cause === 2)) {
+        if (stop?.software || capture?.stop_notice || ((matchedBp || capture?.session) && st.cause === 2)) {
           useDebugStore.getState().setStatus('halted');
           return;
         }

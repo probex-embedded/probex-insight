@@ -344,7 +344,7 @@ export interface Breakpoint {
   hitCondition?: string;
   logMessage?: string;
   temporary?: boolean;
-  type: 'HW' | 'SW';
+  type: 'HW' | 'SW' | 'Auto';
 }
 
 export interface Watchpoint {
@@ -450,6 +450,7 @@ export interface WorkspaceProfile {
   flmFileName?: string;
   rttCtrlAddr: number;
   breakpoints: Array<{
+    type?: Breakpoint['type'];
     address: number;
     enabled: boolean;
     symbolName?: string;

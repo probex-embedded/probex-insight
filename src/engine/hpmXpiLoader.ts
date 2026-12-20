@@ -81,7 +81,7 @@ function bankStaticLimit(chip: string, bank: XpiBankConfig): number {
   return bank.length;
 }
 
-function findXpiBankForRange(chip: string, address: number, end: number): XpiBankConfig | undefined {
+export function findXpiBankForRange(chip: string, address: number, end: number): XpiBankConfig | undefined {
   const banks = targetProfile(chip).xpiBanks;
   if (!banks?.length) return undefined;
   return banks.find((bank) => address >= bank.flashBase && end <= bank.flashBase + bankStaticLimit(chip, bank));
@@ -287,6 +287,7 @@ export async function programHpmXpi(
   progress: XpiProgress,
   image?: Uint8Array,
   xpiOverrides: HpmXpiOverrides = {},
+  beforeSector?: (base: number, before: Uint8Array, after: Uint8Array) => void,
 ): Promise<number> {
   checkHpmTarget(client);
   const chip = client.targetId;
@@ -450,6 +451,7 @@ export async function programHpmXpi(
           const offset = base - bank.flashBase;
           const before = await readFlashRange(offset, sectorSize, chunkSize);
           const after = overlaySector(base, before, parts);
+          beforeSector?.(base, before, after);
           if (after.some((b, j) => b !== before[j])) {
             progress('erase', done, count, base);
             await call('erase', offset, sectorSize);
