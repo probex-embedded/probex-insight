@@ -106,7 +106,7 @@ function observeSession() {
       if (st.halted) {
         let stop;
         if (hasFlashRun(client)) {
-          try { stop = await finishFlashRun(client); }
+          try { stop = await finishFlashRun(client, false, true); }
           catch (error) {
             if (current()) {
               useDebugStore.getState().setStatus('uncertain');

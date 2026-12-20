@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { applicationCode } from '../hpmStep';
 import type { NativeRule } from '../nativeBreakpoint';
 import { memoryProfile } from '../targetRegions';
 import { ramPolicy, sbaAddress } from '../targetMemory';
@@ -975,7 +976,7 @@ export abstract class RiscvDebug extends SessionState {
       if (res.payload.length !== words * 4) throw Error('Incomplete Cortex-M memory read');
       return res.payload.subarray(offset, offset + byteLen);
     }
-    return this.readRvMemory(addr, byteLen, ProbeXRiscvOp.READ_MEMORY);
+    return applicationCode(this, addr, await this.readRvMemory(addr, byteLen, ProbeXRiscvOp.READ_MEMORY));
   }
 
   // Translate the complete transfer before splitting it into USB requests.

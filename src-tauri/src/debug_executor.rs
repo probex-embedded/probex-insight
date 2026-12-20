@@ -536,6 +536,11 @@ pub(super) async fn trigger(
         }
         other => other?,
     };
+    // Only a complete RESOURCE_CONFLICT receipt with successful cleanup
+    // authorizes Auto to fall back to a software breakpoint.
+    if action == 1 && result.len() >= 12 && result[..2] == [7, 0] {
+        return Err(super::TRIGGER_BANK_FULL.into());
+    }
     if result.len() < 12 || result[..2] != [0, 0] {
         return Err(format!(
             "RV32 trigger action {action} failed: {:?}",

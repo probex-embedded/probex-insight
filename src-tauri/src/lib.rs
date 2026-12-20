@@ -9,6 +9,7 @@ mod debug_engine;
 mod debug_eval;
 mod debug_image;
 mod gdb_server;
+mod hpm_step;
 mod mcp;
 mod probex_usb;
 mod rv32;
@@ -19,8 +20,8 @@ mod usb_bulk;
 mod workspace_files;
 
 use gdb_server::{
-    probex_gdb_server_start, probex_gdb_server_status, probex_gdb_server_stop,
-    probex_gdb_update_threads, GdbServerState,
+    probex_gdb_flash_journal, probex_gdb_server_start, probex_gdb_server_status,
+    probex_gdb_server_stop, probex_gdb_update_threads, GdbServerState,
 };
 use probex_usb::{
     probex_v2_close, probex_v2_list_devices, probex_v2_open, probex_v2_send, ProbeXUsbState,
@@ -34,6 +35,16 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+#[tauri::command]
+fn plan_hpm_step(
+    pc: u32,
+    original: Vec<u8>,
+    regs: Vec<u32>,
+    andes: bool,
+) -> Option<Vec<(u16, u32)>> {
+    hpm_step::plan(pc, &original, &regs, andes)
+}
 
 #[tauri::command]
 fn plan_flash(
@@ -360,6 +371,7 @@ pub fn run() {
         })
         .manage(SerialState::default())
         .invoke_handler(tauri::generate_handler![
+            plan_hpm_step,
             mcp::mcp_start,
             mcp::mcp_stats,
             mcp::mcp_stop,
@@ -405,6 +417,7 @@ pub fn run() {
             probex_v2_open,
             probex_v2_send,
             probex_v2_close,
+            probex_gdb_flash_journal,
             probex_gdb_server_start,
             probex_gdb_server_stop,
             probex_gdb_server_status,

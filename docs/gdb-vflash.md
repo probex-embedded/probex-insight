@@ -55,3 +55,61 @@ resume; recover the original board with a known-good image before running it.
 
 Protocol reference: [GNU GDB remote packets](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Packets.html)
 and [memory maps](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Memory-Map-Format.html).
+
+## HPM XPI breakpoints
+
+The WebUI and Desktop workbench use **Breakpoints → New breakpoint policy**.
+Desktop's built-in GDB server has a separate **GDB breakpoint policy** in
+Probe Bridge. It starts in Hardware mode. Selecting Auto or Software grants
+permission to rewrite XPI sectors for that server session. Keep the board
+powered while points are installed or being restored.
+
+| Policy | Workbench and GDB `break` (Z0) |
+| --- | --- |
+| Hardware | Allocate a hardware trigger. Report exhaustion without touching NOR. |
+| Auto | Try a trigger first. Only a complete resource-conflict receipt with successful cleanup can select a software point in an enabled XPI window. |
+| Software | Patch a complete 16-bit or 32-bit instruction in enabled XPI NOR. Reject invalid widths, unsupported instructions and existing EBREAKs. |
+
+GDB `hbreak` (Z1) and watchpoints always require hardware. Software points
+can exceed the hardware trigger count. Sector erase endurance, available
+recovery storage and programming time still limit practical use.
+
+Use a supported board on halted hart 0 with a stable probe serial. Remove
+Workbench hardware points and stop capture before starting GDB. For
+downloads, select **Allow GDB Flash downloads**. For software breakpoints,
+stop that server, leave downloads unchecked and select Auto or Software.
+GNU GDB can reject software points locally when the server advertises a
+Flash memory map. In breakpoint mode the server omits that map, refuses
+vFlash requests and continues to restrict direct memory writes to RAM.
+
+With the matching ELF loaded into GDB and the firmware already on the board,
+use `target remote 127.0.0.1:3333`, `break main` and `continue`. Set
+`remotetimeout` high enough for all affected sectors. Patches are batched
+at continue. Each sector is backed up before erase. The server checks the
+original bytes again through the loader and verifies the result through SBA.
+At a verified machine-mode EBREAK, the server can keep the patches installed
+while stopped. Debugger reads show the original instructions. Raw SBA reads
+still see the physical patches. Detach successfully before removing power.
+
+WebUI (WASM), Desktop and GDB use the same Rust RV32 instruction planner.
+On continue or a single instruction step it recomputes the result from live
+registers, verifies the patched sectors and checks the register writes.
+Supported operations include integer arithmetic, branches, multiply/divide,
+compressed register operations and catalog-qualified XAndesPerf instructions.
+The planner models register results and PC only. It does not advance hardware
+performance counters or emit instruction trace. Loads, stores, LR/SC, AMOs,
+CSR operations and unknown extensions require restoring the instruction and
+stepping on the hart. A lost register write receipt blocks execution to avoid
+replaying a partially applied instruction. Inspect register state before
+resuming after recovery.
+
+Independent XPI0 and XPI1 points can share a run. Hybrid aliases of one
+controller cannot be mixed in one run.
+
+After a lost connection, reconnect in Desktop with the same board profile,
+probe and target. Desktop checks the saved modifications and live sectors
+before recovery. A changed sector stops recovery. A pending loader operation
+with no confirmed completion requires manual inspection of the target and
+the backup under the app data directory's `flash-points` folder. Never
+resume a potentially partial image. The GNU GDB breakpoint tests use a
+simulated NOR target. Hardware validation of downloads does not cover them.

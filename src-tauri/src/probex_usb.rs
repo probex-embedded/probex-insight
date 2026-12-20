@@ -348,6 +348,11 @@ impl ProbeXUsbState {
                     h.engine.temporary = true;
                     h.engine.invalidate();
                 }
+                // Loader breaks are internal. Publish only the restored
+                // application state (or an uncertain target on failure).
+                if let Some(tx) = &h.external {
+                    tx.send_replace((h.engine.revision, h.engine.target, true));
+                }
             }
         }
     }
@@ -586,7 +591,7 @@ impl ProbeXUsbState {
                 handle.snapshot = None;
             }
         }
-        if changed || handle.engine.revision != before {
+        if !handle.gdb_flashing && (changed || handle.engine.revision != before) {
             if let Some(tx) = &handle.external {
                 tx.send_replace((handle.engine.revision, handle.engine.target, true));
             }
@@ -1468,6 +1473,7 @@ pub async fn probex_debug_state(
     snapshot["gdbPoints"] = serde_json::json!(guard.as_ref().unwrap().gdb_points);
     snapshot["triggerSequence"] = guard.as_ref().unwrap().trigger_order.sequence.into();
     snapshot["gdb"] = engine.gdb_active().into();
+    snapshot["programming"] = (engine.programming || handle.gdb_flashing).into();
     snapshot["gdbRecovery"] = serde_json::json!(handle
         .gdb_arm_recovery
         .as_ref()
@@ -1716,3 +1722,5 @@ fn native_and_compatibility_commands_share_one_order() {
     assert!(scheduler.start(id, 13, CaptureAction::Halt).is_err());
     assert!(scheduler.start(next, 1, CaptureAction::Step).unwrap());
 }
+
+pub(crate) const TRIGGER_BANK_FULL: &str = "RV32 trigger bank full (clean RESOURCE_CONFLICT)";

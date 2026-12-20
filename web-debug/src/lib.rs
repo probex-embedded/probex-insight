@@ -116,3 +116,25 @@ pub extern "C" fn evaluate() -> usize {
         s.output.len()
     })
 }
+
+#[path = "../../src-tauri/src/hpm_step.rs"]
+mod hpm_step;
+
+#[no_mangle]
+pub extern "C" fn hpm_step() -> usize {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        pc: u32,
+        original: Vec<u8>,
+        regs: Vec<u32>,
+        andes: bool,
+    }
+    SESSION.with_borrow_mut(|s| {
+        let Ok(r) = serde_json::from_slice::<Request>(&s.input) else {
+            return 0;
+        };
+        let effect = hpm_step::plan(r.pc, &r.original, &r.regs, r.andes);
+        s.output = serde_json::to_vec(&effect).unwrap_or_default();
+        s.output.len()
+    })
+}

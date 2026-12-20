@@ -8,7 +8,7 @@ import { dispatchPopoutRpc } from '../services/windowSync';
 import { ramRange } from '../engine/inspection';
 import { isLiveScalarSymbol, stoppedWatches, scopeLayout, watchSpan, widthOf, readScalar } from '../engine/watchTypes';
 import { bindWebUsbSelection } from '../stores/useSessionStore';
-import { finishFlashRun, flashUncertain, forgetFlashStop, flashBusy, hasFlashRun, recoverFlashRun } from './flashPointController';
+import { parkedFlash, releaseParked, gdbPointPolicy, finishFlashRun, flashUncertain, forgetFlashStop, flashBusy, hasFlashRun, recoverFlashRun } from './flashPointController';
 import { persistentSerial, preferredLink, resolveProbeLink, supportsLink } from '../engine/attachPreference';
 import { TraceArchive } from '../engine/traceArchive';
 import { WaveformSample } from '../types/debugger';
@@ -510,8 +510,19 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): 
   })();
 }
 
+function waitForFlashRecovery(retry: () => void) {
+  const client = telemetryBus.probexClient;
+  if (!client || !hasFlashRun(client)) return false;
+  if (parkedFlash(client)) {
+    void releaseParked(client).then(retry).catch(error => useUiStore.getState().setErrorBanner(String(error)));
+  } else {
+    useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+  }
+  return true;
+}
+
 export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number): void {
-  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+  if (waitForFlashRecovery(() => attachTransport(kind, clockHz))) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   if (!supportsTransport(useSessionStore.getState().selectedChipId, kind)) {
@@ -548,7 +559,7 @@ export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number)
 }
 
 export function releaseTransport(): void {
-  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+  if (waitForFlashRecovery(() => releaseTransport())) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   clearTarget();
@@ -561,7 +572,7 @@ export function releaseTransport(): void {
 }
 
 export function connectUnderReset(kind: ProbeXDebugTransportKind, clockHz: number): void {
-  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+  if (waitForFlashRecovery(() => connectUnderReset(kind, clockHz))) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   void client
@@ -597,7 +608,7 @@ export function setVoltagePreset(preset: ProbeXVoltagePreset): void {
 }
 
 export function togglePeriodicStream(enable: boolean, periodUs: number, trace?: boolean): void {
-  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+  if (waitForFlashRecovery(() => togglePeriodicStream(enable, periodUs, trace))) return;
   if (dispatchPopoutRpc({ op: 'togglePeriodicStream', enable, periodUs, trace })) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
@@ -721,6 +732,10 @@ async function withProgrammingLease<T>(
 ) {
   const session = useSessionStore.getState();
   const ui = useUiStore.getState();
+  if (parkedFlash(client)) {
+    try { await releaseParked(client); }
+    catch (error) { ui.setErrorBanner(String(error)); return; }
+  }
   if (hasFlashRun(client) || session.isFlashing || telemetryBus.executingStep || telemetryBus.controlPending) {
     ui.setErrorBanner('调试操作尚未结束');
     return;
@@ -1163,6 +1178,7 @@ export function unlockChipRdp(): void {
 async function switchCore(client: ProbeXSessionClient, index: number) {
   const session = useSessionStore.getState();
   if (client.getSession()?.streaming) throw Error('切换内核前请先停止周期采样');
+  if (parkedFlash(client)) await releaseParked(client);
   if (hasFlashRun(client) || telemetryBus.switchingCore || telemetryBus.backgroundPaused || session.isFlashing || session.gdbServerStatus.running)
     throw Error('调试操作进行中，请稍后切换内核');
   telemetryBus.switchingCore = true;
@@ -1248,8 +1264,8 @@ function desktopGdb() {
   }).__TAURI_INTERNALS__;
 }
 
-export function toggleGdbServer(port: number, allowFlash = false): void {
-  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Auto' | 'SW' | 'HW' = 'HW'): void {
+  if (waitForFlashRecovery(() => toggleGdbServer(port, allowFlash, pointMode))) return;
   const tauriInternals = desktopGdb();
 
   const { gdbServerStatus, setGdbServerStatus } = useSessionStore.getState();
@@ -1294,17 +1310,34 @@ export function toggleGdbServer(port: number, allowFlash = false): void {
     } else {
       const currentCore = telemetryBus.probexClient?.getActiveCoreIndex() ?? -1;
       const overrides = state.xpiFlashOverrides[state.selectedChipId] ?? {};
-      if (allowFlash && overrides.enabled === 'none') {
+      if (allowFlash && pointMode !== 'HW') {
+        useUiStore.getState().setErrorBanner('Select either GDB Flash download or Flash breakpoints');
+        return;
+      }
+      const needsXpi = allowFlash || pointMode !== 'HW';
+      if (needsXpi && overrides.enabled === 'none') {
         useUiStore.getState().setErrorBanner('请重新选择并保存 XPI Flash 地址窗口。');
         return;
       }
-      const flash = allowFlash && arch === 'RISCV_RV32' &&
+      const flash = needsXpi && arch === 'RISCV_RV32' &&
         deviceCapabilities(state.selectedChipId, state.probexSession, currentCore).gdbFlash
         ? { board: state.selectedChipId, options: overrides.xpi0, secondaryOptions: overrides.xpi1, enabled: overrides.enabled }
         : undefined;
-      if (allowFlash && !flash) {
+      if (needsXpi && !flash) {
         useUiStore.getState().setErrorBanner('GDB Flash requires a supported HPM board with SBA, Program Buffer and FENCE.I.');
         return;
+      }
+      let pointPolicy;
+      if (pointMode !== 'HW') {
+        try {
+          const client = telemetryBus.probexClient;
+          if (!client || client.targetId !== state.selectedChipId) throw Error('GDB target changed');
+          pointPolicy = gdbPointPolicy(client, pointMode);
+        }
+        catch (error) {
+          useUiStore.getState().setErrorBanner(String(error));
+          return;
+        }
       }
       void invoke<{
         running: boolean;
@@ -1315,6 +1348,7 @@ export function toggleGdbServer(port: number, allowFlash = false): void {
       }>('probex_gdb_server_start', {
         port,
         flash,
+        pointPolicy,
         arch,
         memory,
         ap,

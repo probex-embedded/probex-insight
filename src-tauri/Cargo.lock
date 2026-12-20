@@ -2689,6 +2689,7 @@ dependencies = [
  "probex-core",
  "probex-cortex",
  "rfd",
+ "rv32-breakpoint-step",
  "serde",
  "serde_json",
  "serialport",

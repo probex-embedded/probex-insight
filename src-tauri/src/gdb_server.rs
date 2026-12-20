@@ -2,6 +2,8 @@
 //! Local RSP adapter. The USB session owns execution, hart selection and receipts.
 #[path = "gdb_server/hpm_vflash.rs"]
 mod hpm_vflash;
+use hpm_vflash::points;
+pub use points::PointPolicy;
 #[path = "rsp.rs"]
 mod rsp;
 #[path = "gdb_server/vflash.rs"]
@@ -145,6 +147,7 @@ struct GdbUsb<'a> {
     arm: Option<ArmGdb>,
     recovering: bool,
     flash: Option<hpm_vflash::Config>,
+    point_options: Option<&'a points::Options>,
 }
 
 enum FlashFailure {
@@ -157,6 +160,9 @@ type Point = (u8, u32, u32);
 // Each implementation is bound to one session. Protocol parsing, receipts,
 // retransmission and disconnect cleanup are shared by TCP and replay.
 trait Target {
+    fn point_options(&self) -> Option<&points::Options> {
+        None
+    }
     fn flash_regions(&self) -> Vec<vflash::Region> {
         Vec::new()
     }
@@ -164,7 +170,11 @@ trait Target {
         let regions = self.flash_regions();
         (!regions.is_empty()).then(|| vflash::memory_map(regions, std::iter::empty()))
     }
-    async fn program_flash(&self, _sectors: &vflash::Sectors) -> Result<(), FlashFailure> {
+    async fn program_flash(
+        &self,
+        _sectors: &vflash::Sectors,
+        _expected: Option<&vflash::Sectors>,
+    ) -> Result<(), FlashFailure> {
         Err(FlashFailure::Rejected("No vFlash backend".into()))
     }
 
@@ -490,6 +500,9 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
 }
 
 impl Target for GdbUsb<'_> {
+    fn point_options(&self) -> Option<&points::Options> {
+        self.point_options
+    }
     fn flash_regions(&self) -> Vec<vflash::Region> {
         self.flash.map(|c| c.regions()).unwrap_or_default()
     }
@@ -499,7 +512,11 @@ impl Target for GdbUsb<'_> {
             crate::probex_usb::session::gdb_ram_ranges(self.memory?),
         ))
     }
-    async fn program_flash(&self, sectors: &vflash::Sectors) -> Result<(), FlashFailure> {
+    async fn program_flash(
+        &self,
+        sectors: &vflash::Sectors,
+        expected: Option<&vflash::Sectors>,
+    ) -> Result<(), FlashFailure> {
         let options = self
             .flash
             .ok_or_else(|| FlashFailure::Rejected("Flash downloads are disabled".into()))?;
@@ -507,7 +524,7 @@ impl Target for GdbUsb<'_> {
             .begin_gdb_flash(self.session)
             .await
             .map_err(FlashFailure::Rejected)?;
-        let result = hpm_vflash::program(self, options, sectors).await;
+        let result = hpm_vflash::program_checked(self, options, sectors, expected).await;
         self.usb.end_gdb_flash(self.session, result.is_ok()).await;
         result.map_err(FlashFailure::EnteredLoader)
     }
@@ -802,6 +819,7 @@ impl ArmRecovery {
             session,
             arm: Some(self.arm),
             flash: None,
+            point_options: None,
             memory: None,
             arm_ram: &[],
             recovering: true,
@@ -830,6 +848,7 @@ struct GdbSessionContext {
     cursor: usize,
     flash: vflash::Stage,
     flash_failed: bool,
+    xpi: points::Session,
 }
 
 impl GdbSessionContext {
@@ -861,6 +880,17 @@ impl GdbSessionContext {
     }
 
     async fn clean_points(&mut self, usb: &impl Target) -> bool {
+        if self.flash_failed {
+            return false;
+        }
+        if self.xpi.active()
+            && (!usb.current().await
+                || !(matches!(usb.control(6).await, Ok(true))
+                    || matches!(usb.control(1).await, Ok(true)))
+                || self.finish_xpi(usb, false).await.is_err())
+        {
+            return false;
+        }
         // A failed cleanup leaves the exact original state available for retry.
         // Never resume a target on behalf of a disconnected client.
         for record in self.arm_points.values_mut() {
@@ -889,7 +919,10 @@ impl GdbSessionContext {
             && self.rv_points.is_empty()
     }
 
-    async fn stop_reply(&self, usb: &impl Target, signal: u8) -> String {
+    async fn stop_reply(&mut self, usb: &impl Target, signal: u8) -> String {
+        if self.stop_xpi(usb, signal).await.is_err() {
+            return "E0E".into();
+        }
         // Simple clients expect Sxx. GDB needs the active thread even on
         // the initial stop, before it has enumerated tasks.
         if !self.thread_aware {
@@ -964,10 +997,23 @@ async fn handle_gdb_command(
     usb: &impl Target,
     ctx: &mut GdbSessionContext,
 ) -> String {
-    if !usb.current().await || ctx.flash_failed {
+    if !usb.current().await
+        || ctx.flash_failed
+        || (ctx.xpi.active()
+            && !ctx.xpi.parked()
+            && !matches!(cmd, "D" | "?" | "k")
+            && !cmd.starts_with("vCont;t"))
+    {
         return "E01".into();
     }
 
+    // With a flash memory map GNU GDB refuses software breakpoints before
+    // transmitting Z0. The point-only mode must never accept vFlash loads.
+    if usb.point_options().is_some()
+        && (cmd.starts_with("vFlash") || cmd.starts_with("qXfer:memory-map:"))
+    {
+        return String::new();
+    }
     if cmd.starts_with("qSupported") {
         if let Some(features) = cmd.strip_prefix("qSupported:") {
             ctx.thread_aware |= features
@@ -976,7 +1022,7 @@ async fn handle_gdb_command(
         }
         let mut features =
             "PacketSize=1000;vContSupported+;QStartNoAckMode+;qXfer:features:read+".to_string();
-        if !usb.flash_regions().is_empty() {
+        if usb.point_options().is_none() && !usb.flash_regions().is_empty() {
             features.push_str(";qXfer:memory-map:read+");
         }
         return features;
@@ -1086,6 +1132,7 @@ async fn handle_gdb_command(
         let Some(sectors) = ctx.flash.finish() else {
             return "E01".into();
         };
+        ctx.xpi = Default::default();
         for (key, remove) in ctx.rv_points.clone() {
             if !remove.is_empty() && usb.trigger(false, &remove).await.is_err() {
                 return "E0E".into();
@@ -1093,7 +1140,7 @@ async fn handle_gdb_command(
             ctx.rv_points.remove(&key);
         }
         usb.publish(Vec::new()).await;
-        return match usb.program_flash(&sectors).await {
+        return match usb.program_flash(&sectors, None).await {
             Ok(()) => "OK",
             Err(FlashFailure::Rejected(error)) => {
                 eprintln!("GDB vFlash refused: {error}");
@@ -1177,7 +1224,10 @@ async fn handle_gdb_command(
             return "E01".into();
         };
         return match usb.read_memory(addr, len).await {
-            Ok(data) if data.len() == len => bytes_to_hex(&data),
+            Ok(mut data) if data.len() == len => {
+                ctx.xpi.overlay(addr, &mut data);
+                bytes_to_hex(&data)
+            }
             _ => "E0E".into(),
         };
     }
@@ -1254,16 +1304,36 @@ async fn handle_gdb_command(
             ctx.arm_points.get_mut(&key).unwrap().confirmed = true;
             return "OK".into();
         }
+        if !install && ctx.xpi.remove(key) {
+            return "OK".into();
+        }
         if install {
+            if ctx.xpi.contains(key) {
+                return "OK".into();
+            }
             if ctx.rv_points.contains_key(&key) {
                 return "OK".into();
             }
             let Some(args) = rv_point_args(kind, addr, size) else {
                 return "E01".into();
             };
+            if kind <= 1 && ctx.xpi.conflicts(key, &ctx.rv_points) {
+                return "E0E".into();
+            }
+            let policy = usb.point_options().filter(|_| kind == 0);
+            let mode = policy.filter(|o| o.covers(addr));
+            if mode.is_none() && policy.is_some_and(|o| o.software()) {
+                return "E0E".into();
+            }
+            if mode.is_some_and(|o| o.software()) {
+                return ctx.xpi.insert(key);
+            }
             match usb.trigger(true, &args).await {
                 Ok(remove) => {
                     ctx.rv_points.insert(key, remove);
+                }
+                Err(error) if mode.is_some() && error == crate::probex_usb::TRIGGER_BANK_FULL => {
+                    return ctx.xpi.insert(key)
                 }
                 Err(_) => return "E0E".into(),
             }
@@ -1345,19 +1415,40 @@ async fn handle_gdb_command(
         }
     }
     if action == "s" {
+        match ctx.displace_xpi(usb, true).await {
+            Ok(true) => return ctx.stop_reply(usb, 5).await,
+            Ok(false) => {}
+            Err(_) => return "E0E".into(),
+        }
+        ctx.xpi.forget_hit();
+        ctx.flash_failed = usb.point_options().is_some();
         return match usb.control(3).await {
-            Ok(true) => ctx.stop_reply(usb, 5).await,
+            Ok(true) => {
+                ctx.flash_failed = false;
+                ctx.stop_reply(usb, 5).await
+            }
             _ => "E01".into(),
         };
     }
     if action == "c" {
+        match ctx.prepare_xpi(usb).await {
+            Ok(true) => return ctx.stop_reply(usb, 5).await,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("GDB Flash points: {error}");
+                return "E0E".into();
+            }
+        }
         return match usb.control(2).await {
             Ok(true) => ctx.stop_reply(usb, 5).await,
             Ok(false) => {
                 ctx.awaiting_stop = true;
                 String::new()
             }
-            Err(_) => "E01".into(),
+            Err(_) => {
+                ctx.abort_xpi(usb).await;
+                "E01".into()
+            }
         };
     }
     if cmd == "QStartNoAckMode" || cmd == "k" || cmd == "vCont?" {
@@ -1373,7 +1464,7 @@ async fn serve_gdb_client(
     stream: TcpStream,
     memory: Option<String>,
     arm_ram: &[(u32, u64)],
-    flash: Option<hpm_vflash::Config>,
+    settings: (Option<hpm_vflash::Config>, Option<&points::Options>),
     expected_session: u32,
     app: AppHandle,
     arm: Option<ArmGdb>,
@@ -1392,7 +1483,8 @@ async fn serve_gdb_client(
     let usb = GdbUsb {
         usb: &state,
         session,
-        flash,
+        flash: settings.0,
+        point_options: settings.1,
         memory: memory.as_deref(),
         arm_ram,
         arm,
@@ -1506,6 +1598,7 @@ async fn serve_session(
                                         .rv_points
                                         .keys()
                                         .copied()
+                                        .chain(ctx.xpi.keys())
                                         .chain(ctx.arm_points.iter().filter_map(|(key, record)| {
                                             record.confirmed.then_some(*key)
                                         }))
@@ -1539,6 +1632,9 @@ async fn serve_session(
                     Err(_) => "E01".into(),
                 };
                 ctx.awaiting_stop = false;
+                if result == "E01" {
+                    ctx.abort_xpi(usb).await;
+                }
                 if !send(&mut stream, &replies.frame(&result)).await {
                     break;
                 }
@@ -1564,6 +1660,7 @@ async fn serve_session(
 #[tauri::command]
 pub async fn probex_gdb_server_start(
     flash: Option<hpm_vflash::Request>,
+    point_policy: Option<PointPolicy>,
     port: u16,
     arch: Option<String>,
     memory: Option<String>,
@@ -1621,6 +1718,7 @@ pub async fn probex_gdb_server_start(
             hpm_vflash::resolve(memory.as_deref().ok_or("Missing memory profile")?, request)
         })
         .transpose()?;
+    let point_options = point_policy.map(|p| p.resolve(&app, flash)).transpose()?;
     let bind_addr = format!("127.0.0.1:{}", bind_port);
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -1658,7 +1756,7 @@ pub async fn probex_gdb_server_start(
                         stream,
                         memory.clone(),
                         &arm_ram,
-                        flash,
+                        (flash, point_options.as_ref()),
                         expected_session,
                         app.clone(),
                         arm,
@@ -1773,3 +1871,32 @@ fn arm_target_description_matches_the_cortex_m_register_packet() {
 
 #[cfg(test)]
 mod replay;
+
+#[tauri::command]
+pub async fn probex_gdb_flash_journal(
+    app: AppHandle,
+    key: String,
+    completed: Option<String>,
+) -> Result<Option<String>, String> {
+    let server = app.state::<GdbServerState>();
+    let _guard = server.task.lock().await;
+    if server.running.load(Ordering::SeqCst) {
+        return Err("Stop GDB before recovery".into());
+    }
+    let path = points::journal_path(&app, &key)?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            if let Some(expected) = completed {
+                if expected != text {
+                    return Err("GDB recovery record changed".into());
+                }
+                std::fs::remove_file(path).map_err(|e| e.to_string())?;
+                Ok(None)
+            } else {
+                Ok(Some(text))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}

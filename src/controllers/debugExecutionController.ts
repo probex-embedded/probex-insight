@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { managedPoint, flashPointRange } from '../engine/flashBreakpoints';
 import { findXpiBankForRange } from '../engine/hpmXpiLoader';
-import { stepFromFlashStop, hasFlashStop, forgetFlashStop, finishFlashRun, flashBusy, hasFlashRun, resumeFlashRun, submitSession } from './flashPointController';
+import { flashUncertain, parkedFlash, stepParkedFlash, stepFromFlashStop, hasFlashStop, forgetFlashStop, finishFlashRun, flashBusy, hasFlashRun, resumeFlashRun, submitSession } from './flashPointController';
 import { webDebug } from '../engine/webDebug';
 import { matchesPoint, makeSourceAnchor, statementLocations } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
@@ -452,7 +452,7 @@ export async function syncHardwareSnapshotOnHalt(
 // mutation or keep displaying a PC that may no longer describe the target.
 async function reconcileFailure(client: ProbeXSessionClient, epoch: number) {
   const state = await client.engineState().catch(() => undefined);
-  if (!state || epoch !== telemetryBus.controlEpoch || client !== telemetryBus.probexClient ||
+  if (!state || flashUncertain(client) || epoch !== telemetryBus.controlEpoch || client !== telemetryBus.probexClient ||
       state.programming || state.gdb) return;
   useDebugStore.getState().setStatus(state.target);
   if (state.target === 'halted') await syncHardwareSnapshotOnHalt(client, undefined, undefined, 'external');
@@ -476,7 +476,7 @@ export function reflectExternalExecution(client: ProbeXSessionClient, state: Eng
   steps.cancel();
   cancelTaskRefresh();
   telemetryBus.controlEpoch++;
-  if (state.target === 'uncertain') {
+  if (flashUncertain(client) || state.target === 'uncertain') {
     useDebugStore.getState().setStatus('uncertain');
     useUiStore.getState().setErrorBanner(state.gdbRecovery || 'GDB 目标状态未知，请重新暂停确认');
     return;
@@ -487,6 +487,7 @@ export function reflectExternalExecution(client: ProbeXSessionClient, state: Eng
 
 export function resumeHardware(client: ProbeXSessionClient, current: () => boolean, cursor = false) {
   const session = useSessionStore.getState();
+  if (flashUncertain(client)) return Promise.reject(Error('Reconnect before continuing'));
   if (hasFlashStop(client) || useDebugStore.getState().breakpoints.some(bp => bp.enabled && managedPoint(bp)))
     return resumeFlashRun(client, current);
   if (session.gdbServerStatus.running) return client.resume(current);
@@ -1036,7 +1037,7 @@ export async function controlStep(
   if (!activeTransport?.rv?.step && activeTransport?.arch !== 'ARM_CORTEX_M') return false;
   const { elf } = useFirmwareStore.getState();
   const cache = telemetryBus.snapshotCache;
-  const current = () => c === telemetryBus.probexClient && cache === telemetryBus.snapshotCache &&
+  const current = () => c === telemetryBus.probexClient && !flashUncertain(c) && cache === telemetryBus.snapshotCache &&
     c.isConnected() && elf === useFirmwareStore.getState().elf && !useFirmwareStore.getState().offlineCrashDump &&
     !['running', 'uncertain'].includes(useDebugStore.getState().status) && !useSessionStore.getState().isFlashing &&
     !telemetryBus.controlPending;
@@ -1160,9 +1161,20 @@ export async function controlStep(
   try {
     await steps.submit(
       mode,
-      (kind, count, input) => hasFlashStop(c)
-        ? stepFromFlashStop(c, () => execute(kind, count, input))
-        : execute(kind, count, input),
+      async (kind, count, input) => {
+        if (!hasFlashStop(c)) return execute(kind, count, input);
+        if (!valid() || (fresh && !fresh())) return 0;
+        if (kind === 'inst' && count === 1 && !fresh && !onPublished && parkedFlash(c)) {
+          cancelTaskRefresh();
+          const next = await stepParkedFlash(c, valid);
+          if (next !== undefined) {
+            ran = true;
+            if (valid()) await syncHardwareSnapshotOnHalt(c, next, undefined, 'step');
+            return 1;
+          }
+        }
+        return stepFromFlashStop(c, () => execute(kind, count, input));
+      },
       !hasFlashStop(c) && !fresh && nativeAllowed() && c.canPipelineSteps() ? {
         async send(count, chain, input) {
           if (!valid() || !nativeAllowed()) throw Error('Step session changed');
@@ -1254,7 +1266,15 @@ export function sendTerminal(cmd: string, channel: 0 | 1): void {
     .catch((err) => setErrorBanner(String(err)));
 }
 
-function pointsLocked(): boolean {
+function pointsLocked(retry: () => void): boolean {
+  const c = telemetryBus.probexClient;
+  if (c && parkedFlash(c) && !flashBusy(c) && useDebugStore.getState().status === 'halted') {
+    const epoch = telemetryBus.controlEpoch;
+    void finishFlashRun(c).then(() => {
+      if (c === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch) retry();
+    }).catch(error => useUiStore.getState().setErrorBanner(String(error)));
+    return true;
+  }
   if (hasFlashRun(telemetryBus.probexClient) || (telemetryBus.probexClient && flashBusy(telemetryBus.probexClient))) {
     useUiStore.getState().setErrorBanner('Halt before editing active Flash breakpoints');
     return true;
@@ -1271,7 +1291,7 @@ export function toggleBreakpoint(
   sourceLocation?: string,
   sourceFile?: SourceFile
 ): void {
-  if (pointsLocked()) return;
+  if (pointsLocked(() => toggleBreakpoint(address, symbolName, sourceLocation, sourceFile))) return;
   const client = legacyPointClient();
   const hwAttached = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
   const { elf, pathRules } = useFirmwareStore.getState();
@@ -1338,7 +1358,7 @@ export function addBreakpointByAddress(address: number): void {
 }
 
 export function toggleBreakpointEnabled(id: string): void {
-  if (pointsLocked()) return;
+  if (pointsLocked(() => toggleBreakpointEnabled(id))) return;
   const client = legacyPointClient();
   const hwAttached = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
   useDebugStore.getState().setBreakpoints((prev) =>
@@ -1365,7 +1385,7 @@ export function toggleBreakpointEnabled(id: string): void {
 }
 
 export function setBreakpointCondition(id: string, condition: string): void {
-  if (pointsLocked()) return;
+  if (pointsLocked(() => setBreakpointCondition(id, condition))) return;
   const trimmed = condition.trim();
   useDebugStore.getState().setBreakpoints((prev) =>
     prev.map((b) => (b.id === id ? { ...b, condition: trimmed || undefined } : b))
@@ -1376,7 +1396,7 @@ export function setBreakpointRules(
   id: string,
   rules: { condition?: string; hitCondition?: string; logMessage?: string }
 ): void {
-  if (pointsLocked()) return;
+  if (pointsLocked(() => setBreakpointRules(id, rules))) return;
   useDebugStore.getState().setBreakpoints((prev) =>
     prev.map((bp) =>
       bp.id === id
@@ -1398,7 +1418,7 @@ export function resetBreakpointHits(): void {
 }
 
 export function deleteBreakpoint(id: string): void {
-  if (pointsLocked()) return;
+  if (pointsLocked(() => deleteBreakpoint(id))) return;
   const client = legacyPointClient();
   const hwReady = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
   removeBreakpointSlots(client, id, hwReady);
@@ -1406,7 +1426,7 @@ export function deleteBreakpoint(id: string): void {
 }
 
 export function addWatchpoint(addr: number, size: 1 | 2 | 4, access: 'write' | 'read' | 'rw'): void {
-  if (dispatchPopoutRpc({ op: 'addWatchpoint', addr, size, access }) || pointsLocked()) return;
+  if (dispatchPopoutRpc({ op: 'addWatchpoint', addr, size, access }) || pointsLocked(() => addWatchpoint(addr, size, access))) return;
   const elf = useFirmwareStore.getState().elf;
   const { setErrorBanner } = useUiStore.getState();
   const client0 = telemetryBus.probexClient;
@@ -1453,7 +1473,7 @@ export function addWatchpoint(addr: number, size: 1 | 2 | 4, access: 'write' | '
 }
 
 export function toggleWatchpoint(id: string): void {
-  if (pointsLocked()) return;
+  if (pointsLocked(() => toggleWatchpoint(id))) return;
   const client = legacyPointClient();
   const hwReady = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
   useDebugStore.getState().setWatchpoints((prev) =>
@@ -1475,7 +1495,7 @@ export function toggleWatchpoint(id: string): void {
 }
 
 export function deleteWatchpoint(id: string): void {
-  if (pointsLocked()) return;
+  if (pointsLocked(() => deleteWatchpoint(id))) return;
   const client = legacyPointClient();
   const hwReady = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
   useDebugStore.getState().setWatchpoints((prev) => {
@@ -1549,7 +1569,7 @@ export function requestHardwareMemoryPage(address: number, explicit = true): voi
 }
 
 export function runToAddress(address: number): void {
-  if (pointsLocked()) return;
+  if (pointsLocked(() => runToAddress(address))) return;
   const clean = address >>> 0;
   const client = telemetryBus.probexClient;
   if (!isHardwareProbeAttached() || !client) return requireHardware();
