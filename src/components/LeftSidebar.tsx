@@ -940,7 +940,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             </select>
           </label>
           {policy !== 'HW' && <div className="px-2 pb-1 text-xs text-oz-warning-text">
-            {policy === 'Auto' ? tr('硬件资源用尽时使用 Flash 软件断点。') : tr('仅支持 HPM XPI Flash。')}
+            {policy === 'Auto' ? tr('硬件资源用尽时使用 Flash 软件断点。') : tr('支持 HPM XPI 和部分 nRF52 内部 Flash。')}
             {tr('继续运行会擦写 Flash，暂停时可能保留补丁。请正常断开调试后再断电。')}
           </div>}
           <form

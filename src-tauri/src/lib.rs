@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
+mod arm_context;
 mod cortex_bridge;
 mod cortex_core;
 mod cortex_engine;
+mod cortex_flash;
 mod cortex_lifecycle;
 mod cortex_program;
 mod cortex_security;
@@ -15,6 +17,7 @@ mod probex_usb;
 mod rv32;
 mod serial;
 mod step_ipc;
+mod thumb_step;
 mod trace;
 mod usb_bulk;
 mod workspace_files;
@@ -35,6 +38,26 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+#[tauri::command]
+fn arm_context_plan(input: arm_context::Input) -> arm_context::Report {
+    input.plan()
+}
+
+#[tauri::command]
+fn plan_thumb_step(input: thumb_step::Stop) -> Option<thumb_step::Step> {
+    input.plan()
+}
+
+#[tauri::command]
+fn plan_cortex_pages(
+    journal: cortex_flash::Journal,
+    checks: [u32; 11],
+    live: cortex_flash::Pages,
+    restore: bool,
+) -> Result<cortex_flash::Plan, String> {
+    journal.plan(checks, &live, restore)
+}
 
 #[tauri::command]
 fn plan_hpm_step(
@@ -372,6 +395,9 @@ pub fn run() {
         .manage(SerialState::default())
         .invoke_handler(tauri::generate_handler![
             plan_hpm_step,
+            arm_context_plan,
+            plan_thumb_step,
+            plan_cortex_pages,
             mcp::mcp_start,
             mcp::mcp_stats,
             mcp::mcp_stop,

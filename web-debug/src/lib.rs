@@ -138,3 +138,72 @@ pub extern "C" fn hpm_step() -> usize {
         s.output.len()
     })
 }
+
+#[path = "../../src-tauri/src/arm_context.rs"]
+mod arm_context;
+#[path = "../../src-tauri/src/thumb_step.rs"]
+mod thumb_step;
+
+#[no_mangle]
+pub extern "C" fn arm_context_plan() -> usize {
+    SESSION.with_borrow_mut(|s| {
+        let Ok(input) = serde_json::from_slice::<arm_context::Input>(&s.input) else {
+            return 0;
+        };
+        s.output = serde_json::to_vec(&input.plan()).unwrap_or_default();
+        s.output.len()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn thumb_access() -> usize {
+    #[derive(serde::Deserialize)]
+    struct Fetch {
+        core: thumb_step::Core,
+        dhcsr: u32,
+        ccr: u32,
+    }
+    SESSION.with_borrow_mut(|s| {
+        let Ok(Fetch { core, dhcsr, ccr }) = serde_json::from_slice::<Fetch>(&s.input) else {
+            return 0;
+        };
+        let mut access = core.access();
+        if access != thumb_step::Access::ReadPfr1 && core.fetch_barrier(dhcsr, ccr).is_some() {
+            access = thumb_step::Access::Hardware;
+        }
+        s.output = serde_json::to_vec(&access).unwrap_or_default();
+        s.output.len()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn thumb_step() -> usize {
+    SESSION.with_borrow_mut(|s| {
+        let Ok(stop) = serde_json::from_slice::<thumb_step::Stop>(&s.input) else {
+            return 0;
+        };
+        s.output = serde_json::to_vec(&stop.plan()).unwrap_or_default();
+        s.output.len()
+    })
+}
+
+#[path = "../../src-tauri/src/cortex_flash.rs"]
+mod cortex_flash;
+#[derive(serde::Deserialize)]
+struct FlashInput {
+    journal: cortex_flash::Journal,
+    checks: [u32; 11],
+    live: cortex_flash::Pages,
+    restore: bool,
+}
+#[no_mangle]
+pub extern "C" fn cortex_pages() -> usize {
+    SESSION.with_borrow_mut(|s| {
+        let Ok(req) = serde_json::from_slice::<FlashInput>(&s.input) else {
+            return 0;
+        };
+        let result = req.journal.plan(req.checks, &req.live, req.restore);
+        s.output = serde_json::to_vec(&result).unwrap_or_default();
+        s.output.len()
+    })
+}

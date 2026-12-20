@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Local RSP adapter. The USB session owns execution, hart selection and receipts.
+mod cortex_points;
 #[path = "gdb_server/hpm_vflash.rs"]
 mod hpm_vflash;
 use hpm_vflash::points;
@@ -131,6 +132,7 @@ fn bytes_to_hex(data: &[u8]) -> String {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArmGdb {
+    jtag: bool,
     dwt_v2: bool,
     pub(crate) epoch: u64,
     pub(crate) ap: u8,
@@ -143,11 +145,13 @@ struct GdbUsb<'a> {
     owner: Option<(&'a AppHandle, &'a Arc<()>)>,
     memory: Option<&'a str>,
     arm_ram: &'a [(u32, u64)],
+    arm_flash: &'a [crate::arm_context::Window],
     session: u32,
     arm: Option<ArmGdb>,
     recovering: bool,
     flash: Option<hpm_vflash::Config>,
     point_options: Option<&'a points::Options>,
+    cortex_options: Option<&'a cortex_points::Options>,
 }
 
 enum FlashFailure {
@@ -160,6 +164,9 @@ type Point = (u8, u32, u32);
 // Each implementation is bound to one session. Protocol parsing, receipts,
 // retransmission and disconnect cleanup are shared by TCP and replay.
 trait Target {
+    fn cortex_options(&self) -> Option<&cortex_points::Options> {
+        None
+    }
     fn point_options(&self) -> Option<&points::Options> {
         None
     }
@@ -193,6 +200,9 @@ trait Target {
         timeout: u64,
     ) -> Result<Vec<u8>, String>;
 
+    fn arm_windows(&self) -> &[crate::arm_context::Window] {
+        &[]
+    }
     fn arm_config(&self) -> Option<ArmGdb> {
         None
     }
@@ -448,6 +458,18 @@ async fn require_arm_caches_off(usb: &impl Target) -> Result<(), String> {
     Ok(())
 }
 
+async fn arm_resume_after_hook(usb: &(impl Target + ?Sized)) -> Result<bool, String> {
+    const DHCSR: u32 = 0xe000_edf0;
+    const DFSR: u32 = 0xe000_ed30;
+    arm_write_u32(usb, DFSR, 0x1f).await?;
+    arm_write_u32(usb, DHCSR, 0xa05f_0001).await?;
+    let halted = arm_read_u32(usb, DHCSR).await? & (1 << 17) != 0;
+    if halted && arm_read_u32(usb, DFSR).await? & 0x1f == 0 {
+        return Err("Cortex-M failed to resume".into());
+    }
+    Ok(halted)
+}
+
 async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, String> {
     const DHCSR: u32 = 0xe000_edf0;
     const DFSR: u32 = 0xe000_ed30;
@@ -467,13 +489,7 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
         }
         2 => {
             usb.arm_event(ScriptCommand::BeforeGo).await?;
-            arm_write_u32(usb, DFSR, 0x1f).await?;
-            arm_write_u32(usb, DHCSR, 0xa05f_0001).await?;
-            let halted = arm_read_u32(usb, DHCSR).await? & (1 << 17) != 0;
-            if halted && arm_read_u32(usb, DFSR).await? & 0x1f == 0 {
-                return Err("Cortex-M failed to resume".into());
-            }
-            Ok(halted)
+            arm_resume_after_hook(usb).await
         }
         3 => {
             if arm_read_u32(usb, DHCSR).await? & (1 << 17) == 0 {
@@ -502,6 +518,9 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
 impl Target for GdbUsb<'_> {
     fn point_options(&self) -> Option<&points::Options> {
         self.point_options
+    }
+    fn cortex_options(&self) -> Option<&cortex_points::Options> {
+        self.cortex_options
     }
     fn flash_regions(&self) -> Vec<vflash::Region> {
         self.flash.map(|c| c.regions()).unwrap_or_default()
@@ -544,6 +563,9 @@ impl Target for GdbUsb<'_> {
     }
     async fn trigger(&self, install: bool, args: &[u8]) -> Result<Vec<u8>, String> {
         self.usb.gdb_trigger(self.session, install, args).await
+    }
+    fn arm_windows(&self) -> &[crate::arm_context::Window] {
+        self.arm_flash
     }
     fn arm_config(&self) -> Option<ArmGdb> {
         self.arm
@@ -618,7 +640,7 @@ async fn arm_prepare_point(
     usb: &impl Target,
     (kind, addr, size): Point,
     trace_owned: &mut bool,
-) -> Result<ArmPoint, String> {
+) -> Result<Option<ArmPoint>, String> {
     if kind <= 1 {
         if !matches!(size, 2 | 4) {
             return Err("Invalid breakpoint size".into());
@@ -633,23 +655,28 @@ async fn arm_prepare_point(
                     if ctrl & 1 == 0 {
                         arm_write_u32(usb, 0xe000_2000, 3).await?;
                     }
-                    return Ok(ArmPoint::Fpb {
+                    return Ok(Some(ArmPoint::Fpb {
                         reg,
                         before,
                         installed,
-                    });
+                    }));
                 }
             }
         }
-        if kind == 0 && usb.writable(addr, 2).await {
+        if kind == 0 && (0x2000_0000..0x4000_0000).contains(&addr) && usb.writable(addr, 2).await {
+            if !thumb_core(usb).await?.supported()
+                || arm_read_u32(usb, 0xe000_edf0).await? & (1 << 20) != 0
+            {
+                return Err("SRAM BKPT requires a known single-domain core".into());
+            }
             require_arm_caches_off(usb).await?;
             let original = usb.read_memory(addr, 2).await?;
             let value = u16::from_le_bytes(original.try_into().map_err(|_| "Short instruction")?);
             if value & 0xff00 != 0xbe00 {
-                return Ok(ArmPoint::Software(value));
+                return Ok(Some(ArmPoint::Software(value)));
             }
         }
-        return Err("No usable Cortex-M breakpoint".into());
+        return Ok(None);
     }
     if !matches!(size, 1 | 2 | 4) || addr & (size - 1) != 0 {
         return Err("Invalid DWT watchpoint".into());
@@ -699,12 +726,12 @@ async fn arm_prepare_point(
                 },
             ]
         };
-        return Ok(ArmPoint::Dwt {
+        return Ok(Some(ArmPoint::Dwt {
             v2,
             base,
             before,
             installed,
-        });
+        }));
     }
     Err("No free DWT comparator".into())
 }
@@ -820,8 +847,10 @@ impl ArmRecovery {
             arm: Some(self.arm),
             flash: None,
             point_options: None,
+            cortex_options: None,
             memory: None,
             arm_ram: &[],
+            arm_flash: &[],
             recovering: true,
             owner: None,
         };
@@ -848,7 +877,9 @@ struct GdbSessionContext {
     cursor: usize,
     flash: vflash::Stage,
     flash_failed: bool,
+    thumb_uncertain: bool,
     xpi: points::Session,
+    cortex: cortex_points::Session,
 }
 
 impl GdbSessionContext {
@@ -883,6 +914,15 @@ impl GdbSessionContext {
         if self.flash_failed {
             return false;
         }
+        if self.cortex.active()
+            && (!usb.current().await
+                || !(matches!(usb.control(6).await, Ok(true))
+                    || matches!(usb.control(1).await, Ok(true)))
+                || self.cortex.update(usb, true).await.is_err())
+        {
+            return false;
+        }
+        self.cortex.points.clear();
         if self.xpi.active()
             && (!usb.current().await
                 || !(matches!(usb.control(6).await, Ok(true))
@@ -991,6 +1031,215 @@ fn reject_ambiguous_run_requests() {
     }
 }
 
+async fn arm_ap_snapshot(usb: &impl Target) -> Option<[u32; 2]> {
+    let config = usb.arm_config()?;
+    let mut body = config.clock_hz.to_le_bytes().to_vec();
+    body.extend_from_slice(&[if config.jtag { 4 } else { 3 }, 0, 2, 0]);
+    for offset in [0xfc, 0] {
+        probex_core::ArmDapBatchOp::Register {
+            ap: Some(config.ap),
+            read: true,
+            offset,
+            value: 0,
+            ignore_fault: false,
+        }
+        .encode_wire(&mut body)
+        .ok()?;
+    }
+    let data = usb.transact_v2_frame(3, 0x0b, 0, &body, 1500).await.ok()?;
+    if data.len() != 32 || data[..4] != [2, 0, 255, 255] {
+        return None;
+    }
+    let mut pair = [0; 2];
+    for (word, item) in pair.iter_mut().zip(data[8..].as_chunks::<12>().0) {
+        if item[..2] != [1, 0] {
+            return None;
+        }
+        *word = u64::from_le_bytes(item[4..].try_into().ok()?)
+            .try_into()
+            .ok()?;
+    }
+    Some(pair)
+}
+
+async fn arm_context_report(usb: &impl Target) -> Result<String, String> {
+    let mut input = crate::arm_context::Input {
+        samples: Vec::new(),
+        flash: usb.arm_windows().to_vec(),
+    };
+    loop {
+        let report = input.plan();
+        if report.reads.is_empty() {
+            return serde_json::to_string(&report)
+                .map(|s| bytes_to_hex(format!("{s}\n").as_bytes()))
+                .map_err(|e| e.to_string());
+        }
+        if report.reads == crate::arm_context::AP_PAIR {
+            input.samples.extend(
+                arm_ap_snapshot(usb)
+                    .await
+                    .map(|pair| pair.map(Some))
+                    .unwrap_or([None; 2]),
+            );
+            continue;
+        }
+        let n = report.reads.iter().take_while(|&&v| v < 64).count();
+        if n > 0 {
+            let ops: Vec<_> = report.reads[..n]
+                .iter()
+                .map(|&v| (false, v as u8, 0))
+                .collect();
+            match arm_core_batch(usb, &ops).await {
+                Ok(words) => input.samples.extend(words.into_iter().map(Some)),
+                Err(_) => input.samples.extend(vec![None; n]),
+            }
+        }
+        for &addr in &report.reads[n..] {
+            input.samples.push(arm_read_u32(usb, addr).await.ok());
+        }
+    }
+}
+
+async fn thumb_core(usb: &impl Target) -> Result<crate::thumb_step::Core, String> {
+    let mut core = crate::thumb_step::Core {
+        cpuid: arm_read_u32(usb, 0xe000_ed00).await?,
+        pfr1: None,
+    };
+    if core.access() == crate::thumb_step::Access::ReadPfr1 {
+        core.pfr1 = Some(arm_read_u32(usb, 0xe000_ed44).await?);
+    }
+    Ok(core)
+}
+
+async fn thumb_snapshot(usb: &impl Target) -> Result<[u32; 17], String> {
+    let mut regs = Vec::new();
+    let reads: Vec<_> = (0..17).map(|i| (false, i, 0)).collect();
+    for batch in reads.chunks(16) {
+        regs.extend(arm_core_batch(usb, batch).await?);
+    }
+    regs.try_into()
+        .map_err(|_| "Incomplete Thumb snapshot".into())
+}
+
+async fn try_thumb_step(usb: &impl Target, ctx: &mut GdbSessionContext) -> Result<bool, String> {
+    if ctx.thumb_uncertain {
+        return Err("Unconfirmed Thumb step".into());
+    }
+    if !ctx.cortex.active()
+        && !ctx
+            .arm_points
+            .values()
+            .any(|p| !matches!(p.point, ArmPoint::Dwt { .. }))
+        || arm_read_u32(usb, 0xe000_ed30).await? & 31 != 2
+    {
+        return Ok(false);
+    }
+    let pc = arm_core_batch(usb, &[(false, 15, 0)]).await?[0];
+    if pc & 1 != 0 || pc >= 0x4000_0000 {
+        return Ok(false);
+    }
+    let Some(point) = ctx
+        .arm_points
+        .iter()
+        .find_map(|((kind, a, _), record)| (*kind <= 1 && *a == pc).then_some(record.point))
+        .or_else(|| ctx.cortex.original(pc).map(ArmPoint::Software))
+    else {
+        return Ok(false);
+    };
+    if let ArmPoint::Fpb { reg, installed, .. } = point {
+        let ctrl = arm_read_u32(usb, 0xe000_2000).await?;
+        if ctrl & 1 == 0
+            || probex_cortex::programmer::fpb_encoding(ctrl, pc) != Some(installed)
+            || arm_read_u32(usb, reg).await? != installed
+        {
+            return Err("FPB slot changed".into());
+        }
+    }
+    let core = thumb_core(usb).await?;
+    if !core.supported() {
+        return Ok(false);
+    }
+    let ccr = arm_read_u32(usb, 0xe000_ed14).await?;
+    if core
+        .fetch_barrier(arm_read_u32(usb, 0xe000_edf0).await?, ccr)
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let regs = thumb_snapshot(usb).await?;
+    let live = (arm_read_u32(usb, pc & !3).await? >> ((pc & 2) * 8)) as u16;
+    let instruction = match point {
+        ArmPoint::Fpb { .. } => live,
+        ArmPoint::Software(original) if live == 0xbe00 => original,
+        ArmPoint::Software(_) => return Err("BKPT changed".into()),
+        ArmPoint::Dwt { .. } => return Ok(false),
+    };
+    let wide = if core.access() == crate::thumb_step::Access::Wide
+        && crate::thumb_step::needs_suffix(instruction)
+        && pc < 0x3fff_fffe
+    {
+        Some((arm_read_u32(usb, (pc + 2) & !3).await? >> (((pc + 2) & 2) * 8)) as u16)
+    } else {
+        None
+    };
+    let stop = crate::thumb_step::Stop {
+        core,
+        wide,
+        pc,
+        instruction,
+        ccr,
+        regs,
+        dhcsr: arm_read_u32(usb, 0xe000_edf0).await?,
+        dfsr: arm_read_u32(usb, 0xe000_ed30).await?,
+        icsr: arm_read_u32(usb, 0xe000_ed04).await?,
+    };
+    let Some(plan) = stop.plan() else {
+        return Ok(false);
+    };
+    usb.arm_event(ScriptCommand::BeforeGo).await?;
+    if let ArmPoint::Fpb { reg, installed, .. } = point {
+        let ctrl = arm_read_u32(usb, 0xe000_2000).await?;
+        if arm_read_u32(usb, reg).await? != installed
+            || ctrl & 1 == 0
+            || probex_cortex::programmer::fpb_encoding(ctrl, pc) != Some(installed)
+        {
+            return Err("FPB slot changed during BeforeGo".into());
+        }
+    }
+    if thumb_core(usb).await? != core {
+        return Err("Core changed during BeforeGo".into());
+    }
+    if let Some(suffix) = wide {
+        if (arm_read_u32(usb, (pc + 2) & !3).await? >> (((pc + 2) & 2) * 8)) as u16 != suffix {
+            return Err("Thumb-2 instruction changed".into());
+        }
+    }
+    ctx.cortex.verify(usb).await?;
+    if thumb_snapshot(usb).await? != regs
+        || arm_read_u32(usb, 0xe000_ed30).await? != 2
+        || arm_read_u32(usb, 0xe000_edf0).await? & 0x037f_0005 != 0x30001
+        || arm_read_u32(usb, 0xe000_ed04).await? != stop.icsr
+        || arm_read_u32(usb, 0xe000_ed14).await? != ccr
+        || (arm_read_u32(usb, pc & !3).await? >> ((pc & 2) * 8)) as u16 != live
+    {
+        return Err("Thumb stop changed during BeforeGo".into());
+    }
+    let writes: Vec<_> = plan.writes.iter().map(|&(i, v)| (true, i, v)).collect();
+    ctx.thumb_uncertain = true;
+    arm_core_batch(usb, &writes).await?;
+    if thumb_snapshot(usb).await? != plan.after
+        || arm_read_u32(usb, 0xe000_edf0).await? & 0x037f_0005 != 0x30001
+    {
+        return Err("Unconfirmed Thumb step".into());
+    }
+    arm_write_u32(usb, 0xe000_ed30, 2).await?;
+    if arm_read_u32(usb, 0xe000_ed30).await? & 31 != 0 {
+        return Err("Unexpected Thumb stop event".into());
+    }
+    ctx.thumb_uncertain = false;
+    Ok(true)
+}
+
 async fn handle_gdb_command(
     cmd: &str,
     raw_cmd_bytes: &[u8],
@@ -1077,6 +1326,14 @@ async fn handle_gdb_command(
         let Some(command) = rsp::hex(encoded.as_bytes()) else {
             return "E01".into();
         };
+        if command == b"arm-context" {
+            if ctx.awaiting_stop || !threads.can_run(ctx.selected_thread) {
+                return "E0E".into();
+            }
+            return arm_context_report(usb)
+                .await
+                .unwrap_or_else(|_| "E01".into());
+        }
         if !matches!(command.as_slice(), b"reset halt" | b"reset") {
             return String::new();
         }
@@ -1085,6 +1342,7 @@ async fn handle_gdb_command(
         if ctx.awaiting_stop
             || ctx.trace_owned
             || !ctx.arm_points.is_empty()
+            || !ctx.cortex.points.is_empty()
             || !threads.can_run(ctx.selected_thread)
         {
             return "E0E".into();
@@ -1226,6 +1484,7 @@ async fn handle_gdb_command(
         return match usb.read_memory(addr, len).await {
             Ok(mut data) if data.len() == len => {
                 ctx.xpi.overlay(addr, &mut data);
+                ctx.cortex.overlay(addr, &mut data);
                 bytes_to_hex(&data)
             }
             _ => "E0E".into(),
@@ -1259,6 +1518,15 @@ async fn handle_gdb_command(
         if usb.arm_config().is_some() {
             let addr = if kind <= 1 { addr & !1 } else { addr };
             let key = (kind, addr, size);
+            if kind <= 1 && ctx.cortex.points.contains(&key) {
+                if !install {
+                    if ctx.cortex.update(usb, true).await.is_err() {
+                        return "E0E".into();
+                    }
+                    ctx.cortex.points.remove(&key);
+                }
+                return "OK".into();
+            }
             if let Some(record) = ctx.arm_points.get_mut(&key) {
                 if install {
                     return if record.confirmed { "OK" } else { "E0E" }.into();
@@ -1280,12 +1548,41 @@ async fn handle_gdb_command(
             if ctx.arm_recovery_required() {
                 return "E0E".into();
             }
-            if kind <= 1 && ctx.arm_points.keys().any(|(k, a, _)| *k <= 1 && *a == addr) {
+            if kind <= 1
+                && ctx
+                    .arm_points
+                    .keys()
+                    .chain(ctx.cortex.points.iter())
+                    .any(|(k, a, _)| *k <= 1 && *a == addr)
+            {
                 return "E0E".into();
             }
-            let Ok(point) = arm_prepare_point(usb, key, &mut ctx.trace_owned).await else {
-                let _ = ctx.release_trace(usb).await;
+            let policy = usb.cortex_options().filter(|_| kind == 0);
+            let flash = policy.is_some_and(|o| {
+                matches!(size, 2 | 4) && addr < o.profile.pages * crate::cortex_flash::PAGE
+            });
+            let forced = policy.is_some_and(|o| o.software);
+            if forced && !flash {
                 return "E0E".into();
+            }
+            let prepared = if forced {
+                Ok(None)
+            } else {
+                arm_prepare_point(usb, key, &mut ctx.trace_owned).await
+            };
+            let point = match prepared {
+                Ok(Some(point)) => point,
+                Ok(None) if flash => {
+                    if ctx.cortex.update(usb, true).await.is_err() {
+                        return "E0E".into();
+                    }
+                    ctx.cortex.points.insert(key);
+                    return "OK".into();
+                }
+                Ok(None) | Err(_) => {
+                    let _ = ctx.release_trace(usb).await;
+                    return "E0E".into();
+                }
             };
             ctx.arm_points.insert(
                 key,
@@ -1375,29 +1672,82 @@ async fn handle_gdb_command(
         ctx.resume_thread = 0;
     }
     if matches!(action, "s" | "c")
-        && ctx
+        && usb.arm_config().is_some()
+        && (ctx.thumb_uncertain || ctx.cortex.active() || !ctx.arm_points.is_empty())
+    {
+        if ctx
             .arm_points
             .values()
             .any(|p| matches!(p.point, ArmPoint::Software(_)))
-    {
-        if require_arm_caches_off(usb).await.is_err() {
+            && require_arm_caches_off(usb).await.is_err()
+        {
             return "E0E".into();
         }
+        if ctx.cortex.verify(usb).await.is_err() {
+            return "E0E".into();
+        }
+        match try_thumb_step(usb, ctx).await {
+            Ok(true) => {
+                // BeforeGo already ran before committing the simulated instruction.
+                if action == "c" {
+                    if ctx.cortex.update(usb, false).await.is_err() {
+                        return "E0E".into();
+                    }
+                    match arm_resume_after_hook(usb).await {
+                        Ok(false) => {
+                            ctx.awaiting_stop = true;
+                            return String::new();
+                        }
+                        Ok(true) => {}
+                        Err(_) => return "E01".into(),
+                    }
+                }
+                if usb.arm_event(ScriptCommand::AfterHalt).await.is_err() {
+                    return "E01".into();
+                }
+                return ctx.stop_reply(usb, 5).await;
+            }
+            Err(_) => return "E0E".into(),
+            Ok(false) => {}
+        }
+        let Ok(dfsr) = arm_read_u32(usb, 0xe000_ed30).await else {
+            return "E01".into();
+        };
+        let fpb_hit = dfsr & 31 == 2;
         let Ok(regs) = arm_core_batch(usb, &[(false, 15, 0)]).await else {
             return "E01".into();
         };
         let pc = regs[0] & !1;
-        if let Some(record) = ctx
+        // A previous simulated step can land on another patch with DFSR
+        // already cleared. An explicit step must execute the saved instruction.
+        if ctx.cortex.original(pc).is_some() && (fpb_hit || action == "s") {
+            if ctx.cortex.update(usb, true).await.is_err() {
+                return "E0E".into();
+            }
+            ctx.thumb_uncertain = true;
+            if !matches!(usb.control(3).await, Ok(true)) {
+                return "E01".into();
+            }
+            ctx.thumb_uncertain = false;
+            if action == "s" || !matches!(arm_read_u32(usb, 0xe000ed30).await, Ok(1)) {
+                return ctx.stop_reply(usb, 5).await;
+            }
+        } else if let Some(record) = ctx
             .arm_points
             .iter_mut()
             .find_map(|((_, addr, _), record)| {
-                (*addr == pc && matches!(record.point, ArmPoint::Software(_))).then_some(record)
+                (*addr == pc
+                    && (matches!(record.point, ArmPoint::Software(_))
+                        || ((fpb_hit || action == "s")
+                            && matches!(record.point, ArmPoint::Fpb { .. }))))
+                .then_some(record)
             })
         {
             record.confirmed = false;
             if record.point.apply(usb, pc, false).await.is_err() {
                 return "E0E".into();
             }
+            ctx.thumb_uncertain = true;
             let step = usb.control(3).await;
             if !matches!(step, Ok(true)) && !matches!(usb.control(1).await, Ok(true)) {
                 return "E01".into();
@@ -1409,6 +1759,7 @@ async fn handle_gdb_command(
             if !matches!(step, Ok(true)) {
                 return "E01".into();
             }
+            ctx.thumb_uncertain = false;
             if action == "s" || !matches!(arm_read_u32(usb, 0xe000_ed30).await, Ok(1)) {
                 return ctx.stop_reply(usb, 5).await;
             }
@@ -1431,6 +1782,9 @@ async fn handle_gdb_command(
         };
     }
     if action == "c" {
+        if ctx.cortex.update(usb, false).await.is_err() {
+            return "E0E".into();
+        }
         match ctx.prepare_xpi(usb).await {
             Ok(true) => return ctx.stop_reply(usb, 5).await,
             Ok(false) => {}
@@ -1460,11 +1814,20 @@ async fn handle_gdb_command(
     String::new()
 }
 
+struct ArmRegions<'a> {
+    ram: &'a [(u32, u64)],
+    flash: &'a [crate::arm_context::Window],
+}
+
 async fn serve_gdb_client(
     stream: TcpStream,
     memory: Option<String>,
-    arm_ram: &[(u32, u64)],
-    settings: (Option<hpm_vflash::Config>, Option<&points::Options>),
+    regions: ArmRegions<'_>,
+    settings: (
+        Option<hpm_vflash::Config>,
+        Option<&points::Options>,
+        Option<&cortex_points::Options>,
+    ),
     expected_session: u32,
     app: AppHandle,
     arm: Option<ArmGdb>,
@@ -1485,8 +1848,10 @@ async fn serve_gdb_client(
         session,
         flash: settings.0,
         point_options: settings.1,
+        cortex_options: settings.2,
         memory: memory.as_deref(),
-        arm_ram,
+        arm_ram: regions.ram,
+        arm_flash: regions.flash,
         arm,
         recovering: false,
         owner: Some((&app, &lease)),
@@ -1599,6 +1964,7 @@ async fn serve_session(
                                         .keys()
                                         .copied()
                                         .chain(ctx.xpi.keys())
+                                        .chain(ctx.cortex.points.iter().copied())
                                         .chain(ctx.arm_points.iter().filter_map(|(key, record)| {
                                             record.confirmed.then_some(*key)
                                         }))
@@ -1667,6 +2033,8 @@ pub async fn probex_gdb_server_start(
     ap: Option<u8>,
     dwt_v2: Option<bool>,
     arm_ram: Option<Vec<(u32, u64)>>,
+    arm_flash: Option<Vec<crate::arm_context::Window>>,
+    arm_jtag: Option<bool>,
     clock_hz: Option<u32>,
     app: AppHandle,
 ) -> Result<GdbServerStatus, String> {
@@ -1698,6 +2066,7 @@ pub async fn probex_gdb_server_start(
             return Err("GDB requires a nonzero SWD clock".into());
         }
         Some(ArmGdb {
+            jtag: arm_jtag.unwrap_or(false),
             epoch: app
                 .state::<ProbeXUsbState>()
                 .script_epoch(expected_session)
@@ -1709,6 +2078,7 @@ pub async fn probex_gdb_server_start(
     } else {
         None
     };
+    let arm_flash = arm_flash.unwrap_or_default();
     let arm_ram = arm_ram.unwrap_or_default();
     if is_arm && flash.is_some() {
         return Err("GDB Flash requires a RISC-V target".into());
@@ -1718,7 +2088,32 @@ pub async fn probex_gdb_server_start(
             hpm_vflash::resolve(memory.as_deref().ok_or("Missing memory profile")?, request)
         })
         .transpose()?;
-    let point_options = point_policy.map(|p| p.resolve(&app, flash)).transpose()?;
+    let (point_options, cortex_options) = match point_policy {
+        Some(mut policy) if is_arm => {
+            let profile = policy.cortex.take().ok_or("Missing nRF52 profile")?;
+            let path = points::journal_path(&app, &policy.key)?;
+            if arm.is_none_or(|a| a.ap != 0)
+                || path.try_exists().map_err(|e| e.to_string())?
+                || !matches!(
+                    (profile.part, profile.pages),
+                    (0x52840, 256) | (0x52833, 128) | (0x52832, 64 | 128)
+                )
+            {
+                return Err("Invalid Cortex Flash profile or pending recovery".into());
+            }
+            (
+                None,
+                Some(cortex_points::Options {
+                    profile,
+                    path,
+                    software: policy.software(),
+                }),
+            )
+        }
+        Some(policy) if policy.cortex.is_none() => (Some(policy.resolve(&app, flash)?), None),
+        Some(_) => return Err("Cortex policy on RISC-V".into()),
+        None => (None, None),
+    };
     let bind_addr = format!("127.0.0.1:{}", bind_port);
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -1755,8 +2150,11 @@ pub async fn probex_gdb_server_start(
                     serve_gdb_client(
                         stream,
                         memory.clone(),
-                        &arm_ram,
-                        (flash, point_options.as_ref()),
+                        ArmRegions {
+                            ram: &arm_ram,
+                            flash: &arm_flash,
+                        },
+                        (flash, point_options.as_ref(), cortex_options.as_ref()),
                         expected_session,
                         app.clone(),
                         arm,

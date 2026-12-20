@@ -38,6 +38,31 @@ export function parseSwdTargetSelect(payload: Uint8Array, target: number) {
   return view.getUint32(12, true);
 }
 
+// Read only the selected ADIv5 MEM-AP IDR and CSW. The AP number is
+// explicit in both operations, with no CSW writes or security view changes.
+export function buildArmApSnapshot(clock: number, transport: number, ap: number) {
+  if ((transport !== 3 && transport !== 4) || !Number.isInteger(ap) || ap < 0 || ap > 255)
+    throw Error('Invalid MEM-AP selection');
+  const body = new Uint8Array(28);
+  new DataView(body.buffer).setUint32(0, clock, true);
+  body.set([transport, 0, 2, 0], 4);
+  body.set([6, 8, 3, ap, 0xfc], 8);
+  body.set([6, 8, 3, ap, 0], 18);
+  return body;
+}
+
+export function parseArmApSnapshot(bytes: Uint8Array): [number, number] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length !== 32 || view.getUint16(0, true) !== 2 || view.getUint16(2, true) !== 0xffff)
+    throw Error('Incomplete MEM-AP snapshot');
+  const word = (at: number) => {
+    if (bytes[at] !== 1 || bytes[at+1] !== 0 || view.getUint32(at+8, true) !== 0)
+      throw Error('Invalid MEM-AP receipt');
+    return view.getUint32(at+4, true);
+  };
+  return [word(8), word(20)];
+}
+
 export function buildArmAttachJtagPayload(clockHz: number, bypassIrBits = 0, flags = 0): Uint8Array {
   const buf = new Uint8Array(8);
   const dv = new DataView(buf.buffer);
@@ -100,7 +125,7 @@ export function buildArmMemWritePayload(clockHz: number, addr: number, data: Uin
 
 export interface ArmCoreRegBatchItem {
   kind: 0 | 1; // 0 = READ, 1 = WRITE
-  selector: number; // 0x00..0x12, 0x14, 0x21, 0x40..0x5F
+  selector: number; // 0x00..0x12, 0x14, 0x18..0x1F, 0x21, 0x24, 0x40..0x5F
   value?: number;
 }
 

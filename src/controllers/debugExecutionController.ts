@@ -27,14 +27,15 @@ import {
   Watchpoint,
 } from '../types/debugger';
 import { ProbeXSessionClient, type EngineState, type ObStepCapture } from '../engine/probexClient';
+import { executionRows } from '../engine/trustZoneSnapshot';
 import { readStopRegisters } from '../engine/registers';
 import { canReadSvdRegister, canWriteSvdRegister, extractFieldValue } from '../engine/svdParser';
 import { decodeArmFault, decodeRiscvFault } from '../engine/faultEngine';
 import { stopLabel } from '../engine/codeNavigation';
 import { hardwareFrames } from '../engine/nativeDebug';
-import { armFrameStack, armUnwindContext, readArmFaultFrame } from '../engine/armFaultFrame';
+import { armFrameStack, armStackLength, armUnwindContext, readArmFaultFrame } from '../engine/armFaultFrame';
 import { findArmStoreWriter } from '../engine/armStoreEvidence';
-import { targetProfile } from '../engine/targetProfile';
+import { cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { readHardwareRtosSnapshot, readPausedContexts, type HaltedTaskReader, type RtosWalkEvidence } from '../engine/hardwareRtosParser';
 import { evaluateCExpression, EvalResult } from '../engine/expressionEvaluator';
 import { resolveBreakpointSymbolAnchor } from '../engine/projectWorkspace';
@@ -243,6 +244,8 @@ export async function syncHardwareSnapshotOnHalt(
 
   try {
     const cache = telemetryBus.snapshotCache;
+    const stackCore = client.getActiveCoreIndex();
+    const chip = useSessionStore.getState().selectedChipId;
     const { core: regs, view } = await readStopRegisters(client, cache.getSnapshot().registers, capture?.registers);
     const effectivePc = regs.pc ?? regs.PC ?? hintedPc;
     if (effectivePc === undefined) throw Error('未读到 PC');
@@ -250,7 +253,8 @@ export async function syncHardwareSnapshotOnHalt(
     if (epoch !== taskEpoch || telemetryBus.probexClient !== client || telemetryBus.snapshotCache !== cache) return;
     const currentStillHalted = () =>
       epoch === taskEpoch && telemetryBus.probexClient === client &&
-      telemetryBus.snapshotCache === cache && client.getSession()?.activeTransport !== null;
+      telemetryBus.snapshotCache === cache && client.getSession()?.activeTransport !== null &&
+      client.getActiveCoreIndex() === stackCore && useSessionStore.getState().selectedChipId === chip;
 
     if (elf.header.architecture === 'ARM_CORTEX_M') {
       const semihost = await semihostingPacketsForHalt(
@@ -264,25 +268,33 @@ export async function syncHardwareSnapshotOnHalt(
       }
     }
     const intermediate = capture?.intermediate ?? [];
-    let lastSnap = cache.capture(effectivePc, view.rows, 1 + intermediate.length);
     let stack: typeof dbg.hardwareCallStack = null;
 
-    const chip = useSessionStore.getState().selectedChipId;
-    const unwindContext = armUnwindContext(chip);
-    const sp = elf.header.architecture === 'RISCV_RV32'
-      ? regs.x2 ?? 0 : await armFrameStack(client, regs, unwindContext);
     if (!currentStillHalted()) return;
+    const unwindContext = armUnwindContext(chip, stackCore);
+    const execution = unwindContext?.armv8m && elf.header.architecture === 'ARM_CORTEX_M'
+      ? await client.armExecutionContext().catch(() => null) : null;
+    const frameSp = elf.header.architecture === 'RISCV_RV32'
+      ? regs.x2 ?? 0 : await armFrameStack(client, regs, unwindContext, execution);
+    if (!currentStillHalted()) return;
+    if (execution && execution.liveSp === regs.SP && execution.lr === regs.LR &&
+        execution.pc === regs.PC && execution.xpsr === regs.xPSR) {
+      view.rows.push(...executionRows(execution));
+    }
+    let lastSnap = cache.capture(effectivePc, view.rows, 1 + intermediate.length);
+    const stackLength = unwindContext?.armv8m ? armStackLength(chip, stackCore, frameSp) : 256;
+    const sp = stackLength ? frameSp : 0;
     if (capture?.session && capture.session.generation === client.nativeSession?.generation) {
       cache.applyNative(capture.values ?? []);
     }
     // The native sample is authoritative. A missing Watch must never cause a
     // second WebView-initiated read (in particular a speculative MMIO read).
     const watches = capture?.session ? [] : watchedSpans();
-    const spans = sp ? [{ address: sp >>> 0, length: 256 }, ...watches] : watches;
-    const current = () => epoch === taskEpoch && cache === telemetryBus.snapshotCache && client === telemetryBus.probexClient;
+    const spans = sp ? [{ address: sp >>> 0, length: stackLength }, ...watches] : watches;
+    const current = currentStillHalted;
     // Never include MMIO, unaligned reads or unknown memory maps in a CPU RAM batch.
     const data = new Map<typeof spans[number], Uint8Array>();
-    const nativeStack = sp && (elf.header.architecture !== 'ARM_CORTEX_M' || regs.SP === sp) ? capture?.stack : null;
+    const nativeStack = sp && !unwindContext?.armv8m && (elf.header.architecture !== 'ARM_CORTEX_M' || regs.SP === sp) ? capture?.stack : null;
     if (nativeStack) data.set(spans[0]!, Uint8Array.from(nativeStack));
     let offset = 0;
     for (const [address, length] of capture?.watches ?? []) {
@@ -856,14 +868,18 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
           }
           const atUs = Math.round((performance.now() - startedAt) * 1000);
           const stopCore = await client.readCoreRegisters().catch(() => undefined);
-          const unwindContext = armUnwindContext(useSessionStore.getState().selectedChipId);
+          const chip = useSessionStore.getState().selectedChipId;
+          const core = client.getActiveCoreIndex();
+          const unwindContext = armUnwindContext(chip, core);
           const stopSp = (stopCore?.SP ?? stopCore?.sp ?? 0) >>> 0;
           const frameSp = stopCore ? await armFrameStack(client, stopCore, unwindContext) : 0;
           const stopRa = ((stopCore?.LR ?? stopCore?.lr ?? 0) >>> 0);
           let stopFrames: ArmRawEvent['frames'] = [];
-          if (stopCore && frameSp) {
-            const stack = await client.readMemory(frameSp, 256).catch(() => new Uint8Array());
-            if (stack.length) {
+          const length = unwindContext?.armv8m ? armStackLength(chip, core, frameSp) : 256;
+          const currentCore = () => client.getActiveCoreIndex() === core && useSessionStore.getState().selectedChipId === chip;
+          if (stopCore && frameSp && length && currentCore()) {
+            const stack = await client.readMemory(frameSp, length).catch(() => new Uint8Array());
+            if (stack.length && currentCore()) {
               const elf = useFirmwareStore.getState().elf;
               const unwindRegs = { ...stopCore, pc: (stopCore.PC ?? stopCore.pc ?? haltPc) & ~1 };
               const frames = await hardwareFrames(elf, unwindRegs, frameSp, stack, null, unwindContext)
@@ -1304,7 +1320,9 @@ export function toggleBreakpoint(
   const debug = useDebugStore.getState();
   const session = useSessionStore.getState();
   const chip = session.selectedChipId;
-  const type = debug.breakpointPolicy === 'Auto' && !findXpiBankForRange(chip,clean,clean+2) ? 'HW' : debug.breakpointPolicy;
+  const armEnd = (cortexPointProfile(chip)?.pages ?? 0) * 4096;
+  const inFlash = (clean >= 0 && clean < armEnd) || findXpiBankForRange(chip, clean, clean + 2);
+  const type = debug.breakpointPolicy === 'Auto' && !inFlash ? 'HW' : debug.breakpointPolicy;
   if (type !== 'HW' && !debug.breakpoints.some(b=>matchesPoint(b,pc)||matchesPoint(b,clean))) {
     try {
       if (session.gdbServerStatus.running || debug.status === 'running') throw Error('Stop GDB Server and halt before adding Flash breakpoints');

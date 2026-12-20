@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
-import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, targetProfile } from '../engine/targetProfile';
+import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { memoryProfile } from '../engine/targetRegions';
 import { ramPolicy } from '../engine/targetMemory';
 import { dispatchPopoutRpc } from '../services/windowSync';
@@ -1314,7 +1314,8 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
         useUiStore.getState().setErrorBanner('Select either GDB Flash download or Flash breakpoints');
         return;
       }
-      const needsXpi = allowFlash || pointMode !== 'HW';
+      const cortexPoints = arch === 'ARM_CORTEX_M' && cortexPointProfile(state.selectedChipId);
+      const needsXpi = allowFlash || (!cortexPoints && pointMode !== 'HW');
       if (needsXpi && overrides.enabled === 'none') {
         useUiStore.getState().setErrorBanner('请重新选择并保存 XPI Flash 地址窗口。');
         return;
@@ -1352,6 +1353,8 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
         arch,
         memory,
         ap,
+        armJtag: activeTransport?.kind === ProbeXDebugTransportKind.ArmJtag,
+        armFlash: arch === 'ARM_CORTEX_M' && profile.cortexEngine?.ap === ap ? profile.cortexEngine.flashWindows : undefined,
         armRam: arch === 'ARM_CORTEX_M' ? cortexGdbRamRanges(profile, ap) : undefined,
         dwtV2: cortexDebugProfile(state.selectedChipId, ap)?.architecture.replaceAll('-', '').startsWith('armv8') ?? false,
         clockHz: activeTransport?.clockHz ?? 1_000_000,

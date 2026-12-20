@@ -40,6 +40,7 @@ use tauri::{AppHandle, Emitter, Manager};
 #[derive(Clone, Copy)]
 pub(crate) enum ArmBreakpoint {
     Fpb {
+        address: u32,
         ap: u8,
         register: u32,
         installed: u32,
@@ -376,6 +377,7 @@ fn arm_breakpoint_install(
     token: u32,
     address: u32,
     clock_hz: u32,
+    allow_sram: bool,
 ) -> Result<serde_json::Value, String> {
     let key = (session, token);
     let registry = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -386,6 +388,7 @@ fn arm_breakpoint_install(
             registry.lock().unwrap().insert(
                 key,
                 ArmBreakpoint::Fpb {
+                    address,
                     ap,
                     register,
                     installed,
@@ -403,8 +406,13 @@ fn arm_breakpoint_install(
             }))
         }
         None => {
-            if !(0x2000_0000..0x4000_0000).contains(&address) {
-                return Err("No FPB comparator and address is outside Cortex-M SRAM".into());
+            if !allow_sram || !(0x2000_0000..0x4000_0000).contains(&address) {
+                return Err(
+                    "No FPB comparator and address is outside verified Cortex-M SRAM".into(),
+                );
+            }
+            if !thumb_core(arm)?.supported() || arm.word(0xe000_edf0)? & (1 << 20) != 0 {
+                return Err("SRAM BKPT requires a known single-domain core".into());
             }
             require_uncached_code_patch(arm)?;
             let aligned = address & !3;
@@ -495,38 +503,215 @@ fn arm_breakpoints_clear(
     result
 }
 
-fn step_over_software(
+// A failed multi-register write can leave flags or a GPR changed with the old
+// PC. A later Run must not silently execute the instruction a second time.
+static INCOMPLETE_STEPS: OnceLock<Mutex<HashSet<(u32, u8)>>> = OnceLock::new();
+
+fn thumb_registers(arm: &mut probex_cortex::programmer::Arm<'_>) -> Result<[u32; 17], String> {
+    let ops: Vec<_> = (0..17).map(probex_core::ArmCoreRegOp::Read).collect();
+    arm.regs(&ops)?
+        .try_into()
+        .map_err(|_| "Incomplete Thumb snapshot".to_owned())
+}
+
+fn thumb_core(
+    arm: &mut probex_cortex::programmer::Arm<'_>,
+) -> Result<crate::thumb_step::Core, String> {
+    let mut core = crate::thumb_step::Core {
+        cpuid: arm.word(0xe000_ed00)?,
+        pfr1: None,
+    };
+    if core.access() == crate::thumb_step::Access::ReadPfr1 {
+        core.pfr1 = Some(arm.word(0xe000_ed44)?);
+    }
+    Ok(core)
+}
+
+fn simulate_breakpoint(
     arm: &mut probex_cortex::programmer::Arm<'_>,
     session: u32,
     ap: u8,
-) -> Result<Option<u32>, String> {
-    let points = arm_points(session);
-    if !points
-        .iter()
-        .any(|(_, p)| matches!(p, ArmBreakpoint::Software { ap: owner, .. } if *owner == ap))
+    pc: u32,
+    point: ArmBreakpoint,
+) -> Result<bool, String> {
+    if arm.word(0xe000_ed30)? & 31 != 2 {
+        return Ok(false);
+    }
+    if let ArmBreakpoint::Fpb {
+        register,
+        installed,
+        ..
+    } = point
     {
+        let ctrl = arm.word(0xe000_2000)?;
+        if ctrl & 1 == 0
+            || probex_cortex::programmer::fpb_encoding(ctrl, pc) != Some(installed)
+            || arm.word(register)? != installed
+        {
+            return Err("FPB comparator ownership changed".into());
+        }
+    }
+    let core = thumb_core(arm)?;
+    if pc >= 0x4000_0000 || !core.supported() {
+        return Ok(false);
+    }
+    let ccr = arm.word(0xe000_ed14)?;
+    if core.fetch_barrier(arm.word(0xe000_edf0)?, ccr).is_some() {
+        return Ok(false);
+    }
+    let instruction = match point {
+        ArmBreakpoint::Fpb { .. } => (arm.word(pc & !3)? >> ((pc & 2) * 8)) as u16,
+        ArmBreakpoint::Software { original, .. } => {
+            if (arm.word(pc & !3)? >> ((pc & 2) * 8)) as u16 != 0xbe00 {
+                return Err("Software breakpoint instruction changed".into());
+            }
+            original
+        }
+    };
+    let wide = if core.access() == crate::thumb_step::Access::Wide
+        && crate::thumb_step::needs_suffix(instruction)
+        && pc < 0x3fff_fffe
+    {
+        Some((arm.word((pc + 2) & !3)? >> (((pc + 2) & 2) * 8)) as u16)
+    } else {
+        None
+    };
+    let stop = crate::thumb_step::Stop {
+        core,
+        wide,
+        pc,
+        instruction,
+        ccr,
+        regs: thumb_registers(arm)?,
+        dhcsr: arm.word(0xe000_edf0)?,
+        dfsr: arm.word(0xe000_ed30)?,
+        icsr: arm.word(0xe000_ed04)?,
+    };
+    let Some(plan) = stop.plan() else {
+        return Ok(false);
+    };
+    // A script, another debugger or a bus master can change code without
+    // altering the halted register set. Recheck ownership and both halfwords.
+    let live = match point {
+        ArmBreakpoint::Fpb {
+            register,
+            installed,
+            ..
+        } => {
+            let ctrl = arm.word(0xe000_2000)?;
+            if ctrl & 1 == 0
+                || probex_cortex::programmer::fpb_encoding(ctrl, pc) != Some(installed)
+                || arm.word(register)? != installed
+            {
+                return Err("FPB comparator ownership changed".into());
+            }
+            instruction
+        }
+        ArmBreakpoint::Software { .. } => 0xbe00,
+    };
+    if thumb_core(arm)? != core
+        || (arm.word(pc & !3)? >> ((pc & 2) * 8)) as u16 != live
+        || (wide.is_some()
+            && Some((arm.word((pc + 2) & !3)? >> (((pc + 2) & 2) * 8)) as u16) != wide)
+        || thumb_registers(arm)? != stop.regs
+        || arm.word(0xe000_ed30)? != 2
+        || arm.word(0xe000_ed04)? != stop.icsr
+        || arm.word(0xe000_ed14)? != ccr
+        || arm.word(0xe000_edf0)? & 0x037f0005 != 0x30001
+    {
+        return Err("Thumb stop changed before writeback".into());
+    }
+    let ops: Vec<_> = plan
+        .writes
+        .iter()
+        .map(|&(i, v)| probex_core::ArmCoreRegOp::Write(i, v))
+        .collect();
+    let incomplete = INCOMPLETE_STEPS.get_or_init(Default::default);
+    incomplete.lock().unwrap().insert((session, ap));
+    arm.regs(&ops)?;
+    if thumb_registers(arm)? != plan.after || arm.word(0xe000_edf0)? & 0x037f_0005 != 0x30001 {
+        return Err("Unconfirmed Thumb register step. Reconnect and inspect registers".into());
+    }
+    arm.write_word(0xe000_ed30, 2)?;
+    if arm.word(0xe000_ed30)? & 31 != 0 {
+        return Err("Unexpected Thumb stop event".into());
+    }
+    incomplete.lock().unwrap().remove(&(session, ap));
+    Ok(true)
+}
+
+pub(crate) fn forget_thumb_steps(session: u32) {
+    if let Some(pending) = INCOMPLETE_STEPS.get() {
+        pending
+            .lock()
+            .unwrap()
+            .retain(|(owner, _)| *owner != session);
+    }
+}
+
+fn step_over_breakpoint(
+    arm: &mut probex_cortex::programmer::Arm<'_>,
+    session: u32,
+    ap: u8,
+    explicit_step: bool,
+) -> Result<Option<u32>, String> {
+    if INCOMPLETE_STEPS
+        .get()
+        .is_some_and(|pending| pending.lock().unwrap().contains(&(session, ap)))
+    {
+        return Err("Unconfirmed Thumb step. Reconnect and inspect registers".into());
+    }
+    let points = arm_points(session);
+    if !points.iter().any(|(_, p)| p.ap() == ap) {
         return Ok(None);
     }
-    require_uncached_code_patch(arm)?;
+    if points
+        .iter()
+        .any(|(_, p)| matches!(p,ArmBreakpoint::Software{ap:owner,..} if *owner==ap))
+    {
+        require_uncached_code_patch(arm)?;
+    }
     let pc = arm_pc(arm)?;
     for (_, point) in points {
-        let ArmBreakpoint::Software {
-            ap: owner,
-            address,
-            original,
-            ..
-        } = point
-        else {
-            continue;
+        let address = match point {
+            ArmBreakpoint::Software { address, .. } | ArmBreakpoint::Fpb { address, .. } => address,
         };
-        if owner != ap || address != pc {
+        if point.ap() != ap || address != pc {
             continue;
         }
+        if simulate_breakpoint(arm, session, ap, pc, point)? {
+            return Ok(Some(1));
+        }
+        if !explicit_step
+            && matches!(point, ArmBreakpoint::Fpb { .. })
+            && arm.word(0xe000_ed30)? & 31 != 2
+        {
+            return Ok(None);
+        }
+        let pending = INCOMPLETE_STEPS.get_or_init(Default::default);
+        pending.lock().unwrap().insert((session, ap));
         restore_arm_breakpoint(arm, point)?;
         let step = arm.step_with_dfsr();
         if step.is_err() {
             arm.halt()?;
         }
+        let original = match point {
+            ArmBreakpoint::Fpb {
+                register,
+                installed,
+                original,
+                ..
+            } => {
+                if arm.word(register)? != original {
+                    return Err("FPB slot changed during step".into());
+                }
+                arm.configure_breakpoint(register, installed, false)?;
+                let cause = step?;
+                pending.lock().unwrap().remove(&(session, ap));
+                return Ok(Some(cause));
+            }
+            ArmBreakpoint::Software { original, .. } => original,
+        };
         let aligned = address & !3;
         let offset = (address - aligned) as usize;
         let mut bytes = [0; 4];
@@ -541,7 +726,9 @@ fn step_over_software(
             return Err("Failed to rearm BKPT".into());
         }
         let _ = arm.write_word(0xe000_ef50, 0);
-        return step.map(Some);
+        let cause = step?;
+        pending.lock().unwrap().remove(&(session, ap));
+        return Ok(Some(cause));
     }
     Ok(None)
 }
@@ -557,6 +744,7 @@ pub async fn cortex_debug_arm(
     link: Option<String>,
     action: String,
     programming: Option<bool>,
+    allow_sram: Option<bool>,
     selector: Option<u8>,
     value: Option<u32>,
     address: Option<u32>,
@@ -629,7 +817,7 @@ pub async fn cortex_debug_arm(
                         (serde_json::json!({ "pc": pc }), Some(Target::Halted))
                     }
                     "resume" => {
-                        let interrupted = step_over_software(&mut arm, session_id, ap)?
+                        let interrupted = step_over_breakpoint(&mut arm, session_id, ap,false)?
                             .is_some_and(|cause| cause != 1);
                         let halted = if interrupted {
                             true
@@ -644,7 +832,7 @@ pub async fn cortex_debug_arm(
                         (serde_json::json!({ "halted": halted }), Some(target))
                     }
                     "step" => {
-                        let dfsr = match step_over_software(&mut arm, session_id, ap)? {
+                        let dfsr = match step_over_breakpoint(&mut arm, session_id, ap,true)? {
                             Some(cause) => cause,
                             None => arm.step_with_dfsr()?,
                         };
@@ -668,9 +856,9 @@ pub async fn cortex_debug_arm(
                         let ops: Vec<_> = selectors.iter().map(|selector| ArmCoreRegOp::Read(*selector)).collect();
                         (serde_json::json!(arm.regs(&ops)?), None)
                     }
-                    "read_stack" => {
-                        let selector = selector.filter(|s| (0x18..=0x1b).contains(s)).ok_or("Invalid stack bank")?;
-                        let sp = arm.regs(&[ArmCoreRegOp::Read(selector)])?.first().copied().ok_or("Missing stack register")?;
+                    "read_context_register" => {
+                        let selector = selector.filter(|s| matches!(*s, 13..=18 | 20 | 0x18..=0x1f | 0x21 | 0x24)).ok_or("Invalid ARM context register")?;
+                        let sp = arm.regs(&[ArmCoreRegOp::Read(selector)])?.first().copied().ok_or("Missing ARM context register")?;
                         (serde_json::json!(sp), None)
                     }
                     "write_register" => {
@@ -710,6 +898,7 @@ pub async fn cortex_debug_arm(
                                 token,
                                 address,
                                 clock_hz,
+                                allow_sram.unwrap_or(false),
                             )?,
                             None,
                         )

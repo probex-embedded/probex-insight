@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { CortexFlashRun } from '../engine/cortexFlashPoints';
+import { cortexPointProfile } from '../engine/targetProfile';
 import { FlashCommitUnknown, FlashRun, managedPoint } from '../engine/flashBreakpoints';
 import { XpiExecutionUnknown } from '../engine/hpmXpiLoader';
 import { matchesPoint } from '../engine/sourceBreakpoints';
@@ -8,7 +10,8 @@ import { useDebugStore, useSessionStore } from '../stores';
 import { telemetryBus } from '../services/telemetryBus';
 
 const keys = new WeakMap<Client, { chip: string; key: string }>();
-const runs = new WeakMap<Client, FlashRun>();
+type Run = FlashRun | CortexFlashRun;
+const runs = new WeakMap<Client, Run>();
 const stopped = new WeakMap<Client, number>();
 const busy = new WeakSet<Client>();
 const uncertain = new WeakSet<Client>();
@@ -28,6 +31,15 @@ function journalKey(c: Client) {
 
 async function program(c: Client, task: () => Promise<void>) {
   if (c.getSession()?.streaming) await c.stopPeriodicSampling();
+  if (cortexPointProfile(c.targetId)) {
+    const desktop = c.getSession()?.link === 'tauri-usb';
+    if (desktop) await c.programming(true, true);
+    try { return await task(); }
+    catch (err) {
+      if (err instanceof FlashCommitUnknown) uncertain.add(c);
+      throw err;
+    } finally { if (desktop) await c.programming(false); }
+  }
   const native = c.nativeSession;
   if (native) await c.configureSession([], []);
   try {
@@ -61,7 +73,8 @@ export function gdbPointPolicy(client: Client, mode: 'Auto' | 'SW' | 'HW') {
   if (mode === 'HW') return;
   const key = journalKey(client);
   if (!key || localStorage.getItem(key)) throw Error('Flash breakpoint recovery required or missing probe serial');
-  return { mode, key };
+  const cortex = cortexPointProfile(client.targetId);
+  return cortex ? { mode, key, cortex } : { mode, key };
 }
 
 export async function recoverFlashRun(c: Client, serial: string) {
@@ -70,7 +83,7 @@ export async function recoverFlashRun(c: Client, serial: string) {
   const chip = c.targetId;
   const key = FlashRun.key(chip, serial);
   if (typeof localStorage === 'undefined') return;
-  const invoke = c.getSession()?.link === 'tauri-usb' && c.targetId.startsWith('hpm')
+  const invoke = c.getSession()?.link === 'tauri-usb' && (c.targetId.startsWith('hpm') || cortexPointProfile(chip))
     ? (globalThis as { __TAURI_INTERNALS__?: import('../engine/probeTypes').TauriInternalsLike }).__TAURI_INTERNALS__?.invoke
     : undefined;
   const native = await invoke?.<string | null>('probex_gdb_flash_journal', { key });
@@ -83,24 +96,43 @@ export async function recoverFlashRun(c: Client, serial: string) {
   if (native != null && local != null) throw Error('Conflicting Flash breakpoint recovery records');
   await exclusive(c, async () => {
     await c.halt();
-    await program(c, () => new FlashRun(c, key, {}).restore(true, native ?? undefined));
+    const recovery = cortexPointProfile(chip) ? new CortexFlashRun(c, key) : new FlashRun(c, key, {});
+    await program(c, () => recovery.restore(true, native ?? undefined));
     if (native != null && invoke) await invoke('probex_gdb_flash_journal', { key, completed: native });
   });
   keys.set(c, { chip, key });
 }
 
-async function restore(c: Client, run: FlashRun) {
+async function restore(c: Client, run: Run) {
   await run.releaseHardware();
-  if (run.software.size) await program(c, () => run.restore());
+  if (run.software.size) {
+    try { await program(c, () => run.restore()); }
+    catch (error) {
+      if (run instanceof CortexFlashRun) {
+        uncertain.add(c);
+        useDebugStore.getState().setStatus('uncertain');
+      }
+      throw error;
+    }
+  }
   runs.delete(c);
 }
 
 export async function finishFlashRun(c: Client, halt = false, retain = false) {
   const run = runs.get(c);
   if (!run) return;
-  if (uncertain.has(c)) throw Error("XPI execution unknown. Disconnect and inspect the target before continuing.");
+  if (uncertain.has(c)) throw Error("Flash execution unknown. Disconnect and inspect the target before continuing.");
   return exclusive(c, async () => {
     if (halt) await c.halt();
+    if (run instanceof CortexFlashRun) {
+      const { halted, pc, dfsr } = await c.pollTargetHalted();
+      if (!halted || pc === undefined || dfsr === undefined) throw Error('Missing Cortex halt state');
+      const hit = !run.stepped && (dfsr & 31) === 2;
+      const software = hit && run.software.has(pc);
+      if (hit && useDebugStore.getState().breakpoints.some(b => b.enabled && matchesPoint(b,pc))) stopped.set(c,pc);
+      if (!retain || halt || !software || !await run.park(pc)) await restore(c,run);
+      return { pc, cause: hit ? 2 : 0, software };
+    }
     const [pc, dcsr] = await c.readRv32Registers([0x7b1, 0x7b0]);
     if (pc === undefined || dcsr === undefined) throw Error('Missing breakpoint stop registers');
     const cause = (dcsr >>> 6) & 7;
@@ -127,7 +159,7 @@ export async function releaseParked(c: Client) {
 }
 export function hasFlashStop(c: Client) { return stopped.has(c) || parkedFlash(c); }
 
-async function displace(c: Client, run: FlashRun, current: () => boolean) {
+async function displace(c: Client, run: Run, current: () => boolean) {
   const pc = stopped.get(c);
   if (pc === undefined || !run.matches(useDebugStore.getState().breakpoints,
     useSessionStore.getState().xpiFlashOverrides[c.targetId] ?? {})) return;
@@ -161,6 +193,7 @@ export async function stepFromFlashStop<T>(c: Client, execute: () => Promise<T>)
   if (parkedFlash(c)) await finishFlashRun(c);
   const pc = stopped.get(c);
   stopped.delete(c);
+  if (cortexPointProfile(c.targetId)) return execute();
   const { breakpoints, watchpoints, snapshot, liveRunningWatch } = useDebugStore.getState();
   const hardware = breakpoints.filter(b => !managedPoint(b));
   if (pc === undefined || !hardware.some(b => b.enabled && matchesPoint(b, pc))) return execute();
@@ -187,7 +220,8 @@ export function resumeFlashRun(c: Client, current: () => boolean) {
     const points = useDebugStore.getState().breakpoints;
     const session = useSessionStore.getState();
     if (session.gdbServerStatus.running) throw Error('Stop GDB Server before using Flash breakpoints');
-    const run = new FlashRun(c, journalKey(c), session.xpiFlashOverrides[c.targetId] ?? {});
+    const arm = cortexPointProfile(c.targetId);
+    const run = arm ? new CortexFlashRun(c, journalKey(c)) : new FlashRun(c, journalKey(c), session.xpiFlashOverrides[c.targetId] ?? {});
     await c.readySession();
     const state = await c.pollTargetHalted();
     if (!state.halted || !current()) throw Error('Halt before applying Flash breakpoints');
@@ -220,7 +254,10 @@ export function resumeFlashRun(c: Client, current: () => boolean) {
           dispatched = true;
           return c.step();
         });
-        [status] = await c.readRv32Registers([0x7b0]);
+        if (arm) {
+          const after = await c.pollTargetHalted();
+          if (!after.halted || (after.dfsr! & 31) !== 1) throw Error('Interrupted Thumb step');
+        } else [status] = await c.readRv32Registers([0x7b0]);
       } catch (error) {
         if (dispatched) {
           uncertain.add(c);
@@ -228,7 +265,7 @@ export function resumeFlashRun(c: Client, current: () => boolean) {
         }
         throw error;
       }
-      if (status === undefined || ((status >>> 6) & 7) !== 4) throw Error('Interrupted breakpoint step');
+      if (!arm && (status === undefined || ((status >>> 6) & 7) !== 4)) throw Error('Interrupted breakpoint step');
     }
     if (!current()) throw Error('Breakpoint operation cancelled');
     stopped.delete(c);

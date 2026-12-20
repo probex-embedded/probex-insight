@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BUILTIN_CORTEX, buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { armStackLength, armUnwindContext } from '../src/engine/armFaultFrame';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
 import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
 import { filterCortexTargets, type CortexCatalogDevice } from '../src/engine/cortexEngine';
@@ -160,6 +161,7 @@ test('imported DFP sibling processors are grouped into switchable AP cores', () 
   };
   const sibling: CortexCatalogDevice = {
     ...base, core: 'Cortex-M4', processor: 'CM4', ap: 3,
+    banks: [{ ...base.banks[0]!, size: 16, physicalStart: 0x20000080 }],
     ramRegions: [{ start: 0x20000000, size: 256 }],
     flashRegions: [{ start: 0x20000020, size: 32 }],
     coreProfile: {
@@ -179,8 +181,12 @@ test('imported DFP sibling processors are grouped into switchable AP cores', () 
   assert.equal(cortexTargetAp(profile), 3);
   assert.equal(cortexTargetAp(profile, 0), 0);
   assert.equal(cortexTargetAp(profile, 99), 3);
-  assert.deepEqual(cortexGdbRamRanges(profile, 3), [[0x20000000, 0x20000020], [0x20000040, 0x20000100]]);
+  assert.deepEqual(cortexGdbRamRanges(profile, 3), [[0x20000000, 0x20000020], [0x20000040, 0x20000080], [0x20000090, 0x20000100]]);
   assert.deepEqual(cortexGdbRamRanges(profile, 0), []);
+  assert.equal(armStackLength(target.id, 0, 0x20000040), 0);
+  assert.equal(armStackLength(target.id, 3, 0x20000040), 64);
+  assert.equal(armStackLength(target.id, 3, 0x20000080), 0);
+  assert.equal(armStackLength(target.id, 3, 0x200000e0), 32);
   assert.deepEqual(cortexGdbRamRanges(targetProfile('stm32f103zet6'), 0), [[0x20000000, 0x20010000]]);
 });
 
@@ -254,8 +260,9 @@ test('automatic Flash routing persists independently and accepts sparse writes b
     const view = { ...secure, name: 'Alias', start: 0x0c000000, physicalStart: secure.start };
     const nonSecure = { ...low, name: 'NS', start: 0x10000000, securityStates: ['non-secure'] };
     const part: CortexCatalogDevice = { ...device, name: core + '-TZ', core,
-      coreProfile: { ...device.coreProfile, name: core, trustZone: 'optional' }, banks: [secure, view, nonSecure] };
+      coreProfile: { ...device.coreProfile, name: core, architecture: 'arm-v8-m-mainline', trustZone: 'optional' }, banks: [secure, view, nonSecure] };
     const route = registerImportedCortexTarget(BUILTIN_CORTEX, part, 'secure', { autoFlash: true });
+    assert.deepEqual(armUnwindContext(route.id, 2), {armv8m:true, trustZone:true});
     assert.deepEqual(targetProfile(route.id).cortexEngine?.autoBanks, [secure, view]);
     assert.equal(inspectSegments([segment(view.start)], route.id).kind, 'flash');
     assert.throws(() => inspectSegments([segment(nonSecure.start)], route.id), /outside/);

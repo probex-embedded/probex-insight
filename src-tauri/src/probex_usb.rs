@@ -559,6 +559,7 @@ impl ProbeXUsbState {
         }
         let arm_read = tunnel_id == 3
             && (opcode == 3
+                || (opcode == 0x0b && ap_snapshot_request(payload))
                 || (opcode == 9
                     && payload.len() >= 6
                     && payload[6..].chunks(6).all(|item| item[0] == 0)));
@@ -1232,6 +1233,26 @@ fn arm_state_is_observed_from_s_halt_not_control_bits() {
     assert_eq!(arm_dhcsr_target(&[0; 3]), None);
 }
 
+// Only the two fixed IDR/CSW reads are passive. An arbitrary DAP batch
+// can change target state. This does not relax the external USB lease.
+fn ap_snapshot_request(payload: &[u8]) -> bool {
+    matches!(payload, [_,_,_,_,3 | 4,0,2,0,6,8,3,ap,0xfc,0,0,0,0,0,6,8,3,other,0,0,0,0,0,0] if ap==other)
+}
+
+#[test]
+fn ap_snapshot_is_not_a_generic_dap_write_permission() {
+    let body = [
+        64, 66, 15, 0, 3, 0, 2, 0, 6, 8, 3, 3, 0xfc, 0, 0, 0, 0, 0, 6, 8, 3, 3, 0, 0, 0, 0, 0, 0,
+    ];
+    assert!(ap_snapshot_request(&body));
+    for index in [6, 10, 11, 12, 20, 21, 22, 24] {
+        let mut changed = body;
+        changed[index] ^= 2;
+        assert!(!ap_snapshot_request(&changed));
+    }
+    assert!(!observer(3, 0x0b));
+}
+
 fn observer(tunnel: u8, op: u8) -> bool {
     matches!(
         (tunnel, op),
@@ -1512,6 +1533,7 @@ async fn restore_arm_point(
             register,
             installed,
             original,
+            ..
         } => (ap, clock_hz, register, u32::MAX, installed, original),
         Software {
             ap,
@@ -1566,6 +1588,9 @@ async fn restore_arm_points(
             Ok(()) => crate::cortex_engine::forget_arm_point(session, token),
             Err(error) => result = result.and(Err(error)),
         }
+    }
+    if result.is_ok() {
+        crate::cortex_engine::forget_thumb_steps(session);
     }
     result
 }

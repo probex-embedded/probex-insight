@@ -20,45 +20,54 @@ pub(crate) fn arm_pc(arm: &mut probex_cortex::programmer::Arm<'_>) -> Result<u32
 }
 
 /// Reset the Cortex-M core via SYSRESETREQ, require S_RESET_ST evidence and
-/// halt at the reset vector. The DEMCR bit is restored on both paths.
+/// confirm reset release before halting. A halt alone cannot prove a reset.
+/// Restore the original vector catch setting on every exit.
 pub(crate) fn arm_reset_halt(
     arm: &mut probex_cortex::programmer::Arm<'_>,
     timeout: std::time::Duration,
 ) -> Result<u32, String> {
     let demcr = arm.word(0xe000_edfc)?;
     let reset = (|| -> Result<(), String> {
-        arm.write_word(0xe000_edfc, demcr | 1)?; // VC_CORERESET
-        arm.write_word(0xe000_ed30, 0x1f)?; // clear DFSR
-        arm.word(0xe000_edf0)?; // read clears sticky S_RESET_ST
-        let reset_write = arm.write_word(0xe000_ed0c, 0x05fa_0004); // AIRCR SYSRESETREQ
+        const RESET: u32 = 1 << 25;
+        arm.write_word(0xe000_edfc, demcr | 1)?;
+        if arm.word(0xe000_edfc)? & 1 == 0 {
+            return Err("Cortex-M vector catch unavailable".into());
+        }
+        arm.write_word(0xe000_ed30, 0x1f)?;
+        // S_RESET_ST is sticky. A second high sample could indicate the
+        // target is still held in reset, so do not issue SYSRESETREQ.
+        if arm.word(0xe000_edf0)? & RESET != 0 && arm.word(0xe000_edf0)? & RESET != 0 {
+            return Err("Cortex-M reset already active".into());
+        }
+        // The write can lose its ACK during reset. Never retry the write.
+        let mut last_error = arm.write_word(0xe000_ed0c, 0x05fa_0004).err();
         let deadline = probex_core::clock::Instant::now() + timeout;
         let mut saw_reset = false;
-        let mut reset_error = None;
         loop {
             match arm.word(0xe000_edf0) {
-                Ok(dhcsr) => {
-                    if dhcsr & (1 << 25) != 0 {
-                        saw_reset = true;
-                        break;
-                    }
-                }
-                Err(error) => reset_error = Some(error),
+                Ok(dhcsr) if dhcsr & RESET != 0 => saw_reset = true,
+                Ok(_) if saw_reset => break,
+                Ok(_) => {}
+                Err(error) => last_error = Some(error),
             }
             if probex_core::clock::Instant::now() >= deadline {
-                break;
+                let detail = last_error.as_deref().unwrap_or(if saw_reset {
+                    "DHCSR.S_RESET_ST did not clear"
+                } else {
+                    "DHCSR.S_RESET_ST did not assert"
+                });
+                return Err(format!("Cortex reset did not complete: {detail}"));
             }
             probex_core::clock::sleep(std::time::Duration::from_millis(5));
         }
-        if !saw_reset {
-            let detail = reset_write
-                .err()
-                .or(reset_error)
-                .unwrap_or_else(|| "DHCSR.S_RESET_ST did not assert".into());
-            return Err(format!("Cortex reset did not complete: {detail}"));
-        }
         arm.halt()
     })();
-    let restore = arm.write_word(0xe000_edfc, demcr);
+    let restore = arm.write_word(0xe000_edfc, demcr).and_then(|_| {
+        if (arm.word(0xe000_edfc)? ^ demcr) & 1 != 0 {
+            return Err("DEMCR vector catch restore failed".into());
+        }
+        Ok(())
+    });
     match (reset, restore) {
         (Err(primary), Err(cleanup)) => {
             return Err(format!("{primary}; DEMCR restore failed: {cleanup}"))
@@ -66,7 +75,16 @@ pub(crate) fn arm_reset_halt(
         (Err(error), _) | (_, Err(error)) => return Err(error),
         _ => {}
     }
-    arm_pc(arm)
+    confirmed_halt_pc(arm)
+}
+
+fn confirmed_halt_pc(arm: &mut Arm<'_>) -> Result<u32, String> {
+    let pc = arm_pc(arm)?;
+    let status = arm.word(0xe000_edf0)?;
+    if status & ((1 << 25) | (1 << 17)) != 1 << 17 {
+        return Err("Cortex-M halt unconfirmed after reset".into());
+    }
+    Ok(pc)
 }
 
 #[derive(Deserialize)]
@@ -254,8 +272,9 @@ impl Lifecycle {
                 }
                 s.arm.configure_debug_view(s.settings.security_state)?;
                 s.hook("AfterHalt", report)?;
+                let pc = confirmed_halt_pc(&mut s.arm)?;
                 s.halt_reported = true;
-                return arm_pc(&mut s.arm);
+                return Ok(pc);
             }
             Command::BeforeGo => {
                 s.arm.configure_debug_view(s.settings.security_state)?;

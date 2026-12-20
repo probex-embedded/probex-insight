@@ -58,7 +58,9 @@ struct MockState {
     csw: u32,
     csw_writes: Vec<u32>,
     reset_st: bool,
+    hold_reset: bool,
     fail_dfsr: bool,
+    change_flash_on_read: Option<u32>,
     ignore_reset: bool,
     loader: LoaderShape,
     init_calls: usize,
@@ -86,7 +88,9 @@ impl Default for MockState {
             csw: 0x6300_0052,
             csw_writes: Vec::new(),
             reset_st: false,
+            hold_reset: false,
             fail_dfsr: false,
+            change_flash_on_read: None,
             ignore_reset: false,
             loader: LoaderShape::default(),
             init_calls: 0,
@@ -116,7 +120,9 @@ impl MockState {
             csw: 0x6300_0052,
             csw_writes: Vec::new(),
             reset_st: false,
+            hold_reset: false,
             fail_dfsr: false,
+            change_flash_on_read: None,
             ignore_reset: false,
             loader: LoaderShape {
                 init: loader.init,
@@ -151,7 +157,7 @@ impl MockState {
         }
     }
 
-    fn read_memory(&self, address: u32, length: usize) -> Vec<u8> {
+    fn read_memory(&mut self, address: u32, length: usize) -> Vec<u8> {
         if (DHCSR..DHCSR + 4).contains(&address) && length == 4 {
             let mut dhcsr = 0u32;
             if self.debug_enabled {
@@ -162,6 +168,7 @@ impl MockState {
             }
             if self.reset_st {
                 dhcsr |= 1 << 25;
+                self.reset_st = self.hold_reset;
             }
             return dhcsr.to_le_bytes().to_vec();
         }
@@ -176,7 +183,12 @@ impl MockState {
         }
         if let Some(offset) = address.checked_sub(FLASH_START) {
             if offset as usize + length <= self.flash.len() {
-                return self.flash[offset as usize..offset as usize + length].to_vec();
+                let bytes = self.flash[offset as usize..offset as usize + length].to_vec();
+                if self.change_flash_on_read == Some(address) {
+                    self.flash[offset as usize] ^= 1;
+                    self.change_flash_on_read = None;
+                }
+                return bytes;
             }
         }
         self.read_ram(address, length)
@@ -367,11 +379,12 @@ impl ArmExchange for MockFirmware {
                     // DFP setup uses posted AP reads followed by DP RDBUFF.
                     let data = if flags & 1 != 0 {
                         let previous = state.rdbuff;
+                        let tar = state.tar;
                         state.rdbuff = match (state.select & 0xf0) | u32::from(offset) {
                             0xf8 => 0xe00f_e003,
                             0xfc => state.ap_idr,
                             0 => state.csw,
-                            12 => le32(&state.read_memory(state.tar, 4), 0),
+                            12 => le32(&state.read_memory(tar, 4), 0),
                             _ => 0,
                         };
                         previous
@@ -846,7 +859,7 @@ fn mock_hil_reset_halt_requires_reset_evidence_and_restores_demcr() {
     assert_eq!(pc, 0x0800_0100);
     {
         let state = state.lock().unwrap();
-        assert!(state.reset_st);
+        assert!(!state.reset_st);
         assert!(state.halted);
         assert_eq!(state.read_ram(0xe000_edfc, 4), vec![0, 0, 0, 0]);
     }
@@ -875,6 +888,8 @@ fn mock_hil_reset_halt_requires_reset_evidence_and_restores_demcr() {
     drop(arm);
 
     let state = bind_state();
+    // A stale bit from a previous reset cannot acknowledge an ignored write.
+    state.lock().unwrap().reset_st = true;
     state.lock().unwrap().ignore_reset = true;
     let mut arm = probex_cortex::programmer::Arm::from_wire(
         Box::new(CortexWireBridge::new(MockFirmware {
@@ -909,6 +924,12 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         0,
         None,
     );
+    // A Flash alias in the SRAM address block must never be patched.
+    assert!(arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000, false).is_err());
+    assert_eq!(
+        state.lock().unwrap().read_ram(0x2000_0100, 2),
+        vec![0x34, 0x12]
+    );
     // I-cache or D-cache enabled: readback is not an instruction-fetch receipt.
     for bit in [16, 17] {
         state
@@ -916,7 +937,7 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
             .unwrap()
             .write_ram(0xe000_ed14, &(1u32 << bit).to_le_bytes());
         assert!(
-            arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000)
+            arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000, true)
                 .unwrap_err()
                 .contains("disabled Cortex-M caches")
         );
@@ -930,7 +951,8 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         .lock()
         .unwrap()
         .write_ram(0xe000_ed14, &0u32.to_le_bytes());
-    let installed = arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000).unwrap();
+    let installed =
+        arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000, true).unwrap();
     assert_eq!(installed["software"], true);
     assert_eq!(
         state.lock().unwrap().read_ram(0x2000_0100, 2),
@@ -941,14 +963,14 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         state.regs[15] = 0x2000_0100;
         state.halted = true;
     }
-    assert_eq!(step_over_software(&mut arm, 9, 0).unwrap(), Some(1));
+    assert_eq!(step_over_breakpoint(&mut arm, 9, 0, true).unwrap(), Some(1));
     assert_eq!(state.lock().unwrap().regs[15], 0x2000_0102);
     assert_eq!(
         state.lock().unwrap().read_ram(0x2000_0100, 2),
         vec![0, 0xbe]
     );
     state.lock().unwrap().write_ram(0x2000_0100, &[0x55, 0xaa]);
-    arm_breakpoint_install(&mut arm, 9, 0, 12, 0x2000_0102, 1_000_000).unwrap();
+    arm_breakpoint_install(&mut arm, 9, 0, 12, 0x2000_0102, 1_000_000, true).unwrap();
     assert!(arm_breakpoints_clear(&mut arm, 9, 0).is_err());
     assert_eq!(arm_points(9).len(), 1);
     assert_eq!(
@@ -969,7 +991,8 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         state.write_ram(0xe000_2000, &0x10u32.to_le_bytes());
         state.write_ram(0xe000_2008, &0u32.to_le_bytes());
     }
-    let installed = arm_breakpoint_install(&mut arm, 9, 0, 8, 0x0800_0100, 1_000_000).unwrap();
+    let installed =
+        arm_breakpoint_install(&mut arm, 9, 0, 8, 0x0800_0100, 1_000_000, true).unwrap();
     assert_eq!(installed["software"], false);
     let encoded = u32::from_le_bytes(
         state
@@ -993,8 +1016,8 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         state.write_ram(0xe000_2008, &0u32.to_le_bytes());
         state.write_ram(0xe000_200c, &0u32.to_le_bytes());
     }
-    arm_breakpoint_install(&mut arm, 9, 0, 10, 0x0800_0100, 1_000_000).unwrap();
-    arm_breakpoint_install(&mut arm, 9, 0, 11, 0x0800_0200, 1_000_000).unwrap();
+    arm_breakpoint_install(&mut arm, 9, 0, 10, 0x0800_0100, 1_000_000, true).unwrap();
+    arm_breakpoint_install(&mut arm, 9, 0, 11, 0x0800_0200, 1_000_000, true).unwrap();
     arm_breakpoint_remove(&mut arm, 9, 0, 10).unwrap();
     let state = state.lock().unwrap();
     assert_eq!(state.read_ram(0xe000_2008, 4), vec![0, 0, 0, 0]);
@@ -1410,4 +1433,227 @@ fn scripted_debug_revalidates_security_view_after_reset() {
     assert!(run(json!({"action":"beforeGo"})).is_err());
     run(json!({"action":"disconnect"})).unwrap();
     assert_eq!(state.lock().unwrap().csw, original);
+}
+
+#[test]
+fn reset_must_have_a_clear_baseline_and_release_before_halt() {
+    for already_active in [false, true] {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        {
+            let mut m = state.lock().unwrap();
+            m.hold_reset = true;
+            m.reset_st = already_active;
+            m.halted = false;
+        }
+        let mut arm = probex_cortex::programmer::Arm::from_wire(
+            Box::new(CortexWireBridge::new(MockFirmware {
+                state: state.clone(),
+            })),
+            1_000_000,
+            ArmLink::Swd,
+            0,
+            None,
+        );
+        let error = arm_reset_halt(&mut arm, std::time::Duration::from_millis(10)).unwrap_err();
+        assert!(
+            error.contains(if already_active {
+                "already active"
+            } else {
+                "did not clear"
+            }),
+            "{error}"
+        );
+        let m = state.lock().unwrap();
+        assert!(!m.halted);
+        assert_eq!(m.read_ram(0xe000_edfc, 4), [0; 4]);
+    }
+}
+
+#[test]
+fn reset_single_frame_loss_never_replays_sysresetreq_or_reports_a_stale_halt() {
+    #[derive(Default)]
+    struct Trace {
+        frames: usize,
+        requests: usize,
+        delivered: bool,
+        injected: bool,
+    }
+    struct Fault {
+        probe: MockFirmware,
+        trace: Arc<Mutex<Trace>>,
+        index: usize,
+        after: bool,
+    }
+    impl ArmExchange for Fault {
+        fn exchange(
+            &mut self,
+            tunnel: u8,
+            op: u8,
+            body: &[u8],
+            timeout: u64,
+        ) -> Result<ExchangeReply, String> {
+            let mut t = self.trace.lock().unwrap();
+            let fail = t.frames == self.index;
+            t.frames += 1;
+            t.injected |= fail;
+            let request = op == 4 && le32(body, 4) == 0xe000_ed0c;
+            t.requests += usize::from(request);
+            if fail && !self.after {
+                return Err("request dropped".into());
+            }
+            let reply = self.probe.exchange(tunnel, op, body, timeout)?;
+            t.delivered |= request;
+            if fail {
+                return Err("response dropped".into());
+            }
+            Ok(reply)
+        }
+    }
+    let run = |index: usize, after: bool| {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        state.lock().unwrap().halted = true; // pre-existing halt must not count
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let fault = Fault {
+            probe: MockFirmware {
+                state: state.clone(),
+            },
+            trace: trace.clone(),
+            index,
+            after,
+        };
+        let mut arm = probex_cortex::programmer::Arm::from_wire(
+            Box::new(CortexWireBridge::new(fault)),
+            1_000_000,
+            ArmLink::Swd,
+            0,
+            None,
+        );
+        let result = arm_reset_halt(&mut arm, std::time::Duration::from_millis(25));
+        let t = trace.lock().unwrap();
+        assert_eq!(t.injected, index != usize::MAX);
+        assert!(t.requests <= 1);
+        if result.is_ok() {
+            let m = state.lock().unwrap();
+            assert!(t.delivered && m.halted && !m.reset_st);
+            assert_eq!(m.read_ram(0xe000_edfc, 4), [0; 4]);
+        }
+        (t.frames, result.is_ok())
+    };
+    let (count, success) = run(usize::MAX, false);
+    assert!(success);
+    for frame in 0..count {
+        for after in [false, true] {
+            run(frame, after);
+        }
+    }
+}
+
+#[test]
+fn thumb_step_preserves_fpb_and_sram_and_never_replays_a_failed_commit() {
+    for (session, pc, fpb, op) in [
+        (810, FLASH_START + 2, true, 0x3001u16),
+        (811, 0x20000102, false, 0x3001),
+        (812, FLASH_START + 2, true, 0x6801),
+        (813, 0x20000102, false, 0x3001),
+        (814, FLASH_START + 2, true, 0xf64a),
+        (815, FLASH_START + 2, true, 0x3001),
+        (816, FLASH_START + 2, true, 0x3001),
+        (817, FLASH_START + 2, true, 0x3001),
+        (818, FLASH_START + 2, true, 0x3001),
+        (819, FLASH_START + 2, true, 0x3001),
+        (820, FLASH_START + 2, true, 0x3001),
+        (821, FLASH_START + 2, true, 0x3001),
+    ] {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut arm = probex_cortex::programmer::Arm::from_wire(
+            Box::new(CortexWireBridge::new(MockFirmware {
+                state: state.clone(),
+            })),
+            1_000_000,
+            ArmLink::Swd,
+            0,
+            None,
+        );
+        {
+            let mut m = state.lock().unwrap();
+            m.debug_enabled = true;
+            m.halted = true;
+            m.regs[15] = pc;
+            m.regs[16] = 0x01000000;
+            m.regs[0] = 0xffffffff;
+            if session >= 815 {
+                m.cpuid = match session {
+                    817 => 0x410fd220,
+                    818 => 0x410fd230,
+                    819 => 0x630fd240,
+                    820 => 0x630fd250,
+                    _ => 0x410fd211,
+                };
+                m.write_ram(
+                    0xe000ed44,
+                    &(if session == 815 { 0x210u32 } else { 0x200 }).to_le_bytes(),
+                );
+            }
+            if fpb {
+                m.write_ram(0xe0002000, &0x11u32.to_le_bytes());
+                m.flash[2..4].copy_from_slice(&op.to_le_bytes());
+                m.flash[4..6].copy_from_slice(&0x30cdu16.to_le_bytes());
+            } else {
+                m.write_ram(pc, &op.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            arm_breakpoint_install(&mut arm, session, 0, 11, pc, 1_000_000, true).unwrap()
+                ["software"],
+            !fpb
+        );
+        {
+            let mut m = state.lock().unwrap();
+            m.dfsr = if session == 821 { 0 } else { 2 };
+            m.fail_dfsr = session == 813;
+        }
+        if session == 814 {
+            state.lock().unwrap().change_flash_on_read = Some(FLASH_START + 4);
+            assert!(step_over_breakpoint(&mut arm, session, 0, true)
+                .unwrap_err()
+                .contains("changed"));
+            let mut m = state.lock().unwrap();
+            assert_eq!(m.regs[15], pc);
+            assert_eq!(m.regs[0], u32::MAX);
+            m.flash[4] ^= 1;
+        }
+        let result = step_over_breakpoint(&mut arm, session, 0, true);
+        if session == 813 {
+            assert!(result.is_err());
+            assert!(step_over_breakpoint(&mut arm, session, 0, true).is_err());
+            forget_thumb_steps(session);
+        } else {
+            assert_eq!(result.unwrap(), Some(1));
+        }
+        {
+            let m = state.lock().unwrap();
+            assert_eq!(m.regs[15], pc + if session == 814 { 4 } else { 2 });
+            if session == 815 || session >= 817 {
+                assert_eq!(m.regs[0], u32::MAX);
+                assert_eq!(m.dfsr, 1);
+            } else if session == 814 {
+                assert_eq!(m.regs[0], 0xabcd);
+            } else if op == 0x3001 {
+                assert_eq!(m.regs[0], 0);
+                assert_eq!(m.regs[16], 0x61000000);
+            } else {
+                assert_eq!(m.dfsr, 1);
+            }
+            if fpb {
+                assert_eq!(
+                    m.read_ram(0xe0002008, 4),
+                    (FLASH_START | 0x80000001).to_le_bytes()
+                );
+            } else {
+                assert_eq!(m.read_ram(pc, 2), [0, 0xbe]);
+            }
+            assert_eq!(m.erase_calls + m.program_calls, 0);
+        }
+        arm_breakpoint_remove(&mut arm, session, 0, 11).unwrap();
+    }
 }

@@ -7,7 +7,7 @@ import { automaticBanks, BUILTIN_CORTEX, registerImportedCortexTarget } from '..
 import { planFlash } from '../src/engine/flashMap';
 import { pickerCatalog, pickerGroups } from '../src/engine/targetPickerCatalog';
 import { supportedTarget } from '../src/engine/platform';
-import { targetProfile } from '../src/engine/targetProfile';
+import { cortexPointProfile, targetProfile } from '../src/engine/targetProfile';
 
 function checkBoardSelections(catalog: CortexCatalogDevice[], rows: ReturnType<typeof pickerCatalog>) {
   const boards = pickerGroups(rows, '', 'board').vendors;
@@ -83,6 +83,15 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   wasm.catalog();
   const catalog = result as CortexCatalogDevice[];
   assert.equal(catalog.length, 6814);
+  const nrf = catalog.filter(d=>d.name.startsWith('nRF528')).flatMap(d=>{
+    const {id}=registerImportedCortexTarget(BUILTIN_CORTEX,d,'disabled');
+    const profile=cortexPointProfile(id);
+    if (!profile) return [];
+    assert.equal(profile.pages*4096,d.banks[0]!.size);
+    assert.equal(d.banks[0]!.start,0);
+    return [d.name];
+  });
+  assert.deepEqual(nrf.sort(),['nRF52832_xxAA','nRF52832_xxAB','nRF52833_xxAA','nRF52840_xxAA']);
   const rows = pickerCatalog(catalog);
   assert.equal(new Set(rows.map(r => r.target.id)).size, rows.length);
   const chips = pickerGroups(rows, '', 'chip');

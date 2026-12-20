@@ -22,7 +22,8 @@ enum Mode {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointPolicy {
-    key: String,
+    pub(in crate::gdb_server) key: String,
+    pub(in crate::gdb_server) cortex: Option<crate::gdb_server::cortex_points::Profile>,
     mode: Mode,
 }
 
@@ -54,6 +55,9 @@ pub(crate) fn journal_path(app: &AppHandle, key: &str) -> Result<PathBuf, String
     Ok(path)
 }
 impl PointPolicy {
+    pub(in crate::gdb_server) fn software(&self) -> bool {
+        matches!(self.mode, Mode::SW)
+    }
     pub(in crate::gdb_server) fn resolve(
         self,
         app: &AppHandle,

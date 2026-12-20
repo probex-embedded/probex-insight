@@ -928,38 +928,10 @@ impl Stop {
             .find(|v| v["name"] == name)
     }
 }
-#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArmUnwindContext {
-    pub armv8m: bool,
-    pub trust_zone: bool,
-}
-
+use crate::arm_context::arm_exception_kind;
+pub use crate::arm_context::ArmUnwindContext;
 const ARM_EXTENDED_INTEGRITY_SIGNATURE: u32 = 0xfefa_125a;
 const ARM_BASIC_INTEGRITY_SIGNATURE: u32 = 0xfefa_125b;
-
-fn arm_exception_kind(lr: u32, context: ArmUnwindContext) -> Option<(bool, u32)> {
-    if context.armv8m {
-        if lr & 0xffff_ff82 != 0xffff_ff80
-            || lr & 0xc == 4
-            || (lr & 0x20 == 0 && (!context.trust_zone || lr & 0x40 == 0))
-        {
-            return None;
-        }
-        let additional = if context.trust_zone && lr & 0x40 != 0 && lr & 0x21 != 0x21 {
-            0x28
-        } else {
-            0
-        };
-        Some((lr & (1 << 4) == 0, additional))
-    } else {
-        match lr {
-            0xffff_fff1 | 0xffff_fff9 | 0xffff_fffd => Some((false, 0)),
-            0xffff_ffe1 | 0xffff_ffe9 | 0xffff_ffed => Some((true, 0)),
-            _ => None,
-        }
-    }
-}
 
 impl Image {
     fn read_cfi<'a, S: UnwindSection<R<'a>>>(&mut self, section: &S, bases: &g::BaseAddresses) {

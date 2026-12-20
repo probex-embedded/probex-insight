@@ -326,18 +326,58 @@ test('connect under reset releases the physical pin after a failed attach', asyn
 
 test('WebUSB reset checks SYSRESETREQ evidence and restores DEMCR without stepping', async () => {
   const { client } = mockCortexSession();
-  const words = new Map([[0xe000edfc, 0x1000002]]);
+  const reset = 1 << 25;
+  const halted = 1 << 17;
+  const demcr = 0x1000002;
+  let value = demcr;
+  let requests = 0;
+  let stops = 0;
+  let reads: (number | Error)[] = [];
+  let ignoreRestore = false;
   Object.assign(client, {
-    armWord: async (addr: number) => words.get(addr) ?? 0,
-    armWriteWord: async (addr: number, value: number) => {
-      if (addr === 0xe000ed0c) words.set(0xe000edf0, 1 << 25);
-      words.set(addr, value);
+    armWord: async (addr: number) => {
+      if (addr === 0xe000edfc) return value;
+      assert.equal(addr, 0xe000edf0);
+      const next = reads.shift();
+      if (next instanceof Error) throw next;
+      return next ?? 0;
     },
-    halt: async () => ({ pc: 0x8000020 }),
+    armWriteWord: async (addr: number, data: number) => {
+      if (addr === 0xe000edfc && !(ignoreRestore && data === demcr)) value = data;
+      if (addr === 0xe000ed0c) {
+        requests++;
+        assert.equal(data, 0x05fa0004);
+        throw Error('lost reset ACK');
+      }
+    },
+    halt: async () => { stops++; return { pc: 0x8000020 }; },
   });
+  reads = [reset, reset];
+  await assert.rejects(client.resetHalt(), /already active/);
+  assert.equal(requests, 0);
+  assert.equal(stops, 0);
+  assert.equal(value, demcr);
+  reads = [reset, 0, new Error('temporary WAIT'), 0, reset, reset, 0, halted];
   assert.equal((await client.resetHalt()).pc, 0x8000020);
-  assert.equal(words.get(0xe000ed0c), 0x05fa0004);
-  assert.equal(words.get(0xe000edfc), 0x1000002);
+  assert.equal(requests, 1);
+  assert.equal(stops, 1);
+  assert.equal(reads.length, 0);
+  assert.equal(value, demcr);
+  for (const status of [0, reset | halted]) {
+    reads = [0, reset, 0, status];
+    await assert.rejects(client.resetHalt(), /halt unconfirmed/);
+    assert.equal(value, demcr);
+  }
+  ignoreRestore = true;
+  reads = [0, reset, 0, halted];
+  await assert.rejects(client.resetHalt(), /restore failed/);
+  const writes: number[] = [];
+  Object.assign(client, {
+    armWord: async () => { client.setAttachedArm(); return demcr; },
+    armWriteWord: async (address: number) => { writes.push(address); },
+  });
+  await assert.rejects(client.resetHalt(), /session changed/);
+  assert.deepEqual(writes, []);
 });
 
 test('ARM RTT rejects channel wrap, truncated reads and partial writes without retry', async () => {
@@ -679,4 +719,25 @@ test('Desktop and WebUSB use the same Cortex script transitions and roll back a 
       'resetHalt', 'disconnect', 'cm33_core1', 'cm33_core0', 'disconnect', 'cm33_core1', 'disconnect',
       'cm33_core0', 'disconnect']);
   }
+});
+
+test('MEM-AP snapshot reads IDR and CSW on the same AP and checks both receipts', async () => {
+  const { buildArmApSnapshot, parseArmApSnapshot } = await import('../src/engine/protocol/arm');
+  for (const link of [Link.ArmSwd, Link.ArmJtag]) {
+    const body = buildArmApSnapshot(1000000, link, 3);
+    assert.deepEqual([...body.slice(4)], [link,0,2,0,6,8,3,3,0xfc,0,0,0,0,0,6,8,3,3,0,0,0,0,0,0]);
+  }
+  assert.throws(() => buildArmApSnapshot(1000000, Link.ArmSwd, 256));
+  const data = new Uint8Array(32);
+  data.set([2, 0, 255, 255]);
+  data[8] = data[20] = 1;
+  new DataView(data.buffer).setUint32(12, 0x24770011, true);
+  new DataView(data.buffer).setUint32(24, 0x40800042, true);
+  assert.deepEqual(parseArmApSnapshot(data), [0x24770011, 0x40800042]);
+  for (const offset of [0, 2, 8, 9, 16, 20, 21, 28]) {
+    const bad = data.slice();
+    bad[offset] = bad[offset]! ^ 1;
+    assert.throws(() => parseArmApSnapshot(bad));
+  }
+  assert.throws(() => parseArmApSnapshot(data.slice(0,20)));
 });

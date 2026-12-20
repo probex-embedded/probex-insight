@@ -223,3 +223,83 @@ Watch 中按成员路径展开结构体。初次下载和手动刷新从已有 R
 访存、原子操作、CSR 和无法确认语义的指令会先恢复原始扇区，再由 CPU 执行。若 PC 指向 32 位补丁的后半段，先移除冲突的断点再继续。寄存器写入结果不确定时停止调试操作，重新连接后需核对寄存器状态。断电前请正常断开调试并确认恢复成功。
 
 先暂停再编辑断点、切换核、下载或移交 GDB。主动断开会先暂停并恢复补丁。异常断线后使用原客户端、原浏览器配置、相同探针和目标重新连接。恢复记录按探针序列号和目标保存，浏览器与桌面端不共享本地存储。只有已完成写入且扇区仍与预期一致时才自动还原。若写入中断或内容已改变，应保留记录和原始固件，检查现场后再恢复。避免在写入期间关闭窗口、断电或更换板卡。
+
+## Cortex-M 复位停核的成功条件
+
+Desktop、GDB Server 和 WebUSB 脚本会话共用 `cortex_lifecycle::arm_reset_halt`。未启用脚本的 WebUSB 在 `riscvDebug.ts` 中执行同样的检查。以下规则适用于通用 `SYSRESETREQ` 路径。
+
+| 阶段 | 进入下一阶段的必要证据 |
+| --- | --- |
+| 准备 | 保存 DEMCR，设置并回读 VC_CORERESET，清除 DFSR。读 DHCSR 清除历史 S_RESET_ST，若连续两次为 1 则拒绝发出新请求 |
+| 请求 | 只发一次 SYSRESETREQ。写应答丢失后只轮询状态，超时不重发 |
+| 等待 | 在请求后先读到 S_RESET_ST 为 1，再读到 0。读失败不能充当 0。初始已停核不能代替复位证据 |
+| 收尾 | 请求停核，写回原 DEMCR，回读核对 VC_CORERESET。取得 PC 后再次确认 S_HALT 为 1 且 S_RESET_ST 为 0 |
+| 失败 | 尽可能在原会话恢复 DEMCR。无法确认恢复或停核时返回错误。烧录流程在 resetHalt 失败时不恢复断点、不运行到 main |
+
+上述顺序依赖目标寄存器读数可信且操作期间没有其他调试器或外部复位源。外部复位、看门狗也可能造成相同的状态变化。成功仅表示观察到了复位和随后停核，无法证明复位来源、停核前没有执行任何指令或所有外设都已复位。USB 断开后也无法保证目标寄存器已恢复。
+
+带有厂商 `ResetTarget` 的脚本自行定义复位方式，可能在脚本内部消费复位标志。执行器检查脚本结果、调试访问权限及最终停核状态。脚本对芯片的实际复位效果依赖厂商实现。
+
+回归入口为 `src-tauri/src/cortex_engine/tests/mock_hil.rs` 与 `tests/armProtocolVectors.test.ts`。单帧故障注入遍历一次正常模拟复位的每个交换位置，分别丢弃请求或应答。它覆盖该轨迹上的单次故障，不涵盖任意多重故障与真实板级时序。
+
+## Cortex-M 断点跨越
+
+WebUI、Desktop 和 GDB Server 共用 `thumb_step.rs`。在 Flash 上命中当前会话的 FPB 硬件断点后，跨越操作保留比较器配置，不擦写 Flash，仍占用原来的 FPB 槽位。Desktop 和 GDB Server 还可用已保存的 SRAM 软件断点原指令计算结果。
+
+在停核原因、断点归属和寄存器状态均可确认时，可模拟部分 16 位 Thumb 整数运算、移位、扩展、直接分支和 NOP。写回时最后更新 PC，再回读核对。模拟不会产生一次真实取指、指令跟踪或相应的性能计数。检查与写回期间需要独占调试目标，外部复位或新到达的中断仍可能影响结果。
+
+符合下列架构条件的内核通过能力检查后，还可模拟 MOVW、MOVT、ADDW、SUBW 及部分带移位的寄存器运算，包括 AND、BIC、ORR、ORN、EOR、ADD、ADC、SBC、SUB 和 RSB。读取按取指顺序排列的两个半字，允许指令起点不在 4 字节边界。只处理 R0–R12，未识别的内核和不完整的编码不启用宽指令模拟。
+
+访存、栈操作、间接跳转、未支持的 Thumb-2 指令，以及 IT 块、异常或中断挂起等场景交给硬件单步。若写回已开始但结果无法确认，停止继续运行和单步，避免重复执行。重新连接后应先核对寄存器和 PC。
+
+在安装了 Rust 和 Python 包 `unicorn==2.1.4` 的环境中，从仓库根目录运行 `python3 scripts/check-thumb-step.py`。脚本遍历 16 位编码，对模拟器接受的指令比较四轮输入下的 R0–R15 和 xPSR。16 位参考模型为 Cortex-M0，另用 Cortex-M4 对宽指令编码做四轮固定种子抽样。Cortex-M33 重跑同一组窄、宽指令，测试驱动提供单安全域的特征寄存器值。未覆盖所有操作数组合、探针通信或真实芯片上的异常时序。
+
+### Armv8-M 的模拟边界
+
+工作台与 GDB Server 均在读取断点指令之前检查实际内核。不得根据芯片名称、Flash 地址别名或用户选择的安全视图推断当前执行域。即使只模拟一条 16 位加法，也必须能确认调试器读取的指令和中断状态属于当前执行上下文。
+
+| 内核 | 允许的处理 |
+| --- | --- |
+| Cortex-M23 | Baseline 的 ID_PFR1 读零无法排除安全扩展，使用 FPB 和硬件单步 |
+| Cortex-M33、M35P | 仅当 CPUID 匹配且 ID_PFR1 为 0x200 时允许模拟。该值要求 MProgMod 为 2 且 Security 为 0。读零、保留值、带安全扩展的配置均回退 |
+| Cortex-M52、M55、M85、M42、其他未知实现 | 硬件单步。可观察的向量谓词和尾部元素大小不足以还原隐藏的循环分支及分支保护状态。 |
+
+寄存器读取失败时停止本次操作。不能确认单一安全域时，Desktop 和 GDB Server 也不在 FPB 用尽后自动改写 SRAM。现有 Flash 软件断点后端仅支持下节列出的 Armv7-M 系列器件。禁止把同一物理 Flash 的 Secure 和 Non-secure 别名分别作为两份可独立恢复的页面。
+
+涉及 SP、MSPLIM、PSPLIM、异常返回、SG、BXNS、BLXNS 和 IT/ICI 的操作留给处理器执行。将来若支持带安全扩展的模拟，必须同时验证调试授权、DSCSR 的当前域和寄存器组、MEM-AP 访问属性、SAU/IDAU 归属及挂起异常。DSCSR.CDS 单独不能证明这些条件。
+
+架构依据见 [Armv8-M 架构参考手册 D1.2.141](https://community.arm.com/cfs-file/__key/communityserver-discussions-components-files/471/DDI0553B_5F00_y_5F00_armv8m_5F00_arm.pdf#page=1705) 和 [Arm 的低开销循环说明](https://developer.arm.com/community/arm-community-blogs/b/architectures-and-processors-blog/posts/armv8_2d00_m-based-processor-software-development-hints-and-tips)。
+
+### Armv8-M 停机上下文
+
+WebUI 通过 WebAssembly、Desktop 通过 Tauri、GDB Server 通过原生 Rust 调用同一份只读采样计划。停核后可在 GDB 执行 `monitor arm-context`。成功时 `status` 为 `ok`，`liveSp` 是当前 SP，`stack` 和 `sp` 指示用于回溯的栈。采样失败时 `sp` 为空，不能用当前 MSP 代替。工作台在寄存器面板显示已确认的栈限制、MVE 能力、CCR.LOB 和物理 Flash 地址。
+
+- 先核对 CPUID 和安全扩展，再检查 DSCSR、DHCSR 和 DAUTHSTATUS。调试器不切换安全域。M23 无法用 ID_PFR1 确认单域，缺少安全调试证据时停止自动取帧。
+- 在 Handler 模式校验 EXC_RETURN，分别按 ES 核对异常安全域、按 S 和 SPSEL 选择被中断的栈。FNC_RETURN、压栈故障、栈限制不可信或快照变化时停止。M23 的非安全栈没有对应的栈限制寄存器。
+- 带安全扩展时，分别在采样前后用 DAP 批处理读取同一个 ADIv5 MEM-AP 的 IDR 和 CSW。AHB 用位 30，AXI 和支持该属性的 APB 用位 29 判断非安全事务。位 23 只用于检查安全调试授权。未知 AP、部分应答或未确认的访问属性不能授权自动读栈。即使 `status` 为 `ok`，当 `stackViewMatches` 为假时也只能查看栈指针。跨域返回时不自动切换 CSW。
+- `sauPc` 只描述逻辑 PC 的 SAU 归属。仅在访问安全视图且 SAU 关闭或唯一的区域可完整读取时给出结果。多区域设备不改写 SAU_RNR，不从当前选中的一条区域记录推算整个地址空间。当前探针没有提供处理器的 TT 结果，`attribution` 会保留 `idau-unknown`。不注入指令查询归属。
+- 仅在确认 MVE、当前浮点上下文、访问授权及非惰性状态后读取 VPR 和 FPSCR。寄存器面板显示 P0、MASK01、MASK23 和 LTPSIZE。访问受限、上下文归属不明、保留编码或读取失败时保持未知，不用零填充。
+- `loopEnabled` 表示 CCR.LOB 的设置。启用时 `loopState` 为 `hidden-branch-state`，不能由 LR 和 LTPSIZE 还原 LO_BRANCH_INFO。三端在为模拟读取指令前使用同一份判断，`hardwareReason` 给出回退原因。`registerContext` 仅表示通过寄存器模拟的前置检查，实际跨越还需检查指令、断点归属和挂起异常。
+- Armv8.1-M 的 M42、M52、M55 和 M85 使用硬件单步。只读报告通过 `btiPending`、`pacBtiControl` 和 `itIciEci` 显示 xPSR.B、CONTROL[7:4] 和 [EPSR 共享字段](https://community.arm.com/cfs-file/__key/communityserver-discussions-components-files/471/DDI0553B_5F00_y_5F00_armv8m_5F00_arm.pdf#page=1904)。共享字段保留原始编码，不能单独据此区分 IT、指令续执行或异常续执行。
+- 采样结束前复核内核、安全域、AP、SAU、CCR、AIRCR、故障状态、浮点上下文、谓词及栈。任一关键证据变化时丢弃结果。多次读取不具备原子性，调试期间应独占目标。
+- 保留逻辑 PC。只用已声明的 Flash 窗口计算 `physicalPc`，不根据固定偏移推断别名。物理和逻辑窗口都从 RAM 权限中排除。映射只供诊断，不授予取指或擦写权限。
+
+寄存器选择及异常返回规则见 [Armv8-M 手册的 DCRSR 伪代码](https://community.arm.com/cfs-file/__key/communityserver-discussions-components-files/471/DDI0553B_5F00_y_5F00_armv8m_5F00_arm.pdf#page=1956) 和 [异常返回完整性检查](https://community.arm.com/cfs-file/__key/communityserver-discussions-components-files/471/DDI0553B_5F00_y_5F00_armv8m_5F00_arm.pdf#page=118)。
+
+模拟成功后会清除本次 DFSR.BKPT。若 PC 已到达相邻断点，显式单步仍须跨过该断点，继续运行则保留下一次命中。写回前复核停核状态、断点归属和指令的全部半字，任何变化都中止本次操作。
+
+### Cortex-M Flash 软件断点
+
+目前仅为内置的 nRF52832_xxAA、nRF52832_xxAB、nRF52833_xxAA、nRF52840_xxAA 开启。首次设置和恢复前都先检查实际 CPUID，只有 Cortex-M4 才继续读取这些器件的厂商寄存器。目标须使用 AP0、关闭指令缓存、允许正常擦写。参照 Nordic 的 [FICR](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/ficr.html) 和 [NVMC](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/nvmc.html) 寄存器说明，通过 MEM-AP 在停核期间直接操作内部代码 Flash。不会运行下载算法或使用整片擦除。未经过开发板实测，使用前应保留完整固件备份并确保供电稳定。
+
+| 策略 | 工作台 | GDB Server |
+| --- | --- | --- |
+| Hardware（默认） | 使用 FPB | Z1 只申请硬件断点，Z0 在代码 Flash 上使用 FPB |
+| Auto | 先申请 FPB，资源耗尽时才写 Flash | 对 Z0 采用相同顺序 |
+| Software | 在支持的代码 Flash 上写入 BKPT | 对 Z0 强制使用 Flash 补丁，Z1 仍要求硬件 |
+
+选择指令起始地址。对 32 位指令只替换首半字。已有 BKPT、重叠的软件断点和跨页的宽指令会被拒绝。调试器无法从孤立的半字判定它是否位于数据、向量表或另一条指令中间。不要在这些位置设置断点。
+
+继续运行前按 4 KiB 页合并补丁，先持久化整页原文、地址、芯片身份和校验和，再逐页擦除、确认空白、编程、回读。高度重复的命中可保留补丁，按保存的原指令模拟跨越。无法模拟时恢复原始页后再硬件单步。程序自身读取代码 Flash 时会看到 BKPT，固件自校验、运行时自编程和看门狗复位可能干扰调试。
+
+正常结束调试前应确认恢复成功。异常断开后用原探针、同一客户端配置和同一芯片选项重连。WebUI 和 Desktop 工作台分别保留本地记录，GDB Server 记录由 Desktop 接管恢复。恢复前核对器件唯一 ID、页几何、备份校验和及所有相关页面。已恢复的页面会跳过。页面只写了一部分、存在其他改动或 NVMC 状态不确定时，保留记录并停止自动恢复。此时先检查板卡和备份，切勿直接继续运行。

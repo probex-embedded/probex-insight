@@ -3,7 +3,7 @@ import { asyncCallback } from '../engine/asyncCallback';
 import { TargetPicker } from './TargetPicker';
 import { supportedTarget } from '../engine/platform';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
-import { targetProfile } from '../engine/targetProfile';
+import { cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { useDebugStore } from '../stores/useDebugStore';
 import { useWorkspaceText } from '../i18n';
 import { useLinkSettings } from './ConnectionSettings';
@@ -198,6 +198,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const [pointMode, setPointMode] = useState<'Auto' | 'SW' | 'HW'>('HW');
   const canGdbFlash = caps.gdbFlash;
   const arch = probexSession?.activeTransport?.arch;
+  const canFlashPoints = canGdbFlash || (arch === 'ARM_CORTEX_M' && !!cortexPointProfile(selectedChipId));
   const presets = useMemo(() => initPresets(selectedChipId,arch), [selectedChipId, arch]);
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [scriptDraft, setScriptDraft] = useState('');
@@ -773,7 +774,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                         disabled={!gdbServerStatus.running && !gdbServerStatus.recoveryRequired && (!caps.gdb || !halted || isFlashing)}
                         onClick={() => {
                           onToggleGdbServer(Number.parseInt(gdbPortDraft, 10) || 3333,
-                            canGdbFlash && allowGdbFlash, canGdbFlash ? pointMode : 'HW');
+                            canGdbFlash && allowGdbFlash, canFlashPoints ? pointMode : 'HW');
                           setPointMode('HW');
                           setAllowGdbFlash(false);
                         }}
@@ -781,13 +782,13 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                         {gdbServerStatus.recoveryRequired ? tr("重试清理断点") : gdbServerStatus.running ? tr("停止服务") : tr("启动 GDB Server")}
                       </Button>
                     </div>
-                    {canGdbFlash && !gdbServerStatus.running && (
+                    {canFlashPoints && !gdbServerStatus.running && (
                       <div className="flex flex-col gap-1.5 text-[11px] text-oz-muted">
-                        <label className="flex items-start gap-2">
+                        {canGdbFlash && <label className="flex items-start gap-2">
                           <input type="checkbox" checked={allowGdbFlash}
                             onChange={(event) => { setAllowGdbFlash(event.target.checked); setPointMode('HW'); }} />
                           {tr("允许 GDB 下载 Flash（会擦除镜像涉及的扇区）")}
-                        </label>
+                        </label>}
                         <label className="flex items-center justify-between gap-2">
                           {tr('GDB 断点策略')}
                           <select aria-label="GDB breakpoint policy" value={pointMode} disabled={allowGdbFlash}
@@ -799,7 +800,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                           </select>
                         </label>
                         {pointMode !== 'HW' && (
-                          <strong className="text-oz-warning-text">{tr('GDB Z0 断点可能擦写 XPI，暂停时可能保留补丁。请正常断开调试后再断电。')}</strong>
+                          <strong className="text-oz-warning-text">{tr('GDB Z0 断点可能擦写 Flash，暂停时可能保留补丁。请正常断开调试后再断电。')}</strong>
                         )}
                         {caps.gdbFlashExperimental && (
                           <strong className="text-oz-warning-text">{tr("实验性功能：此开发板尚未通过 GDB Flash 实机验证。")}</strong>

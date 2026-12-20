@@ -248,7 +248,7 @@ test('fault evidence uses the interrupted frame on PSP or MSP, never live handle
   [10, 11, 12, 13, 14, 0x8000301, 0x8000400, 0x1000200].forEach((v, i) => view.setUint32(i * 4, v, true));
   const client = {
     targetId: 'stm32f103zet6', getActiveCoreIndex: () => 0,
-    armStackBank: async () => assert.fail(),
+    armExecutionContext: async () => assert.fail(),
     readMemory: async (addr: number) => { address = addr; return bytes; },
   };
   for (const lr of [0xfffffffd, 0xffffffe9]) {
@@ -264,6 +264,7 @@ test('fault evidence uses the interrupted frame on PSP or MSP, never live handle
     await readArmFaultFrame(client, { ...regs, LR: 0x8000101 }, fault),
     await readArmFaultFrame(client, { ...regs, xPSR: 0x1000000 }, fault),
     await readArmFaultFrame(client, regs, { cfsr: 0x1000 }),
+    await readArmFaultFrame(client, regs, { cfsr: 1 << 20 }),
     await readArmFaultFrame(client, { ...regs, PSP: 0x40000000 }, fault),
     await readArmFaultFrame({ ...client, readMemory: async () => bytes.slice(0, 32) }, regs, fault),
     await readArmFaultFrame({ ...client, readMemory: async () => { throw Error('read'); } }, regs, fault),
@@ -311,13 +312,21 @@ test('nested exception MSP does not imply an overflow of the interrupted task PS
     stackedFrame: { ...registers.stackedFrame, xpsr: 0x1000000 } }, { rtos }).stackOverflowSuspected, true);
 });
 
-test('TrustZone exception unwinding never falls back to the live stack on bank read failure', async () => {
+test('TrustZone stack evidence must belong to the same halt', async () => {
   const { armFrameStack } = await import('../src/engine/armFaultFrame');
-  const regs = { SP: 0x20002000, MSP: 0x20002000, PSP: 0x20001000 };
-  const client = { armStackBank: async (secure: boolean, process: boolean) =>
-    (secure ? 0x30000000 : 0x20000000) + (process ? 0x100 : 0) };
-  assert.equal(await armFrameStack(client, { ...regs, LR: 0xffffffbd }, secured), 0x20000100);
-  assert.equal(await armFrameStack(client, { ...regs, LR: 0xfffffff9 }, secured), 0x30000000);
-  assert.equal(await armFrameStack({ armStackBank: async () => { throw Error('unavailable'); } },
-    { ...regs, LR: 0xfffffffd }, secured), 0);
+  const regs = { SP: 0x20002000, LR: 0xffffffbd, PC: 0x8000100, xPSR: 0x1000003 };
+  const report = { status:'ok', liveSp:regs.SP, lr:regs.LR, pc:regs.PC, xpsr:regs.xPSR,
+    reads:[], sp:0x20000100, bank:null, domain:null, stack:null, limit:null, physicalPc:null, mve:null,
+    loopEnabled:null, registerContext:false, stackViewMatches:true, memAp:null, sauPc:null, attribution:null,
+    btiPending:null, itIciEci:null, pacBtiControl:null, auth:null, dscsr:null, aircr:null, secureBlock:null, vpr:null, ltpSize:null, vectorState:null, loopState:null, hardwareReason:null };
+  const client = {armExecutionContext: async () => report};
+  assert.equal(await armFrameStack(client, regs, secured), report.sp);
+  assert.equal(await armFrameStack(client, regs, secured, {...report, stackViewMatches:false}), 0);
+  for (const key of Object.keys(regs)) {
+    assert.equal(await armFrameStack(client, {...regs,[key]:0}, secured), 0);
+  }
+  assert.equal(await armFrameStack({armExecutionContext:async()=>null},regs,secured),0);
+  assert.equal(await armFrameStack({armExecutionContext:async()=>{throw Error('lost')}},regs,secured),0);
+  for(const lr of [0xfefffffe,0xfeffffff]) assert.equal(classifyArmExceptionReturn(lr,secured),'fnc-return');
+  assert.equal(classifyArmExceptionReturn(0xffffffdc,secured),'unsupported');
 });

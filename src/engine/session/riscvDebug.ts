@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { collectArmContext } from '../armExecutionContext';
+import { webStepPlan } from '../webStepPlan';
 import { applicationCode } from '../hpmStep';
 import type { NativeRule } from '../nativeBreakpoint';
 import { memoryProfile } from '../targetRegions';
@@ -6,6 +8,8 @@ import { ramPolicy, sbaAddress } from '../targetMemory';
 import { cortexDebugProfile, cortexTargetAp, targetProfile } from '../targetProfile';
 import {
   buildArmCoreRegBatchPayload,
+  buildArmApSnapshot,
+  parseArmApSnapshot,
   buildTaskWalk,
   parseTaskWalk,
   buildRvReadv,
@@ -52,11 +56,13 @@ export abstract class RiscvDebug extends SessionState {
     return cortexTargetAp(targetProfile(this.targetId), this.activeCoreIndex);
   }
 
-  private readonly webBreakpoints = new Map<number, Map<number, number>>();
+  private thumbUncertain = false;
+  private readonly webBreakpoints = new Map<number, Map<number, { token:number; address:number; slot?:number }>>();
   private readonly pendingArmRemovals = new Map<number, number>();
   private readonly watchTraceEnabled = new Set<number>();
 
   protected forgetCortexPoints() {
+    this.thumbUncertain = false;
     this.webBreakpoints.clear();
     this.pendingArmRemovals.clear();
     this.armWatches.clear();
@@ -258,6 +264,112 @@ export abstract class RiscvDebug extends SessionState {
     });
   }
 
+  // Firmware owns the comparator. Only displace a verified hit on our
+  // AP and slot, never infer a breakpoint from a matching PC alone.
+  private hasWebThumbPoint() {
+    return this.thumbUncertain || !!this.webBreakpoints.get(this.armAp())?.size;
+  }
+
+  private async stepWebThumb(current: () => boolean, explicitStep = false) {
+    if (this.thumbUncertain) throw Error('Unconfirmed Thumb step. Disconnect and inspect registers');
+    const points = this.webBreakpoints.get(this.armAp());
+    if (!points?.size) return;
+    const check = this.pinArmTarget();
+    const stop = await this.webArmCommand(1);
+    if (!(stop.dhcsr & (1 << 17)) || (!explicitStep && (stop.dfsr & 31) !== 2)) return;
+    const entry = [...points].find(([,p]) => p.address === stop.pc);
+    if (!entry) return;
+    const [id, point] = entry;
+    if (point.slot === undefined) return;
+    const pc = stop.pc;
+    const slot = 0xe0002008 + 4 * point.slot;
+    const ctrl = await this.armWord(0xe0002000);
+    const expected = ctrl >>> 28 === 1 ? (pc | 1) >>> 0 :
+      (ctrl >>> 28 === 0 && pc < 0x20000000) ? ((pc & ~3) | (pc & 2 ? 0x80000000 : 0x40000000) | 1) >>> 0 : undefined;
+    if (!(ctrl & 1) || expected === undefined || await this.armWord(slot) !== expected)
+      throw Error('FPB comparator ownership changed');
+    const ccr = await this.armWord(0xe000ed14);
+    const hardware = async () => {
+      check();
+      const latest = await this.webArmCommand(1);
+      if (latest.pc !== pc || latest.stopId !== stop.stopId || latest.dfsr !== stop.dfsr ||
+          (latest.dhcsr & 0x030e0001) !== 0x20001 || await this.armWord(slot) !== expected ||
+          await this.armWord(0xe0002000) !== ctrl) throw Error('Thumb stop changed before hardware step');
+      check();
+      if (!current() || points.get(id) !== point) throw Error('Thumb step cancelled');
+      this.thumbUncertain = true;
+      await this.removeBreakpoint(id);
+      check();
+      if (!current()) {
+        await this.installBreakpoint(pc,id);
+        this.thumbUncertain = false;
+        throw Error('Thumb step cancelled');
+      }
+      const step = await this.webArmCommand(4);
+      check();
+      if (!(step.dhcsr & (1<<17))) throw Error('Thumb hardware step did not halt');
+      await this.installBreakpoint(pc,id);
+      check();
+      this.thumbUncertain = false;
+      return { pc:step.pc, interrupted:(step.dfsr & 31) !== 1 };
+    };
+    if (pc >= 0x40000000 || stop.dfsr !== 2) return hardware();
+    // Classify before reading PC. MEM-AP and processor security views may differ.
+    const core: { cpuid: number; pfr1?: number } = { cpuid: await this.armWord(0xe000ed00) };
+    const access = () => webStepPlan<string>('thumb_access', {core, ccr, dhcsr:stop.dhcsr});
+    let mode = await access();
+    check();
+    if (mode === 'ReadPfr1') {
+      core.pfr1 = await this.armWord(0xe000ed44);
+      mode = await access();
+      check();
+    }
+    if (mode !== 'Wide' && mode !== 'Narrow') return hardware();
+    const readInstruction = async (addr=pc) => (await this.armWord(addr & ~3) >>> ((addr & 2) * 8)) & 0xffff;
+    const readRegs = async () => {
+      const r = await this.readCoreRegisters();
+      return [...Array.from({length:13},(_,i)=>r['R'+i]!),r.SP!,r.LR!,r.PC!,r.xPSR!];
+    };
+    const instruction = await readInstruction();
+    const wide = mode === 'Wide' && pc < 0x3ffffffe && ((instruction & 0xfe00) === 0xea00 ||
+      [0xf200,0xf2a0,0xf240,0xf2c0].includes(instruction & 0xfbf0))
+      ? await readInstruction(pc+2) : undefined;
+    const regs = await readRegs();
+    const icsr = await this.armWord(0xe000ed04);
+    const plan = await webStepPlan<{after:number[]; writes:[number,number][]}>('thumb_step',
+      { pc, core, instruction, wide, regs, dhcsr:stop.dhcsr, dfsr:stop.dfsr, icsr, ccr });
+    check();
+    // WASM may have been loaded asynchronously. Recheck the complete stop.
+    const latest = await this.webArmCommand(1);
+    if (latest.stopId !== stop.stopId || latest.pc !== pc || latest.dfsr !== stop.dfsr || await this.armWord(0xe000ed30) !== 2 ||
+        (latest.dhcsr & 0x037f0005) !== 0x30001 || await this.armWord(slot) !== expected ||
+        await this.armWord(0xe0002000) !== ctrl || await this.armWord(0xe000ed00) !== core.cpuid ||
+        (core.pfr1 !== undefined && await this.armWord(0xe000ed44) !== core.pfr1) ||
+        await this.armWord(0xe000ed14) !== ccr || await readInstruction() !== instruction ||
+        (wide !== undefined && await readInstruction(pc+2) !== wide) ||
+        (await readRegs()).some((v,i) => v !== regs[i]) || (await this.armWord(0xe000edf0) & 0x037f0005) !== 0x30001 ||
+        await this.armWord(0xe000ed04) !== icsr) throw Error('Thumb breakpoint state changed');
+    const ap = check();
+    if (!current() || points.get(id) !== point) throw Error('Thumb step cancelled');
+    if (!plan) return hardware();
+    const writes = plan.writes.map(([selector,value]) => ({ kind:1 as const,selector,value }));
+    const payload = buildArmCoreRegBatchPayload(this.session!.activeTransport!.clockHz,writes,ap);
+    this.thumbUncertain = true;
+    const reply = await this.request(ProbeXTunnel.ArmCoreSight,ProbeXArmOp.CORE_REGISTER_BATCH,payload);
+    check();
+    const items = parseArmCoreRegBatchResponse(reply.payload);
+    if (items.length !== writes.length || items.some(item=>item.status !== ProbeXStatus.OK) ||
+        (await readRegs()).some((v,i)=>v !== plan.after[i]) ||
+        (await this.armWord(0xe000edf0) & 0x037f0005) !== 0x30001)
+      throw Error('Unconfirmed Thumb register step. Disconnect and inspect registers');
+    check();
+    await this.armWriteWord(0xe000ed30,2);
+    if (await this.armWord(0xe000ed30) & 31) throw Error('Unexpected Thumb stop event');
+    check();
+    this.thumbUncertain = false;
+    return { pc:plan.after[15]!, interrupted:false };
+  }
+
   public async resume(current: () => boolean = () => true): Promise<void> {
     if (!current()) return;
     const active = this.session?.activeTransport;
@@ -269,6 +381,12 @@ export abstract class RiscvDebug extends SessionState {
       }
       const engine = this.desktopCortexDebug<{ halted: boolean }>('resume');
       if (engine) { await this.observeArmStop(await engine); return; }
+      const displaced = this.hasWebThumbPoint() ? await this.stepWebThumb(current) : undefined;
+      if (displaced?.interrupted) {
+        await this.observeArmStop({ halted:true });
+        return;
+      }
+      if (!current()) return;
       const status = await this.webArmCommand(3);
       if ((status.dhcsr & (1 << 17)) && !(status.dfsr & 0x1f)) throw Error('Cortex-M resume failed');
       await this.observeArmStop({ halted: !!(status.dhcsr & (1 << 17)) });
@@ -289,6 +407,13 @@ export abstract class RiscvDebug extends SessionState {
         const { pc } = await engine;
         if (this.scriptTarget) await this.scriptControl('afterHalt');
         return { pc };
+      }
+      const generation = this.haltGeneration;
+      const next = this.hasWebThumbPoint() ? await this.stepWebThumb(() => generation === this.haltGeneration, true) : undefined;
+      if (generation !== this.haltGeneration) throw Error('Step cancelled by HALT');
+      if (next !== undefined) {
+        if (this.scriptTarget) await this.scriptControl('afterHalt');
+        return { pc: next.pc };
       }
       const receipt = await this.webArmCommand(4);
       if (!(receipt.dhcsr & (1 << 17))) throw Error('Cortex-M target did not stop');
@@ -322,21 +447,66 @@ export abstract class RiscvDebug extends SessionState {
       const engine = this.desktopCortexDebug<{ pc: number }>('reset_halt');
       if (engine) return { pc: (await engine).pc };
       // NATIVE_DEBUG action 4 is STEP. Use SYSRESETREQ with vector catch.
-      const demcr = await this.armWord(0xe000edfc);
+      // Match cortex_lifecycle::arm_reset_halt for non-scripted WebUSB.
+      const reset = 1 << 25;
+      const halted = 1 << 17;
+      const ap = this.armAp();
+      const current = () => this.session?.activeTransport === active && this.armAp() === ap;
+      const check = () => { if (!current()) throw Error('Cortex-M session changed'); };
+      const read = async (address: number) => {
+        check();
+        const value = await this.armWord(address);
+        check();
+        return value;
+      };
+      const write = async (address: number, data: number) => {
+        check();
+        await this.armWriteWord(address, data);
+        check();
+      };
+      const demcr = await read(0xe000edfc);
+      const restore = async () => {
+        if (!current()) return;
+        await write(0xe000edfc, demcr);
+        if (((await read(0xe000edfc)) ^ demcr) & 1) throw Error('DEMCR vector catch restore failed');
+      };
+      let stop: { pc?: number };
       try {
-        await this.armWriteWord(0xe000edfc, demcr | 1);
-        await this.armWriteWord(0xe000ed30, 0x1f);
-        await this.armWord(0xe000edf0);
-        await this.armWriteWord(0xe000ed0c, 0x05fa0004);
+        await write(0xe000edfc, demcr | 1);
+        if (!((await read(0xe000edfc)) & 1)) throw Error('Cortex-M vector catch unavailable');
+        await write(0xe000ed30, 0x1f);
+        if (((await read(0xe000edf0)) & reset) && ((await read(0xe000edf0)) & reset))
+          throw Error('Cortex-M reset already active');
+        // A reset may interrupt the write response. Only retry reads.
+        let lastError: unknown;
+        try { await write(0xe000ed0c, 0x05fa0004); }
+        catch (error) { lastError = error; }
         const until = performance.now() + 3000;
-        while (!((await this.armWord(0xe000edf0)) & (1 << 25))) {
-          if (performance.now() > until) throw Error('Missing Cortex-M reset evidence');
+        let observed = false;
+        while (current()) {
+          try {
+            if ((await read(0xe000edf0)) & reset) observed = true;
+            else if (observed) break;
+          } catch (error) { lastError = error; }
+          if (performance.now() >= until) {
+            const detail = observed ? 'reset did not clear' : 'reset did not assert';
+            throw Error('Cortex reset did not complete: ' + String(lastError ?? detail));
+          }
           await new Promise(resolve => setTimeout(resolve, 5));
         }
-        return await this.halt();
-      } finally {
-        await this.armWriteWord(0xe000edfc, demcr);
+        check();
+        stop = await this.halt();
+      } catch (error) {
+        try { await restore(); }
+        catch (cleanup) {
+          throw new AggregateError([error, cleanup], String(error) + '; DEMCR restore failed: ' + String(cleanup), { cause: cleanup });
+        }
+        throw error;
       }
+      await restore();
+      if (!current() || ((await read(0xe000edf0)) & (reset | halted)) !== halted)
+        throw Error('Cortex-M halt unconfirmed after reset');
+      return stop;
     }
     if (targetProfile(this.targetId).reset === 'ndm') {
       if (!this.features.resetTransaction) throw Error('固件不支持目标所需的系统复位事务');
@@ -490,12 +660,24 @@ export abstract class RiscvDebug extends SessionState {
     return out;
   }
 
-  public async armStackBank(secure: boolean, process: boolean): Promise<number> {
+  public armExecutionContext() {
+    const check = this.pinArmTarget();
+    const engine = targetProfile(this.targetId).cortexEngine;
+    const flash = engine?.ap === check() ? engine.flashWindows ?? [] : [];
+    return collectArmContext(flash, reg => reg < 64 ? this.armContextRegister(reg) : this.armWord(reg), check, async () => {
+      const active = this.session?.activeTransport;
+      if (!active || active.arch !== 'ARM_CORTEX_M') throw Error('No active ARM session');
+      const request = buildArmApSnapshot(active.clockHz, active.kind, check());
+      const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.EXECUTE_DAP_BATCH, request);
+      return parseArmApSnapshot(reply.payload);
+    });
+  }
+
+  private async armContextRegister(selector: number): Promise<number> {
     const active = this.session?.activeTransport;
     if (active?.arch !== 'ARM_CORTEX_M') throw Error('No active Cortex-M session');
     const checkTarget = this.pinArmTarget();
-    const selector = (secure ? 0x1a : 0x18) + Number(process);
-    const engine = this.desktopCortexDebug<number>('read_stack', { selector });
+    const engine = this.desktopCortexDebug<number>('read_context_register', { selector });
     if (engine) {
       const value = await engine;
       checkTarget();
@@ -505,7 +687,7 @@ export abstract class RiscvDebug extends SessionState {
       buildArmCoreRegBatchPayload(active.clockHz, [{ kind: 0, selector }], checkTarget()));
     checkTarget();
     const values = parseArmCoreRegBatchResponse(res.payload);
-    if (values.length !== 1 || values[0]!.status !== ProbeXStatus.OK) throw Error('Cannot read stack bank');
+    if (values.length !== 1 || values[0]!.status !== ProbeXStatus.OK) throw Error('Cannot read ARM context register');
     return values[0]!.value;
   }
 
@@ -941,6 +1123,10 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async readMemory(addr: number, byteLen: number): Promise<Uint8Array> {
+    return applicationCode(this, addr, await this.readPhysicalMemory(addr, byteLen));
+  }
+
+  public async readPhysicalMemory(addr: number, byteLen: number): Promise<Uint8Array> {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
@@ -963,7 +1149,7 @@ export abstract class RiscvDebug extends SessionState {
         const bytes = new Uint8Array(byteLen);
         for (let at = 0; at < byteLen; at += 8160) {
           checkTarget();
-          bytes.set(await this.readMemory(addr + at, Math.min(8160, byteLen - at)), at);
+          bytes.set(await this.readPhysicalMemory(addr + at, Math.min(8160, byteLen - at)), at);
         }
         return bytes;
       }
@@ -976,7 +1162,7 @@ export abstract class RiscvDebug extends SessionState {
       if (res.payload.length !== words * 4) throw Error('Incomplete Cortex-M memory read');
       return res.payload.subarray(offset, offset + byteLen);
     }
-    return applicationCode(this, addr, await this.readRvMemory(addr, byteLen, ProbeXRiscvOp.READ_MEMORY));
+    return this.readRvMemory(addr, byteLen, ProbeXRiscvOp.READ_MEMORY);
   }
 
   // Translate the complete transfer before splitting it into USB requests.
@@ -1158,16 +1344,21 @@ export abstract class RiscvDebug extends SessionState {
     const active = this.session?.activeTransport;
     if (!active) return;
     if (active.arch === 'ARM_CORTEX_M') {
+      const profile = targetProfile(this.targetId).cortexEngine;
       const engine = this.desktopCortexDebug<Record<string, unknown>>('install_breakpoint', {
+        // The native fallback replaces a full aligned word.
+        allowSram: (!profile || profile.ap === this.armAp()) &&
+          !!ramPolicy(this.targetId, (addr & ~3) >>> 0, 4, this.activeCoreIndex),
         address: (addr & ~1) >>> 0,
         token: id,
       });
       if (engine) { await engine; return; }
       const ap = this.armAp();
-      const tokens = this.webBreakpoints.get(ap) ?? new Map<number, number>();
+      const tokens = this.webBreakpoints.get(ap) ?? new Map();
       if (tokens.has(id)) await this.removeBreakpoint(id);
       const receipt = await this.webArmCommand(7, (addr & ~1) >>> 0);
-      tokens.set(id, receipt.token);
+      tokens.set(id, { token: receipt.token, address: (addr & ~1) >>> 0,
+        slot: (receipt.detail & 255) === 1 ? (receipt.detail >>> 8) & 255 : undefined });
       this.webBreakpoints.set(ap, tokens);
       return;
     }
@@ -1235,7 +1426,7 @@ export abstract class RiscvDebug extends SessionState {
       const tokens = this.webBreakpoints.get(this.armAp());
       const installed = tokens?.get(id);
       if (installed === undefined) return;
-      await this.webArmCommand(8, installed);
+      await this.webArmCommand(8, installed.token);
       tokens!.delete(id);
       return;
     }

@@ -40,6 +40,7 @@ export type CortexEngineProfile = {
   trustZone: 'no' | 'optional' | 'yes' | 'unknown';
   architecture: string;
   dataWatchpoints: 'none' | 'limited' | 'full' | 'unknown';
+  flashWindows?: Array<[number, number, number]>;
   flashRegions?: Array<{ start: number; size: number }>;
   ramRegions?: Array<{ start: number; size: number }>;
   supportPath?: string;
@@ -176,8 +177,12 @@ export function targetProfile(chip = ''): TargetProfile {
         trustZone: device.coreProfile.trustZone,
         architecture: device.coreProfile.architecture,
         dataWatchpoints: device.coreProfile.dataWatchpoints,
+        flashWindows: device.banks.flatMap(({ start, size, physicalStart }) =>
+          size ? [[start, size, physicalStart ?? start] as [number, number, number]] : []),
         flashRegions: [...(device.flashRegions ?? []),
-          ...device.banks.flatMap(({ start, size }) => size ? [{ start, size }] : [])],
+          ...device.banks.flatMap(({ start, size, physicalStart }) => size
+            ? [{ start, size }, ...(physicalStart != null && physicalStart !== start ? [{ start: physicalStart, size }] : [])]
+            : [])],
         ramRegions: device.ramRegions,
         supportPath: imported.supportPath,
         imagePath: imported.imagePath,
@@ -243,4 +248,20 @@ export function supportsSwo(chip: string, connectedArch?: string) {
     findChipById(chip)?.arch === 'ARM_CORTEX_M' &&
     (connectedArch === undefined || connectedArch === 'ARM_CORTEX_M')
   );
+}
+
+// Only the selected internal bank of a built-in, single-core nRF52 profile.
+const nrfCodeFlash = new Map([
+  ['nRF52840_xxAA', { part: 0x52840, pages: 256 }],
+  ['nRF52833_xxAA', { part: 0x52833, pages: 128 }],
+  ['nRF52832_xxAA', { part: 0x52832, pages: 128 }],
+  ['nRF52832_xxAB', { part: 0x52832, pages: 64 }],
+]);
+export function cortexPointProfile(chip: string) {
+  const target = importedCortexTarget(chip);
+  if (!target || target.packId !== BUILTIN_CORTEX || target.securityState !== 'disabled' ||
+      target.device.vendor !== 'Nordic Semiconductor' || target.device.ap !== 0 ||
+      target.device.hasScript || target.flashBank?.start !== 0) return;
+  const profile = nrfCodeFlash.get(target.device.name);
+  if (profile && target.flashBank.size === profile.pages * 4096) return profile;
 }

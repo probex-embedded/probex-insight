@@ -219,3 +219,471 @@ test('workbench recomputes Andes branches after register edits and restores befo
   }
   assert.equal(storage.size,2);
 });
+
+test('WebUSB Thumb hit uses verified FPB slot and WASM, falls back on load and blocks replay', async (t) => {
+  const { ProbeXSessionClient } = await import('../src/engine/probexClient');
+  const { ProbeXArmOp } = await import('../src/engine/protocol/frame');
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () => new Response(new Uint8Array(readFileSync('public/probex-debug.wasm'))),
+  );
+  const pc = 0x08000102;
+  for (const mode of ['step', 'run', 'load', 'partial', 'slot', 'interrupt', 'wide', 'lob', 'm23','m33','tz','m55','m85','m42','m52','adjacent','stale']) {
+    const ops: number[] = [];
+    let dfsr = mode === 'adjacent' ? 0 : 2;
+    let polls = 0;
+    const regs = Array<number>(17).fill(0);
+    regs[0] = 0xffffffff;
+    regs[15] = pc;
+    regs[16] = 0x01000000;
+    const client = new ProbeXSessionClient(
+      {
+        label: 'Mock',
+        linkKind: 'webusb',
+        isOpen: () => true,
+        async open() {},
+        async close() {},
+        async sendFrame() {},
+      },
+      {
+        targetChipId: () => 'stm32f103zet6',
+        onPeriodicBatch() {},
+        onSessionUpdate() {},
+        onWireLog() {},
+        onMetricsDelta() {},
+        onDisconnected() {},
+      },
+    );
+    Object.assign(client, {
+      session: { activeTransport: { arch: 'ARM_CORTEX_M', clockHz: 1000000 } },
+      async webArmCommand(action: number) {
+        ops.push(action);
+        if (action === 4) {
+          regs[15] = pc + 2;
+          dfsr = 1;
+        }
+        return {
+          token: ops.length,
+          detail: 0x101,
+          pc: regs[15],
+          dhcsr: action === 3 ? 0 : 0x30001,
+          stopId: mode === 'stale' && action === 1 && ++polls > 1 ? 100 : 99,
+          dfsr,
+        };
+      },
+      async armWord(address: number) {
+        switch (address) {
+          case 0xe0002000:
+            return 0x21;
+          case 0xe000200c:
+            return mode === 'slot' ? 0 : 0x88000101;
+          case 0xe000ed14:
+            return mode === 'lob' ? 1 << 19 : 0;
+          case 0xe000ed04:
+            return mode === 'interrupt' ? 1 << 12 : 0;
+          case 0xe000edf0:
+            return 0x30001;
+          case 0xe000ed30:
+            return dfsr;
+          case 0xe000ed00:
+            return ({m52:0x630fd240,stale:0x410fd220,m23:0x410cd200,m33:0x410fd210,tz:0x410fd210,m55:0x410fd220,m85:0x410fd230,m42:0x630fd250} as Record<string, number>)[mode] ?? 0x410fc231;
+          case 0xe000ed44:
+            assert.ok(mode==='tz'||mode==='m33');
+            return mode==='tz'?0x210:0x200;
+          case pc + 2:
+            return 0x30cd;
+          case pc - 2:
+            assert.ok(!['lob','m23','tz','m55','m85','m42','m52','adjacent','stale'].includes(mode),'Do not fetch through an unproven debug view');
+            return mode === 'wide' ? 0xf64a0000 : mode === 'load' ? 0x68010000 : 0x30010000;
+          default:
+            throw Error('Unexpected read');
+        }
+      },
+      async armWriteWord(address: number, value: number) {
+        assert.equal(address, 0xe000ed30);
+        dfsr &= ~value;
+      },
+      async readCoreRegisters() {
+        return Object.fromEntries(regs.map((v, i) => [['SP', 'LR', 'PC', 'xPSR'][i - 13] ?? 'R' + i, v]));
+      },
+      async request(_t: number, op: number, body: Uint8Array) {
+        assert.equal(op, ProbeXArmOp.CORE_REGISTER_BATCH);
+        const n = body[5]!;
+        const view = new DataView(body.buffer, body.byteOffset);
+        assert.equal(body[7 + 6 * (n - 1)], 15);
+        for (let i = 0; i < n; i++) {
+          regs[body[7 + i * 6]!] = view.getUint32(8 + i * 6, true);
+          if (mode === 'partial') throw Error('lost write receipt');
+        }
+        const payload = new Uint8Array(1 + 5 * n);
+        payload[0] = n;
+        return { payload };
+      },
+    });
+    await client.installBreakpoint(pc, 10);
+    if (mode === 'partial') {
+      await assert.rejects(client.step(), /lost write/);
+      await assert.rejects(client.resume(), /Unconfirmed/);
+      assert.equal(regs[15], pc);
+      assert.ok(!ops.includes(4));
+    } else if (mode === 'wide') {
+      assert.equal((await client.step()).pc, pc + 4);
+      assert.equal(regs[0], 0xabcd);
+      assert.deepEqual(
+        ops.filter((op) => op !== 1),
+        [7],
+      );
+    } else if (mode === 'stale') {
+      await assert.rejects(client.step(), /stop changed/);
+      assert.deepEqual(ops.filter(op => op !== 1), [7]);
+    } else if (mode === 'slot') {
+      await assert.rejects(client.step(), /ownership/);
+      assert.equal(regs[0], 0xffffffff);
+    } else if (['load','interrupt','lob','m23','tz','m55','m85','m42','m52','adjacent','stale'].includes(mode)) {
+      assert.equal((await client.step()).pc, pc + 2);
+      assert.deepEqual(
+        ops.filter((op) => op !== 1),
+        [7, 8, 4, 7],
+      );
+      assert.equal(regs[0], 0xffffffff);
+    } else {
+      if (mode === 'run') await client.resume();
+      else assert.equal((await client.step()).pc, pc + 2);
+      assert.equal(regs[0], 0);
+      assert.equal(regs[16], 0x61000000);
+      assert.equal(dfsr, 0);
+      assert.deepEqual(
+        ops.filter((op) => op !== 1),
+        mode === 'run' ? [7, 3] : [7],
+      );
+    }
+  }
+});
+
+test('Cortex Flash groups BKPTs, simulates Thumb-2, falls back and only recovers matching pages', async (t) => {
+  const { useDebugStore } = await import('../src/stores');
+  const { webStepPlan } = await import('../src/engine/webStepPlan');
+  const { registerImportedCortexTarget, BUILTIN_CORTEX } = await import('../src/engine/cortexPackRegistry');
+  const { id: targetId } = registerImportedCortexTarget(
+    BUILTIN_CORTEX,
+    {
+      vendor: 'Nordic Semiconductor',
+      name: 'nRF52840_xxAA',
+      core: 'Cortex-M4',
+      ap: 0,
+      hasScript: false,
+      banks: [{ name: 'nrf52xxx.flm', start: 0, size: 1048576, securityStates: ['disabled'] }],
+    } as Parameters<typeof registerImportedCortexTarget>[1],
+    'disabled',
+  );
+  const { recoverFlashRun, resumeFlashRun, finishFlashRun, parkedFlash, stepParkedFlash, gdbPointPolicy } =
+    await import('../src/controllers/flashPointController');
+  const debug = useDebugStore.getState();
+  t.after(() => useDebugStore.setState(debug, true));
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () => new Response(new Uint8Array(readFileSync('public/probex-debug.wasm'))),
+  );
+  const storage = new Map<string, string>();
+  function mock(key: string, value: unknown) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (old) Object.defineProperty(globalThis, key, old);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+  }
+  mock('localStorage', {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => storage.set(k, v),
+    removeItem: (k: string) => storage.delete(k),
+  });
+  const pc = 0x1002;
+  for (const link of ['webusb', 'tauri-usb']) {
+    const serial = 'PROBE-' + link;
+    const session = { link, activeTransport: { arch: 'ARM_CORTEX_M' } };
+    const calls: string[] = [];
+    if (link === 'tauri-usb')
+      mock('__TAURI_INTERNALS__', {
+        async invoke(command: string, args: Record<string, unknown>) {
+          calls.push(command);
+          if (command === 'probex_gdb_flash_journal') return null;
+          if (command === 'plan_thumb_step') return webStepPlan('thumb_step', args.input);
+          assert.equal(command, 'plan_cortex_pages');
+          const reply = await webStepPlan<{ Ok?: unknown; Err?: string }>('cortex_pages', args);
+          if (!reply?.Ok) throw Error(reply?.Err);
+          return reply.Ok;
+        },
+      });
+    const mem = new Map<number, number>([
+      [0xe000edf0, 0x30001],
+      [0x4001e400, 1],
+      [0x10000100, 0x52840],
+      [0x10000010, 4096],
+      [0x10000014, 256],
+      [0x10000060, 123],
+      [0xe000ed00, 0x410fc241],
+      [0xe0002000, 0x11],
+    ]);
+    const regs: Record<string, number> = { SP: 0x20001000, PC: 0x1200, LR: 1, xPSR: 0x1000000 };
+    for (let i = 0; i < 13; i++) regs['R' + i] = 0;
+    const original = new Uint8Array(4096).fill(255);
+    original.set([0x4a, 0xf6, 0xcd, 0x30, 0x01, 0x68, 0x03, 0x30], 2);
+    const page = original.slice();
+    let erases = 0,
+      steps = 0,
+      lease = false,
+      fail = false;
+    const client = {
+      targetId,
+      getSession: () => session,
+      isConnected: () => true,
+      getActiveCoreIndex: () => 0,
+      async programming(on: boolean) {
+        assert.notEqual(on, lease);
+        lease = on;
+      },
+      async installBreakpoint(a: number) {
+        assert.equal(a, pc + 6);
+        mem.set(0xe0002008, 1);
+      },
+      async removeBreakpoint() {
+        mem.set(0xe0002008, 0);
+      },
+      async readySession() {},
+      async halt() {},
+      async resume() {
+        assert.ok(!lease);
+      },
+      async pollTargetHalted() {
+        return { halted: true, pc: regs.PC, dfsr: mem.get(0xe000ed30) ?? 0 };
+      },
+      async step() {
+        assert.deepEqual(page, original);
+        steps++;
+        regs.PC! += 2;
+        mem.set(0xe000ed30, 1);
+      },
+      async readCoreRegisters() {
+        return { ...regs };
+      },
+      async writeCoreRegister(name: string, v: number) {
+        regs[name] = v;
+      },
+      async readPhysicalMemory(a: number, n: number) {
+        if (a === 4096 && n === 4096) return page.slice();
+        assert.equal(n, 4);
+        return new Uint8Array(Uint32Array.of(mem.get(a) ?? 0).buffer);
+      },
+      async writeMemory(a: number, b: Uint8Array) {
+        const v = new DataView(b.buffer).getUint32(0, true);
+        if (a === 0xe000ed30) {
+          mem.set(a, 0);
+          return;
+        }
+        assert.equal(lease, link === 'tauri-usb');
+        assert.equal(storage.size, 1);
+        if (a === 0x4001e504) mem.set(a, v);
+        else if (a === 0x4001e508) {
+          assert.equal(mem.get(0x4001e504), 2);
+          assert.equal(v, 4096);
+          erases++;
+          page.fill(255);
+        } else {
+          assert.equal(mem.get(0x4001e504), 1);
+          if (fail) throw Error('interrupted page write');
+          page.set(b, a - 4096);
+        }
+      },
+    } as unknown as Parameters<typeof recoverFlashRun>[0];
+    const current = () => true;
+    useDebugStore.setState({
+      status: 'halted',
+      breakpoints: [pc + 6, pc, pc + 4].map((address) => ({
+        id: String(address),
+        address,
+        type: address === pc ? 'SW' : 'Auto',
+        enabled: true,
+        hitCount: 0,
+      })),
+    });
+    await recoverFlashRun(client, serial);
+    assert.deepEqual(gdbPointPolicy(client, 'SW')?.cortex, { part: 0x52840, pages: 256 });
+    await resumeFlashRun(client, current);
+    assert.equal(erases, 1);
+    assert.deepEqual([...page.slice(2, 10)], [0, 0xbe, 0xcd, 0x30, 0, 0xbe, 3, 0x30]);
+    regs.PC = pc;
+    mem.set(0xe000ed30, 2);
+    assert.ok((await finishFlashRun(client, false, true))?.software);
+    assert.ok(parkedFlash(client));
+    assert.equal(await stepParkedFlash(client, current), pc + 4);
+    assert.equal(regs.R0, 0xabcd);
+    await resumeFlashRun(client, current);
+    assert.equal(erases, 1);
+    mem.set(0xe000ed30, 2);
+    await finishFlashRun(client, false, true);
+    await resumeFlashRun(client, current);
+    assert.equal(steps, 1);
+    assert.equal(erases, 3);
+    const [key, record] = [...storage.entries()][0]!;
+    const corrupted = JSON.parse(record);
+    corrupted.journal.original[4096][2] ^= 1;
+    storage.set(key, JSON.stringify(corrupted));
+    await assert.rejects(recoverFlashRun(client, serial), /backup changed/);
+    storage.set(key, record);
+    mem.set(0x10000060, 456);
+    await assert.rejects(recoverFlashRun(client, serial), /Wrong device/);
+    mem.set(0x10000060, 123);
+    page[100] = 0;
+    await assert.rejects(recoverFlashRun(client, serial), /Flash changed/);
+    assert.equal(erases, 3);
+    page[100] = 255;
+    await recoverFlashRun(client, serial);
+    assert.deepEqual(page, original);
+    assert.equal(storage.size, 0);
+    if (link === 'tauri-usb') assert.ok(calls.includes('plan_thumb_step'));
+    const { CortexFlashRun } = await import('../src/engine/cortexFlashPoints');
+    const run = new CortexFlashRun(client, 'recovery');
+    run.software.add(pc);
+    assert.equal(erases, 4); // Restoring the patched page erased it once more.
+    mem.set(0xe000ed00, 0x410fd220);
+    await assert.rejects(run.arm(), /Cortex-M4/);
+    assert.equal(storage.size, 0);
+    assert.equal(erases, 4);
+    mem.set(0xe000ed00, 0x410fc241);
+    fail = true;
+    lease = link === 'tauri-usb';
+    await assert.rejects(run.arm(), /interrupted/);
+    assert.equal(mem.get(0x4001e504), 0);
+    await assert.rejects(run.restore(true), /Flash changed/);
+    assert.ok(storage.has('recovery'));
+    storage.clear();
+  }
+});
+
+test('Armv8-M WebAssembly context preserves logical PC and stops on stale security or stack evidence', async t => {
+  const { collectArmContext } = await import('../src/engine/armExecutionContext');
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array(readFileSync('public/probex-debug.wasm'))));
+  const flash: [number, number, number][] = [[0xc000000, 4096, 0x8000000]];
+  const regs = new Map([
+    [0xe000edf0, 0x130001], [0xe000ed00, 0x410fd220], [0xe000ed44, 0x230],
+    [0xe000ed28, 0], [0xe000ede4, 0], [0xe000efb8, 0x33], [0xe000ee08, 0x10000], [0xe000ed14, 1<<19], [0xe000ef44, 0x200],
+    [13, 0x30001000], [14, 0xffffffbd], [15, 0xc000100], [16, 0x1000003], [20, 0],
+    [25, 0x20001000], [31, 0x20000000],
+  ]);
+  const run = (change?:number) => {
+    const seen = new Set<number>();
+    return collectArmContext(flash, async reg => {
+      if (!regs.has(reg)) throw Error('missing');
+      const value = regs.get(reg)!;
+      if (reg === change && seen.has(reg)) return value ^ 0x10000;
+      seen.add(reg);
+      return value;
+    }, () => {}, async () => [0x24770011, 0x800042]);
+  };
+  const report = await run();
+  assert.equal(report?.status, 'ok');
+  assert.equal(report.stack, 'PSP_NS');
+  assert.equal(report.sp, 0x20001000);
+  assert.equal(report.mve, 2);
+  assert.equal(report.loopEnabled, true);
+  assert.equal(report.registerContext, false);
+  assert.equal(report.pc, 0xc000100);
+  assert.equal(report.physicalPc, 0x8000100);
+  assert.equal((await run(0xe000ee08))?.status, 'domain-changed');
+  assert.equal((await run(15))?.status, 'halt-changed');
+  assert.equal((await run(25))?.status, 'stack-changed');
+  assert.equal((await run(31))?.status, 'stack-changed');
+  let retired = true;
+  const retirement = () => collectArmContext(flash, async reg => {
+    const v = regs.get(reg)!;
+    if (reg !== 0xe000edf0) return v;
+    retired = !retired;
+    return v | (retired ? 0 : 1 << 24);
+  }, () => {});
+  assert.equal((await retirement())?.status, 'ok');
+  retired = false;
+  assert.equal((await retirement())?.status, 'halt-changed');
+  regs.delete(31);
+  assert.equal((await run())?.status, 'unknown-limit');
+  flash.push([0xc000000, 4096, 0]);
+  assert.equal((await run())?.status, 'ambiguous-flash');
+  let reads = 0;
+  await assert.rejects(collectArmContext([], async () => ++reads, () => {
+    if (reads) throw Error('AP changed');
+  }), /AP changed/);
+  assert.equal(reads, 1);
+});
+
+test('Armv8.1-M context matches across Web and Desktop and rejects changes between samples', async t => {
+  const { collectArmContext } = await import('../src/engine/armExecutionContext');
+  const { executionRows } = await import('../src/engine/trustZoneSnapshot');
+  const { webStepPlan } = await import('../src/engine/webStepPlan');
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array(readFileSync('public/probex-debug.wasm'))));
+  const regs = new Map([
+    [0xe000edf0, 0x130001], [0xe000ed00, 0x410fd220], [0xe000ed44, 0x230],
+    [0xe000efb8, 0x33], [0xe000ee08, 0x10000], [0xe000ed14, 1<<19], [0xe000ef44, 0x200],
+    [13, 0x30001000], [14, 0x801], [15, 0xc000100], [16, 0x1000000], [20, 4<<24],
+    [26, 0x30001000], [28, 0x30000000], [0xe000ef34, 4], [0x24, 0xa51234], [0x21, 2<<16],
+    [0xe000edd0, 1], [0xe000edd4, 1], [0xe000eddc, 0xc000000], [0xe000ede0, 0xc000103],
+  ]);
+  const run = (change?:number) => {
+    const seen = new Set<number>();
+    let apReads = 0;
+    return collectArmContext([], async reg => {
+      const value = regs.get(reg) ?? 0;
+      if (reg === change && seen.has(reg)) return value ^ 1;
+      seen.add(reg);
+      return value;
+    }, () => {}, async () => [0x24770011, change === -1 && apReads++ ? 0x40800042 : 0x800042]);
+  };
+  const web = await run();
+  assert.ok(web && web.status === 'ok');
+  assert.equal(web.sauPc, 'nsc');
+  assert.equal(web.attribution, 'idau-unknown');
+  assert.equal(web.memAp, 'secure');
+  assert.equal(web.stackViewMatches, true);
+  assert.equal(web.vectorState, 'vpt');
+  assert.equal(web.loopState, 'hidden-branch-state');
+  assert.equal(web.registerContext, false);
+  regs.set(16, 0x01204000);
+  regs.set(20, 0xf4000000);
+  const landing = await run();
+  assert.equal(landing?.btiPending, true);
+  assert.equal(landing?.itIciEci, 0x40);
+  assert.equal(landing?.pacBtiControl, 15);
+  assert.equal(landing?.hardwareReason, 'bti-landing-pad');
+  regs.set(16, 0x01004000);
+  assert.equal((await run())?.hardwareReason, 'it-ici-eci');
+  regs.set(16, 0x01000000);
+  regs.set(20, 4 << 24);
+  const rows = executionRows(web);
+  assert.deepEqual(rows.find(r => r.name === 'VPR')?.bitFields?.map(f => f.value), [0x1234,5,10]);
+  assert.equal(rows.find(r => r.name === 'FPSCR.LTPSIZE')?.value, 2);
+  assert.ok(rows.every(row => row.readOnly));
+  const key = '__TAURI_INTERNALS__';
+  const old = Object.getOwnPropertyDescriptor(globalThis, key);
+  t.after(() => { if (old) Object.defineProperty(globalThis,key,old); else Reflect.deleteProperty(globalThis,key); });
+  let calls = 0;
+  Object.defineProperty(globalThis, key, { configurable:true, value:{
+    invoke(command: string, args: {input:unknown}) {
+      assert.equal(command, 'arm_context_plan');
+      calls++;
+      return webStepPlan('arm_context_plan', args.input);
+    },
+  }});
+  assert.deepEqual(await run(), web);
+  assert.ok(calls);
+  for (const [reg,status] of [[-1,'ap-changed'],[0xe000ed0c,'aircr-changed'],[0xe000ede4,'fault-changed'],[0xe000ede0,'sau-changed'],[0x24,'predicate-changed'],
+    [0x21,'predicate-changed'],[0xe000ef34,'fp-context-changed'],[0xe000ed14,'features-changed'],
+    [0xe000ef44,'features-changed'], [0xe000ed00,'core-changed']] as const) {
+    const failed = await run(reg);
+    assert.equal(failed?.status, status);
+    assert.equal(failed.pc, null);
+    assert.equal(failed.sp, null);
+    assert.equal(failed.vpr, null);
+    assert.deepEqual(executionRows(failed), []);
+  }
+});
