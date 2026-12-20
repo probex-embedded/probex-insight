@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import type { RegisterInfo, ParsedElfImage, RtosSnapshot, StackFrame } from '../types/debugger';
+import type { RegisterInfo, ParsedElfImage, RtosSnapshot, RtosTaskInfo, StackFrame } from '../types/debugger';
 import type { RtosWalkEvidence } from './hardwareRtosParser';
 import { decodeRiscvFault } from './faultEngine';
 import { instructionAt } from './instructionIndex';
@@ -7,13 +7,9 @@ import { instructionAt } from './instructionIndex';
 export type Inspection = 'insight_rtos' | 'insight_fault' | 'insight_diagnose';
 const hex = (n: number) => '0x' + (n >>> 0).toString(16).padStart(8, '0');
 
-export function inspectStop(
-  elf: ParsedElfImage,
-  stop: { pc: number; registers: RegisterInfo[] },
-  frames: StackFrame[] | null,
-  rtos: RtosSnapshot | null,
-  walk: RtosWalkEvidence,
-) {
+type Stop = { pc: number; registers: RegisterInfo[] };
+
+function stopContext(elf: ParsedElfImage, stop: Stop) {
   const regs: Record<string, number> = Object.fromEntries(stop.registers.map((r) => [r.name, r.value]));
   const { mcause = NaN, mepc = NaN, mtval = NaN, mstatus = NaN, mtvec = NaN, mie = NaN, mip = NaN, x2: sp } = regs;
   const csr = { mcause, mepc, mtval, mstatus, mtvec, mie, mip };
@@ -28,9 +24,75 @@ export function inspectStop(
       stop.pc < s.value + s.size &&
       /(^|_)(exception|trap|fault|irq|isr)(_(handler|entry|vector|trap))?$/i.test(s.name),
   );
-  const inHandler = !!handler || (available && !!mtvec && stop.pc === (mtvec & ~3) >>> 0);
+  const inHandler = !!handler || (Number.isInteger(mtvec) && !!mtvec && stop.pc === (mtvec & ~3) >>> 0);
+  return { regs, csr, sp, handler, inHandler, available, interrupt };
+}
+
+type StackAlert = {
+  code: 'sp_outside_task_stack' | 'saved_sp_outside_task_stack' | 'low_stack_margin';
+  source: 'live' | 'saved' | 'fill';
+  name: string;
+  tcb: number;
+  base: number;
+  endExclusive: number;
+  sp?: number;
+  margin: number;
+};
+
+export function inspectTaskStacks(
+  elf: ParsedElfImage, stop: Stop, rtos: RtosSnapshot | null, walk: RtosWalkEvidence,
+  context = stopContext(elf, stop),
+) {
+  // An interrupted task has a saved frame, but the hart is on another stack.
+  const current = rtos ? rtos.tasks.find(t => t.id === rtos.activeTaskId && t.state === 'Running') : walk.active;
+  const alerts: StackAlert[] = [];
+  let margin: number | null = null;
+  const live = context.sp;
+  const systemStack = live !== undefined && (
+    elf.sections.some(s => s.name === '.stack' && live >= s.addr && live <= s.addr + s.size) ||
+    elf.symbols.some(s => s.name === 'xISRStack' && s.size && live >= s.value && live <= s.value + s.size)
+  );
+  const tasks: (NonNullable<RtosWalkEvidence['active']> & Partial<RtosTaskInfo>)[] =
+    rtos?.tasks ?? (current ? [current] : []);
+  for (const task of tasks) {
+    const { name, tcbAddr: tcb, stackBase: base, stackSize: size } = task;
+    if (!size) continue;
+    const endExclusive = base + size;
+    const active = task === current;
+    const sample = active
+      ? (context.inHandler || systemStack ? undefined : live)
+      : task.state !== 'Running' ? task.savedContext?.frameSp ?? (task.sp || undefined) : undefined;
+    const delta = sample !== undefined && Number.isInteger(sample) ? sample - base : null;
+    if (active) margin = delta;
+    const range = { name, tcb, base, endExclusive };
+    if (delta !== null && (delta < 0 || delta > size)) {
+      alerts.push({ ...range, code: active ? 'sp_outside_task_stack' : 'saved_sp_outside_task_stack',
+        source: active ? 'live' : 'saved', sp: sample, margin: delta });
+      continue;
+    }
+    // Low reserve (at most 10%) is a warning, never proof of an overwrite.
+    const fill = task.fillEstimate?.untouchedPrefix;
+    if (delta !== null && delta * 10 <= size) {
+      alerts.push({ ...range, code: 'low_stack_margin', source: active ? 'live' : 'saved', sp: sample, margin: delta });
+    } else if (fill !== undefined && fill > 0 && fill * 10 <= size) {
+      alerts.push({ ...range, code: 'low_stack_margin', source: 'fill', margin: fill });
+    }
+  }
+  return { current, margin, alerts, liveSp: context.inHandler || systemStack ? null : live ?? null };
+}
+
+export function inspectStop(
+  elf: ParsedElfImage,
+  stop: Stop,
+  frames: StackFrame[] | null,
+  rtos: RtosSnapshot | null,
+  walk: RtosWalkEvidence,
+) {
+  const context = stopContext(elf, stop);
+  const { regs, csr, sp, handler, inHandler, available, interrupt } = context;
+  const { mcause, mepc, mtval } = csr;
   const active = available && inHandler && !interrupt && mcause !== 0 && ![3, 8, 9, 11].includes(mcause);
-  const current = rtos?.tasks.find((t) => t.id === rtos.activeTaskId) ?? walk.active;
+  const { current, margin, alerts, liveSp } = inspectTaskStacks(elf, stop, rtos, walk, context);
   const report = active && sp !== undefined && regs.x1 !== undefined
     ? decodeRiscvFault(
         {
@@ -91,7 +153,10 @@ export function inspectStop(
     tcb: t.tcbAddr,
     stack: t.stackSize ? { base: t.stackBase, endExclusive: t.stackBase + t.stackSize } : null,
     pc: t === current ? stop.pc : t.pc || null,
-    sp: t === current ? sp : t.sp || null,
+    sp: t === current ? liveSp : t.sp || null,
+    frameSp: t === current ? undefined : t.savedContext?.frameSp,
+    fillEstimate: t.fillEstimate,
+    stackAlert: alerts.find(a => a.tcb === t.tcbAddr),
     blockedOn: t.blockReason,
   }));
   const list = walk.list;
@@ -115,6 +180,7 @@ export function inspectStop(
     currentTcb: current?.tcbAddr ?? walk.current ?? null,
     list,
     issue: walk.issue,
+    stackAlerts: alerts,
     tasks,
     objects: rtos?.syncObjects ?? [],
     timers: rtos?.timers ?? [],
@@ -157,23 +223,12 @@ export function inspectStop(
         ' link=' +
         hex(list.stoppedAt),
     });
-  // An ISR can run on a separate system stack. Saved task SPs can be stale.
-  const checked = !inHandler && current && current.stackSize && sp !== undefined && Number.isInteger(sp);
-  const margin = checked ? sp - current.stackBase : null;
-  if (checked && (sp < current.stackBase || sp > current.stackBase + current.stackSize)) {
+  for (const a of alerts) {
     findings.push({
-      code: 'sp_outside_task_stack',
-      evidence:
-        current.name +
-        ' SP=' +
-        hex(sp) +
-        ' Δ=' +
-        margin +
-        ' B range=[' +
-        hex(current.stackBase) +
-        ', ' +
-        hex(current.stackBase + current.stackSize) +
-        ')',
+      code: a.code,
+      evidence: a.name + ' TCB=' + hex(a.tcb) + ' ' + a.source +
+        (a.sp === undefined ? ' estimate' : ' SP=' + hex(a.sp)) +
+        ' margin=' + a.margin + ' B range=[' + hex(a.base) + ', ' + hex(a.endExclusive) + ')',
     });
   }
   const diagnosis = {
@@ -181,7 +236,7 @@ export function inspectStop(
     stackMarginBytes: margin,
     status: findings.length
       ? 'anomaly'
-      : !available || !checked || !rtos || walk.partial || fault.state === 'unconfirmed_record'
+      : !available || margin === null || !rtos || walk.partial || fault.state === 'unconfirmed_record'
         ? 'incomplete'
         : 'no_anomaly_observed',
   };

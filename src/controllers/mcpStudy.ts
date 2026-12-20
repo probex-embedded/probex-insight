@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { inspectStop } from '../engine/stopDiagnostics';
-import { useDebugStore } from '../stores';
 
 export function stackUsage({ kernel, diagnosis }: ReturnType<typeof inspectStop>) {
-  const tasks = useDebugStore.getState().hardwareRtosSnapshot?.tasks ?? [];
   return kernel.tasks.map((t) => {
-    const active = t.tcb === kernel.currentTcb;
+    const active = t.id === kernel.current;
+    const sp = active ? t.sp : t.frameSp ?? t.sp;
     const size = t.stack && t.stack.endExclusive - t.stack.base;
-    const margin = active ? diagnosis.stackMarginBytes : t.sp && t.stack ? t.sp - t.stack.base : null;
-    const fill = tasks.find((v) => v.tcbAddr === t.tcb)?.fillEstimate;
+    const margin = active ? diagnosis.stackMarginBytes : sp !== null && t.stack ? sp - t.stack.base : null;
+    const fill = t.fillEstimate;
     return {
       name: t.name,
       tcb: t.tcb,
       state: t.state,
       size,
       base: t.stack?.base,
-      sp: t.sp,
+      sp,
       method: active ? 'live' : 'saved',
       margin,
-      sampledBytes: size && margin !== null && margin <= size ? size - margin : null,
+      alert: t.stackAlert,
+      sampledBytes: size && margin !== null && margin >= 0 && margin <= size ? size - margin : null,
       fillEstimate: fill && size ? { ...fill, estimatedUsed: size - fill.untouchedPrefix } : null,
     };
   });

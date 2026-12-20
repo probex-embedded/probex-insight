@@ -1841,15 +1841,15 @@ test('call stack clears only a collapsed caret inside changing rows', async () =
 test('study matches relocated symbols and unique task names without equating addresses', async () => {
   const { remember, compareEvidence, clearStudy, stackUsage } = await import('../src/controllers/mcpStudy');
   const stacks = stackUsage({
-    kernel: { currentTcb: 1, tasks: [
-      { name: 'active', tcb: 1, sp: 90, stack: { base: 100, endExclusive: 200 } },
+    kernel: { current: 'a', currentTcb: 1, tasks: [
+      { id: 'a', name: 'active', tcb: 1, sp: 90, stack: { base: 100, endExclusive: 200 } },
       { name: 'worker', tcb: 2, sp: 320, stack: { base: 300, endExclusive: 400 } },
       { name: 'unknown', tcb: 3, sp: null, stack: null },
     ] },
     diagnosis: { stackMarginBytes: -10 },
   } as unknown as Parameters<typeof stackUsage>[0]);
   assert.equal(stacks[0]!.margin, -10);
-  assert.equal(stacks[0]!.sampledBytes, 110);
+  assert.equal(stacks[0]!.sampledBytes, null);
   assert.equal(stacks[1]!.sampledBytes, 80);
   assert.equal(stacks[1]!.method, 'saved');
   assert.equal(stacks[2]!.sampledBytes, null);

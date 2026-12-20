@@ -6,6 +6,7 @@ import { telemetryBus } from '../services/telemetryBus';
 import { useDebugStore, useFirmwareStore, useUiStore } from '../stores';
 import { getThemeById } from '../theme/themes';
 
+import { inspectTaskStacks } from '../engine/stopDiagnostics';
 import { useI18nStore } from '../i18n';
 import { dockController } from '../workbench/dockController';
 
@@ -14,7 +15,9 @@ export const RtosTasksPanel: React.FC<IDockviewPanelProps> = () => {
   const themeId = useUiStore((s) => s.themeId);
   const offlineCrashDump = useFirmwareStore((s) => s.offlineCrashDump);
   const status = useDebugStore((s) => s.status);
-  const rtos = useDebugStore((s) => s.snapshot.rtos);
+  const snapshot = useDebugStore((s) => s.snapshot);
+  const elf = useFirmwareStore((s) => s.elf);
+  const rtos = snapshot.rtos;
   const hardwareRtosSnapshot = useDebugStore((s) => s.hardwareRtosSnapshot);
   const traceVersion = useDebugStore((s) => s.traceVersion);
   const inspectedTaskId = useDebugStore((s) => s.inspectedTaskId);
@@ -24,6 +27,25 @@ export const RtosTasksPanel: React.FC<IDockviewPanelProps> = () => {
   const activeTheme = useMemo(() => getThemeById(themeId), [themeId]);
   const activeRtos = offlineCrashDump ? offlineCrashDump.bundle.rtos : (hardwareRtosSnapshot ?? rtos);
 
+  const alerts = useMemo(() => {
+    if (offlineCrashDump || (status !== 'halted' && status !== 'fault') || (!walk && !hardwareRtosSnapshot)) return [];
+    return inspectTaskStacks(elf, snapshot, hardwareRtosSnapshot, walk ?? {}).alerts;
+  }, [elf, snapshot, hardwareRtosSnapshot, walk, offlineCrashDump, status]);
+  const warnings = alerts.length > 0 && (
+    <div className="max-h-32 overflow-auto shrink-0 p-2 text-xs" data-rtos-stack-alerts>
+      {alerts.map(a => (
+        <p key={a.tcb} className={a.code === 'low_stack_margin' ? 'text-oz-warning-text' : 'text-oz-danger-text'}>
+          {a.name} · {a.source === 'fill' ? (zh ? '填充估算' : 'Fill estimate') :
+            (a.source === 'live' ? (zh ? '现场 SP' : 'Live SP') : (zh ? '保存的 SP' : 'Saved SP'))}
+          {a.sp !== undefined && ' 0x' + a.sp.toString(16)} ·{' '}
+          {a.code === 'low_stack_margin' ? (zh ? '栈余量低' : 'Low stack reserve') + ' ' + a.margin + ' B' :
+            a.margin < 0 ? (zh ? '低于栈底，疑似溢出' : 'Below stack base, possible overflow') + ' ' + -a.margin + ' B' :
+              (zh ? '超出栈顶' : 'Above stack top') + ' ' + (a.sp! - a.endExclusive) + ' B'}
+          {' · [0x' + a.base.toString(16) + ', 0x' + a.endExclusive.toString(16) + ')'}
+        </p>
+      ))}
+    </div>
+  );
   const detail = walk?.issue;
   if (!offlineCrashDump && walk && (walk.list || detail) && (status === 'halted' || status === 'fault')) {
     return (
@@ -34,6 +56,7 @@ export const RtosTasksPanel: React.FC<IDockviewPanelProps> = () => {
             ? '线程列表校验失败，已隐藏不完整的任务表'
             : 'Thread list validation failed. Incomplete table hidden.'}
         </p>
+        {warnings}
         {detail?.code === 'unsupported_tcb_layout' && (
           <p>{zh ? '无法确认 OS_TCB 布局' : 'Cannot verify OS_TCB layout'}</p>
         )}
@@ -58,7 +81,7 @@ export const RtosTasksPanel: React.FC<IDockviewPanelProps> = () => {
       </section>
     );
   }
-  return (
+  const view = (
     <Suspense fallback={<PanelLoadingFallback />}>
       <LazyRtosSystemView
         awareness
@@ -80,4 +103,10 @@ export const RtosTasksPanel: React.FC<IDockviewPanelProps> = () => {
       />
     </Suspense>
   );
+  return warnings ? (
+    <div className="flex flex-col h-full">
+      {warnings}
+      <div className="flex-1 min-h-0">{view}</div>
+    </div>
+  ) : view;
 };

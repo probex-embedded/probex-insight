@@ -214,7 +214,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     const { kernel, fault, diagnosis, report } = facts;
     const active = kernel.currentThread;
     const stateLabels: Record<typeof kernel.state, string> = {
-      inconsistent: '链表校验失败',
+      inconsistent: '任务表校验失败',
       unavailable: '不可用',
       partial: '部分可用',
       available: '已读取',
@@ -239,6 +239,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
         summary: tasks,
         evidence,
         stacks: stackUsage(facts),
+        stackAlerts: kernel.stackAlerts,
         context: {
           thread: active?.name,
           tick: kernel.tick,
@@ -272,6 +273,11 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     } else reveal('rtos-tasks');
     const labels: Record<string, string> = {
       sp_outside_task_stack: 'SP 超出线程栈',
+      saved_sp_outside_task_stack: '保存的 SP 超出线程栈',
+      low_stack_margin: '任务栈余量不足',
+      invalid_task_stack: '任务栈范围无效',
+      invalid_tcb_signature: '任务控制块标识无效',
+      unsupported_tcb_layout: '无法确认任务控制块布局',
       task_list_inconsistent: '任务链表不一致',
       exception: '同步异常',
     };

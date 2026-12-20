@@ -2154,3 +2154,116 @@ test('WebUSB never prompts or opens another probe when a selected serial is miss
     else Reflect.deleteProperty(globalThis, 'navigator');
   }
 });
+
+test('HPM live stack diagnosis preserves the writer and the damaged TCB as separate evidence', async () => {
+  const { inspectStop } = await import('../src/engine/stopDiagnostics');
+  for (const [name, tcbAddr, stackBase, sp, margin] of [
+    ['thread 0', 0x2006b8, 0x200d7c, 0x200ad0, -684],
+    ['PrintTaskTCB', 0x200b60, 0x200c08, 0x200b00, -264],
+    ['Led0TaskTCB', 0x2006b8, 0x200760, 0x2004a0, -704],
+  ] as const) {
+    const active = { name, id: name, tcbAddr, stackBase, stackSize: 1024 };
+    const registers = [{ name: 'x2', value: sp }] as import('../src/types/debugger').RegisterInfo[];
+    const facts = inspectStop(emptyElf, {pc: 0, registers}, null, null, {
+      active, issue: {code: 'invalid_tcb_signature', address: 0x200af0, signature: 0},
+    });
+    assert.deepEqual(facts.kernel.tasks, []);
+    assert.equal(facts.kernel.stackAlerts[0]?.tcb, tcbAddr);
+    assert.equal(facts.kernel.stackAlerts[0]?.margin, margin);
+    assert.deepEqual(facts.diagnosis.findings.map(f => f.code), ['invalid_tcb_signature', 'sp_outside_task_stack']);
+  }
+});
+
+test('stack reserve separates live, saved frame and estimated low water from overflow', async () => {
+  const { inspectTaskStacks } = await import('../src/engine/stopDiagnostics');
+  const task = {id: 'a', name: 'worker', tcbAddr: 10, stackBase: 1000, stackSize: 200, state: 'Running', sp: 900};
+  const snapshot = {activeTaskId: 'a', tasks: [task]} as import('../src/types/debugger').RtosSnapshot;
+  const inspect = (value: number) => inspectTaskStacks(emptyElf, {
+    pc: 0, registers: [{name: 'x2', value}] as import('../src/types/debugger').RegisterInfo[],
+  }, snapshot, {});
+  assert.deepEqual(inspect(1200).alerts, []);
+  assert.equal(inspect(1204).alerts[0]?.code, 'sp_outside_task_stack');
+  assert.equal(inspect(1000).alerts[0]?.code, 'low_stack_margin');
+  assert.equal(inspect(1020).alerts[0]?.source, 'live');
+  assert.deepEqual(inspect(1021).alerts, []);
+  const saved = {...snapshot.tasks[0]!, id: 'b', tcbAddr: 20, state: 'Blocked' as const,
+    sp: 1136, savedContext: {frameSp: 992}, fillEstimate: {byte: 239, untouchedPrefix: 16}};
+  snapshot.tasks.push(saved);
+  const alert = inspect(1100).alerts[0]!;
+  assert.equal(alert.code, 'saved_sp_outside_task_stack');
+  assert.equal(alert.margin, -8);
+  assert.equal(alert.source, 'saved');
+  saved.savedContext.frameSp = 1100;
+  assert.equal(inspect(1100).alerts[0]?.source, 'fill');
+  saved.fillEstimate.untouchedPrefix = 0;
+  assert.deepEqual(inspect(1100).alerts, []);
+  saved.stackSize = 0;
+  saved.savedContext.frameSp = 992;
+  assert.deepEqual(inspect(1100).alerts, []);
+});
+
+test('system SP and interrupted tasks never inherit live SP via walk fallback', async () => {
+  const { inspectStop } = await import('../src/engine/stopDiagnostics');
+  const elf = {...emptyElf, sections: [{name: '.stack', addr: 800, size: 160}] as typeof emptyElf.sections};
+  const active = {id: 'a', name: 'worker', tcbAddr: 10, stackBase: 1000, stackSize: 200};
+  const stop = {pc: 0, registers: [{name: 'x2', value: 900}] as import('../src/types/debugger').RegisterInfo[]};
+  assert.equal(inspectStop(elf, stop, null, null, {active}).diagnosis.stackMarginBytes, null);
+  const snapshot = {activeTaskId: '', tasks: [{...active, state: 'Interrupted', sp: 1100, savedContext: { frameSp: 1016 }}]} as import('../src/types/debugger').RtosSnapshot;
+  const result = inspectStop(emptyElf, stop, null, snapshot, {active, current: active.tcbAddr});
+  assert.equal(result.kernel.current, null);
+  assert.equal(result.kernel.tasks[0]?.sp, 1100);
+  const { stackUsage } = await import('../src/controllers/mcpStudy');
+  const sample = stackUsage(result)[0]!;
+  assert.equal(sample.method, 'saved');
+  assert.equal(sample.sp, 1016);
+  assert.equal(sample.margin, 16);
+  assert.equal(sample.alert?.margin, sample.margin);
+});
+
+test('HPM unwind never reads through an out-of-range live or saved SP', async () => {
+  const elf = buildRiscvRv32gcbDemoElf();
+  const image = {...elf, nativeImageId: undefined, symbols: [
+    {...elf.symbols[0]!, name: '_tx_thread_schedule', sectionIndex: 1},
+  ]};
+  const stackBase = 0x201000, stackSize = 1024;
+  const reads: number[] = [];
+  const reader = {chip: 'hpm5100evk', hart: 0, async readMemory(address: number, size: number) {
+    reads.push(address);
+    return new Uint8Array(size);
+  }} as import('../src/engine/hardwareRtosParser').HaltedTaskReader;
+  for (const sp of [stackBase - 4, stackBase + stackSize, stackBase + stackSize + 4]) {
+    const snapshot = {kernel: 'threadx', tasks: [
+      {state: 'Running', stackBase, stackSize, sp},
+      {state: 'Blocked', stackBase, stackSize, sp},
+    ]} as import('../src/types/debugger').RtosSnapshot;
+    await readPausedContexts(reader, image, snapshot, {x2: sp}, 0x80001000);
+    assert(snapshot.tasks.every(t => !t.savedContext));
+  }
+  assert(reads.every(a => a === stackBase));
+});
+
+test('FreeRTOS recovers heap bounds even when live SP is below the allocation', async () => {
+  const { inspectTaskStacks } = await import('../src/engine/stopDiagnostics');
+  const elf = buildRiscvRv32gcbDemoElf();
+  const stackBase = 0x201010;
+  const image = { ...elf, nativeImageId: undefined,
+    symbols: ['freertos_restore_context_from_stack', 'ucHeap', 'pxEnd'].map(name =>
+      ({ ...elf.symbols[0]!, name, sectionIndex: 1, value: stackBase - 16, size: 4096 })),
+  };
+  const reader = { chip: 'hpm5100evk', hart: 0, async readMemory(addr: number, length: number) {
+    assert.equal(addr, stackBase - 16);
+    const bytes = new Uint8Array(length);
+    new DataView(bytes.buffer).setUint32(4, 0x80000410, true);
+    return bytes;
+  }} as import('../src/engine/hardwareRtosParser').HaltedTaskReader;
+  const snapshot = { kernel: 'freertos', activeTaskId: 'a', tasks: [
+    { id: 'a', state: 'Running', stackBase, stackSize: 0, sp: stackBase + 512 },
+  ] } as import('../src/types/debugger').RtosSnapshot;
+  const sp = stackBase - 32;
+  await readPausedContexts(reader, image, snapshot, { x2: sp }, 0x80001080);
+  assert.equal(snapshot.tasks[0]?.stackSize, 1024);
+  assert.equal(snapshot.tasks[0]?.savedContext, undefined);
+  const registers = [{ name: 'x2', value: sp }] as import('../src/types/debugger').RegisterInfo[];
+  const result = inspectTaskStacks(image, { pc: 0, registers }, snapshot, {});
+  assert.equal(result.alerts[0]?.margin, -32);
+});

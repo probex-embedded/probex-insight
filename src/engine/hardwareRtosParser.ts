@@ -547,15 +547,12 @@ export async function readPausedContexts(
   for (const task of snapshot.tasks) {
     const running = task.state === 'Running';
     const sp = running ? regs.x2 : task.sp;
-    if (sp === undefined) continue;
-    const region = taskRam(client, sp, 4);
-    if (!region) continue;
-    if (!running && sp < task.stackBase) continue;
-    let stackBytes: Uint8Array | undefined;
+    // Recover allocation bounds even if the sampled SP is corrupt.
     // heap_4 on the HPM RV32 port aligns BlockLink_t to 16 bytes.
     if (
       headerSize &&
       heap &&
+      taskRam(client, task.stackBase - headerSize, headerSize) &&
       task.stackBase >= heap.value + headerSize &&
       task.stackBase < heap.value + heap.size &&
       elf.symbols.some((s) => s.name === 'pxEnd')
@@ -571,6 +568,11 @@ export async function readPausedContexts(
       )
         task.stackSize = allocated;
     }
+    if (sp === undefined) continue;
+    const region = taskRam(client, sp, 4);
+    if (!region) continue;
+    if (sp < task.stackBase) continue;
+    let stackBytes: Uint8Array | undefined;
     if (
       task.stackSize &&
       taskRam(client, task.stackBase, task.stackSize) &&
@@ -594,11 +596,9 @@ export async function readPausedContexts(
         task.fillEstimate = { byte: pattern, untouchedPrefix: used };
       }
     }
-    const end =
-      task.stackSize && sp >= task.stackBase && sp < task.stackBase + task.stackSize
-        ? task.stackBase + task.stackSize
-        : region.end;
-    if (!running && task.stackSize && sp >= task.stackBase + task.stackSize) continue;
+    // Never use the rest of the RAM bank as a fallback for an out-of-stack SP.
+    const end = task.stackSize ? Math.min(region.end, task.stackBase + task.stackSize) : region.end;
+    if (sp >= end) continue;
     const length = Math.min(512, end - sp);
     const offset = sp - task.stackBase;
     const data = stackBytes && offset >= 0 && offset + length <= stackBytes.length

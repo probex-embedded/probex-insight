@@ -76,7 +76,7 @@ Insight 的 MCP 服务使用当前主窗口的调试会话。AI 客户端无需�
 | 工具 | 参数及边界 |
 | --- | --- |
 | `insight_batch` | 提交 purpose 和当前 stopId，合并读取内核、异常现场、调用链、诊断和任务栈 |
-| `insight_stack_usage` | 同上。method 区分活动 SP 和任务保存的 SP。margin 是 SP 减任务栈底，sampledBytes 为本次 SP 推算值。异常栈或未知边界可能给出 null |
+| `insight_stack_usage` | 同上。`method` 区分现场 SP 和保存的 SP。保存帧可用时取帧起始地址，包含上下文保存开销。`margin` 是 SP 减任务栈底。SP 越界或无法计算时，`sampledBytes` 为 null |
 | `insight_monitor` | 可在主目标外通过 also 指定最多三个附加目标，每个目标都需要 kind 和 target。以写入为主目标才能附加写入。受可用硬件比较器限制，安装失败时不恢复运行，回收已取得有效安装回执的比较器 |
 | `insight_health_monitor` | 需要硬件运行权限。target 是异常处理入口函数或源码行，counter 是全局 RAM 标量或地址及宽度，timeoutMs 为 1000–90000。长窗口由服务端限制：单次操作最多约 110 秒、单连接最多 120 秒，客户端超时建议设为 115 秒左右 |
 | `insight_compare` | 除原有 fromStopId 用法外，本机可提交当前 stopId、fromEvidence 和 toEvidence。两种模式互斥。比较相同目标及核心的两份历史结果，按唯一任务名和相同符号路径、字节宽度对照。绝对地址不视为跨版本身份 |
@@ -105,6 +105,7 @@ Insight 的 MCP 服务使用当前主窗口的调试会话。AI 客户端无需�
 
 - `kernel.state` 表示采集质量。链表校验失败时返回 `inconsistent`，隐藏整张任务表。若当前 TCB 独立通过校验，`currentThread.evidence` 为 `individual_tcb`，只用于该停机现场。不得据此还原其他线程。
 - `fault.stoppedStack` 是实际停机位置的调用栈，`fault.site` 是从 mepc 映射的指令。当前 TCB 与首先破坏内存的任务可能不同。处理器的异常寄存器可能保留旧值，只有 PC 命中已识别的处理函数或向量入口、且原因是受支持的同步异常时才报告异常。自定义入口、被裁剪的符号及嵌套陷入可能影响识别。中断记录不触发故障告警。
+- `insight_stack_usage` 和 `kernel` 的 `stackAlerts` 标明现场 SP（`live`）、保存的 SP（`saved`）或填充估算（`fill`）。SP 低于栈底或高于栈顶时报告越界，等于栈顶允许表示空栈。SP 余量或可识别的未改写填充区不超过栈大小的 10% 时报告 `low_stack_margin`，仅提示余量不足。任务表校验失败时，已独立验证的当前任务仍可产生告警。
 - `diagnosis.status` 为 `anomaly`、`incomplete` 或 `no_anomaly_observed`。栈余量是该停机点的 SP 减去栈下界。系统异常栈和未知栈大小不参与比较。异常写地址由处理器报告，不会自动解引用。一次停机无法证明历史最低栈余量或首次写入者。
 
 ## 源码、变量和内存查询
