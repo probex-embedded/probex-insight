@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { TauriInternalsLike } from './probeTypes';
+import { webCortex, cancelWebCortex, type WebCortexExchange } from './webCortex';
 import type { FlashProgress } from './flashProgrammer';
 
 export interface CortexCatalogBank {
@@ -7,6 +8,11 @@ export interface CortexCatalogBank {
   start: number;
   size: number | null;
   default: boolean;
+  autoSelect?: boolean;
+  physicalStart?: number;
+  boardProfile?: string;
+  securityStates?: string[];
+  jtagBypassIrBits?: number;
 }
 
 export interface CortexCatalogDevice {
@@ -70,6 +76,9 @@ export interface CortexProgramRequest {
   link?: 'swd' | 'jtag';
   bypassIrBits?: number;
   packId?: string;
+  autoFlash?: boolean;
+  packBank?: Pick<CortexCatalogBank, 'name' | 'start'>;
+  flashBank?: Pick<CortexCatalogBank, 'name' | 'start'>;
   imagePath?: string;
   supportPath?: string;
   ramStart?: number;
@@ -83,6 +92,24 @@ function invoke<T>(command: string, args: Record<string, unknown>): Promise<T> {
     .__TAURI_INTERNALS__;
   if (!internals) return Promise.reject(new Error('The Cortex engine is available in Desktop only'));
   return internals.invoke<T>(command, args);
+}
+
+export const hasNativeCortex = () =>
+  typeof (globalThis as { __TAURI_INTERNALS__?: TauriInternalsLike }).__TAURI_INTERNALS__?.invoke === 'function';
+
+let builtins: Promise<CortexCatalogDevice[]> | undefined;
+export function bundledCortexTargets() {
+  return builtins ??= (hasNativeCortex() ? invoke<CortexCatalogDevice[]>('cortex_bundled_targets', {}) : webCortex())
+    .catch(error => { builtins = undefined; throw error; });
+}
+
+export function filterCortexTargets(devices: CortexCatalogDevice[], query: string) {
+  const words = query.trim().toLowerCase().split(/\s+/);
+  if (!words[0]) return devices;
+  return devices.filter(d => {
+    const key = [d.name, d.family, d.vendor, d.core, d.processor, 'AP' + d.ap].join(' ').toLowerCase();
+    return words.every(word => key.includes(word));
+  });
 }
 
 export function searchCortexCatalog(query: string, limit = 100, packId?: string) {
@@ -120,6 +147,7 @@ export function cortexProgramProgress() {
 }
 
 export function cancelCortexProgram() {
+  if (cancelWebCortex()) return Promise.resolve();
   return invoke<void>('cortex_cancel_program', {});
 }
 
@@ -195,6 +223,7 @@ async function askUserForQuery(query: CortexPendingQuery): Promise<number | null
 }
 
 export interface CortexProgramOptions {
+  webExchange?: WebCortexExchange;
   onProgress?: (progress: FlashProgress) => void;
   resolveQuery?: (query: CortexPendingQuery) => Promise<number | null>;
 }
@@ -250,6 +279,15 @@ export async function programWithCortexEngine(
   let handledQueryId: number | undefined;
   const totalBytes = request.segments.reduce((sum, segment) => sum + segment.data.length, 0);
 
+  if (options.webExchange) {
+    if (request.packId !== undefined) throw Error('Imported DFP programming requires Desktop USB');
+    await webCortex({
+      request, exchange: options.webExchange,
+      query: options.resolveQuery ?? askUserForQuery,
+      progress: value => options.onProgress?.(toFlashProgress(value, totalBytes)),
+    });
+    return;
+  }
   const queryTimer = globalThis.setInterval(() => {
     if (stopped || answering) return;
     void pendingCortexQuery()

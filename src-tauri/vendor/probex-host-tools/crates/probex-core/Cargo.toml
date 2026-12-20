@@ -13,7 +13,6 @@ name = "probex_core"
 usb-stop-trace = []
 
 [dependencies]
-nusb = "0.2.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
@@ -31,6 +30,9 @@ hpm-rtt = { path = "../hpm-rtt" }
 # Reuse the instruction model without its mock target or Linux-only SoftFloat
 # harness. Actual FP instructions execute on the target.
 rv32-breakpoint-step = { path = "../rv32-breakpoint-step", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+nusb = "0.2.5"
 
 [dev-dependencies]
 # For tests with mock transport

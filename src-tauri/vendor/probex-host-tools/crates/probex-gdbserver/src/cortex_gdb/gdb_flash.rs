@@ -6,53 +6,64 @@ use crate::rsp;
 
 use probex_cortex::{
     image::Segment,
-    programmer::{self, dfp_flash, Arm, FlashHooks, FlashMethod, Settings, MAX_WORK_BYTES},
+    programmer::{self, batch, dfp_flash, Arm, FlashHooks, FlashMethod, Settings, MAX_WORK_BYTES},
     Range,
 };
 
 pub(super) struct Profile {
-    method: FlashMethod,
+    bindings: Vec<batch::Binding>,
     groups: Vec<(Range, u32)>,
 }
 
 impl Profile {
+    #[cfg(test)]
     pub(super) fn new(method: FlashMethod, settings: &Settings) -> Result<Self, String> {
+        Self::from_bindings(vec![batch::Binding::new(method, settings)], settings)
+    }
+    pub(super) fn from_bindings(
+        bindings: Vec<batch::Binding>,
+        settings: &Settings,
+    ) -> Result<Self, String> {
         let mut groups = Vec::new();
-        match &method {
-            FlashMethod::Flm(loader, bank) => {
-                let bank = programmer::flm_geometry(loader, bank, settings)?;
-                for (i, &(offset, size)) in loader.regions.iter().enumerate() {
-                    let base = u64::from(loader.flash.start) + u64::from(offset);
-                    let end = loader
-                        .regions
-                        .get(i + 1)
-                        .map_or(loader.flash.end(), |&(next, _)| {
-                            u64::from(loader.flash.start) + u64::from(next)
-                        });
-                    let width = u64::from(size);
-                    let first =
-                        base + u64::from(bank.start).saturating_sub(base).div_ceil(width) * width;
-                    let last = base + bank.end().min(end).saturating_sub(base) / width * width;
-                    if first < last {
-                        groups.push((Range::new(first as u32, (last - first) as u32)?, size));
+        let mut local = settings.clone();
+        for binding in &bindings {
+            binding.configure(&mut local);
+            match &binding.method {
+                FlashMethod::Flm(loader, bank) => {
+                    let bank = programmer::flm_geometry(loader, bank, &local)?;
+                    for (i, &(offset, size)) in loader.regions.iter().enumerate() {
+                        let base = u64::from(loader.flash.start) + u64::from(offset);
+                        let end = loader
+                            .regions
+                            .get(i + 1)
+                            .map_or(loader.flash.end(), |&(next, _)| {
+                                u64::from(loader.flash.start) + u64::from(next)
+                            });
+                        let width = u64::from(size);
+                        let first = base
+                            + u64::from(bank.start).saturating_sub(base).div_ceil(width) * width;
+                        let last = base + bank.end().min(end).saturating_sub(base) / width * width;
+                        if first < last {
+                            groups.push((Range::new(first as u32, (last - first) as u32)?, size));
+                        }
                     }
                 }
-            }
-            FlashMethod::Sequence(flash) => {
-                dfp_flash::check_script(settings.script.as_ref())?;
-                if flash.page_size == 0 {
-                    return Err("DFP Flash has no program page geometry".into());
-                }
-                for block in &flash.blocks {
-                    let length = block
-                        .size
-                        .checked_mul(block.count)
-                        .ok_or("DFP Flash block overflow")?;
-                    let range = Range::new(block.start, length)?;
-                    if !flash.region.contains(range) {
-                        return Err("DFP erase block exceeds its Flash region".into());
+                FlashMethod::Sequence(flash) => {
+                    dfp_flash::check_script(settings.script.as_ref())?;
+                    if flash.page_size == 0 {
+                        return Err("DFP Flash has no program page geometry".into());
                     }
-                    groups.push((range, block.size));
+                    for block in &flash.blocks {
+                        let length = block
+                            .size
+                            .checked_mul(block.count)
+                            .ok_or("DFP Flash block overflow")?;
+                        let range = Range::new(block.start, length)?;
+                        if !flash.region.contains(range) {
+                            return Err("DFP erase block exceeds its Flash region".into());
+                        }
+                        groups.push((range, block.size));
+                    }
                 }
             }
         }
@@ -62,11 +73,14 @@ impl Profile {
                 "The selected Flash profile needs complete, non-overlapping erase blocks".into(),
             );
         }
-        Ok(Self { method, groups })
+        Ok(Self { bindings, groups })
     }
 
     pub(super) fn name(&self) -> &str {
-        match &self.method {
+        if self.bindings.len() > 1 {
+            return "Multiple Flash regions";
+        }
+        match &self.bindings[0].method {
             FlashMethod::Flm(loader, _) => &loader.name,
             FlashMethod::Sequence(flash) => &flash.name,
         }
@@ -81,7 +95,10 @@ impl Profile {
     }
 
     fn work_limit(&self) -> u64 {
-        match &self.method {
+        if self.bindings.len() > 1 {
+            return MAX_WORK_BYTES;
+        }
+        match &self.bindings[0].method {
             FlashMethod::Flm(_, bank) => programmer::flash_transaction_limit(bank),
             FlashMethod::Sequence(_) => MAX_WORK_BYTES,
         }
@@ -125,24 +142,12 @@ impl Profile {
         hooks: FlashHooks<'_>,
     ) -> Result<(), String> {
         let Transaction { image, erase, .. } = transaction;
-        match &self.method {
-            FlashMethod::Flm(loader, bank) => {
-                let plan = programmer::plan(loader, bank, &image, &erase, settings)?;
-                arm.program_attached_flm(loader, &plan, &image, settings, dpidr, hooks)
-            }
-            FlashMethod::Sequence(flash) => {
-                let sectors = dfp_flash::plan(flash, &image, &erase, settings)?;
-                dfp_flash::program_attached(
-                    arm,
-                    flash,
-                    &image,
-                    &sectors,
-                    settings,
-                    hooks.globals,
-                    hooks.report,
-                )
-            }
-        }
+        batch::prepare(&self.bindings, &image, &erase, settings)?.program_attached(
+            arm,
+            dpidr,
+            hooks.globals,
+            hooks.report,
+        )
     }
 }
 
@@ -203,6 +208,7 @@ const MAX_FRAGMENTS: usize = 65_536;
 
 #[derive(Default)]
 pub(super) struct Transaction {
+    pub(super) rejected: bool,
     erase: Vec<Range>,
     image: Vec<Segment>,
     erase_bytes: u64,

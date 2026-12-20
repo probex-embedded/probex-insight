@@ -11,12 +11,17 @@
 //! The daemon is a thin wrapper around this library.
 
 mod errors;
+pub mod flash_map;
 mod periodic_region;
+#[cfg(not(target_arch = "wasm32"))]
 mod probes;
 mod protocol;
 mod session;
+// Only the transport trait and receipts are used by the browser wire.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 mod usb;
 pub mod util;
+pub use probex_proto::clock;
 pub mod wire;
 
 // Re-export public API
@@ -28,6 +33,7 @@ pub use periodic_region::{
 
 // Re-export public API
 pub use errors::{FirmwareStatus, ProberError};
+#[cfg(not(target_arch = "wasm32"))]
 pub use probes::{
     auto_select_probe, boot_rom_pid, firmware_present, list_probes, resolve_all, resolve_probe,
     ResolvedProbe, BOOT_ROM_PID_MAX,
@@ -83,9 +89,11 @@ pub use session::{
 pub use session::{ArmDapBatchExecution, ArmDapBatchExecutionFailure};
 pub use session::{ArmNativeCapabilities, ArmNativeOp, ArmNativeReceipt, ArmPointKind};
 pub use session::{CaptureOutput, CaptureReport, PrimitiveBatch, PrimitiveRead, PrimitiveValue};
+#[cfg(not(target_arch = "wasm32"))]
+pub use usb::UsbTransport;
 pub use usb::{
-    ProbeInfo, SbaDmaData, TransportError, TransportMetrics, TunnelTransport, UsbTransport,
-    CAPTURE_IN_TRANSFERS, PID, VID,
+    ProbeInfo, SbaDmaData, TransportError, TransportMetrics, TunnelTransport, CAPTURE_IN_TRANSFERS,
+    PID, VID,
 };
 pub use wire::{CortexWire, MockCortexWire};
 

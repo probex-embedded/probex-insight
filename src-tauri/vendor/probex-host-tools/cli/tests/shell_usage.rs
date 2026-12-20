@@ -64,7 +64,7 @@ fn malformed_input_has_a_usage_exit_without_opening_usb() {
 }
 
 #[test]
-fn shell_help_continues_and_flash_refuses_elf_before_opening_usb() {
+fn shell_help_continues_and_flash_refuses_invalid_elf_before_opening_usb() {
     let binary = env!("CARGO_BIN_EXE_probex-cli");
     let mut child = Command::new(binary)
         .args(["--non-interactive", "shell"])
@@ -98,7 +98,7 @@ fn shell_help_continues_and_flash_refuses_elf_before_opening_usb() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("expects a raw binary"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid .elf image"));
 }
 
 fn run_cli(args: &[&str]) -> std::process::Output {

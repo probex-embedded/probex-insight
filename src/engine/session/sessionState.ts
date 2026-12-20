@@ -141,6 +141,8 @@ export abstract class SessionState extends RequestQueue {
       // The built-in STM32 loader drives the halted core via individual
       // engine commands. Imported DFP programming owns a separate Rust pump.
       this.programmingLoader = active && !!targetProfile(this.targetId).cortexM;
+    } else if (this.getLinkKind() === 'webusb' && (!active || targetProfile(this.targetId).cortexEngine?.builtin)) {
+      this.setWebProgramming(active);
     }
   }
 

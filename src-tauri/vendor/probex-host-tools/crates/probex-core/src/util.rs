@@ -2,12 +2,12 @@
 
 //! Small host-side utilities shared by device engines and frontends.
 
+use crate::clock::Instant;
 use std::{
     fs::File,
     io::{self, Read},
     path::Path,
     sync::mpsc,
-    time::Instant,
 };
 
 /// Progress reported by image preparation and programming engines.

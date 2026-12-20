@@ -379,6 +379,18 @@ pub enum FlashPlan {
         part: String,
         segments: Vec<FlashSegment>,
     },
+    /// Resolved algorithms and physical mappings for one AP. The daemon
+    /// rechecks every region against the uploaded image before attachment.
+    CortexRegions {
+        bindings: serde_json::Value,
+        core: String,
+        device: String,
+        security_state: Option<String>,
+        script_source: Option<String>,
+        algorithms: serde_json::Value,
+        settings: CortexFlashSettings,
+        segments: Vec<FlashSegment>,
+    },
     CortexFlm {
         flm_name: String,
         flm_bytes: Vec<u8>,
@@ -416,6 +428,7 @@ impl FlashPlan {
         match self {
             Self::RiscvXpi { segments, .. }
             | Self::RiscvCodeFlash { segments, .. }
+            | Self::CortexRegions { segments, .. }
             | Self::CortexFlm { segments, .. }
             | Self::CortexLoader { segments, .. }
             | Self::CortexDfpSequence { segments, .. }

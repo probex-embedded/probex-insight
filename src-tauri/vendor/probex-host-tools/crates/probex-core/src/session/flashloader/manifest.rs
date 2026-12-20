@@ -22,6 +22,8 @@ struct ManifestFile {
     #[serde(default)]
     program_aligned_images_direct: bool,
     #[serde(default)]
+    loader_hart_only: bool,
+    #[serde(default)]
     xpi_nor: Option<XpiNor>,
 }
 
@@ -92,6 +94,8 @@ pub struct Manifest {
     pub loader_sba_bases: Vec<u32>,
     /// Program complete sectors directly, preserving partial sectors via delta.
     pub(in crate::session) program_aligned_images_direct: bool,
+    /// The target profile permits programming with just the selected hart.
+    pub loader_hart_only: bool,
     pub max_size: u32,
     pub image_sha256: String,
     pub image_file: String,
@@ -187,6 +191,7 @@ impl Manifest {
             )?,
             loader_sba_bases: file.loader_sba_bases,
             program_aligned_images_direct: file.program_aligned_images_direct,
+            loader_hart_only: file.loader_hart_only,
             max_size: parse_u32(&file.remote_firmware.image.max_size, "max_size")?,
             image_sha256: file.remote_firmware.image.sha256.clone(),
             image_file: file.remote_firmware.image.file.clone(),
@@ -270,6 +275,7 @@ impl Manifest {
             load_address,
             loader_sba_bases: Vec::new(),
             program_aligned_images_direct: false,
+            loader_hart_only: false,
             max_size: 0x1000,
             image_sha256: image_sha256.into(),
             image_file: image_file.into(),

@@ -701,21 +701,28 @@ impl SessionEngine {
             .map_err(SessionError::from)
     }
 
-    /// XPI controller configuration and borrowed loader RAM must not race a
-    /// second CPU. Leave every declared hart stopped after a Flash operation.
-    fn prepare_flash_harts(&mut self) -> Result<(), SessionError> {
+    /// Only coordinate harts on targets with shared loader state.
+    pub(super) fn prepare_flash_harts(&mut self) -> Result<(), SessionError> {
+        if self.core_session.uses_independent_xpi() {
+            return self.use_command_hart();
+        }
         self.flash_running_harts()?;
         self.handle_control_all(false)?;
         self.use_command_hart()
     }
 
-    fn flash_running_harts(&mut self) -> Result<Vec<u32>, SessionError> {
+    pub(super) fn flash_running_harts(&mut self) -> Result<Vec<u32>, SessionError> {
         // Startup/reset can park a secondary CPU after a valid multicore
         // attach. Do not send a blocking Halt to an unavailable hart, or
         // assume it is safe to reconfigure shared Flash while it is unknown.
         let preflight = (|| -> Result<Vec<u32>, ProberError> {
             let mut running = Vec::new();
-            for hart in self.harts.clone() {
+            let harts = if self.core_session.uses_independent_xpi() {
+                vec![self.hart]
+            } else {
+                self.harts.clone()
+            };
+            for hart in harts {
                 let state = self.core_session.hart_state(hart)?;
                 if state.unavailable || state.nonexistent || state.halted == state.running {
                     return Err(ProberError::Protocol(format!(
@@ -1501,15 +1508,20 @@ impl SessionEngine {
         // 4. Execute flash via probex-core (NO locks held). The loader runs on
         //    the command hart, not on whichever hart a poll last looked at.
         self.prepare_flash_harts()?;
-        let result = self
-            .core_session
-            .flash_with_policy(
+        // Multiple sparse records can share an erase sector. Keep earlier
+        // records and unrequested bytes intact on verified XPI downloads.
+        let result = if erase && verify {
+            self.core_session
+                .flash_preserving_sectors(&image, base_addr, progress_callback)
+        } else {
+            self.core_session.flash_with_policy(
                 &image,
                 base_addr,
                 probex_core::FlashPolicy { erase, verify },
                 progress_callback,
             )
-            .map_err(SessionError::from)?;
+        }
+        .map_err(SessionError::from)?;
 
         // 5. No conversion needed: `VerifyReport` and `VerifyMismatch` are
         //    defined once, in `probex-core-client`, and `probex-core`

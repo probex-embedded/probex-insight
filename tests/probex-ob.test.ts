@@ -204,6 +204,18 @@ test('HPM load map preserves physical zero, sector edges and sparse holes, rejec
   await assert.rejects(massEraseTargetChip(client, 'hpm5100evk', () => {}), /不支持/);
 });
 
+test('HPM ELF uses physical load addresses for both XPI windows, preserving the gap', () => {
+  const elf = buildRiscvRv32gcbDemoElf();
+  elf.programHeaders = [0x90001000, 0x80001000].map((paddr, i) => ({
+    ...elf.programHeaders[0]!, type: 1, paddr, vaddr: 0x200000 + i * 4, offset: i * 4, filesz: 4,
+  }));
+  elf.header.phNum = 2;
+  const parts = extractElfFlashSegments(elf, 'hpm6750evk');
+  assert.equal(hpmImageKind(parts, 'hpm6750evk'), 'flash_xip');
+  assert.deepEqual(hpmSectors(parts, 'hpm6750evk'), [0x80001000, 0x90001000]);
+  assert.equal(parts.reduce((bytes, part) => bytes + part.data.length, 0), 8);
+});
+
 test('packaged XPI loader is pinned and a single-bit change is rejected', async () => {
   const image = readFileSync('public/loaders/hpm_xpi_flash.bin');
   assert.equal((await verifiedHpmLoader(image)).length, 4176);
@@ -242,12 +254,14 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
     targetId: string;
     segments: { address: number; name: string; data: Uint8Array }[];
     probedTotalSize: number;
+    secondarySize?: number;
+    erases?: number[];
     probedPageSize?: number;
     probedSectorSize?: number;
     progbufMethod?: boolean;
     xpiOverride?: HpmXpiFlashOptions;
   }) {
-    const bank = resolveXpiBank(options.targetId, options.segments);
+    const bank = resolveXpiBank(options.targetId, [options.segments[0]!]);
     const pageSize = options.probedPageSize ?? 256;
     const sectorSize = options.probedSectorSize ?? 4096;
     const ilm = new Uint8Array(0x50a0);
@@ -325,7 +339,7 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
           initArgs = [a0, a1, a2, a3, a4];
         } else if (pc === 24) {
           const dv = new DataView(ilm.buffer, a1, 16);
-          dv.setUint32(0, options.probedTotalSize, true);
+          dv.setUint32(0, a0 === 0x90000000 ? options.secondarySize ?? options.probedTotalSize : options.probedTotalSize, true);
           dv.setUint32(4, pageSize, true);
           dv.setUint32(8, sectorSize, true);
           dv.setUint32(12, 65536, true);
@@ -334,6 +348,7 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
             ilm[a1 + i] = nor.get(a0 + a2 + i) ?? 0xff;
           }
         } else if (pc === 6) {
+          options.erases?.push(a0 + a1);
           for (let i = 0; i < a2; i++) nor.set(a0 + a1 + i, 0xff);
         } else if (pc === 12) {
           for (let i = 0; i < a3; i++) nor.set(a0 + a1 + i, ilm[a2 + i]!);
@@ -351,6 +366,46 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
 
     const changed = await programHpmXpi(client, options.segments, () => {}, loader, options.xpiOverride);
     return { bank, changed, initArgs, calls, progbufReads, progbufWrites, memReads, memWrites, sbaReads };
+  }
+
+  const dual = [
+    { address: 0x90001004, name: 'assets', data: bytes('aabb') },
+    { address: 0x80001004, name: 'code', data: bytes('1234') },
+  ];
+  for (const id of ['hpm6300evk', 'hpm6360xpax', 'hpm6750xvmx', 'hpm6750evk', 'hpm6750evk2', 'hpm6750evkmini']) {
+    assert.equal(hpmImageKind(dual, id), 'flash_xip');
+    assert.throws(() => hpmImageKind([...dual, { ...dual[0]!, address: 0x88000000 }], id));
+  }
+  assert.throws(() => hpmImageKind(dual, 'hpm5100evk'));
+  const native = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
+  Object.defineProperty(globalThis, '__TAURI_INTERNALS__', { configurable: true, value: {
+    async invoke(cmd: string, { windows, spans }: { windows: number[][]; spans: number[][] }) {
+      assert.equal(cmd, 'plan_flash');
+      assert.deepEqual(windows, [[0x80000000, 0x1000000, 0x80000000], [0x90000000, 0x2000000, 0x90000000]]);
+      assert.deepEqual(spans, [[0x80001004, 2], [0x90001004, 2]]);
+      return spans.map(([, length], input) => ({ bank: input, input, offset: 0, length }));
+    },
+  } });
+  try {
+    const options = { targetId: 'hpm6300evk', segments: dual, probedTotalSize: 0x1000000,
+      xpiOverride: { header: 0xfcf90002 as const, opt0: 5, opt1: 0x100 } };
+    const erases: number[] = [];
+    await assert.rejects(runUnifiedFlash({ ...options, erases, secondarySize: 4096 }), /exceeds probed/);
+    assert.deepEqual(erases, []);
+    const result = await runUnifiedFlash({ ...options, erases });
+    assert.equal(result.changed, 2);
+    assert.deepEqual(erases, [0x80001000, 0x90001000]);
+    const init = result.calls.filter(c => c.pc === 0).map(c => [c.a0, c.a1, c.a2, c.a3, c.a4]);
+    const primary = [0x80000000, 0xfcf90002, 5, 0x100, 0xf3040000];
+    const secondary = [0x90000000, 0xfcf90001, 7, 0, 0xf3044000];
+    assert.deepEqual(init, [primary, secondary, primary, secondary]);
+    assert.equal(result.sbaReads, 2);
+    const only = await runUnifiedFlash({ ...options, segments: [dual[0]!] });
+    assert.deepEqual(only.initArgs, secondary);
+    assert.equal(only.calls.filter(c => c.pc === 0).length, 1);
+  } finally {
+    if (native) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', native);
+    else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
   }
 
   // HPM6750EVK: 16 MB NOR @ 0x80000000, controller 0xF3040000, header 0xFCF90001, opt0=7, opt1=0
@@ -1548,8 +1603,8 @@ test('target capability intersection follows the attached link, not a debugger m
     const caps = deviceCapabilities(id, { ...session, activeTransport: {
       ...activeTransport, idcodeOrDpidr: targetProfile(id).idcode!, rv: { ...rv, progbufMethod: true },
     } });
-    assert.equal(caps.gdbFlash, id !== 'hpm6750evk', id);
-    assert.equal(caps.gdbFlashExperimental, !['hpm5100evk', 'hpm6750evk'].includes(id), id);
+    assert.equal(caps.gdbFlash, true, id);
+    assert.equal(caps.gdbFlashExperimental, id !== 'hpm5100evk', id);
   }
   assert.equal(deviceCapabilities('hpm5151',session).canDownload,true);
   assert.equal(deviceCapabilities('hpm5100evk',session,1).canDownload,false);

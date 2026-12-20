@@ -10,12 +10,12 @@ publish.workspace = true
 [features]
 default = ["gui"]
 gui = ["probex-device-picker/gui"]
-cortex-m = ["dep:probex-cortex", "probex-cortex/bundled-catalog"]
+cortex-m = ["probex-cortex/bundled-catalog"]
 
 [dependencies]
 probex-core = { path = "../crates/probex-core" }
 probex-device-picker = { path = "../crates/probex-device-picker", default-features = false }
-probex-cortex = { path = "../crates/probex-cortex", optional = true }
+probex-cortex = { path = "../crates/probex-cortex" }
 probex-proto = { path = "../crates/probex-proto" }
 probex-symbols = { path = "../crates/probex-symbols" }
 probex-runtime = { path = "../crates/probex-runtime" }

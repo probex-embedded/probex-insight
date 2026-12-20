@@ -9,7 +9,7 @@ use super::{types::read_file, Range};
 const MAX_IMAGE: usize = 64 * 1024 * 1024;
 pub const EM_RISCV: u16 = object::elf::EM_RISCV;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Segment {
     pub region: Range,
     pub bytes: Vec<u8>,

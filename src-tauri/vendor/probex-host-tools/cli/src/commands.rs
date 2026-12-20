@@ -847,30 +847,83 @@ pub fn flash(
         }
         (None, board) => board,
     };
-    let bytes = std::fs::read(image)
-        .map_err(|error| Failure::usage(format!("{}: {error}", image.display())))?;
-    let named_elf = image
+    use probex_targets::xpi;
+    let extension = image
         .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("elf"));
-    // A raw Flash dump can contain an ELF header without the ELF file it references.
-    if bytes.starts_with(b"\x7fELF") && (named_elf || object::File::parse(bytes.as_slice()).is_ok())
-    {
-        return Err(Failure::usage(format!(
-            "{} is an ELF file; flash expects a raw binary image",
-            image.display()
-        )));
-    }
-    let wch = probex_targets::Boards::bundled()
-        .wch_program(board, target.transport, base, bytes.len())
-        .map_err(Failure::usage)?;
-    let (base, manifest) = if let Some((profile, address)) = wch {
-        (address, profile.manifest_reference().to_owned())
+        .and_then(|v| v.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let images = if matches!(extension.as_str(), "elf" | "axf" | "hex" | "ihex") {
+        use probex_cortex::image::{load_for, EM_RISCV};
+        load_for(image, 0, EM_RISCV)
+            .map_err(|e| Failure::usage(format!("invalid .{extension} image: {e}")))?
+            .into_iter()
+            .map(|s| (s.region.start, s.bytes))
+            .collect::<Vec<_>>()
     } else {
-        let bank = probex_targets::xpi::bank_for_range(board, base, bytes.len())
-            .map_err(Failure::usage)?;
-        (base, bank.config.manifest(board).map_err(Failure::usage)?)
+        let bytes = std::fs::read(image)
+            .map_err(|e| Failure::usage(format!("{}: {e}", image.display())))?;
+        // A raw backup may start with an embedded, incomplete ELF header.
+        if bytes.starts_with(b"\x7fELF") && object::File::parse(bytes.as_slice()).is_ok() {
+            return Err(Failure::usage("Use the .elf extension for an ELF image"));
+        }
+        if let Some((profile, address)) = probex_targets::Boards::bundled()
+            .wch_program(board, target.transport, base, bytes.len())
+            .map_err(Failure::usage)?
+        {
+            return flash_chunk(
+                session(held, target, true)?,
+                address,
+                &bytes,
+                verify,
+                profile.manifest_reference().to_owned(),
+                "WCH",
+            );
+        }
+        vec![(
+            u32::try_from(base).map_err(|_| Failure::usage("Flash base exceeds RV32"))?,
+            bytes,
+        )]
     };
+    let banks = xpi::banks(board).map_err(Failure::usage)?;
+    let runs = xpi::plan(&banks, &images).map_err(Failure::usage)?;
+    if !verify && runs.len() > 1 {
+        return Err(Failure::usage(
+            "Multi-segment XPI images require verification",
+        ));
+    }
     let session = session(held, target, true)?;
+    xpi::preflight(
+        &runs,
+        session.id(),
+        |bank| bank.config.manifest(board),
+        |request| session.ask(request).map_err(|e| e.message),
+    )
+    .map_err(|message| Failure {
+        exit: Exit::Refused,
+        message,
+    })?;
+    for run in runs {
+        flash_chunk(
+            session,
+            run.address.into(),
+            run.bytes,
+            verify,
+            run.bank.config.manifest(board).map_err(Failure::usage)?,
+            "XPI",
+        )?;
+    }
+    Ok(())
+}
+
+fn flash_chunk(
+    session: &mut Session,
+    base: u64,
+    bytes: &[u8],
+    verify: bool,
+    manifest: String,
+    kind: &str,
+) -> Result<(), Failure> {
     match session.ask(&IpcRequest::ConfigureFlash {
         session: session.id(),
         manifest,
@@ -888,16 +941,16 @@ pub fn flash(
             erase: true,
             progress: false,
         },
-        &bytes,
+        bytes,
     )? {
         IpcResponse::FlashResult { verify_report, .. } => verify_report,
         other => return Err(output::unexpected("flash", &other)),
     };
 
-    if wch.is_some() && verify && report.as_ref().is_none_or(|r| r.total_bytes != bytes.len()) {
+    if verify && report.as_ref().is_none_or(|r| r.total_bytes != bytes.len()) {
         return Err(Failure {
             exit: crate::exit::Exit::Refused,
-            message: "missing or incomplete WCH flash verification".into(),
+            message: format!("missing or incomplete {kind} flash verification"),
         });
     }
     match report {
@@ -1319,6 +1372,121 @@ mod scripted {
             },
         )
         .expect("rtt read");
+    }
+
+    #[test]
+    fn xpi_hex_probes_both_before_erase_and_selects_each_controller() {
+        use std::sync::{Arc, Mutex};
+        let image = std::env::temp_dir().join(format!("probex-dual-{}.hex", std::process::id()));
+        // Deliberately place XPI1 first. There is no payload in the gap.
+        std::fs::write(
+            &image,
+            ":0200000490006A\n:01100000BB34\n:0200000480007A\n:01100000AA45\n:00000001FF\n",
+        )
+        .unwrap();
+        for available in [false, true] {
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let events = trace.clone();
+            let client = RuntimeClient::with_responder(move |request, bulk| {
+                let mut events = events.lock().unwrap();
+                match request {
+                    IpcRequest::Attach { config, .. } => IpcResponse::Opened {
+                        opened: SessionOpened {
+                            wch: None,
+                            session: SessionId(5),
+                            transport: TransportType::Jtag4Wire,
+                            clock_hz: config.clock_hz,
+                        },
+                    },
+                    IpcRequest::Detach { .. } => IpcResponse::Ok,
+                    IpcRequest::ConfigureFlash { manifest, .. } => {
+                        let v: serde_json::Value = serde_json::from_str(manifest).unwrap();
+                        let addr = if v["xpi_nor"]["controller_base"] == "0xf3040000" {
+                            0x80000000u64
+                        } else {
+                            assert_eq!(v["xpi_nor"]["controller_base"], "0xf3044000");
+                            0x90000000
+                        };
+                        events.push(("select", addr));
+                        IpcResponse::Ok
+                    }
+                    IpcRequest::FlashGeometry { .. } => {
+                        let addr = events.last().unwrap().1;
+                        events.push(("probe", addr));
+                        IpcResponse::Geometry {
+                            geometry: probex_proto::FlashGeometry {
+                                total_size: if !available && addr == 0x90000000 {
+                                    4096
+                                } else {
+                                    0x1000000
+                                },
+                                page_size: 256,
+                                sector_size: 4096,
+                                block_size: 65536,
+                                jedec_id: None,
+                                jedec_continuations: None,
+                                sfdp: None,
+                                legacy_id: None,
+                                uid_read_valid: None,
+                            },
+                        }
+                    }
+                    IpcRequest::Flash {
+                        base_addr,
+                        verify,
+                        erase,
+                        ..
+                    } => {
+                        assert!(*verify && *erase);
+                        assert_eq!(
+                            bulk,
+                            if *base_addr == 0x80001000 {
+                                &[0xaa]
+                            } else {
+                                &[0xbb]
+                            }
+                        );
+                        events.push(("write", *base_addr));
+                        IpcResponse::FlashResult {
+                            timings: None,
+                            verify_report: Some(VerifyReport {
+                                total_bytes: bulk.len(),
+                                mismatches: vec![],
+                            }),
+                        }
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                }
+            });
+            let target = Target::new(
+                "test-probe".into(),
+                0,
+                8_000_000,
+                TransportType::Jtag4Wire,
+                false,
+            )
+            .with_client(client);
+            let result = super::flash(&target, &mut None, &image, 0, true, "hpm6300evk");
+            let mut expected = vec![
+                ("select", 0x80000000),
+                ("probe", 0x80000000),
+                ("select", 0x90000000),
+                ("probe", 0x90000000),
+            ];
+            if available {
+                result.unwrap();
+                expected.extend([
+                    ("select", 0x80000000),
+                    ("write", 0x80001000),
+                    ("select", 0x90000000),
+                    ("write", 0x90001000),
+                ]);
+            } else {
+                assert!(result.unwrap_err().message.contains("xpi1"));
+            }
+            assert_eq!(*trace.lock().unwrap(), expected);
+        }
+        std::fs::remove_file(image).unwrap();
     }
 
     #[test]

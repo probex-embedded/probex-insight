@@ -2,7 +2,7 @@
 
 //! Cortex-M DFP/FLM flash planning, chunked upload, and post-flash RTT capture.
 
-use probex_proto::{FlashOutcome, FlashPlan, FlashSegment, IpcRequest, IpcResponse, SessionId};
+use probex_proto::{FlashOutcome, FlashPlan, IpcRequest, IpcResponse, SessionId};
 use serde_json::{json, Value};
 
 use super::reset_and_run_after_flash;
@@ -134,88 +134,13 @@ fn capture_rtt_after_flash(
 fn build_cortex_plan(
     profile: &probex_cortex::profile::Profile,
     image_path: &std::path::Path,
-    mut settings: probex_cortex::programmer::Settings,
+    settings: probex_cortex::programmer::Settings,
     address: Option<u32>,
     bank: Option<u32>,
 ) -> Result<(FlashPlan, Vec<Vec<u8>>), ToolError> {
-    use probex_proto::{CortexFlashLink, CortexFlashSettings};
-
-    let method = profile
-        .flash_method(&mut settings, bank)
-        .map_err(ToolError::invalid_params)?;
-    let default_base = match &method {
-        probex_cortex::programmer::FlashMethod::Flm(_, bank) => bank.start,
-        probex_cortex::programmer::FlashMethod::Sequence(region) => region.region.start,
-    };
-    let image = probex_cortex::image::load(image_path, address.unwrap_or(default_base), 0)
-        .map_err(|error| ToolError::invalid_params(format!("Cortex-M image: {error}")))?;
-    if image.is_empty() {
-        return Err(ToolError::invalid_params("Cortex-M image cannot be empty"));
-    }
-    let segments: Vec<_> = image
-        .iter()
-        .map(|segment| FlashSegment {
-            address: u64::from(segment.region.start),
-            length: segment.region.size as u64,
-            erase: true,
-        })
-        .collect();
-    let payloads: Vec<Vec<u8>> = image.into_iter().map(|segment| segment.bytes).collect();
-    let link = match settings.link {
-        probex_cortex::programmer::ArmLink::Swd => CortexFlashLink::Swd,
-        probex_cortex::programmer::ArmLink::Jtag { .. } => CortexFlashLink::Jtag,
-    };
-    let proto_settings = CortexFlashSettings {
-        clock_hz: settings.clock_hz,
-        cpu_hz: settings.cpu_hz,
-        ap: settings.ap,
-        ram: settings.ram.map(|range| probex_proto::AddressRange {
-            start: u64::from(range.start),
-            end: range.end(),
-        }),
-        stack_bytes: settings.stack_bytes,
-        link,
-        bypass_ir_bits: match settings.link {
-            probex_cortex::programmer::ArmLink::Jtag { bypass_ir_bits } => bypass_ir_bits,
-            probex_cortex::programmer::ArmLink::Swd => 0,
-        },
-    };
-    let plan = match method {
-        probex_cortex::programmer::FlashMethod::Flm(loader, bank) => FlashPlan::CortexLoader {
-            loader: serde_json::to_value(loader).unwrap_or_default(),
-            bank: serde_json::to_value(bank).unwrap_or_default(),
-            settings: proto_settings,
-            segments,
-        },
-        probex_cortex::programmer::FlashMethod::Sequence(region) => {
-            let script = settings.script.as_ref().ok_or_else(|| {
-                ToolError::runtime(
-                    "invalid_params",
-                    "DFP sequence flashing requires an initialization script",
-                    None,
-                )
-            })?;
-            let algorithms = settings
-                .dfp_inputs
-                .algorithms
-                .iter()
-                .map(|(name, loader)| {
-                    (
-                        name.clone(),
-                        serde_json::to_value(loader).unwrap_or_default(),
-                    )
-                })
-                .collect();
-            FlashPlan::CortexSequence {
-                script_source: script.source.clone(),
-                dfp_flash: serde_json::to_value(region).unwrap_or_default(),
-                algorithms,
-                settings: proto_settings,
-                segments,
-            }
-        }
-    };
-    Ok((plan, payloads))
+    profile
+        .daemon_plan(settings, image_path, address, bank)
+        .map_err(ToolError::invalid_params)
 }
 
 fn daemon_cortex_flash(

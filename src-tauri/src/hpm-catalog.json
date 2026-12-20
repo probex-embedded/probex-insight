@@ -1633,6 +1633,15 @@
         "header": 4244176897,
         "opt0": 7,
         "opt1": 0
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []
@@ -1676,6 +1685,15 @@
         "flashBase": 2147483648,
         "length": 16777216,
         "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
         "header": 4244176897,
         "opt0": 7,
         "opt1": 0
@@ -1725,6 +1743,15 @@
         "header": 4244176897,
         "opt0": 7,
         "opt1": 0
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []
@@ -1768,6 +1795,15 @@
         "flashBase": 2147483648,
         "length": 16777216,
         "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
         "header": 4244176897,
         "opt0": 7,
         "opt1": 0
@@ -1817,6 +1853,15 @@
         "header": 4244176897,
         "opt0": 7,
         "opt1": 0
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []
@@ -1860,6 +1905,15 @@
         "flashBase": 2147483648,
         "length": 16777216,
         "controllerBase": 4077125632,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
         "header": 4244176897,
         "opt0": 7,
         "opt1": 0
@@ -1909,6 +1963,15 @@
         "header": 4244176897,
         "opt0": 7,
         "opt1": 0
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []
@@ -1955,6 +2018,15 @@
         "header": 4244176897,
         "opt0": 7,
         "opt1": 0
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": [
@@ -1970,6 +2042,15 @@
             "flashBase": 2147483648,
             "length": 16777216,
             "controllerBase": 4077125632,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
+          },
+          {
+            "name": "xpi1",
+            "flashBase": 2415919104,
+            "length": 33554432,
+            "controllerBase": 4077142016,
             "header": 4244176897,
             "opt0": 7,
             "opt1": 0
@@ -2020,6 +2101,15 @@
         "header": 4244176898,
         "opt0": 7,
         "opt1": 4096
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []
@@ -2066,6 +2156,15 @@
         "header": 4244176898,
         "opt0": 7,
         "opt1": 4096
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []
@@ -2570,6 +2669,15 @@
         "header": 4244176898,
         "opt0": 7,
         "opt1": 270
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []
@@ -2654,6 +2762,15 @@
         "header": 4244176898,
         "opt0": 7,
         "opt1": 14
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []
@@ -2738,6 +2855,15 @@
         "header": 4244176898,
         "opt0": 7,
         "opt1": 270
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []
@@ -2822,6 +2948,15 @@
         "header": 4244176897,
         "opt0": 7,
         "opt1": 0
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": [
@@ -2837,6 +2972,15 @@
             "flashBase": 2147483648,
             "length": 33554432,
             "controllerBase": 4077125632,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
+          },
+          {
+            "name": "xpi1",
+            "flashBase": 2415919104,
+            "length": 33554432,
+            "controllerBase": 4077142016,
             "header": 4244176897,
             "opt0": 7,
             "opt1": 0
@@ -2858,6 +3002,15 @@
             "header": 4244176897,
             "opt0": 7,
             "opt1": 0
+          },
+          {
+            "name": "xpi1",
+            "flashBase": 2415919104,
+            "length": 33554432,
+            "controllerBase": 4077142016,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
           }
         ]
       },
@@ -2873,6 +3026,15 @@
             "flashBase": 2147483648,
             "length": 16777216,
             "controllerBase": 4077125632,
+            "header": 4244176897,
+            "opt0": 7,
+            "opt1": 0
+          },
+          {
+            "name": "xpi1",
+            "flashBase": 2415919104,
+            "length": 33554432,
+            "controllerBase": 4077142016,
             "header": 4244176897,
             "opt0": 7,
             "opt1": 0
@@ -2961,6 +3123,15 @@
         "header": 4244176898,
         "opt0": 7,
         "opt1": 4110
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []
@@ -3045,6 +3216,15 @@
         "header": 4244176898,
         "opt0": 7,
         "opt1": 4110
+      },
+      {
+        "name": "xpi1",
+        "flashBase": 2415919104,
+        "length": 33554432,
+        "controllerBase": 4077142016,
+        "header": 4244176897,
+        "opt0": 7,
+        "opt1": 0
       }
     ],
     "boards": []

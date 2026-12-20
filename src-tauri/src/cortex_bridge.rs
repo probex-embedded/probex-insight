@@ -6,6 +6,7 @@
 //! frame request; only one request can be in flight because the engine's
 //! methods are synchronous.
 
+use probex_core::clock::{sleep, Instant};
 use probex_core::{
     ArmCoreRegBatchResult, ArmCoreRegItemResult, ArmCoreRegOp, ArmCoreStatus, ArmDapBatchFailure,
     ArmDapBatchItem, ArmDapBatchOp, ArmDapBatchResult, ArmDapBatchTransport, ArmDapTransferResult,
@@ -13,7 +14,7 @@ use probex_core::{
     CortexWire, FirmwareStatus, ProberError,
 };
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const TUNNEL_CONTROL: u8 = 0x00;
 const TUNNEL_ARM: u8 = 0x03;
@@ -404,7 +405,7 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
                     "DAP power-up timed out (CTRL/STAT={ctrl_stat:#010x})"
                 )));
             }
-            std::thread::sleep(Duration::from_millis(2));
+            sleep(Duration::from_millis(2));
         }
     }
 
@@ -525,7 +526,7 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
                     Err(protocol("timed out waiting for ARM core halt"))
                 };
             }
-            std::thread::sleep(Duration::from_millis(1));
+            sleep(Duration::from_millis(1));
         }
     }
 
@@ -565,7 +566,7 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
                 if Instant::now() >= deadline {
                     return Err(protocol("timed out waiting for ARM single-step completion"));
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                sleep(Duration::from_millis(1));
             }
         }
         self.core_status(clock_hz, ap)

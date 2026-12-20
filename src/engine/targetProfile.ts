@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import catalog from '../../src-tauri/src/hpm-catalog.json';
 import { findChipById, LEGACY_CHIP_ALIASES } from './chipDatabase';
-import { importedCortexTarget } from './cortexPackRegistry';
+import { automaticBanks, BUILTIN_CORTEX, importedCortexTarget } from './cortexPackRegistry';
 
 export const xpiReferenceTarget = 'hpm5100evk';
 export type XpiBankConfig = {
@@ -26,6 +26,9 @@ export type CortexMProfile = {
 };
 export type CortexEngineProfile = {
   packId: string;
+  builtin: boolean;
+  autoBanks?: ReturnType<typeof automaticBanks>;
+  flashBank?: { name: string; start: number; size: number | null; jtagBypassIrBits?: number };
   deviceName: string;
   vendor: string;
   core: string;
@@ -158,6 +161,9 @@ export function targetProfile(chip = ''): TargetProfile {
     return {
       cortexEngine: {
         packId,
+        builtin: packId === BUILTIN_CORTEX,
+        flashBank: imported.flashBank,
+        autoBanks: imported.autoFlash ? automaticBanks(device, imported.securityState) : undefined,
         deviceName: device.name,
         vendor: device.vendor,
         core: device.core,

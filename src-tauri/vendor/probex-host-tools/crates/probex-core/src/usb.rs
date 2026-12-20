@@ -5,12 +5,17 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "linux"))]
+#[cfg(not(target_arch = "wasm32"))]
 use nusb::io::EndpointRead;
+#[cfg(not(target_arch = "wasm32"))]
 use nusb::io::EndpointWrite;
+#[cfg(not(target_arch = "wasm32"))]
 use nusb::transfer::{Bulk, In, Out};
+#[cfg(not(target_arch = "wasm32"))]
 use nusb::MaybeFuture;
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::probes::{resolve_probe, ResolvedProbe};
 use thiserror::Error;
 
@@ -358,6 +363,7 @@ pub struct TransportMetrics {
     pub usb_read_seconds_max: f64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct UsbTransport {
     #[cfg(target_os = "linux")]
     reader: resident::ResidentIn,
@@ -374,13 +380,16 @@ pub struct UsbTransport {
     pub metrics: TransportMetrics,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod primitive_reads;
 #[cfg(target_os = "linux")]
 mod resident;
+#[cfg(not(target_arch = "wasm32"))]
 mod scan_window;
 #[cfg(feature = "usb-stop-trace")]
 mod stop_trace;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl UsbTransport {
     pub fn open(probe_id: &str, timeout: Duration) -> Result<Self, TransportError> {
         let resolved = resolve_probe(probe_id)?;
@@ -852,6 +861,7 @@ impl UsbTransport {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TunnelTransport for UsbTransport {
     fn hello_options(&self) -> u8 {
         // EndpointRead retains unread bytes across frame reads.

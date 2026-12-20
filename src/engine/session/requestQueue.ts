@@ -8,6 +8,7 @@ import {
   formatHexPreview,
   isSessionFaultFrame,
   ProbeXArmOp,
+  ProbeXControlOp,
   ProbeXFlags,
   ProbeXFrame,
   ProbeXRiscvOp,
@@ -47,6 +48,28 @@ export abstract class RequestQueue {
   protected transport: IProbeXFrameTransport;
   protected callbacks: ProbeXClientCallbacks;
   private nextTag = 1;
+  private webProgramming = false;
+
+  protected setWebProgramming(active: boolean) {
+    if (active && (this.webProgramming || this.pending.size || this.session?.activeTransport || this.session?.streaming))
+      throw Error('WebUSB is busy');
+    this.webProgramming = active;
+  }
+
+  async cortexExchange(tunnel: number, opcode: number, body: Uint8Array, timeout: number) {
+    if (!this.webProgramming || this.transport.linkKind !== 'webusb' || this.pending.size ||
+        (tunnel !== ProbeXTunnel.ArmCoreSight && !(tunnel === ProbeXTunnel.Control && opcode === ProbeXControlOp.RELEASE)))
+      throw Error('Cortex-M programming lease required');
+    try {
+      const frame = await this.sendRequest(tunnel, opcode, body, 0, timeout);
+      return { status: frame.aux, body: frame.payload };
+    } catch (error) {
+      // DAP batch failures can include partial receipts. Forward them intact.
+      if (error instanceof ProbeXResponseError && error.frame.aux !== 0)
+        return { status: error.frame.aux, body: error.frame.payload };
+      throw error;
+    }
+  }
   private pending = new Map<number, PendingReq>();
   protected session: ProbeXDiscoveredSession | null = null;
   abstract getActiveStreamTag(): number | null;
@@ -94,6 +117,11 @@ export abstract class RequestQueue {
     aux = 0,
     timeoutMs = 3500
   ): Promise<ProbeXFrame> {
+    if (this.webProgramming) throw Error('Cortex-M programming in progress');
+    return this.sendRequest(tunnelId, opcode, payload, aux, timeoutMs);
+  }
+
+  private async sendRequest(tunnelId: number, opcode: number, payload: Uint8Array, aux: number, timeoutMs: number) {
     if (!this.transport.isOpen()) {
       throw new Error('ProbeX V2.0 session is not connected');
     }

@@ -1472,7 +1472,8 @@ impl RuntimeService {
         #[cfg(not(feature = "cortex-flash"))]
         if matches!(
             committed.plan,
-            FlashPlan::CortexFlm { .. }
+            FlashPlan::CortexRegions { .. }
+                | FlashPlan::CortexFlm { .. }
                 | FlashPlan::CortexLoader { .. }
                 | FlashPlan::CortexDfpSequence { .. }
                 | FlashPlan::CortexSequence { .. }
@@ -1549,7 +1550,8 @@ impl RuntimeService {
                     }
                 }
             }
-            FlashPlan::CortexFlm { .. }
+            FlashPlan::CortexRegions { .. }
+            | FlashPlan::CortexFlm { .. }
             | FlashPlan::CortexLoader { .. }
             | FlashPlan::CortexDfpSequence { .. }
             | FlashPlan::CortexSequence { .. } => {

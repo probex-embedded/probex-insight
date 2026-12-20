@@ -371,12 +371,12 @@ enum Command {
     ///
     /// Selects XPI or WCH code flash by device or board. Specify --base for WCH.
     Flash {
-        /// Raw binary image. Cortex-M also accepts ELF and Intel HEX.
+        /// Raw binary image. HPM XPI and Cortex-M also accept ELF and Intel HEX.
         image: PathBuf,
         /// Hexadecimal image start address. Defaults to 0x80000000.
         #[arg(long)]
         base: Option<String>,
-        /// Program without reading back.
+        /// Program without reading back (single contiguous image only).
         #[arg(long)]
         no_verify: bool,
         /// Target board profile for SDK XPI settings when --device is omitted.

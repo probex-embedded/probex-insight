@@ -2,7 +2,7 @@
 // Product boundary. Keep the protocol, file parsers and device library reusable.
 import { CHIP_DATABASE, resolveChipId } from './chipDatabase';
 import { targetProfile } from './targetProfile';
-import { importedCortexTarget } from './cortexPackRegistry';
+import { automaticBanks, importedCortexTarget } from './cortexPackRegistry';
 import { ProbeXDebugTransportKind as Link, ProbeXTunnel, ProbeXControlOp } from './probexProtocol';
 import type { ParsedElfImage } from '../types/debugger';
 
@@ -39,7 +39,8 @@ export function supportedTarget(chip: string | undefined) {
   const imported = importedCortexTarget(chip);
   if (imported) {
     const device = imported.device;
-    const bank = device.banks.find((item) => item.default) ?? device.banks[0];
+    const banks = imported.autoFlash ? automaticBanks(device, imported.securityState) : device.banks;
+    const bank = imported.flashBank ?? banks.find((item) => item.default) ?? banks[0];
     return {
       id: imported.id,
       vendor: device.vendor,

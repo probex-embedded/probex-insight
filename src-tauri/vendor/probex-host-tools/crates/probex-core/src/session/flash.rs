@@ -283,6 +283,13 @@ impl Session {
         Ok(())
     }
 
+    /// HPM6300/6700 XPI0 and XPI1 use the selected hart's local loader RAM.
+    pub fn uses_independent_xpi(&self) -> bool {
+        self.flash_loader
+            .as_ref()
+            .is_some_and(|l| l.manifest().loader_hart_only)
+    }
+
     /// Install the target-side flashloader this session programs with.
     ///
     /// The loader is target-specific - it is a blob plus a manifest naming the

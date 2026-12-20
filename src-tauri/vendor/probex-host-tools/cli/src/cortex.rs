@@ -12,9 +12,7 @@ use probex_cortex::{
     profile::{self, Profile},
     programmer::{ArmLink, Progress},
 };
-use probex_proto::{
-    CortexFlashLink, CortexFlashSettings, FlashOutcome, FlashPlan, FlashSegment, SessionId,
-};
+use probex_proto::{FlashOutcome, FlashPlan, SessionId};
 use probex_runtime::{CoreControl, CoreControlResult, DebugTarget, RuntimeClient};
 
 use session_features::SessionFeatures;
@@ -191,83 +189,14 @@ pub(super) fn run(cli: &Cli, link: ArmLink) -> Result<(), Failure> {
 
 fn daemon_cortex_plan(
     profile: &Profile,
-    mut settings: probex_cortex::programmer::Settings,
+    settings: probex_cortex::programmer::Settings,
     image_path: std::path::PathBuf,
     address: Option<u32>,
     bank: Option<u32>,
 ) -> Result<(FlashPlan, Vec<Vec<u8>>), Failure> {
-    let method = profile
-        .flash_method(&mut settings, bank)
-        .map_err(Failure::usage)?;
-    let default_base = match &method {
-        probex_cortex::programmer::FlashMethod::Flm(_, bank) => bank.start,
-        probex_cortex::programmer::FlashMethod::Sequence(region) => region.region.start,
-    };
-    let image = probex_cortex::image::load(&image_path, address.unwrap_or(default_base), 0)
-        .map_err(Failure::usage)?;
-    if image.is_empty() {
-        return Err(Failure::usage("Cortex-M image cannot be empty"));
-    }
-    let segments = image
-        .iter()
-        .map(|segment| FlashSegment {
-            address: u64::from(segment.region.start),
-            length: segment.region.size as u64,
-            erase: true,
-        })
-        .collect();
-    let payloads = image.into_iter().map(|segment| segment.bytes).collect();
-    let proto_settings = CortexFlashSettings {
-        clock_hz: settings.clock_hz,
-        cpu_hz: settings.cpu_hz,
-        ap: settings.ap,
-        ram: settings.ram.map(|range| probex_proto::AddressRange {
-            start: u64::from(range.start),
-            end: range.end(),
-        }),
-        stack_bytes: settings.stack_bytes,
-        link: match settings.link {
-            ArmLink::Swd => CortexFlashLink::Swd,
-            ArmLink::Jtag { .. } => CortexFlashLink::Jtag,
-        },
-        bypass_ir_bits: match settings.link {
-            ArmLink::Jtag { bypass_ir_bits } => bypass_ir_bits,
-            ArmLink::Swd => 0,
-        },
-    };
-    let plan = match method {
-        probex_cortex::programmer::FlashMethod::Flm(loader, bank) => FlashPlan::CortexLoader {
-            loader: serde_json::to_value(loader).unwrap_or_default(),
-            bank: serde_json::to_value(bank).unwrap_or_default(),
-            settings: proto_settings,
-            segments,
-        },
-        probex_cortex::programmer::FlashMethod::Sequence(region) => {
-            let script = settings
-                .script
-                .as_ref()
-                .ok_or_else(|| Failure::usage("DFP sequence flashing requires a script"))?;
-            let algorithms = settings
-                .dfp_inputs
-                .algorithms
-                .iter()
-                .map(|(name, loader)| {
-                    (
-                        name.clone(),
-                        serde_json::to_value(loader).unwrap_or_default(),
-                    )
-                })
-                .collect();
-            FlashPlan::CortexSequence {
-                script_source: script.source.clone(),
-                dfp_flash: serde_json::to_value(region).unwrap_or_default(),
-                algorithms,
-                settings: proto_settings,
-                segments,
-            }
-        }
-    };
-    Ok((plan, payloads))
+    profile
+        .daemon_plan(settings, &image_path, address, bank)
+        .map_err(Failure::usage)
 }
 
 fn check_command(command: &Command) -> Result<(), Failure> {

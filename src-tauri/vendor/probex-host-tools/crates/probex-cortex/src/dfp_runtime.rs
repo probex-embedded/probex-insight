@@ -258,6 +258,11 @@ impl ScriptHost<'_, '_> {
             answer,
             deadline: started + wait,
         }));
+        // The browser host suspends the reporting call until the user answers.
+        // std's blocking channel waits are unavailable on wasm32-unknown-unknown.
+        #[cfg(target_arch = "wasm32")]
+        let result = response.try_recv();
+        #[cfg(not(target_arch = "wasm32"))]
         let result = response.recv_timeout(wait);
         let elapsed = started.elapsed();
         self.interaction_time += elapsed;

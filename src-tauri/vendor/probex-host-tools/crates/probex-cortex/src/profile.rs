@@ -2,13 +2,66 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::programmer::batch::{self, Binding};
 use crate::types::Bank;
+
 use crate::{
     catalog::{Catalog, Device},
     image,
     programmer::{self, ArmLink, DfpInputs, FlashMethod, Progress, Settings},
 };
 use probex_script::Script;
+
+fn auto_region(name: &str) -> bool {
+    let label = name.to_ascii_uppercase();
+    ![
+        "OTP", "OPTION", "FUSE", "NON_MAIN", "NONMAIN", "CONFIG", "_CONF.", "_CONF_", "_OPT.",
+        "_OPT_", "UCB", "_OB.", "_OB_", "SECURITY", "USER_ROW", "USERROW",
+    ]
+    .iter()
+    .any(|value| label.contains(value))
+}
+
+impl Device {
+    pub fn auto_bank(&self, bank: &Bank) -> bool {
+        if bank.is_external_flash() || !auto_region(&bank.name) {
+            return false;
+        }
+        // The K32L3 DFP lists both processors' program memories on each AP.
+        if self.name.starts_with("K32L3A60") {
+            return matches!(
+                (self.processor.as_deref(), bank.start),
+                (Some("cm4"), 0) | (Some("cm0plus"), 0x0100_0000)
+            );
+        }
+        true
+    }
+
+    pub fn physical_start(&self, address: u32) -> u32 {
+        for &(window, backing) in &self.flash_aliases {
+            if address >= window.start && u64::from(address) < window.end() {
+                return backing + (address - window.start);
+            }
+        }
+        // The KW36 DFP lists the FlexNVM alias as a second FLM without
+        // a memory alias attribute. Program Flash is independent of both.
+        if self.name.starts_with("MKW36")
+            && address == 0x0004_0000
+            && self
+                .banks
+                .iter()
+                .any(|b| b.start == address && b.name.contains("D256Alias"))
+        {
+            return 0x1000_0000;
+        }
+        // XMC4000 names cached and uncached views IROM1 and IROM2
+        // without an alias attribute.
+        if self.name.starts_with("XMC4") && address == 0x0c00_0000 {
+            return 0x0800_0000;
+        }
+        address
+    }
+}
 
 fn selected_catalog(pack: Option<&Path>) -> Result<Catalog, String> {
     match pack {
@@ -40,7 +93,7 @@ pub fn list_devices(pack: Option<&Path>, mut out: impl std::io::Write) -> Result
 }
 
 pub struct Profile {
-    catalog: Catalog,
+    catalog: std::sync::Arc<Catalog>,
     index: usize,
 }
 
@@ -84,6 +137,37 @@ impl Profile {
                 "Cortex-M part {part} has multiple profiles. Select --vendor, --processor or a specific --dfp."
             ));
         }
+        Ok(Self {
+            catalog: catalog.into(),
+            index,
+        })
+    }
+
+    /// Resolve the exact processor selected from the built-in Flash catalog.
+    /// Inventory-only aliases can share the same part and AP with a loader.
+    #[cfg(feature = "bundled-catalog")]
+    pub fn bundled_flash(
+        part: &str,
+        vendor: &str,
+        core: &str,
+        processor: Option<&str>,
+        ap: u8,
+    ) -> Result<Self, String> {
+        let catalog = Catalog::bundled_shared();
+        let mut matches = catalog.devices.iter().enumerate().filter(|(_, d)| {
+            !d.banks.is_empty()
+                && d.name == part
+                && d.vendor == vendor
+                && d.core == core
+                && d.processor.as_deref() == processor
+                && d.ap == ap
+        });
+        let (index, _) = matches
+            .next()
+            .ok_or("Unknown built-in Cortex-M Flash target")?;
+        if matches.next().is_some() {
+            return Err("Ambiguous built-in Cortex-M Flash target".into());
+        }
         Ok(Self { catalog, index })
     }
 
@@ -92,7 +176,7 @@ impl Profile {
     }
 
     pub fn default_bank(&self, address: Option<u32>, link: ArmLink) -> Result<&Bank, String> {
-        self.select_bank(address, link, None)
+        self.select_bank(address, link, None, None)
     }
 
     fn select_bank(
@@ -100,12 +184,14 @@ impl Profile {
         address: Option<u32>,
         link: ArmLink,
         state: Option<programmer::CortexSecurityState>,
+        name: Option<&str>,
     ) -> Result<&Bank, String> {
         let suitable = |bank: &&Bank| {
             (match link {
                 ArmLink::Swd => true,
                 ArmLink::Jtag { bypass_ir_bits } => bank.supports_jtag_flash(bypass_ir_bits),
             }) && address.is_none_or(|base| base == bank.start)
+                && name.is_none_or(|wanted| wanted == bank.name)
         };
         let matching: Vec<&Bank> = self.device().banks.iter().filter(suitable).collect();
         let Some(first) = matching.first() else {
@@ -175,10 +261,7 @@ impl Profile {
         bank_base: Option<u32>,
     ) -> Result<FlashMethod, String> {
         let device = self.device();
-        let needs_sequence = settings.script.as_ref().is_some_and(|script| {
-            script.has("DfpFlashEraseSetup") || script.has("DfpFlashProgramSetup")
-        });
-        if needs_sequence {
+        if settings.uses_dfp_flash() {
             let matching: Vec<_> = device
                 .dfp_flash
                 .iter()
@@ -228,11 +311,187 @@ impl Profile {
                 .collect();
             return Ok(FlashMethod::Sequence(flash.clone()));
         }
-        let bank = self.select_bank(bank_base, settings.link, settings.security_state)?;
+        self.flm_method(settings, bank_base, None)
+    }
+
+    /// Several external Flash devices can occupy exactly the same address.
+    /// Always resolve the requested name against the original catalog bank.
+    pub fn flm_method(
+        &self,
+        settings: &mut Settings,
+        bank_base: Option<u32>,
+        name: Option<&str>,
+    ) -> Result<FlashMethod, String> {
+        let bank = self.select_bank(bank_base, settings.link, settings.security_state, name)?;
         let loader = self.catalog.loader(bank)?;
         settings.ram = bank.ram;
         settings.stack_bytes = programmer::default_stack(&loader, bank.ram);
         Ok(FlashMethod::Flm(loader, bank.clone()))
+    }
+
+    /// A base locks the transaction to one algorithm. Otherwise use only
+    /// compatible algorithms touched by the image (all for GDB's map).
+    pub fn bindings(
+        &self,
+        settings: &mut Settings,
+        base: Option<u32>,
+        name: Option<&str>,
+        image: Option<&[image::Segment]>,
+    ) -> Result<Vec<Binding>, String> {
+        let device = self.device();
+        let sequence = settings.uses_dfp_flash();
+        let bind = |method, settings: &Settings| {
+            let mut binding = Binding::new(method, settings);
+            binding.physical_start = device.physical_start(binding.physical_start);
+            binding
+                .work_exclusions
+                .extend_from_slice(&device.flash_regions);
+            binding
+                .work_exclusions
+                .extend(device.flash_aliases.iter().map(|&(view, _)| view));
+            binding
+        };
+        if let Some(base) = base {
+            let method = if sequence || name.is_none() {
+                self.flash_method(settings, Some(base))?
+            } else {
+                self.flm_method(settings, Some(base), name)?
+            };
+            return Ok(vec![bind(method, settings)]);
+        }
+        let touched = |start: u32, size: Option<u32>| {
+            image.is_none_or(|pieces| {
+                pieces.iter().any(|s| {
+                    s.region.end() > u64::from(start)
+                        && size.is_none_or(|len| {
+                            u64::from(s.region.start) < u64::from(start) + u64::from(len)
+                        })
+                })
+            })
+        };
+        let state = settings.security_state;
+        let compatible =
+            |ownership| programmer::flash_ownership_matches(ownership, state, Some(&device.core));
+        let mut selected = Vec::new();
+        if sequence {
+            for flash in &device.dfp_flash {
+                if compatible(flash.ownership)
+                    && touched(flash.region.start, Some(flash.region.size))
+                    && auto_region(&flash.name)
+                {
+                    let method = self.flash_method(settings, Some(flash.region.start))?;
+                    selected.push(bind(method, settings));
+                }
+            }
+        } else {
+            for bank in &device.banks {
+                if !compatible(bank.ownership) || !touched(bank.start, bank.size) {
+                    continue;
+                }
+                if let ArmLink::Jtag { bypass_ir_bits } = settings.link {
+                    if !bank.supports_jtag_flash(bypass_ir_bits) {
+                        continue;
+                    }
+                }
+                if !device.auto_bank(bank) {
+                    if image.is_none() {
+                        continue;
+                    }
+                    return Err(format!(
+                        "Select the board or Flash algorithm explicitly for {}",
+                        bank.name
+                    ));
+                }
+                let method = self.flm_method(settings, Some(bank.start), Some(&bank.name))?;
+                selected.push(bind(method, settings));
+            }
+        }
+        if selected.is_empty() {
+            return Err(
+                "No compatible Flash bank for the image and selected security state".into(),
+            );
+        }
+        Ok(selected)
+    }
+
+    fn resolve_image(
+        &self,
+        settings: &mut Settings,
+        path: &Path,
+        address: Option<u32>,
+        bank: Option<u32>,
+    ) -> Result<(Vec<Binding>, Vec<image::Segment>), String> {
+        let base = match address.or(bank) {
+            Some(base) => base,
+            None if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("bin")) =>
+            {
+                match self.flash_method(settings, None)? {
+                    FlashMethod::Flm(_, bank) => bank.start,
+                    FlashMethod::Sequence(f) => f.region.start,
+                }
+            }
+            None => 0,
+        };
+        let image = image::load(path, base, 0)?;
+        if image.is_empty() {
+            return Err("Cortex-M image cannot be empty".into());
+        }
+        settings.dfp_inputs.image = Some(path.to_owned());
+        let bindings = self.bindings(settings, bank, None, Some(&image))?;
+        Ok((bindings, image))
+    }
+
+    pub fn daemon_plan(
+        &self,
+        mut settings: Settings,
+        path: &Path,
+        address: Option<u32>,
+        bank: Option<u32>,
+    ) -> Result<(probex_proto::FlashPlan, Vec<Vec<u8>>), String> {
+        use probex_proto::{CortexFlashLink, CortexFlashSettings, FlashPlan, FlashSegment};
+        let (bindings, image) = self.resolve_image(&mut settings, path, address, bank)?;
+        batch::prepare(&bindings, &image, &[], &settings)?;
+        let segments = image
+            .iter()
+            .map(|segment| FlashSegment {
+                address: u64::from(segment.region.start),
+                length: segment.region.size as u64,
+                erase: true,
+            })
+            .collect();
+        let payloads = image.into_iter().map(|segment| segment.bytes).collect();
+        let proto_settings = CortexFlashSettings {
+            clock_hz: settings.clock_hz,
+            cpu_hz: settings.cpu_hz,
+            ap: settings.ap,
+            ram: settings.ram.map(|range| probex_proto::AddressRange {
+                start: u64::from(range.start),
+                end: range.end(),
+            }),
+            stack_bytes: settings.stack_bytes,
+            link: match settings.link {
+                ArmLink::Swd => CortexFlashLink::Swd,
+                ArmLink::Jtag { .. } => CortexFlashLink::Jtag,
+            },
+            bypass_ir_bits: match settings.link {
+                ArmLink::Jtag { bypass_ir_bits } => bypass_ir_bits,
+                ArmLink::Swd => 0,
+            },
+        };
+        let plan = FlashPlan::CortexRegions {
+            bindings: serde_json::to_value(bindings).map_err(|e| e.to_string())?,
+            core: settings.core,
+            device: settings.dfp_inputs.device,
+            security_state: settings.security_state.map(|s| s.label().into()),
+            script_source: settings.script.map(|script| script.source),
+            algorithms: serde_json::to_value(settings.dfp_inputs.algorithms)
+                .map_err(|e| e.to_string())?,
+            settings: proto_settings,
+            segments,
+        };
+        Ok((plan, payloads))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -246,36 +505,16 @@ impl Profile {
         dry_run: bool,
         report: impl FnMut(Progress),
     ) -> Result<(), String> {
-        let method = self.flash_method(&mut settings, bank)?;
-        let default_base = match &method {
-            FlashMethod::Flm(_, bank) => bank.start,
-            FlashMethod::Sequence(region) => region.region.start,
-        };
-        let segments = image::load(&path, address.unwrap_or(default_base), 0)?;
-        settings.dfp_inputs.image = Some(path);
-        match method {
-            FlashMethod::Flm(loader, bank) if dry_run => {
-                programmer::prepare(&loader, &bank, &segments, &settings)
-            }
-            FlashMethod::Sequence(flash) if dry_run => {
-                programmer::prepare_sequence(&flash, &segments, &settings)
-            }
-            FlashMethod::Flm(loader, bank) => programmer::program(
-                wire.ok_or("Cortex-M Flash requires an attached debug session")?,
-                &loader,
-                &bank,
-                &segments,
-                settings,
-                report,
-            ),
-            FlashMethod::Sequence(flash) => programmer::program_sequence(
-                wire.ok_or("Cortex-M Flash requires an attached debug session")?,
-                &flash,
-                &segments,
-                settings,
-                report,
-            ),
+        let (bindings, segments) = self.resolve_image(&mut settings, &path, address, bank)?;
+        let prepared = batch::prepare(&bindings, &segments, &[], &settings)?;
+        if dry_run {
+            return Ok(());
         }
+        prepared.program(
+            wire.ok_or("Cortex-M Flash requires an attached debug session")?,
+            report,
+            || Ok(()),
+        )
     }
 }
 
@@ -286,6 +525,98 @@ mod tests {
 
     const GD32_NS_BASE: u32 = 0x0800_0000;
     const GD32_SECURE_BASE: u32 = 0x0c00_0000;
+
+    #[test]
+    fn daemon_preserves_both_regions_and_rejects_a_locked_cross_bank_image() {
+        let device = Catalog::bundled_shared();
+        let target = device
+            .devices
+            .iter()
+            .find(|d| d.name == "MKE14Z128VLH7" && d.banks.len() == 2)
+            .unwrap();
+        let profile = Profile::bundled_flash(
+            &target.name,
+            &target.vendor,
+            &target.core,
+            target.processor.as_deref(),
+            target.ap,
+        )
+        .unwrap();
+        let mut settings = profile
+            .settings("model".into(), 1_000_000, ArmLink::Swd, None, None)
+            .unwrap();
+        settings.security_state = Some(CortexSecurityState::Disabled);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("two.hex");
+        std::fs::write(
+            &file,
+            ":0400000001020304F2\n:020000041000EA\n:0400000005060708E2\n:00000001FF\n",
+        )
+        .unwrap();
+        assert!(profile
+            .daemon_plan(settings.clone(), &file, None, Some(0))
+            .is_err());
+        let (plan, payloads) = profile
+            .daemon_plan(settings.clone(), &file, None, None)
+            .unwrap();
+        assert_eq!(plan.total_bytes(), Some(8));
+        assert_eq!(payloads, [vec![1, 2, 3, 4], vec![5, 6, 7, 8]]);
+        let json = serde_json::to_vec(&plan).unwrap();
+        let probex_proto::FlashPlan::CortexRegions {
+            bindings,
+            security_state,
+            core,
+            ..
+        } = serde_json::from_slice(&json).unwrap()
+        else {
+            panic!("missing region plan")
+        };
+        let bindings: Vec<Binding> = serde_json::from_value(bindings).unwrap();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].physical_start, 0);
+        assert_eq!(bindings[1].physical_start, 0x1000_0000);
+        let segments = [0, 0x1000_0000].map(|start| image::Segment {
+            region: crate::Range::new(start, 4).unwrap(),
+            bytes: vec![1, 2, 3, 4],
+        });
+        batch::prepare(&bindings, &segments, &[], &settings).unwrap();
+        for field in [
+            "page",
+            "page_alignment",
+            "code_align",
+            "regions",
+            "sector",
+            "first_sector",
+            "entry",
+            "static_offset",
+        ] {
+            let mut damaged: Vec<Binding> =
+                serde_json::from_value(serde_json::to_value(&bindings).unwrap()).unwrap();
+            let FlashMethod::Flm(loader, _) = &mut damaged[1].method else {
+                unreachable!()
+            };
+            match field {
+                "page" => loader.page = 0,
+                "page_alignment" => loader.page = 3,
+                "code_align" => loader.code_align = 0,
+                "regions" => loader.regions.clear(),
+                "sector" => loader.regions[0].1 = 0,
+                "first_sector" => loader.regions[0].0 = 1,
+                "entry" => loader.program_page = loader.code.len() as u32,
+                "static_offset" => loader.static_offset = u32::MAX,
+                _ => unreachable!(),
+            }
+            assert!(
+                batch::prepare(&damaged, &segments, &[], &settings).is_err(),
+                "invalid second loader {field}"
+            );
+        }
+        assert_eq!(core, target.core);
+        assert_eq!(
+            security_state.as_deref(),
+            Some(CortexSecurityState::Disabled.label())
+        );
+    }
 
     #[test]
     fn secure_flash_ownership_selects_and_checks_the_matching_view() {

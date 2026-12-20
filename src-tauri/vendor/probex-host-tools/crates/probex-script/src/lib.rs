@@ -335,3 +335,8 @@ pub const BUNDLED_TARGET_SCRIPTS: &[(&str, &str)] = &[
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(target_arch = "wasm32")]
+use probex_proto::clock::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;

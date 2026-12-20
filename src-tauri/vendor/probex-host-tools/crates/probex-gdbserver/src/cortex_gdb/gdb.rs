@@ -53,8 +53,22 @@ impl Target {
         method: Option<FlashMethod>,
         protected: Vec<Range>,
     ) -> Result<Self, String> {
-        let flash = method
-            .map(|method| flash::Profile::new(method, &settings))
+        let bindings = method.map(|method| {
+            vec![probex_cortex::programmer::batch::Binding::new(
+                method, &settings,
+            )]
+        });
+        Self::from_bindings(settings, memory_ap, bindings, protected)
+    }
+
+    pub(super) fn from_bindings(
+        settings: Settings,
+        memory_ap: Option<u8>,
+        bindings: Option<Vec<probex_cortex::programmer::batch::Binding>>,
+        protected: Vec<Range>,
+    ) -> Result<Self, String> {
+        let flash = bindings
+            .map(|bindings| flash::Profile::from_bindings(bindings, &settings))
             .transpose()?;
         let memory_map = match &flash {
             Some(profile) => Some(profile.memory_map(&protected)),
@@ -245,6 +259,9 @@ impl Remote<'_> {
                                 Ok(reply) => reply,
                                 Err(error) => {
                                     self.staged = flash::Transaction::default();
+                                    // Reject subsequent fragments of the same load, including
+                                    // its Done, instead of committing either side of a bad packet.
+                                    self.staged.rejected = packet != b"vFlashDone";
                                     (self.report)(Progress::Message(error));
                                     "E01".into()
                                 }
@@ -316,11 +333,14 @@ impl Remote<'_> {
     }
 
     fn flash_command(&mut self, packet: &[u8], running: bool) -> Result<String, String> {
+        if self.staged.rejected {
+            return Err("An earlier Flash packet was rejected".into());
+        }
         if !packet.starts_with(b"vFlashErase:")
             && !packet.starts_with(b"vFlashWrite:")
             && packet != b"vFlashDone"
         {
-            return Ok(String::new());
+            return Err("Malformed vFlash packet".into());
         }
         let profile = self
             .target

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { BUILTIN_CORTEX, buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
 import { cortexGdbRamRanges, cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
-import type { CortexCatalogDevice } from '../src/engine/cortexEngine';
+import { filterCortexTargets, type CortexCatalogDevice } from '../src/engine/cortexEngine';
 import { useSessionStore } from '../src/stores/useSessionStore';
 import { deviceCapabilities } from '../src/engine/deviceCapabilities';
 import { extractElfFlashSegments } from '../src/engine/flashProgrammer';
-import { inspectFirmware } from '../src/engine/hardwareSession';
+import { inspectFirmware, inspectSegments } from '../src/engine/hardwareSession';
 import { emptyElf } from '../src/engine/workbenchSnapshot';
 import { ProbeXDebugTransportKind as Link } from '../src/engine/protocol/frame';
 
@@ -196,4 +196,79 @@ test('manual AP override keeps the selected processor first and rejects bad valu
   assert.match(manualImportedCores(device, [0, 3])[1]![1], /AP0/);
   assert.deepEqual(manualImportedCores(device, [2]), [[2, 'CM7 · MANUAL_AP (AP2)']]);
   assert.deepEqual(manualImportedCores(device, [256]), []);
+});
+
+test('built-in algorithms keep same-address banks distinct across both USB backends', () => {
+  const first = { name: 'Small', start: 0x08000000, size: 256, default: true, securityStates: ['disabled'] };
+  const second = { ...first, name: 'Large', size: 512 };
+  const device: CortexCatalogDevice = {
+    vendor: 'Example', family: 'Dual', name: 'MCU77', core: 'Cortex-M4', processor: 'CM4', ap: 3,
+    jtagDebug: false, banks: [first, second], hasScript: true, hasDfpFlash: false,
+    coreProfile: {
+      name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24,
+    },
+  };
+  const rows = [...Array(501).fill({...device, ap: 1}), device];
+  assert.deepEqual(filterCortexTargets(rows, 'EXAMPLE ap3  mcu77 CM4'), [device]);
+  assert.throws(() => registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled'), /algorithm/);
+  assert.throws(() => registerImportedCortexTarget(BUILTIN_CORTEX, device, 'secure', {flashBank: first}), /security/);
+  const targets = device.banks.map(flashBank =>
+    registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', { flashBank }));
+  const small = targets[0]!.id, large = targets[1]!.id;
+  assert.notEqual(small, large);
+  pruneImportedCortexTargets([]);
+  assert.equal(targetProfile(small).cortexEngine?.flashBank?.name, first.name);
+  const segments = [{ address: first.start + 254, data: Uint8Array.of(1, 2, 3, 4), name: 'app' }];
+  assert.throws(() => inspectSegments(segments, small), /outside/);
+  assert.equal(inspectSegments(segments, large).kind, 'flash');
+  const activeTransport = { kind: Link.ArmSwd, arch: 'ARM_CORTEX_M', clockHz: 1000000, generation: 1, idcodeOrDpidr: 0, name: 'SWD' } as const;
+  for (const link of ['tauri-usb', 'webusb'] as const) {
+    const session = { link, streaming: false, activeTransport };
+    assert.equal(deviceCapabilities(small, session, 3).canDownload, true);
+    assert.equal(deviceCapabilities(small, session, 0).canDownload, false);
+    assert.equal(deviceCapabilities(small, { ...session, streaming: true }, 3).canDownload, false);
+  }
+  const imported = registerImportedCortexTarget('f'.repeat(64), device);
+  assert.equal(deviceCapabilities(imported.id, { link: 'webusb', streaming: false, activeTransport }, 3).canDownload, false);
+});
+
+test('automatic Flash routing persists independently and accepts sparse writes but rejects gaps and aliases', () => {
+  const low = { name: 'Bank0', start: 0x8000000, size: 256, default: true, autoSelect: true, securityStates: ['disabled'] };
+  const high = { ...low, start: low.start + 256, name: 'Bank1' };
+  const device: CortexCatalogDevice = {
+    vendor: 'Example', family: 'Dual', name: 'MULTI', core: 'Cortex-M4', ap: 2, processor: null,
+    jtagDebug: false, banks: [high, low], hasScript: false, hasDfpFlash: false,
+    coreProfile: {
+      name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24,
+    },
+  };
+  const segment = (address: number) => ({ address, name: 'app', data: Uint8Array.of(1, 2, 3, 4) });
+  const crossing = [segment(high.start - 2)];
+  for (const source of [BUILTIN_CORTEX, 'b'.repeat(64)]) {
+    const { id } = registerImportedCortexTarget(source, device, 'disabled', { autoFlash: true });
+    const locked = registerImportedCortexTarget(source, device, 'disabled', { flashBank: low });
+    assert.notEqual(id, locked.id);
+    assert.deepEqual(targetProfile(id).cortexEngine?.autoBanks, [low, high]);
+    assert.equal(inspectSegments(crossing, id).kind, 'flash');
+    assert.throws(() => inspectSegments(crossing, locked.id), /outside/);
+    assert.throws(() => inspectSegments([segment(high.start + 255)], id), /outside/);
+    for (const invalid of [{ start: low.start }, { physicalStart: low.start }, { autoSelect: false }, { securityStates: ['secure'] }]) {
+      assert.throws(() => registerImportedCortexTarget(source, {
+        ...device, banks: [low, { ...high, ...invalid }],
+      }, 'disabled', { autoFlash: true }), /distinct compatible/);
+    }
+    const alias = { ...high, name: 'Alias', start: high.start + 512, physicalStart: high.start };
+    const views = registerImportedCortexTarget(source, {
+      ...device, name: 'VIEWS', banks: [low, high, alias],
+    }, 'disabled', { autoFlash: true });
+    assert.equal(inspectSegments([segment(low.start), segment(alias.start)], views.id).kind, 'flash');
+    assert.throws(() => inspectSegments([segment(high.start), segment(alias.start)], views.id), /aliases/);
+    const sparse = registerImportedCortexTarget(source, {
+      ...device, name: 'SPARSE', banks: [low, { ...high, start: high.start + 16 }],
+    }, 'disabled', { autoFlash: true });
+    assert.throws(() => inspectSegments(crossing, sparse.id), /outside/);
+    assert.equal(inspectSegments([segment(low.start), segment(high.start + 16)], sparse.id).kind, 'flash');
+  }
 });

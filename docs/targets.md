@@ -12,6 +12,19 @@ Cortex-M 支持分为三类，界面与文档明确区分，**尚未在真实 Co
 - **仅目录（`catalog`）**：从用户导入的 CMSIS DFP/J-Link 包解析出的器件。目标选择器与 DFP 包面板显示“仅目录 / 待实板”标记；导入包保留原始 Flash 算法、脚本与版本信息，编程前校验 CPUID 身份、TrustZone/安全状态与 Secure Flash 归属。**待厂商包与实板验证**。
 - **已验证（`verified`）**：当前没有任何 Cortex-M 条目标记为已验证。
 
+### 内置 Cortex-M 烧录流程
+
+在 WebUI 或 Desktop 的目标选择器中打开 **Cortex-M / DFP…**，选择内置算法。当前包含 4,841 条器件与处理器记录，均可直接选择，无需另行提供 DFP。多核器件按处理器分别计数，全部标为模型验证。
+
+1. 搜索厂商、系列、型号、处理器或 AP。可选 TrustZone 内核需明确选择当前安全状态。
+2. 对同一处理器、AP 和安全状态下的多个独立区域，可选 **按地址自动选择**。例如 MKE14Z128VLH7 可同时写入从 `0x00000000` 开始的程序区和从 `0x10000000` 开始的数据区。手动指定算法时，所有镜像段必须在该算法覆盖范围内。同地址的多种 Flash 和板载外部存储需要明确选择板上对应的算法。切换 AP 后请重新选择处理器。
+3. 连接探针并停止采样。加载 ELF，或在硬件面板的“其他烧录选项”中选择 HEX、BIN。BIN 需要核对起始地址。单段可跨越连续区域，分散的镜像段可以跳过空洞。任何一段落入空洞、命中多个算法或同时使用同一物理存储的两个地址视图，都会在烧录前被拒绝。
+4. 核对文件、范围、目标、AP 和算法后确认。引擎完成烧录和校验后重新连接，复位暂停并恢复调试资源。纯 RAM 下载仍走 RAM 写入和校验流程。
+
+引擎会先检查所有涉及区域的地址、擦除几何和工作区配置，再在同一调试会话中依次擦除、写入和校验。运行中取消或目标报错会停止后续区域，已经写入的内容不会回滚。重新烧录前请检查目标状态。
+
+WebUSB 烧录的构建和浏览器要求见[双端验证说明](web-parity.md)。Desktop 另支持安装外部厂商包。
+
 已接入的 Cortex-M 调试能力（Rust 引擎 + 模型/Mock HIL 验证）：
 
 - **调试与烧录引擎**：`probex-cortex` 驱动 AP 安全视图映射（AHB3/AHB5/AXI/APB CSW 安全位、AP IDR 类型）、TrustZone 双视图寄存器读取与恢复、DSCSR 当前安全态、Secure Flash 归属检查、DFP 动态算法序列与查询（截止时间/取消/断开中止）、Flash 进度与取消、FLM 前后 FPU/Helium 寄存器与 M7 缓存维护、ES/CSW 还原。
@@ -53,6 +66,19 @@ Cortex-M 支持分为三类，界面与文档明确区分，**尚未在真实 Co
 
 - 硬件固定非缓存的 `ILM`、`DLM`、`AHB SRAM` 默认允许运行态 SBA 实时采样（Live Watch / SignalWave）；
 - 受 PMA 配置影响的 `AXI` / `Shared` / `APB` 等区域运行态默认禁止后台 SBA 读取，需停机经 Program Buffer 读取，或由 ELF `.noncacheable*` 段显式声明。
+
+### 1.2 HPM6300 和 HPM6700 双 XPI 下载
+
+WebUI 和 Desktop 支持目录中的 HPM63xx、HPM67xx 芯片。板卡配置覆盖 `hpm6300evk`、`hpm6750evk`、`hpm6750evk2` 和 `hpm6750evkmini`。CLI 和 GDB 使用同一组板卡配置。双 XPI 路径已通过模拟测试，仍待实板验证。
+
+| 区域 | 映射起址 | 控制器 | 配置 |
+| --- | --- | --- | --- |
+| XPI0 | `0x80000000` | `0xF3040000` | 沿用目标参数和板载容量限制 |
+| XPI1 | `0x90000000` | `0xF3044000` | 可选外接 NOR，独立自动探测，软件窗口上限 32 MiB |
+
+镜像按物理加载地址分区，各区依次复用同一份加载器。只写 XPI0 时无需连接 XPI1。跨区镜像在首次擦除前探测两颗 NOR，地址空洞、无响应或容量不足会中止下载。已完成的擦写无法自动回滚。XPI0 的自定义参数只应用于 XPI0。可选区域由 [xpi-secondary.json](../src-tauri/vendor/probex-host-tools/crates/probex-targets/xpi-secondary.json) 定义。
+
+CLI 可用 `probex-cli --device hpm6300evk flash app.elf`，也支持 Intel HEX。单独写入 XPI1 的 BIN 文件时指定 `--base 0x90000000`。多段下载强制回读校验。Desktop 的 [GDB 下载](gdb-vflash.md) 要求 4 KiB 擦除扇区，按 GDB 请求重建擦除扇区。
 
 ---
 

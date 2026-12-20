@@ -174,9 +174,9 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const engineProfile = targetProfile(selectedChipId).cortexEngine;
   const halted = useDebugStore(s => s.status === 'halted');
   const managedDownload = !!selectedChip && (!!caps.loader || !!targetProfile(selectedChipId).memory);
-  const downloadMethod = engineProfile ? 'DFP' : selectedChip?.arch === 'ARM_CORTEX_M' ? 'Flash' : caps.loader ? 'XPI' : 'RAM';
+  const downloadMethod = engineProfile ? (engineProfile.builtin ? 'FLM' : 'DFP') : selectedChip?.arch === 'ARM_CORTEX_M' ? 'Flash' : caps.loader ? 'XPI' : 'RAM';
   const downloadRequirement = engineProfile
-    ? tr('DFP 下载需要桌面端 USB 连接，请停止采样并选择 AP') + engineProfile.ap
+    ? (engineProfile.builtin ? tr('请连接 USB，停止采样并选择 AP') : tr('DFP 下载需要桌面端 USB 连接，请停止采样并选择 AP')) + engineProfile.ap
     : selectedChip?.arch === 'ARM_CORTEX_M'
     ? tr('请连接匹配的 Cortex-M 目标，选择核 0 并停止采样')
     : tr("下载需要复位和 FENCE.I 支持，请选择核 0 并停止采样");
@@ -419,9 +419,13 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
           </div>
           {selectedChip && (
             <div className="text-[11px] font-mono text-oz-muted break-words">
-              {selectedChip.family} · Flash {selectedChip.flashSizeKB ? `${selectedChip.flashSizeKB} KB` : tr("外置")} · 0x
-              {selectedChip.flashBase.toString(16).padStart(8, '0')}
+              {selectedChip.family} · Flash {engineProfile?.autoBanks
+                ? engineProfile.autoBanks.map(bank =>
+                  `${bank.name} · ${(bank.size ?? 0) / 1024} KiB @ 0x${bank.start.toString(16).padStart(8, '0')}`
+                ).join(' + ')
+                : <>{selectedChip.flashSizeKB ? `${selectedChip.flashSizeKB} KB` : tr("外置")} · 0x{selectedChip.flashBase.toString(16).padStart(8, '0')}</>}
               {selectedChip.connectUnderResetRecommended && ' ' + tr("· 建议在高级设置中使用复位下连接")}
+              {engineProfile?.flashBank && ' · ' + engineProfile.flashBank.name}
               {engineProfile && ' · ' + tr(engineProfile.supportLevel === 'model' ? '模型验证 · 待实板' : '仅目录 · 待实板')}
             </div>
           )}

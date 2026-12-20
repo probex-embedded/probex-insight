@@ -13,6 +13,10 @@ pub(super) struct Region {
 }
 
 impl Region {
+    pub(super) fn contains(self, addr: u32) -> bool {
+        (self.base..self.base + self.size).contains(&addr)
+    }
+
     pub(super) fn new(base: u32, size: u32, block: u32) -> Option<Self> {
         (block.is_power_of_two()
             && base.is_multiple_of(block)
@@ -24,22 +28,28 @@ impl Region {
     }
 }
 
-pub(super) fn memory_map(flash: Region, ram: impl Iterator<Item = (u32, u32)>) -> String {
+pub(super) fn memory_map(
+    flash: impl IntoIterator<Item = Region>,
+    ram: impl Iterator<Item = (u32, u32)>,
+) -> String {
     let mut xml = String::from("<?xml version=\"1.0\"?><memory-map>");
     for (start, size) in ram {
         xml += &format!(r#"<memory type="ram" start="{start:#x}" length="{size:#x}"/>"#);
     }
-    let Region { base, size, block } = flash;
-    xml += &format!(
-        r#"<memory type="flash" start="{base:#x}" length="{size:#x}"><property name="blocksize">{block:#x}</property></memory></memory-map>"#
-    );
+    for Region { base, size, block } in flash {
+        xml += &format!(
+            r#"<memory type="flash" start="{base:#x}" length="{size:#x}"><property name="blocksize">{block:#x}</property></memory>"#
+        );
+    }
+    xml.push_str("</memory-map>");
     xml
 }
 
 #[derive(Default)]
 pub(super) struct Stage {
     sectors: Sectors,
-    last_end: u32,
+    // Each controller has its own ordered stream of GDB writes.
+    last_end: BTreeMap<u32, u32>,
     rejected: bool,
 }
 
@@ -51,6 +61,25 @@ impl Stage {
     pub(super) fn reject(&mut self) {
         self.sectors.clear();
         self.rejected = true;
+    }
+
+    pub(super) fn stage_regions(&mut self, regions: &[Region], cmd: &str, raw: &[u8]) -> bool {
+        let address = if let Some(text) = cmd.strip_prefix("vFlashErase:") {
+            text.split_once(',').and_then(|(a, _)| rsp::number(a))
+        } else {
+            raw.strip_prefix(b"vFlashWrite:")
+                .and_then(|bytes| bytes.split(|b| *b == b':').next())
+                .and_then(|a| std::str::from_utf8(a).ok())
+                .and_then(rsp::number)
+        };
+        let Some(&region) = regions
+            .iter()
+            .find(|r| address.is_some_and(|a| r.contains(a)))
+        else {
+            self.reject();
+            return false;
+        };
+        self.stage(region, cmd, raw)
     }
 
     pub(super) fn stage(&mut self, region: Region, cmd: &str, raw: &[u8]) -> bool {
@@ -121,7 +150,10 @@ impl Stage {
         };
         if !(region.base..region.base + region.size).contains(&start)
             || end > region.base + region.size
-            || start < self.last_end
+            || self
+                .last_end
+                .get(&region.base)
+                .is_some_and(|&last| start < last)
         {
             return false;
         }
@@ -139,7 +171,7 @@ impl Stage {
             addr += n as u32;
         }
         if !bytes.is_empty() {
-            self.last_end = end;
+            self.last_end.insert(region.base, end);
         }
         true
     }
@@ -211,7 +243,7 @@ mod tests {
         let done = stage.finish().unwrap();
         assert_eq!(done[&0x0800_0000][1023], b'a');
         assert_eq!(&done[&0x0800_0400][..3], b"bc\xff");
-        assert!(memory_map(r, [(0x2000_0000, 0x8000)].into_iter())
+        assert!(memory_map([r], [(0x2000_0000, 0x8000)].into_iter())
             .contains(r#"name="blocksize">0x400"#));
         assert!(Region::new(0x8000_0000, 0x10000, 0).is_none());
         assert!(Region::new(0xffff_f000, 0x2000, 0x1000).is_none());

@@ -34,13 +34,17 @@ impl ProfileGdbExt for Profile {
                 .filter_map(|bank| Range::new(bank.start, bank.size?).ok()),
         );
         protected.extend(device.dfp_flash.iter().map(|flash| flash.region));
-        let method = enable_flash
-            .then(|| self.flash_method(&mut settings, bank))
+        let bindings = enable_flash
+            .then(|| self.bindings(&mut settings, bank, None, None))
             .transpose()?;
-        let memory_ap = match &method {
+        let memory_ap = match bindings
+            .as_ref()
+            .and_then(|list| list.first())
+            .map(|b| &b.method)
+        {
             Some(FlashMethod::Flm(loader, _)) => loader.fixed.map(|fixed| fixed.memory_ap),
             _ => None,
         };
-        gdb::Target::new(settings, memory_ap, method, protected)
+        gdb::Target::from_bindings(settings, memory_ap, bindings, protected)
     }
 }

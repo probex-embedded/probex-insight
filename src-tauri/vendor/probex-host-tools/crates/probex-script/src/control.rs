@@ -411,7 +411,7 @@ impl Parser {
             global_addresses: BTreeMap::new(),
             local_addresses: vec![],
             objects: BTreeMap::new(),
-            started: std::time::Instant::now(),
+            started: crate::Instant::now(),
             reported_bytes: 0,
             next_local: 0x10000000,
             reserved: Default::default(),

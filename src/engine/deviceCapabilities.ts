@@ -6,10 +6,13 @@ import { findChipById } from './chipDatabase';
 import hpmCatalog from '../../src-tauri/src/hpm-catalog.json';
 
 const hpmGdbFlashBoards = new Set<string>(
-  Object.values(hpmCatalog).flatMap((part) => part.cores === 1
-    ? part.boards.filter((board) => board.flashSizeKB > 0 && board.xpiBanks.length === 1)
-      .map((board) => board.id)
-    : []),
+  Object.values(hpmCatalog).flatMap(part => part.boards
+    .filter(({ flashSizeKB, xpiBanks }) => {
+      if (!flashSizeKB) return false;
+      if (xpiBanks.length === 1) return part.cores === 1;
+      return xpiBanks.length === 2 && xpiBanks[0]!.controllerBase !== xpiBanks[1]!.controllerBase;
+    })
+    .map(board => board.id)),
 );
 
 type Session = Pick<ProbeXDiscoveredSession, 'activeTransport' | 'link' | 'streaming'>;
@@ -35,7 +38,7 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
   const watchpointSlots = dataWatchpoints === 'none' ? 0 : dataWatchpoints === 'limited' ? 2 : 4;
   const loader = target ? (profile.loader ?? profile.cortexM?.loader ?? (engine ? 'cortex-engine' : undefined)) : undefined;
   const canDownload = engine
-    ? attached && session?.link === 'tauri-usb' && core === engine.ap && !session?.streaming
+    ? attached && (session?.link === 'tauri-usb' || (engine.builtin && session?.link === 'webusb')) && core === engine.ap && !session?.streaming
     : cortexM
     ? !!profile.cortexM?.loader && core === 0 && !session?.streaming
     : !!target &&

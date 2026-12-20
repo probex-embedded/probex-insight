@@ -142,7 +142,7 @@ export function TargetSelectorDialog({
 
   if (showPacks) {
     return (
-      <Dialog title={en ? 'Select a device from DFP pack' : '选择 DFP 包内器件'} onDismiss={onDismiss} className="w-[780px]" data-target-dialog>
+      <Dialog title={en ? 'Select Cortex-M device' : '选择 Cortex-M 器件'} onDismiss={onDismiss} className="w-[780px]" data-target-dialog>
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2">
             <button
@@ -150,13 +150,13 @@ export function TargetSelectorDialog({
               className="text-xs text-oz-accent-text hover:underline"
               onClick={() => setShowPacks(false)}
             >
-              ← {en ? 'Back to bundled catalog' : '返回内置器件目录'}
+              ← {en ? 'Back to target list' : '返回目标列表'}
             </button>
             <span className="text-[11px] text-oz-muted">
-              {en ? 'The Rust engine parses pack devices; scripts and Flash algorithms stay with the pack.' : '包内器件由 Rust 引擎解析，脚本和 Flash 算法随包保存'}
+              {en ? 'Built-in Flash algorithms · Hardware verification pending' : '内置 Flash 算法 · 待实板验证'}
             </span>
           </div>
-          <CortexPackPicker
+          <CortexPackPicker initialQuery={query}
             onSelect={(id) => {
               onSelect(id);
               onDismiss();
@@ -190,7 +190,7 @@ export function TargetSelectorDialog({
             ]}
           />
           <Button variant="secondary" className="h-8 shrink-0" onClick={() => setShowPacks(true)}>
-            {en ? 'DFP packs…' : 'DFP 包…'}
+            Cortex-M / DFP…
           </Button>
           <div className="relative flex-1 min-w-[200px]">
             <Search className="w-3.5 h-3.5 text-oz-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -446,7 +446,9 @@ export function TargetPicker({
   const en = locale === 'en-US';
   const [open, setOpen] = useState(false);
   const current = supportedTarget(value);
-  const bank = current ? targetProfile(current.id).xpiBanks?.[0] : undefined;
+  const banks = current ? targetProfile(current.id).xpiBanks : undefined;
+  const bank = banks?.[0];
+  const secondary = banks?.find(b => b.name === 'xpi1');
   const override = useSessionStore((s) => (current ? s.xpiFlashOverrides[current.id] : undefined));
   const effHeader = override?.header ?? bank?.header;
   const effOpt0 = override?.opt0 ?? bank?.opt0;
@@ -485,6 +487,11 @@ export function TargetPicker({
                     ({bank.name.toUpperCase()} · {hex32(effHeader)} / {hexShort(effOpt0)} / {hexShort(effOpt1)})
                   </span>
                   {current.category === 'chip' && override && <Badge tone="accent">{tr('自定义参数')}</Badge>}
+                  {secondary && (
+                    <span className="font-mono">
+                      XPI1 · {hex32(secondary.flashBase)} · {en ? 'Probe when used' : '按需探测'}
+                    </span>
+                  )}
                 </div>
               )}
             </>

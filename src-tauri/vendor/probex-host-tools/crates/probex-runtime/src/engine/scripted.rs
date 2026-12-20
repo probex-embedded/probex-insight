@@ -998,6 +998,39 @@ fn flash_geometry_restores_original_hart_state_on_success_and_failure() {
 }
 
 #[test]
+fn independent_xpi_geometry_only_uses_the_command_hart() {
+    for controller in ["0xf3040000", "0xf3044000"] {
+        let (transport, frames) = Scripted::recording(vec![
+            hello(),
+            configure(),
+            interface_info(),
+            dm_info(),
+            hart(0x07, true),
+        ]);
+        let mut session = Session::new(Box::new(transport));
+        session.init().unwrap();
+        session.configure_transport(1, 25_000_000).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../flashloader/unified/manifests/hpm5151.json"
+        ))
+        .unwrap();
+        manifest["loader_hart_only"] = true.into();
+        manifest["xpi_nor"]["controller_base"] = controller.into();
+        let manifest = manifest.to_string();
+        session
+            .set_flash_loader(probex_core::FlashLoader::with_bundled_image(&manifest).unwrap())
+            .unwrap();
+        let (mut engine, _) = engine(session);
+        engine.harts = vec![0, 1];
+        grant(&engine);
+        engine.prepare_flash_harts().unwrap();
+        assert!(engine.flash_running_harts().unwrap().is_empty());
+        let ops = frames.try_iter().skip(4).map(|f| f[0]).collect::<Vec<_>>();
+        assert_eq!(ops, [0x07]);
+    }
+}
+
+#[test]
 fn flash_refuses_an_unavailable_peer_before_halt_or_loader_upload() {
     // CPU1 can become unavailable when a single-core XIP image boots after
     // a multicore attach. A halt can consume the firmware's full timeout.

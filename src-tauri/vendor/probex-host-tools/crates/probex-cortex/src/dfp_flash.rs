@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub struct Sector {
-    region: Range,
+    pub(super) region: Range,
     argument: u64,
 }
 
@@ -39,6 +39,22 @@ pub fn plan(
     }
     image::validate(image)?;
 
+    let mut blocks = Vec::new();
+    for block in &flash.blocks {
+        let length = block
+            .size
+            .checked_mul(block.count)
+            .ok_or("DFP Flash block size overflow")?;
+        let region = Range::new(block.start, length)?;
+        if !flash.region.contains(region) {
+            return Err("DFP erase block crosses a Flash region boundary".into());
+        }
+        blocks.push((region, block));
+    }
+    blocks.sort_by_key(|(region, _)| region.start);
+    if blocks.windows(2).any(|w| w[0].0.overlaps(w[1].0)) {
+        return Err("Overlapping DFP Flash erase blocks".into());
+    }
     let mut sectors = BTreeMap::new();
     for piece in erase
         .iter()
@@ -46,12 +62,7 @@ pub fn plan(
         .chain(image.iter().map(|piece| piece.region))
     {
         let mut covered = 0;
-        for block in &flash.blocks {
-            let length = block
-                .size
-                .checked_mul(block.count)
-                .ok_or("DFP Flash block size overflow")?;
-            let region = Range::new(block.start, length)?;
+        for &(region, block) in &blocks {
             let begin = u64::from(piece.start.max(region.start));
             let end = piece.end().min(region.end());
             if begin >= end {
@@ -125,34 +136,16 @@ pub fn program_sequence_with_cancel<'a>(
     flash: &DfpFlashRegion,
     image: &[Segment],
     settings: Settings,
-    mut report: impl FnMut(Progress),
+    report: impl FnMut(Progress),
     check_cancel: impl Fn() -> Result<(), String> + 'a,
 ) -> Result<(), String> {
     check_cancel()?;
     let sectors = plan(flash, image, &[], &settings)?;
-    report(Progress::Stage("Attach", 0, 1));
-    let mut arm = Arm::from_wire(wire, settings.clock_hz, settings.link, settings.ap, None);
-    arm.set_cancel_check(check_cancel);
-    arm.set_dfp_inputs(settings.dfp_inputs.clone());
-    let script = settings.script.as_ref();
-    let mut globals = None;
-    let result = (|| {
-        arm.attach(script, &mut globals, &mut report)?;
-        arm.check_debug_authentication(settings.security_state)?;
-        if let Some(audit) = secure_debug_audit(settings.security_state, script) {
-            report(Progress::Message(audit));
-        }
-        program_attached(
-            &mut arm,
-            flash,
-            image,
-            &sectors,
-            &settings,
-            &mut globals,
-            &mut report,
-        )
-    })();
-    arm.disconnect(script, &mut globals, &mut report, result)
+    batch::Prepared::single(batch::Operation::Sequence(flash, sectors), image, settings).program(
+        wire,
+        report,
+        check_cancel,
+    )
 }
 
 pub fn program_attached(
@@ -177,7 +170,7 @@ pub fn program_attached(
     combine(outcome, after, "HandleAfterFlashProg")
 }
 
-fn execute(
+pub(super) fn execute(
     arm: &mut Arm<'_>,
     flash: &DfpFlashRegion,
     image: &[Segment],

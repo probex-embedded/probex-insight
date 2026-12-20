@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import type { CortexCatalogDevice } from './cortexEngine';
+import type { CortexCatalogBank, CortexCatalogDevice } from './cortexEngine';
+
+// Installed pack ids are SHA-256 digests. This local source key is never
+// sent to the native pack resolver or interpreted as a file name.
+export const BUILTIN_CORTEX = 'builtin';
 
 export type CortexSecurityState = 'disabled' | 'secure' | 'non-secure';
 
@@ -7,6 +11,8 @@ export interface ImportedCortexTarget {
   id: string;
   packId: string;
   device: CortexCatalogDevice;
+  autoFlash?: boolean;
+  flashBank?: CortexCatalogBank;
   cores?: readonly [number, string][];
   securityState?: CortexSecurityState;
   supportPath?: string;
@@ -99,20 +105,46 @@ function persist() {
   }
 }
 
+/** Only offer automatic routing for distinct storage on one AP and security view. */
+export function automaticBanks(device: CortexCatalogDevice, state?: CortexSecurityState) {
+  if (!state) return [];
+  const banks = device.banks.filter(bank => bank.autoSelect && bank.size && !bank.jtagBypassIrBits &&
+    (!bank.securityStates || bank.securityStates.includes(state))).sort((a, b) => a.start - b.start);
+  if (banks.length < 2) return [];
+  const physical = (bank: CortexCatalogBank) => bank.physicalStart ?? bank.start;
+  if (banks.some((bank, i) => i > 0 && banks[i - 1]!.start + banks[i - 1]!.size! > bank.start)) return [];
+  // A program bank can be combined with either view of a data bank.
+  return banks.some(a => banks.some(b => physical(a) + a.size! <= physical(b))) ? banks : [];
+}
+
 export function registerImportedCortexTarget(
   packId: string,
   device: CortexCatalogDevice,
   securityState?: CortexSecurityState,
-  paths: { supportPath?: string; imagePath?: string; swdTargetSel?: number } = {},
+  paths: { autoFlash?: boolean; flashBank?: CortexCatalogBank; supportPath?: string; imagePath?: string; swdTargetSel?: number } = {},
   cores?: readonly [number, string][],
 ) {
   load();
-  const base = targetId(packId, device, securityState);
+  let base = targetId(packId, device, securityState);
+  let flashBank: CortexCatalogBank | undefined;
+  if (paths.autoFlash) {
+    if (paths.flashBank || !automaticBanks(device, securityState).length)
+      throw Error('Automatic Flash routing requires distinct compatible banks');
+    base += ':flash-auto';
+  } else if (packId === BUILTIN_CORTEX || paths.flashBank) {
+    const selected = paths.flashBank ?? (device.banks.length === 1 ? device.banks[0] : undefined);
+    flashBank = device.banks.find(b => b.name === selected?.name && b.start === selected.start);
+    if (!flashBank?.size || !securityState || (flashBank.securityStates && !flashBank.securityStates.includes(securityState)))
+      throw Error('Choose a compatible Flash algorithm and security state');
+    base += ':flash-' + flashBank.start.toString(16) + ':' + encodeURIComponent(flashBank.name);
+  }
   const id = paths.swdTargetSel === undefined ? base : base + ':swd-' + paths.swdTargetSel.toString(16);
   const target: ImportedCortexTarget = {
-    id, packId, device: { ...device, packId }, cores, securityState,
+    id, packId, device: { ...device, packId }, cores, securityState, flashBank, autoFlash: paths.autoFlash,
     supportPath: paths.supportPath, imagePath: paths.imagePath, swdTargetSel: paths.swdTargetSel,
   };
+  // Re-selecting an older target must keep it in the persisted recent list.
+  targets.delete(id);
   targets.set(id, target);
   persist();
   return target;
@@ -132,7 +164,7 @@ export function importedCortexTargets() {
 /** Drop remembered targets whose DFP pack was deleted or replaced. */
 export function pruneImportedCortexTargets(validPackIds: Iterable<string>) {
   load();
-  const valid = new Set(validPackIds);
+  const valid = new Set([BUILTIN_CORTEX, ...validPackIds]);
   let removed = false;
   for (const [id, target] of targets) {
     if (!valid.has(target.packId)) {

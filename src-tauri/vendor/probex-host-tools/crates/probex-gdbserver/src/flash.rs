@@ -7,15 +7,12 @@
 //! flashloader, the erase policy and the verify, and a second implementation
 //! here would be a second answer to "did the write land".
 //!
-//! ## Three RSP packets, one daemon call
+//! ## Staging a GDB load
 //!
-//! RSP's shape is a transaction - `vFlashErase`, then a `vFlashWrite` per
-//! buffer, then `vFlashDone` - and the daemon's contract has a single call,
-//! `flash(session, image, ranges)`. `GDBSERVER-DESIGN.md` §8 describes the
-//! daemon side as also being a transaction ("erase ranges", "data blocks",
-//! "commit"), and **it is not one**: `CONTRACTS.md` §2 has no transaction, and
-//! this module does not get to invent one. So the transaction is assembled
-//! here and handed over at `vFlashDone`.
+//! Collect `vFlashErase` and `vFlashWrite` until `vFlashDone`. One load may
+//! require multiple daemon calls for sparse images, different controllers
+//! or IPC payload limits. A rejected packet invalidates the whole load.
+//! Once programming starts, earlier calls cannot be rolled back.
 //!
 //! The design's three hard constraints survive that, which is why it is a
 //! workable substitution rather than a compromise:
@@ -38,6 +35,7 @@ use crate::errors::RspClass;
 /// What GDB has sent so far.
 #[derive(Debug, Default)]
 pub struct Staging {
+    rejected: bool,
     /// Erase ranges asked for, in arrival order.
     erased: Vec<(u32, usize)>,
     /// Written chunks, in arrival order.
@@ -47,6 +45,7 @@ pub struct Staging {
 /// Why a commit could not be assembled.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StagingError {
+    Invalid(&'static str),
     Empty,
     TooLarge { bytes: usize, maximum: usize },
     Discontiguous { first: u32, second: u32 },
@@ -55,6 +54,7 @@ pub enum StagingError {
 impl std::fmt::Display for StagingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            StagingError::Invalid(reason) => f.write_str(reason),
             StagingError::Empty => {
                 write!(
                     f,
@@ -149,26 +149,116 @@ impl Staging {
         Ok((base, image))
     }
 
-    /// Preserve sparse images as separate runs; never fill holes with invented bytes.
-    pub(crate) fn runs(&self) -> Result<Vec<(u32, Vec<u8>)>, StagingError> {
-        if self.writes.is_empty() {
-            return Err(StagingError::Empty);
+    pub(crate) fn reject(&mut self) -> String {
+        self.rejected = true;
+        self.erased.clear();
+        self.writes.clear();
+        "E01".into()
+    }
+
+    /// A vFlashErase explicitly covers every byte of the named sectors.
+    /// Rebuild only those intervals, leaving holes between them untouched.
+    pub(crate) fn runs(
+        mut self,
+        xpi_regions: Option<&[(u32, u32, u32)]>,
+    ) -> Result<Vec<(u32, Vec<u8>)>, StagingError> {
+        if self.rejected {
+            return Err(StagingError::Invalid(
+                "An earlier Flash packet was rejected",
+            ));
         }
-        let total: usize = self.writes.iter().map(|(_, d)| d.len()).sum();
-        if total > probex_proto::MAX_BULK {
+        // MAX_BULK is per IPC request. The dual-XPI planner splits larger
+        // transfers, so an image can span both windows in one GDB load.
+        let maximum = if xpi_regions.is_some() {
+            64 << 20
+        } else {
+            probex_proto::MAX_BULK
+        };
+        let writes = std::mem::take(&mut self.writes);
+        let Some(regions) = xpi_regions.filter(|_| !self.erased.is_empty()) else {
+            return Self::ordered_writes(writes, maximum);
+        };
+        let invalid = StagingError::Invalid("Invalid or unaligned XPI Flash erase range");
+        self.erased.sort_unstable();
+        let mut intervals: Vec<(u32, u32)> = Vec::new();
+        for (address, size) in self.erased {
+            let Some(end) = u32::try_from(size)
+                .ok()
+                .and_then(|size| address.checked_add(size))
+            else {
+                return Err(invalid);
+            };
+            if size == 0
+                || !regions.iter().any(|&(base, len, block)| {
+                    block != 0
+                        && address >= base
+                        && end - base <= len
+                        && (address - base) % block == 0
+                        && (end - base) % block == 0
+                })
+            {
+                return Err(invalid);
+            }
+            if let Some((_, last)) = intervals.last_mut().filter(|(_, last)| address <= *last) {
+                *last = (*last).max(end);
+            } else {
+                intervals.push((address, end));
+            }
+        }
+        let total = intervals
+            .iter()
+            .map(|(start, end)| (end - start) as usize)
+            .sum();
+        if total > maximum {
             return Err(StagingError::TooLarge {
                 bytes: total,
-                maximum: probex_proto::MAX_BULK,
+                maximum,
             });
         }
-        let mut chunks = self.writes.clone();
+        let mut result: Vec<_> = intervals
+            .into_iter()
+            .map(|(start, end)| (start, vec![0xff; (end - start) as usize]))
+            .collect();
+        if !writes.is_empty() {
+            for (address, data) in Self::ordered_writes(writes, maximum)? {
+                let index = result.partition_point(|(start, _)| *start <= address);
+                let dest = index
+                    .checked_sub(1)
+                    .and_then(|i| {
+                        let (start, bytes) = &mut result[i];
+                        let offset = (address - *start) as usize;
+                        bytes.get_mut(offset..)?.get_mut(..data.len())
+                    })
+                    .ok_or(StagingError::Invalid(
+                        "XPI write outside the declared erase ranges",
+                    ))?;
+                dest.copy_from_slice(&data);
+            }
+        }
+        Ok(result)
+    }
+
+    fn ordered_writes(
+        mut chunks: Vec<(u32, Vec<u8>)>,
+        maximum: usize,
+    ) -> Result<Vec<(u32, Vec<u8>)>, StagingError> {
+        if chunks.is_empty() {
+            return Err(StagingError::Empty);
+        }
+        let total: usize = chunks.iter().map(|(_, d)| d.len()).sum();
+        if total > maximum {
+            return Err(StagingError::TooLarge {
+                bytes: total,
+                maximum,
+            });
+        }
         chunks.sort_by_key(|(addr, _)| *addr);
         let mut runs: Vec<(u32, Vec<u8>)> = vec![];
         for (addr, data) in chunks {
             if addr as u64 + data.len() as u64 > 0x1_0000_0000 {
                 return Err(StagingError::TooLarge {
                     bytes: total,
-                    maximum: probex_proto::MAX_BULK,
+                    maximum,
                 });
             }
             if let Some((base, image)) = runs.last_mut() {
@@ -216,14 +306,17 @@ pub enum CommitError {
 /// erase happens with the commit, and a half-written target that reported
 /// success early is exactly what `DAEMON-DESIGN.md` §8 forbids.
 pub(crate) fn flash_erase(session: &mut Session, rest: &str) -> String {
+    if session.flash.rejected {
+        return "E01".into();
+    }
     let Some((addr, length)) = rest.split_once(',') else {
-        return String::new();
+        return session.flash.reject();
     };
     let (Ok(addr), Ok(length)) = (
         u32::from_str_radix(addr.trim(), 16),
         usize::from_str_radix(length.trim(), 16),
     ) else {
-        return "E01".to_string();
+        return session.flash.reject();
     };
     session.flash.erase(addr, length);
     "OK".to_string()
@@ -231,8 +324,11 @@ pub(crate) fn flash_erase(session: &mut Session, rest: &str) -> String {
 
 /// `vFlashWrite:addr:<escaped binary>`.
 pub(crate) fn flash_write(session: &mut Session, payload: &[u8]) -> String {
+    if session.flash.rejected {
+        return "E01".into();
+    }
     let Some((addr, bytes)) = vflash_write_payload(payload) else {
-        return String::new();
+        return session.flash.reject();
     };
     if bytes.is_empty() {
         // GDB sends an empty `vFlashWrite` for a zero-length section. Nothing
@@ -282,9 +378,9 @@ fn vflash_write_payload(payload: &[u8]) -> Option<(u32, Vec<u8>)> {
 /// **This is the only point at which anything is programmed**, and the only
 /// reply that says whether it worked.
 pub(crate) fn flash_done(session: &mut Session) -> String {
-    let erased = session.flash.erased().to_vec();
-    let staged_writes = !session.flash.is_empty();
-    let has_work = staged_writes || !erased.is_empty();
+    let erase_count = session.flash.erased().len();
+    let staged_writes = !session.flash.writes.is_empty();
+    let has_work = !session.flash.is_empty();
     if has_work {
         session.report_activity("info", "flash-loader-start", "GDB Flash operation");
     }
@@ -308,8 +404,7 @@ pub(crate) fn flash_done(session: &mut Session) -> String {
     match result {
         Ok(summary) => {
             println!(
-                "flash: {summary} ({} erase range(s) asked for{})",
-                erased.len(),
+                "flash: {summary} ({erase_count} erase range(s) asked for{})",
                 if staged_writes {
                     ""
                 } else {
@@ -446,6 +541,43 @@ mod tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn xpi_erase_ranges_rebuild_only_declared_sectors() {
+        let regions = [(0x80000000, 0x1000000, 4096), (0x90000000, 0x2000000, 4096)];
+        let mut stage = Staging::new();
+        stage.erase(0x90000000, 4096);
+        stage.erase(0x80000000, 4096);
+        stage.erase(0x80000000, 8192);
+        stage.write(0x80000fff, b"AB");
+        let runs = stage.take().runs(Some(&regions)).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].0, 0x80000000);
+        assert_eq!(runs[0].1.len(), 8192);
+        assert_eq!(&runs[0].1[4094..4098], b"\xffAB\xff");
+        assert_eq!(runs[1], (0x90000000, vec![0xff; 4096]));
+        stage.erase(0x90000000, 4096);
+        assert_eq!(stage.runs(Some(&regions)).unwrap(), [runs[1].clone()]);
+    }
+
+    #[test]
+    fn xpi_large_erase_preserves_addresses_across_ipc_chunks() {
+        use probex_proto::MAX_BULK;
+        use probex_targets::xpi;
+        let banks = xpi::banks("hpm6300evk").unwrap();
+        let base = 0x90000000;
+        let boundary = base + MAX_BULK as u32;
+        let mut stage = Staging::new();
+        stage.erase(base, MAX_BULK + 4096);
+        stage.write(boundary - 1, b"AB");
+        let images = stage.runs(Some(&[(base, 0x2000000, 4096)])).unwrap();
+        let runs = xpi::plan(&banks, &images).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0].address, runs[0].bytes.len()), (base, MAX_BULK));
+        assert_eq!((runs[1].address, runs[1].bytes.len()), (boundary, 4096));
+        assert_eq!(runs[0].bytes[MAX_BULK - 1], b'A');
+        assert_eq!(&runs[1].bytes[..2], b"B\xff");
     }
 
     #[test]

@@ -1,18 +1,26 @@
-# Cortex-M catalog coverage against probex-host-tools
+# Cortex-M catalog coverage
 
-Snapshot source: `probex-host-tools/desktop/assets/programmer-catalog.zip` (`devices.json`). This is a coverage report, not a list of enabled targets.
+## Built-in Flash algorithms
 
-## Current support
+The Desktop and WebUI **Cortex-M / DFP…** picker uses the same Rust catalog. The current bundle exposes **4,841 device and processor records** with **5,333 Flash bank entries**. A multicore part can have several records. Of these records, 3,887 include a setup script and 954 use an algorithm without a script. These targets have model coverage. Hardware qualification is pending.
 
-- Enabled: **STM32F103ZET6** (STM32F103 high-density built-in ProbeX algorithm).
+- Search by vendor, family, part, core, processor or AP. Select the processor that will program the device. For optional TrustZone, specify the current security state.
+- Of the 355 records with multiple bank entries, 54 offer **Auto by address** for distinct regions on the selected AP and security view. In 145 records two or more algorithms share a start address. Choose the board-specific algorithm by name and base address when the board determines the storage device.
+- A manual selection locks all writes to one bank. Automatic selection splits ELF, Intel HEX or BIN data at adjacent bank boundaries. Sparse segments may skip gaps. A segment spanning a hole, conflicting algorithms or multiple aliases of the same storage fails preflight. Check the BIN base address and all destination ranges before confirming.
+- The native and Wasm engines check the target identity, bank, ownership and image ranges. The regression suite plans a four-byte write for each bank and advertised security state. It compares simulated native and browser programming for GD32F303RC and STM32F407VG, including verification and cleanup. See [WebUI setup and parity tests](web-parity.md).
+- Desktop also supports importing an external pack. The existing STM32F103ZET6 profile remains available separately.
 
-- The host-tools bundle contains **23036 Cortex-M device/processor records**, **1969 families**, **252 algorithm images** and **194 `.hpscript` files**. **7,109 Cortex-M records name a script**.
+## Multi-region programming
 
-- Of **242 families with flash banks**, **219 require a script for every bank**, **2 require one for some devices**, and only **21 have no script**. Script execution, DFP setup hooks, trust-zone selection, multicore release and pinned work-RAM placement are not implemented in ProbeX Insight, so none of these families are enabled by this change.
+The shared planner resolves each affected algorithm and its work RAM before opening the programming session. One debug connection runs the selected loaders in address order. Each loader preserves partial sectors, programs and verifies its region, and releases its work area. A cancellation or runtime failure stops further regions. Earlier writes remain on the target.
 
-## Unsupported built-in flashloaders: script required
+The vendored Cortex-M CLI, MCP and GDB server also use this planner. An explicit `--flash-base` locks a single bank. A BIN with no load address needs an unambiguous default. The daemon checks the uploaded lengths and rebuilds the plans before programming. Use a matching daemon for the new `cortex_regions` plan variant. The embedded Insight GDB server's HPM vFlash backend is separate.
 
-These families cannot be programmed correctly until the `.hpscript` runtime and its debug/flash hooks are integrated.
+## Historical upstream inventory
+
+The tables below describe an earlier snapshot of `probex-host-tools/desktop/assets/programmer-catalog.zip` (`devices.json`). That input contained 23,036 Cortex-M device/processor records, 1,969 families, 252 algorithm images and 194 scripts. Of 242 families with banks, 219 used a script throughout, two used one on some devices and 21 used no script. Use the application picker for the current programmable inventory.
+
+## Families with setup scripts
 
 | Vendor | Family | Devices | With script |
 | --- | --- | ---: | ---: |
@@ -243,9 +251,9 @@ These families cannot be programmed correctly until the `.hpscript` runtime and 
 | NXP | K32L | 23 | 22 |
 | NXP | MCX E | 30 | 11 |
 
-## Script-free loaders not yet supported
+## Families without setup scripts
 
-These have no setup script but still need target-specific work: external QSPI/XSPI, dual-image/core selection, security state or loader-specific RAM placement. They are not enabled merely because the catalog has an FLM name.
+These families may still depend on the external QSPI/XSPI device, processor, security state or loader RAM placement.
 
 | Vendor | Family | Devices |
 | --- | --- | ---: |

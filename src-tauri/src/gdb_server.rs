@@ -154,11 +154,12 @@ type Point = (u8, u32, u32);
 // Each implementation is bound to one session. Protocol parsing, receipts,
 // retransmission and disconnect cleanup are shared by TCP and replay.
 trait Target {
-    fn flash_region(&self) -> Option<vflash::Region> {
-        None
+    fn flash_regions(&self) -> Vec<vflash::Region> {
+        Vec::new()
     }
     fn flash_memory_map(&self) -> Option<String> {
-        Some(vflash::memory_map(self.flash_region()?, std::iter::empty()))
+        let regions = self.flash_regions();
+        (!regions.is_empty()).then(|| vflash::memory_map(regions, std::iter::empty()))
     }
     async fn program_flash(&self, _sectors: &vflash::Sectors) -> Result<(), FlashFailure> {
         Err(FlashFailure::Rejected("No vFlash backend".into()))
@@ -473,12 +474,12 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
 }
 
 impl Target for GdbUsb<'_> {
-    fn flash_region(&self) -> Option<vflash::Region> {
-        self.flash.map(|config| config.region)
+    fn flash_regions(&self) -> Vec<vflash::Region> {
+        self.flash.map(|c| c.regions()).unwrap_or_default()
     }
     fn flash_memory_map(&self) -> Option<String> {
         Some(vflash::memory_map(
-            self.flash_region()?,
+            self.flash?.regions(),
             crate::probex_usb::session::gdb_ram_ranges(self.memory?),
         ))
     }
@@ -943,7 +944,7 @@ async fn handle_gdb_command(
         }
         let mut features =
             "PacketSize=1000;vContSupported+;QStartNoAckMode+;qXfer:features:read+".to_string();
-        if usb.flash_region().is_some() {
+        if !usb.flash_regions().is_empty() {
             features.push_str(";qXfer:memory-map:read+");
         }
         return features;
@@ -1008,7 +1009,8 @@ async fn handle_gdb_command(
         return "E01".into();
     }
     if cmd == "vFlashDone" || cmd.starts_with("vFlashErase:") || cmd == "vFlashWrite" {
-        let Some(region) = usb.flash_region() else {
+        let regions = usb.flash_regions();
+        if regions.is_empty() {
             return String::new();
         };
         if !threads.can_run(ctx.selected_thread) || !matches!(usb.control(6).await, Ok(true)) {
@@ -1016,7 +1018,7 @@ async fn handle_gdb_command(
             return "E01".into();
         }
         if cmd != "vFlashDone" {
-            return if ctx.flash.stage(region, cmd, raw_cmd_bytes) {
+            return if ctx.flash.stage_regions(&regions, cmd, raw_cmd_bytes) {
                 "OK"
             } else {
                 "E01"
@@ -1047,7 +1049,7 @@ async fn handle_gdb_command(
         }
         .into();
     }
-    if usb.flash_region().is_some()
+    if !usb.flash_regions().is_empty()
         && ["vFlashErase", "vFlashWrite", "vFlashDone"]
             .iter()
             .any(|verb| cmd.starts_with(verb))
@@ -1429,7 +1431,7 @@ async fn serve_session(
                             {
                                 // Binary vFlashWrite payloads were recognized above. A rejected
                                 // Flash packet must also invalidate any earlier staged erase.
-                                if raw.starts_with(b"vFlash") && usb.flash_region().is_some() {
+                                if raw.starts_with(b"vFlash") && !usb.flash_regions().is_empty() {
                                     ctx.flash.reject();
                                 }
                                 "E01".into()

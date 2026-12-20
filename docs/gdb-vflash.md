@@ -6,13 +6,18 @@ address range and erase size, not a specific board. Insight resolves the
 controller, option words and usable onboard NOR size from the selected board
 profile. It confirms the real NOR capacity and erase size before any erase.
 
-The current adapter enables explicit single-hart, single-bank profiles:
-HPM5100EVK, HPM5301EVK-Lite, HPM5300EVK, HPM6300EVK and HPM6800EVK.
-HPM5100EVK is the first hardware-validated board; the other listed profiles
-are enabled from the board catalog and marked experimental in Probe Bridge
-until they pass hardware testing. Flash
-downloads remain disabled for multi-hart and multi-bank boards until their
-isolation or bank routing is implemented. GDB Flash downloads are off by default.
+GDB Flash downloads are off by default. HPM5100EVK has passed hardware
+validation. Probe Bridge marks the remaining profiles as experimental,
+including HPM5301EVK-Lite, HPM5300EVK, HPM6800EVK and the dual-XPI boards.
+
+HPM6300EVK, HPM6750EVK, HPM6750EVK2 and HPM6750EVKmini expose XPI0 at
+`0x80000000` and an optional XPI1 window at `0x90000000`. The 32 MiB
+XPI1 window is a software limit. The board must have a connected NOR that
+supports automatic configuration. A load targeting only XPI0 skips XPI1.
+For a dual-XPI load, the server probes both NOR devices before the first
+erase and checks the requested sectors against the detected capacities.
+The Desktop server requires 4 KiB erase sectors and runs the loader on
+hart 0 without checking or halting the other hart.
 
 1. Select the exact supported board, connect via JTAG or cJTAG, and halt hart 0.
 2. Stop capture and remove Workbench hardware breakpoints and watchpoints.

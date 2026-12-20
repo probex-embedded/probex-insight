@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { targetProfile } from './engine/targetProfile';
 import { asyncCallback } from './engine/asyncCallback';
 import { McpActivity } from './components/Mcp';
 import {
@@ -117,6 +118,7 @@ export default function App() {
     : downloadPlan?.label;
   const confirmation = ui.confirmDownload;
   const external = confirmation?.external;
+  const flashTarget = confirmation?.kind === 'flash' && targetProfile(confirmation.chip).cortexEngine;
   const destinationHint = downloadPlan?.error ?? downloadPlan?.detail;
 
   const displayedPeripherals = fw.customSvd
@@ -312,6 +314,7 @@ export default function App() {
           <span className="font-mono">
             {confirmation.kind === 'ram' ? tr("即将写入 RAM，校验后保持暂停 ·")
               : confirmation.kind === 'flash' ? tr("即将写入 Flash ·") : tr("即将写入 Flash XIP ·")} {external?.name ?? confirmation.elf.fileName} · {external?.detail ?? destinationHint} ·{' '}
+            {flashTarget && (flashTarget.flashBank || flashTarget.autoBanks) && `${flashTarget.deviceName} · AP${flashTarget.ap} · ${flashTarget.flashBank?.name ?? flashTarget.autoBanks?.map(b => b.name).join(' + ')} · `}
             {sess.probexSession?.deviceLabel}
           </span>
         </Banner>

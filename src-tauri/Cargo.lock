@@ -2713,6 +2713,9 @@ dependencies = [
 [[package]]
 name = "probex-script"
 version = "0.1.0"
+dependencies = [
+ "probex-proto",
+]
 
 [[package]]
 name = "proc-macro-crate"

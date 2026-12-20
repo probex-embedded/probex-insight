@@ -51,6 +51,9 @@ struct MockState {
     code_base: Option<u32>,
     dauthstatus: u32,
     ap_idr: u32,
+    select: u32,
+    tar: u32,
+    rdbuff: u32,
     cpuid: u32,
     csw: u32,
     csw_writes: Vec<u32>,
@@ -76,6 +79,9 @@ impl Default for MockState {
             code_base: None,
             dauthstatus: 0,
             ap_idr: 0x0477_0035,
+            select: 0,
+            tar: 0,
+            rdbuff: 0,
             cpuid: CPUID_M4,
             csw: 0x6300_0052,
             csw_writes: Vec::new(),
@@ -103,6 +109,9 @@ impl MockState {
             code_base: None,
             dauthstatus: 0,
             ap_idr: 0x0477_0035,
+            select: 0,
+            tar: 0,
+            rdbuff: 0,
             cpuid: CPUID_M4,
             csw: 0x6300_0052,
             csw_writes: Vec::new(),
@@ -355,14 +364,38 @@ impl ArmExchange for MockFirmware {
                 let offset = flags & 0x0c;
                 let value = if body.len() >= 12 { le32(body, 8) } else { 0 };
                 if read {
-                    let data = match offset {
-                        0 => 0x2ba0_1477,
-                        4 if flags & 1 == 0 && value == 0 => 0xf000_0000,
-                        _ => 0,
+                    // DFP setup uses posted AP reads followed by DP RDBUFF.
+                    let data = if flags & 1 != 0 {
+                        let previous = state.rdbuff;
+                        state.rdbuff = match (state.select & 0xf0) | u32::from(offset) {
+                            0xf8 => 0xe00f_e003,
+                            0xfc => state.ap_idr,
+                            0 => state.csw,
+                            12 => le32(&state.read_memory(state.tar, 4), 0),
+                            _ => 0,
+                        };
+                        previous
+                    } else {
+                        match offset {
+                            0 => 0x2ba0_1477,
+                            4 => 0xf000_0000,
+                            12 => state.rdbuff,
+                            _ => 0,
+                        }
                     };
                     out.extend_from_slice(&[1, 0, 0, 0]);
                     put32(&mut out, data);
                 } else {
+                    match (flags & 1, offset) {
+                        (0, 8) => state.select = value,
+                        (1, 0) => state.csw = value,
+                        (1, 4) => state.tar = value,
+                        (1, 12) => {
+                            let address = state.tar;
+                            state.write_memory(address, &value.to_le_bytes());
+                        }
+                        _ => {}
+                    }
                     out.push(1);
                 }
             }
@@ -419,6 +452,7 @@ impl ArmExchange for MockFirmware {
                             let value = u32::from_le_bytes(record[4..8].try_into().unwrap());
                             let observed = match (ap, offset, read) {
                                 (0, 0xfc, _) => state.ap_idr,
+                                (0, 0xf8, true) => 0xe00f_e003,
                                 (0, 0, true) => state.csw,
                                 (0, 0, false) => {
                                     state.csw = value;
@@ -971,4 +1005,238 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
     drop(state);
     arm_breakpoints_clear(&mut arm, 9, 0).unwrap();
     assert!(arm_points(9).is_empty());
+}
+
+#[test]
+fn bundled_flash_uses_exact_core_and_ap_and_programs_without_an_installed_pack() {
+    for (vendor, part) in [
+        ("GigaDevice", "GD32F303RC"),
+        ("STMicroelectronics", "STM32F407VG"),
+    ] {
+        let profile = Profile::bundled_flash(part, vendor, "Cortex-M4", None, 0).unwrap();
+        let mut settings = profile
+            .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
+            .unwrap();
+        let FlashMethod::Flm(loader, _) = profile
+            .flash_method(&mut settings, Some(FLASH_START))
+            .unwrap()
+        else {
+            panic!("expected a built-in FLM");
+        };
+        let state = Arc::new(Mutex::new(MockState::new(&loader)));
+        if part == "STM32F407VG" {
+            // AP BASE and the ST ROM table PIDR2 are read by the actual setup script.
+            state
+                .lock()
+                .unwrap()
+                .write_ram(0xe00f_efe8, &2u32.to_le_bytes());
+        }
+        let image = vec![3, 1, 4, 1, 5, 9, 2, 6];
+        let request = serde_json::json!({
+            "sessionId": 1, "deviceName":part, "vendor":vendor,
+            "core":"Cortex-M4", "ap":0, "clockHz":1_000_000, "securityState":"disabled",
+            "segments":[{"address": FLASH_START,"data":image}]
+        });
+        for (key, value) in [
+            ("ap", serde_json::json!(3)),
+            ("vendor", serde_json::json!("Other")),
+            ("core", serde_json::json!("Cortex-M3")),
+            ("processor", serde_json::json!("other")),
+            ("packId", serde_json::json!("missing")),
+            ("imagePath", serde_json::json!("external.bin")),
+        ] {
+            let mut invalid = request.clone();
+            invalid[key] = value;
+            let result = run_program(
+                serde_json::from_value(invalid).unwrap(),
+                None,
+                MockFirmware {
+                    state: state.clone(),
+                },
+                |_| {},
+                || false,
+            );
+            assert!(result.is_err(), "{key}");
+            assert_eq!(state.lock().unwrap().erase_calls, 0);
+        }
+        let mut stages = Vec::new();
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let recording = RecordingProbe {
+            inner: MockFirmware {
+                state: state.clone(),
+            },
+            frames: frames.clone(),
+        };
+        run_program(
+            serde_json::from_value(request.clone()).unwrap(),
+            None,
+            recording,
+            |p| {
+                if let Progress::Stage(stage, _, _) = p {
+                    stages.push(stage);
+                }
+            },
+            || false,
+        )
+        .unwrap();
+        let state = state.lock().unwrap();
+        assert!(state.program_calls > 0 && state.erase_calls > 0);
+        assert_eq!(&state.flash[..image.len()], image);
+        assert!(stages.contains(&"Verify"), "{stages:?}");
+        if let Some(dir) = std::env::var_os("PROBEX_CORTEX_REPLAY_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            let replay = serde_json::json!({"request":request, "frames":*frames.lock().unwrap()});
+            std::fs::write(
+                dir.join(format!("{part}.json")),
+                serde_json::to_vec(&replay).unwrap(),
+            )
+            .unwrap();
+            let devices = crate::cortex_program::bundled_targets(&Catalog::bundled_shared());
+            std::fs::write(
+                dir.join("catalog.json"),
+                serde_json::to_vec(&devices).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+// The browser regression replays the exact exchanges produced by the native
+// engine, including loader upload, readback and cleanup. No hardware is used.
+struct RecordingProbe {
+    inner: MockFirmware,
+    frames: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+impl ArmExchange for RecordingProbe {
+    fn exchange(
+        &mut self,
+        tunnel: u8,
+        opcode: u8,
+        body: &[u8],
+        timeout: u64,
+    ) -> Result<ExchangeReply, String> {
+        let reply = self.inner.exchange(tunnel, opcode, body, timeout)?;
+        self.frames.lock().unwrap().push(serde_json::json!([
+            tunnel,
+            opcode,
+            body,
+            timeout,
+            reply.status,
+            reply.body
+        ]));
+        Ok(reply)
+    }
+}
+
+#[test]
+fn mock_hil_cross_bank_preflights_every_loader_and_preserves_both_sectors() {
+    use std::cell::Cell;
+    const PDSC: &str = r#"<package><vendor>Example</vendor><name>Multi</name>
+    <devices><family Dfamily="MOCK" Dvendor="Example:1"><device Dname="MULTI">
+    <processor Dcore="Cortex-M4" Dclock="1000000"/>
+    <memory name="PROGRAM_FLASH0" access="rx" start="0x08000000" size="0x40000"/>
+    <memory name="PROGRAM_FLASH1" access="rx" start="0x08040000" size="0x40000"/>
+    <memory name="RAM" access="rwx" start="0x20000000" size="0x8000"/>
+    <algorithm name="Flash/mock.flm" start="0x08000000" size="0x40000" RAMstart="0x20000000" RAMsize="0x4000" default="1"/>
+    <algorithm name="Flash/mock.flm" start="0x08040000" size="0x40000" RAMstart="0x20004000" RAMsize="0x4000" default="1"/>
+    </device></family></devices></package>"#;
+    let dir = std::env::temp_dir().join(format!("probex-mock-multi-{}", std::process::id()));
+    for scenario in [
+        "complete",
+        "cancel",
+        "invalid RAM",
+        "aliased RAM",
+        "gap",
+        "alias",
+        "locked",
+    ] {
+        let pdsc = match scenario {
+            "aliased RAM" => PDSC.replace(
+                "<memory name=\"RAM\"",
+                r#"<memory name="writeView" alias="PROGRAM_FLASH0" access="rw" start="0x20004000" size="0x40000"/>
+                <memory name="RAM""#,
+            ),
+            "invalid RAM" => PDSC.replace(
+                "RAMstart=\"0x20004000\" RAMsize=\"0x4000\"",
+                "RAMstart=\"0x20004000\" RAMsize=\"0x10\"",
+            ),
+            "gap" => PDSC.replace("start=\"0x08040000\"", "start=\"0x08040800\""),
+            "alias" => PDSC.replace(
+                "name=\"PROGRAM_FLASH1\"",
+                "name=\"PROGRAM_FLASH1\" alias=\"PROGRAM_FLASH0\"",
+            ),
+            _ => PDSC.into(),
+        };
+        let record = install_pack_into(
+            &dir,
+            "multi.pack".into(),
+            pack_fixture::pack_with_pdsc(&pdsc),
+        )
+        .unwrap();
+        let path = dir.join(format!("{}.pack", record.id));
+        let catalog = Catalog::open(&path).unwrap();
+        let loader = catalog.loader(&catalog.devices[0].banks[0]).unwrap();
+        let state = Arc::new(Mutex::new(MockState::new(&loader)));
+        state.lock().unwrap().flash[0x3fffc..0x40004].fill(0xa5);
+        let mut request = serde_json::json!({
+            "sessionId":1,"deviceName":"MULTI","vendor":"Example","clockHz":1000000,
+            "packId":record.id,"autoFlash":true,"securityState":"disabled",
+            "segments":[{"address":FLASH_START+0x3fffe,"data":[1,2,3,4]}]
+        });
+        if scenario == "locked" {
+            request["autoFlash"] = false.into();
+            request["packBank"] = serde_json::json!({"name":"mock.flm","start":FLASH_START});
+        }
+        let stop = Cell::new(false);
+        let mut attaches = 0;
+        let result = run_program(
+            serde_json::from_value(request).unwrap(),
+            Some(&path),
+            MockFirmware {
+                state: state.clone(),
+            },
+            |p| match p {
+                Progress::Stage("Attach", ..) => attaches += 1,
+                Progress::Message(msg)
+                    if scenario == "cancel" && msg.starts_with("Flash region 2/") =>
+                {
+                    stop.set(true)
+                }
+                _ => {}
+            },
+            || stop.get(),
+        );
+        let state = state.lock().unwrap();
+        match scenario {
+            "complete" => {
+                result.unwrap();
+                assert_eq!(attaches, 1);
+                assert_eq!(state.erase_calls, 2);
+                assert_eq!(
+                    &state.flash[0x3fffc..0x40004],
+                    &[0xa5, 0xa5, 1, 2, 3, 4, 0xa5, 0xa5]
+                );
+                assert!(state.code_base.unwrap() >= 0x20004000);
+            }
+            "cancel" => {
+                assert!(result.unwrap_err().contains("cancelled"));
+                assert_eq!(attaches, 1);
+                assert_eq!(state.erase_calls, 1);
+                assert_eq!(&state.flash[0x3fffe..0x40002], &[1, 2, 0xa5, 0xa5]);
+            }
+            _ => {
+                let error = result.unwrap_err();
+                let reason = match scenario {
+                    "alias" => "aliases",
+                    "invalid RAM" | "aliased RAM" => "RAM",
+                    _ => "outside",
+                };
+                assert!(error.contains(reason), "{scenario}: {error}");
+                assert_eq!(attaches, 0);
+                assert_eq!(state.erase_calls, 0);
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

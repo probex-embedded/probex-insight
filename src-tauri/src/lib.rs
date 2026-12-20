@@ -2,6 +2,7 @@
 mod cortex_bridge;
 mod cortex_core;
 mod cortex_engine;
+mod cortex_program;
 mod cortex_security;
 mod debug_engine;
 mod debug_eval;
@@ -32,6 +33,14 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+#[tauri::command]
+fn plan_flash(
+    windows: Vec<[u32; 3]>,
+    spans: Vec<[u32; 2]>,
+) -> Result<Vec<probex_core::flash_map::Piece>, String> {
+    probex_core::flash_map::plan(&windows, &spans)
+}
 
 #[derive(Clone, Copy)]
 enum PanelWindow {
@@ -373,9 +382,11 @@ pub fn run() {
             probex_usb::probex_debug_state,
             probex_usb::probex_native_snapshot,
             probex_usb::probex_programming,
+            plan_flash,
             cortex_engine::cortex_program,
             cortex_engine::cortex_program_progress,
             cortex_engine::cortex_cancel_program,
+            cortex_engine::cortex_bundled_targets,
             cortex_engine::cortex_catalog_search,
             cortex_engine::cortex_catalog_search_all,
             cortex_engine::cortex_pack_import,

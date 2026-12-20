@@ -1,0 +1,21 @@
+[package]
+name = "probex-web-cortex"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true
+
+[dependencies]
+probex-core = { path = "../src-tauri/vendor/probex-host-tools/crates/probex-core" }
+probex-cortex = { path = "../src-tauri/vendor/probex-host-tools/crates/probex-cortex", features = ["bundled-catalog"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

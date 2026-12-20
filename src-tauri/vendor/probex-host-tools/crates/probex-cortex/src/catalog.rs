@@ -731,6 +731,9 @@ pub struct Device {
     pub pack_url: Option<String>,
     pub source_url: Option<String>,
     pub flash_regions: Vec<Range>,
+    /// PDSC alias window and the base of the backing memory, in the same AP.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flash_aliases: Vec<(Range, u32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ram_regions: Vec<Range>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1226,6 +1229,7 @@ impl Catalog {
                     script_file: None,
                     pack_url: None,
                     source_url: None,
+                    flash_aliases: Vec::new(),
                     flash_regions: Vec::new(),
                     ram_regions: Vec::new(),
                     dfp_flash: Vec::new(),
@@ -1324,6 +1328,7 @@ impl Catalog {
             script_file: None,
             pack_url: None,
             source_url: None,
+            flash_aliases: Vec::new(),
             flash_regions: vec![loader.flash],
             ram_regions: Vec::new(),
             dfp_flash: Vec::new(),
@@ -1362,8 +1367,15 @@ impl Catalog {
 
     #[cfg(feature = "bundled-catalog")]
     pub fn bundled() -> Self {
-        static CATALOG: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
-        CATALOG.get_or_init(Self::build_bundled).clone()
+        Self::bundled_shared().as_ref().clone()
+    }
+
+    #[cfg(feature = "bundled-catalog")]
+    pub fn bundled_shared() -> Arc<Self> {
+        static CATALOG: std::sync::OnceLock<Arc<Catalog>> = std::sync::OnceLock::new();
+        CATALOG
+            .get_or_init(|| Arc::new(Self::build_bundled()))
+            .clone()
     }
 
     pub fn install(&mut self, mut imported: Self) -> usize {
@@ -2540,6 +2552,7 @@ impl PinnedDevice {
             script_file: None,
             pack_url: None,
             source_url: None,
+            flash_aliases: Vec::new(),
             flash_regions: Vec::new(),
             ram_regions: Vec::new(),
             dfp_flash: Vec::new(),
@@ -2758,6 +2771,33 @@ fn affirmative(value: Option<&str>) -> bool {
 fn applies(node: Node<'_, '_>, processor: Option<&str>) -> bool {
     node.attribute("Pname")
         .is_none_or(|name| Some(name) == processor)
+}
+
+// "p" in a CMSIS access string can describe a peripheral. Never infer
+// writable Flash from that flag alone, or from arbitrary executable ROM.
+fn program_memory(id: &str, access: &str) -> bool {
+    let upper = id.to_ascii_uppercase();
+    if upper.starts_with("IROM") {
+        return true;
+    }
+    if !access.contains('x') || access.contains('p') {
+        return false;
+    }
+    let stem = upper.trim_end_matches(|c: char| c.is_ascii_digit());
+    matches!(
+        stem,
+        "FLASH"
+            | "PROGRAM_FLASH"
+            | "MAIN_FLASH"
+            | "PFLASH"
+            | "IFLASH"
+            | "MRAM"
+            | "FLASH_BANK"
+            | "FLASH_NS"
+            | "FLASH_S"
+            | "SIP_FLASH"
+            | "PROGRAM_FLASH_ALIAS"
+    ) || stem.starts_with("PROGRAM_FLASH_CM")
 }
 
 fn memory_is_ram(id: &str, access: &str) -> bool {
@@ -3005,6 +3045,7 @@ fn parse_pdsc(
                 None
             };
             let mut memory = std::collections::BTreeMap::new();
+            let mut aliases = std::collections::BTreeMap::new();
             for level in levels.iter().rev() {
                 for region in level
                     .children()
@@ -3019,19 +3060,16 @@ fn parse_pdsc(
                     };
                     let access = region.attribute("access").unwrap_or_default();
                     let is_ram = memory_is_ram(id, access);
-                    let is_flash = id.starts_with("IROM")
-                        || access.contains('p')
-                        || (id == "Main_Flash" && access == "rx")
-                        || (vendor == "Renesas"
-                            && id == "Flash"
-                            && access == "rx"
-                            && range.start == RA8_MRAM_BASE
-                            && RA8_MRAM_PARTS.contains(&name));
+                    let is_flash = program_memory(id, access);
                     let key = if id.is_empty() {
                         format!("{:#x}", range.start)
                     } else {
                         id.to_owned()
                     };
+                    aliases.remove(&key);
+                    if let Some(target) = region.attribute("alias") {
+                        aliases.insert(key.clone(), target);
+                    }
                     memory.insert(
                         key,
                         (
@@ -3043,12 +3081,64 @@ fn parse_pdsc(
                     );
                 }
             }
+            // Resolve aliases after inheritance, before selecting the work RAM.
+            // A writable view can still refer to nonvolatile program memory.
+            let mut flash_aliases = Vec::new();
+            for (key, &target) in &aliases {
+                let mut root = target;
+                let mut visited = std::collections::BTreeSet::new();
+                while let Some(&parent) = aliases.get(root) {
+                    if !visited.insert(root) {
+                        return Err(format!("{name}: cyclic memory alias at {root}"));
+                    }
+                    root = parent;
+                }
+                let Some(&(backing, _, true, _)) = memory.get(root) else {
+                    continue;
+                };
+                let Some((view, is_ram, _, _)) = memory.get_mut(key) else {
+                    continue;
+                };
+                if view.size > backing.size {
+                    return Err(format!("{name}: Flash alias {key} exceeds {root}"));
+                }
+                *is_ram = false;
+                flash_aliases.push((*view, backing.start));
+            }
             let ram = memory
                 .values()
                 .filter(|(_, is_ram, _, _)| *is_ram)
                 .max_by_key(|(range, _, _, default)| (*default, range.size))
                 .map(|(range, _, _, _)| *range)
                 .or_else(|| common_variant_ram(node, processor));
+            // A DFP can split one linear loader window into numbered banks.
+            // Coalesce only consecutive members of the same named series.
+            let mut flash_regions = Vec::new();
+            for (id, (range, _, flash, _)) in &memory {
+                if !flash {
+                    continue;
+                }
+                if let Some(stem) = id.strip_suffix('1') {
+                    if matches!(
+                        stem.to_ascii_uppercase().as_str(),
+                        "IFLASH" | "PROGRAM_FLASH" | "PROGRAM_FLASH_ALIAS"
+                    ) {
+                        if let Some((first, _, true, _)) = memory.get(&format!("{stem}0")) {
+                            if first.end() == u64::from(range.start) {
+                                if let Some(size) = first.size.checked_add(range.size) {
+                                    if let Some(prev) =
+                                        flash_regions.iter_mut().find(|prev| **prev == *first)
+                                    {
+                                        *prev = Range::new(first.start, size)?;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                flash_regions.push(*range);
+            }
             let mut banks = std::collections::BTreeMap::new();
             for level in levels.iter().rev() {
                 for item in level
@@ -3070,17 +3160,24 @@ fn parse_pdsc(
                     let basename = loader.rsplit(['/', '\\']).next().unwrap_or(loader);
                     let external = basename.to_ascii_uppercase();
                     let board = item.attribute("probeBoard").or_else(|| {
-                        ["FLEXSPI", "QSPI", "QUADSPI", "HYPERFLASH", "XSPI"]
-                            .iter()
-                            .any(|prefix| external.contains(prefix))
-                            .then_some(basename)
+                        [
+                            "FLEXSPI",
+                            "QSPI",
+                            "QUADSPI",
+                            "HYPERFLASH",
+                            "XSPI",
+                            "W25Q",
+                            "_SMIF",
+                            "RASPBERRY_PI_PICO",
+                        ]
+                        .iter()
+                        .any(|prefix| external.contains(prefix))
+                        .then_some(basename)
                     });
-                    let actual = memory
-                        .values()
-                        .find(|(region, _, flash, _)| *flash && region.start == declared.start)
-                        .map_or(declared.size, |(region, _, _, _)| {
-                            region.size.min(declared.size)
-                        });
+                    let actual = flash_regions
+                        .iter()
+                        .filter(|region| region.start == declared.start)
+                        .fold(declared.size, |size, region| size.min(region.size));
                     let work_ram = match (fields(item, "RAMstart", "RAMsize"), ram) {
                         (Some(work), Some(system)) if work.start == system.start => {
                             Range::new(work.start, work.size.min(system.size)).ok()
@@ -3156,10 +3253,8 @@ fn parse_pdsc(
                     source_url: inventory
                         .then(|| levels.iter().find_map(|level| level.attribute("probeSource")).map(str::to_owned))
                         .flatten(),
-                    flash_regions: memory
-                        .values()
-                        .filter_map(|(range, _, flash, _)| flash.then_some(*range))
-                        .collect(),
+                    flash_regions,
+                    flash_aliases,
                     ram_regions: memory
                         .values()
                         .filter_map(|(range, ram, _, _)| ram.then_some(*range))
@@ -3270,6 +3365,7 @@ fn parse_jlink(doc: &Document<'_>) -> Result<Vec<Device>, String> {
                 script_file: None,
                 pack_url: None,
                 source_url: None,
+                flash_aliases: Vec::new(),
                 flash_regions: Vec::new(),
                 ram_regions: Vec::new(),
                 dfp_flash: Vec::new(),
@@ -3328,6 +3424,57 @@ mod tests {
                 .iter()
                 .any(|device| device.name == "LPC55S69"));
         }
+    }
+
+    #[test]
+    fn named_program_memories_bound_loaders_without_including_rom_or_peripherals() {
+        for label in ["PROGRAM_FLASH", "IFLASH0", "MRAM", "Flash_Bank1", "PFlash"] {
+            assert!(program_memory(label, "rx"));
+        }
+        for (label, access) in [
+            ("BootROM", "rx"),
+            ("RAM", "rwx"),
+            ("GPIO", "rwp"),
+            ("IFLASH", "rw"),
+        ] {
+            assert!(!program_memory(label, access));
+        }
+        let doc=parse_xml(br#"<package><devices><family Dfamily="Example" Dvendor="NXP">
+            <device Dname="MKW36A512xxx4"><processor Dcore="Cortex-M0+"/>
+            <memory name="PROGRAM_FLASH0" access="rx" start="0" size="0x20000"/>
+            <memory name="PROGRAM_FLASH1" access="rx" start="0x20000" size="0x20000"/>
+            <memory name="view" alias="PROGRAM_FLASH0" access="rw" start="0x20000000" size="0x20000"/>
+            <algorithm name="KW36x_P256.FLM" start="0" size="0x80000"/>
+            <algorithm name="KW36x_D256Alias_2KB_SEC.FLM" start="0x40000" size="0x40000"/>
+            <algorithm name="KW36x_D256_2KB_SEC.FLM" start="0x10000000" size="0x40000"/>
+            <algorithm name="W25Q64.FLM" start="0x60000000" size="0x800000"/>
+            </device></family></devices></package>"#).unwrap();
+        let dev = parse_pdsc(&doc, true, true).unwrap().remove(0);
+        assert_eq!(dev.flash_regions, [Range::new(0, 0x40000).unwrap()]);
+        assert_eq!(dev.banks[0].size, Some(0x40000));
+        assert_eq!(dev.physical_start(0x20000004), 4);
+        assert_eq!(dev.physical_start(0x40000), dev.physical_start(0x10000000));
+        assert!(!dev.auto_bank(dev.banks.last().unwrap()));
+    }
+
+    #[test]
+    fn flash_aliases_resolve_transitively_and_never_become_loader_ram() {
+        let doc = parse_xml(
+            br#"<package><devices><family Dfamily="Example" Dvendor="NXP">
+            <device Dname="EXAMPLE"><processor Dcore="Cortex-M4"/>
+            <memory name="IROM1" access="rx" start="0x8000000" size="0x80000"/>
+            <memory name="view" alias="IROM1" access="rw" start="0x18000000" size="0x80000"/>
+            <memory name="IROM2" alias="view" access="rx" start="0x28000000" size="0x80000"/>
+            <memory name="IRAM1" access="rwx" start="0x20000000" size="0x4000"/>
+            <algorithm name="main.FLM" start="0x8000000" size="0x80000"/>
+            <algorithm name="view.FLM" start="0x28000000" size="0x80000"/>
+            </device></family></devices></package>"#,
+        )
+        .unwrap();
+        let dev = parse_pdsc(&doc, true, true).unwrap().remove(0);
+        assert_eq!(dev.physical_start(0x28000004), 0x08000004);
+        assert!(dev.ram_regions.iter().all(|r| r.start == 0x20000000));
+        assert!(dev.banks.iter().all(|b| b.ram.unwrap().start == 0x20000000));
     }
 
     #[test]

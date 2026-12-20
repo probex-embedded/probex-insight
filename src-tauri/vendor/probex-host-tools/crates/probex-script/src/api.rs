@@ -139,11 +139,8 @@ pub fn api_signature(name: &str) -> Option<ApiSignature> {
     })
 }
 pub fn uptime_ms() -> i64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u32 as i64
+    static START: std::sync::OnceLock<crate::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(crate::Instant::now).elapsed().as_millis() as u32 as i64
 }
 
 pub fn dmi_error(error: &str) -> i64 {

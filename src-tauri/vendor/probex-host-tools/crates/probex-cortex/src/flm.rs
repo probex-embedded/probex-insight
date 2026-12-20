@@ -157,12 +157,6 @@ impl Loader {
         .to_owned();
         let flash = Range::new(word(record, 132), word(record, 136))?;
         let page = word(record, 140);
-        if !(4..=MAX_CODE as u32).contains(&page)
-            || !page.is_multiple_of(4)
-            || !flash.start.is_multiple_of(4)
-        {
-            return Err("Invalid FlashDevice base or programming page size".into());
-        }
         let mut regions = Vec::new();
         let mut terminated = false;
         let mut sector_base = 0;
@@ -179,28 +173,13 @@ impl Loader {
             let start = start
                 .checked_sub(sector_base)
                 .ok_or("Invalid FlashDevice sector table")?;
-            if size == 0
-                || start >= flash.size
-                || !size.is_multiple_of(4)
-                || regions.last().is_some_and(|&(last, _)| last >= start)
-            {
-                return Err("Invalid FlashDevice sector table".into());
-            }
             regions.push((start, size));
         }
-        if !terminated || regions.first().is_none_or(|&(start, _)| start != 0) {
-            return Err(
-                "FlashDevice sector table is missing its first region or terminator".into(),
-            );
-        }
-        for (i, &(start, size)) in regions.iter().enumerate() {
-            let end = regions.get(i + 1).map_or(flash.size, |&(start, _)| start);
-            if (end - start) % size != 0 {
-                return Err("FlashDevice sector table does not cover its declared geometry".into());
-            }
+        if !terminated {
+            return Err("FlashDevice sector table is missing its terminator".into());
         }
         let timeout = |ms: u32, default| if ms == 0 { default } else { ms };
-        Ok(Self {
+        let loader = Self {
             name,
             flash,
             page,
@@ -221,7 +200,9 @@ impl Loader {
             external_flash: false,
             fixed: None,
             pinned: None,
-        })
+        };
+        loader.validate()?;
+        Ok(loader)
     }
 
     #[cfg(feature = "bundled-catalog")]
@@ -261,6 +242,58 @@ impl Loader {
             }),
             pinned: None,
         }
+    }
+
+    /// Shared by the FLM reader and preflight of serialized region plans.
+    pub(super) fn validate(&self) -> Result<(), String> {
+        Range::new(self.flash.start, self.flash.size)?;
+        if !(4..=MAX_CODE as u32).contains(&self.page)
+            || !self.page.is_multiple_of(4)
+            || !self.flash.start.is_multiple_of(4)
+        {
+            return Err("Invalid FlashDevice base or programming page size".into());
+        }
+        if self.code.len() > MAX_CODE
+            || !(4..=MAX_CODE as u64).contains(&self.code_align)
+            || !self.code_align.is_power_of_two()
+            || (self.pinned.is_none() && self.static_offset as usize > self.code.len())
+        {
+            return Err("Invalid Flashloader code layout".into());
+        }
+        for entry in [
+            Some(self.init),
+            self.uninit,
+            Some(self.erase_sector),
+            Some(self.program_page),
+            self.verify,
+            self.blank_check,
+            self.check_range,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !entry.is_multiple_of(2) || entry as usize >= self.code.len() {
+                return Err("Flashloader entry outside executable code".into());
+            }
+        }
+        if !matches!(self.regions.first(), Some((0, _))) {
+            return Err("FlashDevice sector table must begin at offset zero".into());
+        }
+        for (i, &(start, size)) in self.regions.iter().enumerate() {
+            let end = self
+                .regions
+                .get(i + 1)
+                .map_or(self.flash.size, |&(offset, _)| offset);
+            if size == 0
+                || !size.is_multiple_of(4)
+                || end <= start
+                || end > self.flash.size
+                || !(end - start).is_multiple_of(size)
+            {
+                return Err("Invalid FlashDevice sector table".into());
+            }
+        }
+        Ok(())
     }
 
     pub fn sector(&self, address: u32) -> Result<Range, String> {

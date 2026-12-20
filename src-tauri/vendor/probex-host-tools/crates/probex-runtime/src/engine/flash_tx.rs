@@ -292,11 +292,28 @@ pub fn execute_cortex_plan(
         return Err("flash cancelled before Cortex-M execution".into());
     }
     let settings = match plan {
-        FlashPlan::CortexFlm { settings, .. }
+        FlashPlan::CortexRegions { settings, .. }
+        | FlashPlan::CortexFlm { settings, .. }
         | FlashPlan::CortexLoader { settings, .. }
         | FlashPlan::CortexDfpSequence { settings, .. }
         | FlashPlan::CortexSequence { settings, .. } => settings,
         _ => return Err("not a Cortex-M FlashPlan".into()),
+    };
+    if plan.segments().len() != segments.len()
+        || plan
+            .segments()
+            .iter()
+            .zip(segments)
+            .any(|(meta, bytes)| meta.length != bytes.len() as u64)
+    {
+        return Err("Cortex-M payload lengths do not match the Flash plan".into());
+    }
+    let check_cancel = || {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            Err("Cortex-M programming cancelled".to_owned())
+        } else {
+            Ok(())
+        }
     };
     let image: Vec<Segment> = plan
         .segments()
@@ -320,6 +337,7 @@ pub fn execute_cortex_plan(
         },
     };
     let runtime_settings = Settings {
+        security_state: None,
         debugger: String::new(),
         core: String::new(),
         clock_hz: settings.clock_hz,
@@ -338,19 +356,60 @@ pub fn execute_cortex_plan(
     };
     report(Progress::Stage("Validate", 0, 1));
     match plan {
+        FlashPlan::CortexRegions {
+            bindings,
+            core,
+            device,
+            security_state,
+            script_source,
+            algorithms,
+            ..
+        } => {
+            use programmer::{batch, CortexSecurityState};
+            let bindings: Vec<batch::Binding> = serde_json::from_value(bindings.clone())
+                .map_err(|e| format!("Invalid Flash regions: {e}"))?;
+            let mut config = runtime_settings;
+            config.core = core.clone();
+            config.security_state = security_state
+                .as_deref()
+                .map(|label| {
+                    [
+                        CortexSecurityState::Disabled,
+                        CortexSecurityState::Secure,
+                        CortexSecurityState::NonSecure,
+                    ]
+                    .into_iter()
+                    .find(|s| s.label() == label)
+                    .ok_or("Unknown Cortex-M security state")
+                })
+                .transpose()?;
+            config.script = script_source
+                .as_deref()
+                .map(probex_cortex::Script::parse)
+                .transpose()?;
+            config.dfp_inputs.device = device.clone();
+            config.dfp_inputs.algorithms = serde_json::from_value(algorithms.clone())
+                .map_err(|e| format!("Invalid DFP algorithms: {e}"))?;
+            batch::prepare(&bindings, &image, &[], &config)?.program(
+                Box::new(session),
+                report,
+                check_cancel,
+            )
+        }
         FlashPlan::CortexFlm {
             flm_bytes, bank, ..
         } => {
             let loader = probex_cortex::flm::Loader::parse(flm_bytes)?;
             let bank: Bank = serde_json::from_value(bank.clone())
                 .map_err(|error| format!("invalid Cortex-M bank metadata: {error}"))?;
-            programmer::program(
+            programmer::program_with_cancel(
                 Box::new(session),
                 &loader,
                 &bank,
                 &image,
                 runtime_settings,
                 report,
+                check_cancel,
             )
         }
         FlashPlan::CortexLoader { loader, bank, .. } => {
@@ -358,13 +417,14 @@ pub fn execute_cortex_plan(
                 .map_err(|error| format!("invalid Cortex-M loader metadata: {error}"))?;
             let bank: Bank = serde_json::from_value(bank.clone())
                 .map_err(|error| format!("invalid Cortex-M bank metadata: {error}"))?;
-            programmer::program(
+            programmer::program_with_cancel(
                 Box::new(session),
                 &loader,
                 &bank,
                 &image,
                 runtime_settings,
                 report,
+                check_cancel,
             )
         }
         FlashPlan::CortexDfpSequence {
@@ -384,12 +444,13 @@ pub fn execute_cortex_plan(
                     probex_cortex::flm::Loader::parse(bytes).map(|loader| (name.clone(), loader))
                 })
                 .collect::<Result<_, _>>()?;
-            programmer::program_sequence(
+            programmer::program_sequence_with_cancel(
                 Box::new(session),
                 &flash,
                 &image,
                 runtime_settings,
                 report,
+                check_cancel,
             )
         }
         FlashPlan::CortexSequence {
@@ -411,12 +472,13 @@ pub fn execute_cortex_plan(
                         .map_err(|error| format!("invalid DFP loader metadata: {error}"))
                 })
                 .collect::<Result<_, _>>()?;
-            programmer::program_sequence(
+            programmer::program_sequence_with_cancel(
                 Box::new(session),
                 &flash,
                 &image,
                 runtime_settings,
                 report,
+                check_cancel,
             )
         }
         _ => unreachable!(),

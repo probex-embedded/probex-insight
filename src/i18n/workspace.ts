@@ -5,6 +5,7 @@ export const workspaceEnglish = {
   '单步': 'Step',
   '周期采样': 'Periodic sampling',
   '下载需要复位和 FENCE.I 支持，请选择核 0 并停止采样': 'Download requires reset and FENCE.I support, core 0 and sampling stopped',
+  '请连接 USB，停止采样并选择 AP': 'Connect via USB, stop sampling and select AP',
   'DFP 下载需要桌面端 USB 连接，请停止采样并选择 AP': 'DFP download requires desktop USB. Stop sampling and select AP',
   '请连接匹配的 Cortex-M 目标，选择核 0 并停止采样': 'Connect the matching Cortex-M target, select core 0 and stop sampling',
   常量: 'Constant',

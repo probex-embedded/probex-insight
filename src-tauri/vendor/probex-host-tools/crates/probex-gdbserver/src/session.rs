@@ -563,21 +563,33 @@ impl Session {
     }
 
     fn script_banks(&self) -> Vec<(u32, u32, u32)> {
-        let Some(state) = &self.script_globals else {
-            return vec![];
-        };
-        state
-            .iter()
-            .filter_map(|(name, size)| {
-                let base = name
-                    .strip_prefix("__probex_bank_")?
-                    .strip_suffix("_size")?
-                    .parse::<u32>()
-                    .ok()?;
-                let block = state.get(&format!("__probex_bank_{base}_block"))?;
-                Some((base, *size as u32, *block as u32))
-            })
-            .collect()
+        let mut regions = Vec::new();
+        if let Some(state) = &self.script_globals {
+            for (name, size) in state {
+                if let Some(base) = name
+                    .strip_prefix("__probex_bank_")
+                    .and_then(|n| n.strip_suffix("_size"))
+                    .and_then(|n| n.parse::<u32>().ok())
+                {
+                    if let Some(block) = state.get(&format!("__probex_bank_{base}_block")) {
+                        regions.push((base, *size as u32, *block as u32));
+                    }
+                }
+            }
+        }
+        if probex_targets::xpi::has_secondary(&self.board) {
+            for bank in probex_targets::xpi::banks(&self.board).unwrap_or_default() {
+                if let Some((_, length, _)) = regions
+                    .iter_mut()
+                    .find(|(start, _, _)| *start == bank.config.flash_base)
+                {
+                    *length = (*length).min(bank.length);
+                } else {
+                    regions.push((bank.config.flash_base, bank.length, 4096));
+                }
+            }
+        }
+        regions
     }
     /// Whether this session's board actually has a memory map to serve.
     ///
@@ -680,10 +692,11 @@ impl Session {
                 "Built-in flash programming is disabled".into(),
             ));
         }
+        let regions = probex_targets::xpi::has_secondary(&self.board).then(|| self.script_banks());
         let runs = self
             .flash
             .take()
-            .runs()
+            .runs(regions.as_deref())
             .map_err(crate::flash::CommitError::Staging)?;
         self.hook("HandleBeforeFlashProg", &[])
             .map_err(|e| crate::flash::CommitError::Daemon("E03".into(), e))?;
@@ -721,6 +734,9 @@ impl Session {
                     bytes += image.len();
                 }
                 return Ok(format!("{bytes} bytes programmed"));
+            }
+            if probex_targets::xpi::has_secondary(&self.board) {
+                return self.program_xpi(&runs);
             }
             if self.script_flash_profiles.is_empty() {
                 for bank in probex_targets::xpi::banks(&self.board)
@@ -775,6 +791,50 @@ impl Session {
             }
         }
     }
+    fn program_xpi(
+        &mut self,
+        images: &[(u32, Vec<u8>)],
+    ) -> Result<String, crate::flash::CommitError> {
+        use probex_targets::xpi;
+        let fail = |message| crate::flash::CommitError::Daemon("E03".into(), message);
+        let mut banks = xpi::banks(&self.board).map_err(fail)?;
+        let regions = self.script_banks();
+        let mut profiles = std::collections::BTreeMap::new();
+        for bank in &mut banks {
+            let base = bank.config.flash_base;
+            if let Some((_, length, _)) = regions.iter().find(|(start, _, _)| *start == base) {
+                bank.length = *length;
+            }
+            let manifest = match self.script_flash_profiles.get(&base) {
+                Some(profile) => profile.clone(),
+                None => bank.config.manifest(&self.board).map_err(fail)?,
+            };
+            profiles.insert(base, manifest);
+        }
+        let runs = xpi::plan(&banks, images).map_err(fail)?;
+        xpi::preflight(
+            &runs,
+            self.id,
+            |bank| Ok(profiles[&bank.config.flash_base].clone()),
+            |request| self.ask(request).map_err(|e| e.to_string()),
+        )
+        .map_err(fail)?;
+        let mut bytes = 0;
+        for run in runs {
+            let manifest = profiles[&run.bank.config.flash_base].clone();
+            match self.ask(&IpcRequest::ConfigureFlash {
+                session: self.id,
+                manifest,
+            }) {
+                Ok(IpcResponse::Ok) => (),
+                other => return Err(fail(format!("select flash bank: {other:?}"))),
+            }
+            self.request_flash(run.address, run.bytes)?;
+            bytes += run.bytes.len();
+        }
+        Ok(format!("{bytes} bytes programmed"))
+    }
+
     fn program_flash_run(
         &mut self,
         base: u32,
@@ -854,6 +914,16 @@ impl Session {
 
         match self.ask_with_bulk(&request, image) {
             Ok(IpcResponse::FlashResult { verify_report, .. }) => {
+                if probex_targets::xpi::has_secondary(&self.board)
+                    && verify_report
+                        .as_ref()
+                        .is_none_or(|report| report.total_bytes != image.len())
+                {
+                    return Err(crate::flash::CommitError::Daemon(
+                        "E03".into(),
+                        "XPI verification report missing or incomplete".into(),
+                    ));
+                }
                 if self.boards.riscv_code_flash(&self.board).is_some() && verify_report.is_none() {
                     return Err(crate::flash::CommitError::Daemon(
                         "E03".into(),

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { supportedTarget } from '../engine/platform';
 import { targetProfile } from '../engine/targetProfile';
-import { findChipById } from '../engine/chipDatabase';
 import { rememberLink, persistentSerial, preferredLink } from '../engine/attachPreference';
 import { create } from 'zustand';
 import {
@@ -115,7 +114,7 @@ export function computeCoreSlots(
   selectedChipId: string
 ): TargetCoreSlot[] {
   const cores = targetProfile(selectedChipId).cores;
-  const architecture = (findChipById(selectedChipId)?.arch ?? arch) === 'ARM_CORTEX_M' ? 'ARM_CORTEX_M' : 'RISCV_RV32';
+  const architecture = (supportedTarget(selectedChipId)?.arch ?? arch) === 'ARM_CORTEX_M' ? 'ARM_CORTEX_M' : 'RISCV_RV32';
   if (cores) return cores.map(([apOrHart,label],index) => ({index,label,arch:architecture,apOrHart}));
   return [{index:0,label:architecture === 'RISCV_RV32' ? 'Hart 0' : 'AP0',arch:architecture,apOrHart:0}];
 }

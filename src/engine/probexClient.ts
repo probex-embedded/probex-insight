@@ -185,7 +185,7 @@ export class ProbeXSessionClient extends RiscvDebug {
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.ATTACH_JTAG,
-        buildArmAttachJtagPayload(clockHz)
+        buildArmAttachJtagPayload(clockHz, targetProfile(this.targetId).cortexEngine?.flashBank?.jtagBypassIrBits)
       );
       const parsed = parseArmAttachJtagResponse(res.payload);
       idcodeOrDpidr = parsed.idcode;

@@ -4,19 +4,25 @@
 use crate::cortex_bridge::{
     exchange_channel, ChannelExchange, CortexWireBridge, ExchangeReply, FrameRequest,
 };
-use crate::cortex_core::{core_profile, CortexCoreProfile, FeatureSupport};
+#[cfg(test)]
+use crate::cortex_program::validate_security_state;
+use crate::cortex_program::{
+    catalog_devices_response, run_program, CortexCatalogDevice, CortexProgramRequest,
+};
 use crate::cortex_security::{read_security_views, ApPort, SecurityViewSnapshot};
 use crate::probex_usb::ProbeXUsbState;
 use probex_core::ArmDapBatchTransport;
 use probex_cortex::catalog::Catalog;
+#[cfg(test)]
 use probex_cortex::profile::Profile;
 #[cfg(test)]
-use probex_cortex::programmer::{program, program_sequence};
-use probex_cortex::programmer::{
-    program_sequence_with_cancel, program_with_cancel, ArmLink, CortexSecurityState, FlashMethod,
-    Progress,
+use probex_cortex::programmer::{program, program_sequence, program_with_cancel};
+use probex_cortex::programmer::{ArmLink, Progress};
+#[cfg(test)]
+use probex_cortex::{
+    programmer::{CortexSecurityState, FlashMethod},
+    Range, Segment,
 };
-use probex_cortex::{Range, Segment};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -30,7 +36,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
-static CATALOG: OnceLock<Result<Catalog, String>> = OnceLock::new();
 #[derive(Clone, Copy)]
 pub(crate) enum ArmBreakpoint {
     Fpb {
@@ -75,46 +80,6 @@ pub(crate) fn forget_arm_point(session: u32, token: u32) {
         .lock()
         .unwrap()
         .remove(&(session, token));
-}
-
-fn catalog() -> Result<&'static Catalog, String> {
-    CATALOG
-        .get_or_init(|| Ok(Catalog::bundled()))
-        .as_ref()
-        .map_err(Clone::clone)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CortexSegmentInput {
-    address: u32,
-    data: Vec<u8>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CortexProgramRequest {
-    session_id: u32,
-    device_name: String,
-    vendor: Option<String>,
-    core: Option<String>,
-    processor: Option<String>,
-    clock_hz: u32,
-    cpu_hz: Option<u32>,
-    ap: Option<u8>,
-    link: Option<String>,
-    bypass_ir_bits: Option<u8>,
-    pack_id: Option<String>,
-    security_state: Option<String>,
-    #[serde(rename = "swdTargetSel", alias = "swdTargetsel")]
-    swd_targetsel: Option<u32>,
-    query_timeout_ms: Option<u64>,
-    image_path: Option<String>,
-    support_path: Option<String>,
-    ram_start: Option<u32>,
-    ram_size: Option<u32>,
-    stack_bytes: Option<u32>,
-    segments: Vec<CortexSegmentInput>,
 }
 
 /// Read secure and non-secure banked registers through one explicitly selected
@@ -1082,227 +1047,23 @@ fn installed_packs(app: &AppHandle) -> Result<Vec<CortexPackRecord>, String> {
     Ok(records)
 }
 
-fn validate_security_state(
-    device: &str,
-    core: &str,
-    ap: Option<u8>,
-    security_state: Option<&str>,
-) -> Result<(), String> {
-    match core_profile(core).trust_zone {
-        FeatureSupport::Optional => {
-            if !matches!(security_state, Some("disabled" | "secure" | "non-secure")) {
-                return Err(format!(
-                    "{device} supports optional TrustZone; select disabled, secure or non-secure before programming"
-                ));
-            }
-            if matches!(security_state, Some("secure" | "non-secure")) && ap.is_none() {
-                return Err(
-                    "Secure and non-secure programming require an explicit AP selection".into(),
-                );
-            }
-        }
-        FeatureSupport::No => {
-            if matches!(security_state, Some("secure" | "non-secure")) {
-                return Err(format!("{device} has no TrustZone security state"));
-            }
-        }
-        _ => {
-            return Err(format!(
-                "TrustZone support for {core} is unknown; refusing to select a security state"
-            ))
-        }
-    }
-    Ok(())
-}
-
 fn run_engine(
     request: CortexProgramRequest,
     exchange: ChannelExchange,
     app: AppHandle,
 ) -> Result<(), String> {
-    if request.segments.is_empty() {
-        return Err("The image contains no Flash segments".into());
-    }
-    let pack_path = request
+    let pack = request
         .pack_id
         .as_deref()
         .map(|id| installed_pack_path(&app, id))
         .transpose()?;
-    let profile = Profile::load_with_ap(
-        &request.device_name,
-        request.vendor.as_deref(),
-        request.processor.as_deref(),
-        request.ap,
-        pack_path.as_deref(),
-    )?;
-    let device = profile.device();
-    if let Some(core) = request.core.as_deref() {
-        if !device.core.eq_ignore_ascii_case(core) {
-            return Err(format!(
-                "{} is a {}, not a {core}",
-                device.name, device.core
-            ));
-        }
-    }
-    validate_security_state(
-        &device.name,
-        &device.core,
-        request.ap,
-        request.security_state.as_deref(),
-    )?;
-
-    let mut segments = Vec::with_capacity(request.segments.len());
-    for input in request.segments {
-        let length =
-            u32::try_from(input.data.len()).map_err(|_| "Program segment exceeds 4 GiB")?;
-        segments.push(Segment {
-            region: Range::new(input.address, length)?,
-            bytes: input.data,
-        });
-    }
-    segments.sort_by_key(|segment| segment.region.start);
-
-    let link = match request
-        .link
-        .as_deref()
-        .unwrap_or("swd")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "swd" => ArmLink::Swd,
-        "jtag" => ArmLink::Jtag {
-            bypass_ir_bits: request.bypass_ir_bits.unwrap_or(0),
-        },
-        other => return Err(format!("Unsupported Cortex link {other}; use swd or jtag")),
-    };
-    let mut settings = profile.settings(
-        "ProbeX".to_owned(),
-        request.clock_hz,
-        link,
-        request.ap,
-        None,
-    )?;
-    settings.security_state = match request.security_state.as_deref() {
-        Some("disabled") => Some(CortexSecurityState::Disabled),
-        Some("secure") => Some(CortexSecurityState::Secure),
-        Some("non-secure") => Some(CortexSecurityState::NonSecure),
-        _ => None,
-    };
-    if let Some(targetsel) = request.swd_targetsel {
-        if targetsel & 1 == 0 || targetsel == u32::MAX {
-            return Err("SWD TARGETSEL must have bit 0 set and cannot be 0xffffffff".into());
-        }
-        settings.dfp_inputs.swd_targets.insert(0, targetsel);
-    }
-    if let Some(timeout_ms) = request.query_timeout_ms {
-        if !(100..=600_000).contains(&timeout_ms) {
-            return Err("DFP query timeout must be between 100 ms and 600000 ms".into());
-        }
-        settings.dfp_inputs.query_timeout = Some(std::time::Duration::from_millis(timeout_ms));
-    }
-    if let Some(cpu_hz) = request.cpu_hz {
-        if cpu_hz == 0 {
-            return Err("CPU frequency must be nonzero".into());
-        }
-        settings.cpu_hz = cpu_hz;
-    }
-    settings.dfp_inputs.device = device.name.clone();
-    if let Some(image) = request.image_path {
-        let path = PathBuf::from(image);
-        if !path.is_file() {
-            return Err(format!("Firmware image is unavailable: {}", path.display()));
-        }
-        settings.dfp_inputs.image = Some(path);
-    }
-    if let Some(support) = request.support_path {
-        let path = PathBuf::from(support);
-        if !path.is_dir() {
-            return Err(format!(
-                "DFP support directory is unavailable: {}",
-                path.display()
-            ));
-        }
-        settings.dfp_inputs.support = Some(path);
-    }
-
-    // A base address disambiguates multi-bank devices without assuming that
-    // the image starts at the bank's first byte.
-    let matches_image = |start: u32, size: u32| {
-        let end = u64::from(start) + u64::from(size);
-        segments
-            .iter()
-            .all(|segment| segment.region.start >= start && segment.region.end() <= end)
-    };
-    let bank_base = device
-        .banks
-        .iter()
-        .filter(|bank| {
-            bank.default
-                && bank
-                    .size
-                    .is_some_and(|size| matches_image(bank.start, size))
-        })
-        .map(|bank| bank.start)
-        .next()
-        .or_else(|| {
-            device
-                .banks
-                .iter()
-                .filter(|bank| {
-                    bank.size
-                        .is_some_and(|size| matches_image(bank.start, size))
-                })
-                .map(|bank| bank.start)
-                .next()
-        })
-        .or_else(|| {
-            device
-                .dfp_flash
-                .iter()
-                .filter(|flash| matches_image(flash.region.start, flash.region.size))
-                .map(|flash| flash.region.start)
-                .next()
-        });
-
-    let method = profile.flash_method(&mut settings, bank_base)?;
-    match (request.ram_start, request.ram_size) {
-        (Some(start), Some(size)) => settings.ram = Some(Range::new(start, size)?),
-        (None, None) => {}
-        _ => return Err("Both RAM start and RAM size are required for a manual work area".into()),
-    }
-    if let Some(stack) = request.stack_bytes {
-        if stack == 0 {
-            return Err("Stack size must be nonzero".into());
-        }
-        settings.stack_bytes = stack;
-    }
-    let bridge = CortexWireBridge::new(exchange);
-    let check_cancel = || {
-        if PROGRAM_CANCEL.load(Ordering::Relaxed) {
-            Err("Programming cancelled by user".to_string())
-        } else {
-            Ok(())
-        }
-    };
-    match method {
-        FlashMethod::Flm(loader, bank) => program_with_cancel(
-            Box::new(bridge),
-            &loader,
-            &bank,
-            &segments,
-            settings,
-            |progress| report_progress(&app, progress),
-            check_cancel,
-        ),
-        FlashMethod::Sequence(flash) => program_sequence_with_cancel(
-            Box::new(bridge),
-            &flash,
-            &segments,
-            settings,
-            |progress| report_progress(&app, progress),
-            check_cancel,
-        ),
-    }
+    run_program(
+        request,
+        pack.as_deref(),
+        exchange,
+        |p| report_progress(&app, p),
+        || PROGRAM_CANCEL.load(Ordering::Relaxed),
+    )
 }
 
 fn pump(app: AppHandle, session: u32, requests: Receiver<FrameRequest>) -> Result<(), String> {
@@ -1427,43 +1188,6 @@ pub fn cortex_query_answer(id: u64, value: Option<u64>) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CortexCatalogDevice {
-    vendor: String,
-    family: String,
-    name: String,
-    core: String,
-    processor: Option<String>,
-    jtag_debug: Option<bool>,
-    banks: Vec<CortexCatalogBank>,
-    has_script: bool,
-    has_dfp_flash: bool,
-    flash_regions: Vec<CortexCatalogRange>,
-    ram_regions: Vec<CortexCatalogRange>,
-    ap: u8,
-    core_profile: CortexCoreProfile,
-    support_level: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pack_id: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CortexCatalogBank {
-    name: String,
-    start: u32,
-    size: Option<u32>,
-    default: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CortexCatalogRange {
-    start: u32,
-    size: u32,
-}
-
 #[tauri::command]
 pub async fn cortex_pack_import(app: AppHandle) -> Result<Option<CortexPackRecord>, String> {
     let Some(file) = rfd::AsyncFileDialog::new()
@@ -1512,71 +1236,6 @@ pub async fn cortex_pack_delete(app: AppHandle, id: String) -> Result<(), String
     Ok(())
 }
 
-fn catalog_devices_response(
-    catalog: &Catalog,
-    query: &str,
-    limit: usize,
-    pack_id: Option<String>,
-) -> Vec<CortexCatalogDevice> {
-    let needle = query.trim().to_ascii_lowercase();
-    catalog
-        .devices
-        .iter()
-        .filter(|device| {
-            needle.is_empty()
-                || device.name.to_ascii_lowercase().contains(&needle)
-                || device.family.to_ascii_lowercase().contains(&needle)
-                || device.vendor.to_ascii_lowercase().contains(&needle)
-        })
-        .take(limit)
-        .map(|device| CortexCatalogDevice {
-            vendor: device.vendor.clone(),
-            family: device.family.clone(),
-            name: device.name.clone(),
-            core: device.core.clone(),
-            processor: device.processor.clone(),
-            jtag_debug: device.jtag_debug,
-            banks: device
-                .banks
-                .iter()
-                .map(|bank| CortexCatalogBank {
-                    name: bank.name.clone(),
-                    start: bank.start,
-                    size: bank.size,
-                    default: bank.default,
-                })
-                .collect(),
-            flash_regions: device
-                .flash_regions
-                .iter()
-                .map(|r| CortexCatalogRange {
-                    start: r.start,
-                    size: r.size,
-                })
-                .collect(),
-            ram_regions: device
-                .ram_regions
-                .iter()
-                .map(|range| CortexCatalogRange {
-                    start: range.start,
-                    size: range.size,
-                })
-                .collect(),
-            has_script: device.script.is_some(),
-            has_dfp_flash: !device.dfp_flash.is_empty(),
-            ap: device.ap,
-            core_profile: core_profile(&device.core),
-            support_level: if pack_id.is_some() {
-                "catalog"
-            } else {
-                "model"
-            },
-            pack_id: pack_id.clone(),
-        })
-        .collect()
-}
-
-/// Search the vendored catalog without transferring all 23k records over IPC.
 #[tauri::command]
 pub async fn cortex_catalog_search(
     app: AppHandle,
@@ -1585,22 +1244,31 @@ pub async fn cortex_catalog_search(
     pack_id: Option<String>,
 ) -> Result<Vec<CortexCatalogDevice>, String> {
     tokio::task::spawn_blocking(move || {
-        let imported: Option<Catalog> = match pack_id.as_deref() {
-            Some(id) => Some(Catalog::open(&installed_pack_path(&app, id)?)?),
-            None => None,
-        };
-        let catalog = match &imported {
-            Some(catalog) => catalog,
-            None => catalog()?,
+        let catalog = match pack_id.as_deref() {
+            Some(id) => Catalog::open(&installed_pack_path(&app, id)?)?.into(),
+            None => Catalog::bundled_shared(),
         };
         let limit = limit.unwrap_or(100).min(500);
-        Ok(catalog_devices_response(catalog, &query, limit, pack_id))
+        Ok(catalog_devices_response(
+            &catalog, &query, limit, pack_id, false,
+        ))
     })
     .await
     .map_err(|error| format!("Cortex catalog task failed: {error}"))?
 }
 
-/// Search the bundled catalog and every installed DFP pack in one response.
+/// Return the complete programmable catalog. Filter and paginate on the client
+/// so a broad family search never hides targets beyond the first 500 matches.
+#[tauri::command]
+pub async fn cortex_bundled_targets() -> Result<Vec<CortexCatalogDevice>, String> {
+    tokio::task::spawn_blocking(|| {
+        crate::cortex_program::bundled_targets(&Catalog::bundled_shared())
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Search installed packs only. Built-in devices have no pack id.
 #[tauri::command]
 pub async fn cortex_catalog_search_all(
     app: AppHandle,
@@ -1609,7 +1277,7 @@ pub async fn cortex_catalog_search_all(
 ) -> Result<Vec<CortexCatalogDevice>, String> {
     tokio::task::spawn_blocking(move || {
         let limit = limit.unwrap_or(100).min(500);
-        let mut devices = catalog_devices_response(catalog()?, &query, limit, None);
+        let mut devices = Vec::new();
         for record in installed_packs(&app)? {
             if devices.len() >= limit {
                 break;
@@ -1623,6 +1291,7 @@ pub async fn cortex_catalog_search_all(
                 &query,
                 remaining,
                 Some(record.id),
+                false,
             ));
         }
         Ok(devices)
@@ -1640,7 +1309,7 @@ mod tests {
 
     #[test]
     fn bundled_catalog_contains_the_broad_cortex_catalog_and_stm32f1() {
-        let catalog = catalog().expect("bundled catalog");
+        let catalog = Catalog::bundled_shared();
         assert!(
             catalog.devices.len() > 1_000,
             "catalog has {} devices",
@@ -1832,6 +1501,10 @@ mod pack_fixture {
             </device>
           </family></devices>
         </package>"#;
+        pack_with_pdsc(pdsc)
+    }
+
+    pub fn pack_with_pdsc(pdsc: &str) -> Vec<u8> {
         let loader = include_bytes!("../../public/loaders/stm32f1/ProbeX-STM32F1-2K.FLM");
         let mut cursor = Cursor::new(Vec::new());
         {

@@ -33,3 +33,6 @@ coverage/
 
 /web-debug/target/
 /public/probex-debug.wasm
+
+/web-cortex/target/
+/public/probex-cortex.wasm

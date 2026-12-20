@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { BUILTIN_CORTEX, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { ProbeXSessionClient, ProbeXTauriUsbTransport } from '../src/engine/probexClient';
 import type { IProbeXFrameTransport, ProbeXDiscoveredSession, ProbeXPeriodicSampleBatch } from '../src/engine/probeTypes';
 import {
@@ -50,15 +50,15 @@ test('Cortex-M batches and debug receipts reject incomplete or unsuccessful oper
   assert.throws(() => parseArmNativeDebugResponse(reply, 3));
 });
 
-function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number) {
-  const target = registerImportedCortexTarget('a'.repeat(64), {
+function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = false) {
+  const target = registerImportedCortexTarget(builtin ? BUILTIN_CORTEX : 'a'.repeat(64), {
     vendor: 'Example', family: 'Dual', name: 'STUB_DUAL', core: 'Cortex-M7', processor: 'CM7', ap: 0,
     coreProfile: {
       name: 'Cortex-M7', architecture: 'armv7-m', trustZone: 'no', fpu: 'yes',
       dsp: 'yes', helium: 'no', cache: 'yes', dataWatchpoints: 'full', cpuidPart: 0xc27,
     },
-    jtagDebug: true, banks: [], hasScript: false, hasDfpFlash: false,
-  }, undefined, { swdTargetSel }, [[0, 'CM7'], [3, 'CM4']]);
+    jtagDebug: true, banks: builtin ? [{ name: 'Main', start: 0, size: 4096, default: true, jtagBypassIrBits: 18 }] : [], hasScript: false, hasDfpFlash: false,
+  }, builtin ? 'disabled' : undefined, { swdTargetSel }, [[0, 'CM7'], [3, 'CM4']]);
   const sent: ProbeXFrame[] = [];
   const streamDepth: boolean[] = [];
   const batches: ProbeXPeriodicSampleBatch[] = [];
@@ -541,4 +541,37 @@ test('only STM32 loader commands use the programming lease during a Desktop down
     if (previous) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', previous);
     else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
   }
+});
+
+test('WebUSB Flash owns the detached link and preserves partial DAP receipts', async () => {
+  const { client, sent, reply } = mockCortexSession(Link.ArmSwd, undefined, true);
+  const exchange = () => client.cortexExchange(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.EXECUTE_DAP_BATCH, Uint8Array.of(1), 1000);
+  await assert.rejects(client.programming(true), /busy/);
+  client.setDetached();
+  await assert.rejects(exchange(), /lease/);
+  await client.programming(true);
+  await assert.rejects(client.programming(true), /busy/);
+  await assert.rejects(client.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE), /in progress/);
+  await assert.rejects(client.cortexExchange(ProbeXTunnel.Control, ProbeXControlOp.CONFIGURE, new Uint8Array(), 1000), /lease/);
+  const pending = exchange();
+  await assert.rejects(exchange(), /lease/);
+  assert.equal(sent.length, 1);
+  const payload = Uint8Array.of(1, 2, 3, 4);
+  client.receive({ ...sent[0]!, flags: ProbeXFlags.RESP | ProbeXFlags.ERROR, aux: 1, payload });
+  assert.deepEqual(await pending, { status: 1, body: payload });
+  await client.programming(false);
+  await assert.rejects(exchange(), /lease/);
+  const ordinary = client.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
+  reply(sent[1]!);
+  await ordinary;
+});
+
+test('built-in JTAG attach uses the selected Flash bank TAP configuration', async () => {
+  const { client, sent, reply } = mockCortexSession(Link.ArmJtag, undefined, true);
+  client.setDetached();
+  const attaching = client.attachTransport(Link.ArmJtag, 1_000_000);
+  assert.equal(sent[0]!.opcode, ProbeXArmOp.ATTACH_JTAG);
+  assert.equal(sent[0]!.payload[4], 18);
+  reply(sent[0]!, Uint8Array.of(0x77, 0x14, 0xa0, 0x2b));
+  assert.equal((await attaching).kind, Link.ArmJtag);
 });

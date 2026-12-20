@@ -3019,3 +3019,112 @@ test('Cortex-M Scope refreshes live watch values but preserves halt-only words a
     useFirmwareStore.setState(oldFirmware);
   }
 });
+
+test('built-in BIN and HEX use the same confirmation, bank and reattach flow on Desktop and WebUSB', async t => {
+  const { BUILTIN_CORTEX, registerImportedCortexTarget } = await import('../src/engine/cortexPackRegistry');
+  const { programCurrentElf, flashExternalFile } = await import('../src/controllers/probeSessionController');
+  const { cancelTaskRefresh } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const { probexClient, snapshotCache } = telemetryBus;
+  const previousSession = useSessionStore.getState();
+  const previousUi = useUiStore.getState();
+  const previousFirmware = useFirmwareStore.getState();
+  const previousDebug = useDebugStore.getState();
+  t.after(() => {
+    cancelTaskRefresh();
+    Object.assign(telemetryBus, { probexClient, snapshotCache });
+    useSessionStore.setState(previousSession, true);
+    useUiStore.setState(previousUi, true);
+    useFirmwareStore.setState(previousFirmware, true);
+    useDebugStore.setState(previousDebug, true);
+  });
+  const target = registerImportedCortexTarget(BUILTIN_CORTEX, {
+    vendor: 'Example', family: 'Demo', name: 'Demo-M4', core: 'Cortex-M4', processor: 'CM4', ap: 3,
+    jtagDebug: false, hasScript: false, hasDfpFlash: false,
+    coreProfile: {
+      name: 'Cortex-M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24,
+    },
+    banks: [{ name: 'BoardFlash', start: 0x08000000, size: 1024, default: true }],
+  }, 'disabled');
+  const calls: string[] = [];
+  const requests: import('../src/engine/cortexEngine').CortexProgramRequest[] = [];
+  const override = (object: object, key: string, value: unknown) => {
+    const old = Object.getOwnPropertyDescriptor(object, key);
+    Object.defineProperty(object, key, { value, configurable: true });
+    t.after(() => {
+      if (old) Object.defineProperty(object, key, old);
+      else Reflect.deleteProperty(object, key);
+    });
+  };
+  override(globalThis, '__TAURI_INTERNALS__', {
+    invoke: async (command: string, args: {request: typeof requests[number]}) => {
+      if (command === 'cortex_program') { requests.push(args.request); calls.push('program'); }
+    },
+  });
+  override(globalThis, 'fetch', async () => new Response(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)));
+  override(globalThis, 'Worker', class {
+    onmessage!: (event: { data: unknown }) => void;
+    postMessage(message: import('../src/engine/webCortex').WorkerCommand) {
+      if (message.kind === 'start') {
+        requests.push(message.request!);
+        this.onmessage({ data: { kind: 'exchange', frame: { tunnel: 3, opcode: 1, body: new Uint8Array(), timeout: 500 } } });
+      } else if (message.kind === 'reply') {
+        this.onmessage({ data: { kind: 'done', error: message.value instanceof Uint8Array && message.value[0] === 0 ? null : 'exchange failed' } });
+      }
+    }
+    terminate() {}
+  });
+  useSessionStore.setState({ selectedChipId: target.id, activeCoreIndex: 3 });
+  useFirmwareStore.setState({ elf: emptyElf, diskElfPending: false, offlineCrashDump: null, isParsingElf: false });
+  telemetryBus.resetSnapshotCache(emptyElf);
+  const bin = new File([Uint8Array.of(1, 2, 3, 4)], 'update.bin');
+  const hex = new File([':020000040800F2\n:0400100001020304E2\n:00000001FF\n'], 'update.hex');
+  let attached = true;
+  let active = { arch: 'ARM_CORTEX_M', kind: 3, clockHz: 1000000 };
+  let web = false;
+  telemetryBus.probexClient = {
+    targetId: target.id, isConnected: () => true, getActiveCoreIndex: () => 3,
+    getDesktopSessionId: () => web ? undefined : 7,
+    getSession: () => ({ link: web ? 'webusb' : 'tauri-usb', activeTransport: attached ? active : null }),
+    releaseTransport: async () => { calls.push('release'); attached = false; },
+    programming: async (acquire: boolean) => { calls.push(acquire ? 'acquire' : 'unlock'); },
+    cortexExchange: async () => { calls.push('program'); return {status: 0, body: new Uint8Array()}; },
+    attachTransport: async () => { calls.push('reattach'); attached = true; },
+    resetHalt: async () => { calls.push('reset'); return { pc: 0x08000010 }; },
+    configureSession: async () => { calls.push('restore'); return true; },
+    readCoreRegisters: async () => ({ PC: 0x08000010, SP: 0 }),
+    readMemory: async (_address: number, length: number) => new Uint8Array(length),
+  } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+  for (const file of [bin, hex]) {
+    web = file === hex;
+    if (web) {
+      await flashExternalFile(bin, 0x08000010, true, true);
+      active = { ...active };
+      await programCurrentElf(true, true, true);
+      assert.match(useUiStore.getState().errorBanner ?? '', /session changed/);
+      assert.equal(useUiStore.getState().confirmDownload, null);
+      override(WebAssembly, 'Suspending', undefined);
+      override(WebAssembly, 'promising', () => {});
+      await flashExternalFile(bin, 0x08000010, true, true);
+      await programCurrentElf(true, true, true);
+      assert.match(useUiStore.getState().errorBanner ?? '', /JSPI/);
+      assert.deepEqual(calls, []);
+      Object.defineProperty(WebAssembly, 'Suspending', { value: class {}, configurable: true });
+    }
+    await flashExternalFile(file, 0x08000010, true, true);
+    assert.equal(useUiStore.getState().confirmDownload?.external?.name, file.name);
+    assert.deepEqual(calls, []);
+    const result = await programCurrentElf(true, true, true);
+    assert.ok(result?.verified, useUiStore.getState().errorBanner ?? 'missing result');
+    assert.deepEqual(calls.splice(0), ['release', 'acquire', 'program', 'unlock', 'reattach', 'reset', 'restore']);
+    assert.equal(useSessionStore.getState().isFlashing, false);
+  }
+  const [desktop, browser] = requests;
+  assert.equal(desktop!.sessionId, 7);
+  assert.deepEqual(browser, { ...desktop, sessionId: 0 });
+  assert.equal(browser!.packId, undefined);
+  assert.equal(browser!.ap, 3);
+  assert.deepEqual(browser!.flashBank, { name: 'BoardFlash', start: 0x08000000 });
+  assert.deepEqual(browser!.segments, [{ address: 0x08000010, data: [1, 2, 3, 4] }]);
+});

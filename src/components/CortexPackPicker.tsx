@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { FileUp, RefreshCw, Search, Trash2 } from 'lucide-react';
 import {
+  bundledCortexTargets, filterCortexTargets, hasNativeCortex,
   deleteCortexPack,
   importCortexPack,
   listCortexPacks,
@@ -9,10 +10,13 @@ import {
   pickCortexSupportDirectory,
   searchAllCortexCatalog,
   searchCortexCatalog,
+  type CortexCatalogBank,
   type CortexCatalogDevice,
   type CortexPackRecord,
 } from '../engine/cortexEngine';
 import {
+  automaticBanks,
+  BUILTIN_CORTEX,
   buildImportedCores,
   manualImportedCores,
   pruneImportedCortexTargets,
@@ -22,12 +26,16 @@ import {
 import { Badge, Button, Input } from '../ui';
 import { useI18n } from '../i18n';
 
-export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) => void }) {
+export function CortexPackPicker({ onSelect, initialQuery = '' }: { onSelect: (targetId: string) => void; initialQuery?: string }) {
   const { locale } = useI18n();
   const en = locale === 'en-US';
   const [packs, setPacks] = useState<CortexPackRecord[]>([]);
-  const [packId, setPackId] = useState('');
-  const [query, setQuery] = useState('');
+  const [packId, setPackId] = useState(BUILTIN_CORTEX);
+  const builtin = packId === BUILTIN_CORTEX;
+  const desktop = hasNativeCortex();
+  const [visible, setVisible] = useState(80);
+  const [bankDevice, setBankDevice] = useState<CortexCatalogDevice>();
+  const [query, setQuery] = useState(initialQuery);
   const [devices, setDevices] = useState<CortexCatalogDevice[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -40,6 +48,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
   const choosing = useRef(false);
 
   const refresh = async (preferred?: string) => {
+    if (!desktop) return;
     setError(null);
     try {
       const next = await listCortexPacks();
@@ -47,8 +56,8 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
       pruneImportedCortexTargets(next.map((pack) => pack.id));
       setPackId((current) => {
         if (preferred && next.some((pack) => pack.id === preferred)) return preferred;
-        if (current === '*') return '*';
-        return next.some((pack) => pack.id === current) ? current : (next[0]?.id ?? '');
+        if (current === '*' && next.length) return '*';
+        return next.some((pack) => pack.id === current) ? current : BUILTIN_CORTEX;
       });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -67,7 +76,11 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     const sequence = ++requestSequence.current;
     setBusy(true);
     setError(null);
-    void (packId === '*' ? searchAllCortexCatalog(query, 500) : searchCortexCatalog(query, 500, packId))
+    setBankDevice(undefined);
+    setVisible(80);
+    setDevices([]);
+    void (builtin ? bundledCortexTargets().then(rows => filterCortexTargets(rows, query))
+      : packId === '*' ? searchAllCortexCatalog(query, 500) : searchCortexCatalog(query, 500, packId))
       .then((next) => {
         if (requestSequence.current === sequence) setDevices(next);
       })
@@ -82,9 +95,11 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
       });
   }, [packId, query]);
 
-  const choose = async (device: CortexCatalogDevice) => {
-    const targetPackId = device.packId ?? (packId === '*' ? '' : packId);
-    if (!targetPackId) return;
+  const choose = async (device: CortexCatalogDevice, bank?: CortexCatalogBank, autoFlash = false) => {
+    const targetPackId = builtin ? BUILTIN_CORTEX : device.packId;
+    if (builtin && (!device.banks.length || device.packId)) return;
+    if (!targetPackId || (packId !== '*' && targetPackId !== packId)) return;
+    const sequence = requestSequence.current;
     if (device.coreProfile.trustZone === 'optional' && !security) {
       setError(en
         ? 'This core supports optional TrustZone. Choose disabled, secure or non-secure first.'
@@ -105,6 +120,11 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     const state = device.coreProfile.trustZone === 'optional'
       ? security || undefined
       : 'disabled';
+    if (!autoFlash && !bank && (device.banks.length > 1 || device.banks[0]?.autoSelect === false)) {
+      setBankDevice(device);
+      setError(null);
+      return;
+    }
     let manualAps: number[] = [];
     if (apOverride.trim()) {
       const parts = apOverride.trim().split(/[,\s]+/).filter(Boolean);
@@ -126,18 +146,23 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
         cores = manualImportedCores(device, manualAps);
       } else {
         try {
-          const siblings = await searchCortexCatalog(device.name, 500, targetPackId);
+          const siblings = builtin ? await bundledCortexTargets() : await searchCortexCatalog(device.name, 500, targetPackId);
           cores = buildImportedCores(device, siblings);
         } catch {
           cores = buildImportedCores(device, []);
         }
       }
+      if (sequence !== requestSequence.current) return;
       const target = registerImportedCortexTarget(targetPackId, device, state, {
-        supportPath: supportPath || undefined,
-        imagePath: imagePath || undefined,
+        autoFlash,
+        flashBank: bank,
+        supportPath: builtin ? undefined : supportPath || undefined,
+        imagePath: builtin ? undefined : imagePath || undefined,
         swdTargetSel: parsedTargetSel,
       }, cores);
       onSelect(target.id);
+    } catch (cause) {
+      setError(String(cause));
     } finally {
       choosing.current = false;
     }
@@ -170,9 +195,12 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
     }
   };
 
+  const auto = bankDevice ? automaticBanks(bankDevice,
+    bankDevice.coreProfile.trustZone === 'optional' ? security || undefined : 'disabled') : [];
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">
+        {desktop && <>
         <Button variant="secondary" disabled={busy} onClick={() => void importPack()}>
           <FileUp className="w-3.5 h-3.5" />
           {en ? 'Import CMSIS DFP pack…' : '导入 CMSIS DFP 包…'}
@@ -181,17 +209,19 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
           <RefreshCw className="w-3.5 h-3.5" />
           {en ? 'Refresh' : '刷新'}
         </Button>
+        </>}
         <select
           aria-label={en ? 'TrustZone configuration' : 'TrustZone 配置'}
           className="h-8 rounded border border-oz-border bg-oz-panel px-2 text-xs text-oz-text"
           value={security}
-          onChange={(event) => setSecurity(event.target.value as '' | CortexSecurityState)}
+          onChange={(event) => { setSecurity(event.target.value as '' | CortexSecurityState); setError(null); }}
         >
           <option value="">{en ? 'TrustZone: not specified' : 'TrustZone：未指定'}</option>
           <option value="disabled">{en ? 'Disabled' : '已禁用'}</option>
           <option value="secure">{en ? 'Secure state' : '安全态'}</option>
           <option value="non-secure">{en ? 'Non-secure state' : '非安全态'}</option>
         </select>
+        {!builtin && <>
         <Button variant="ghost" disabled={busy} onClick={() => void (async () => {
           const value = await pickCortexSupportDirectory().catch(() => null);
           if (value) setSupportPath(value);
@@ -204,6 +234,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
         })()}>
           {en ? 'Image file…' : '脚本镜像文件…'}
         </Button>
+        </>}
         <Input
           className="h-8 w-32 font-mono"
           placeholder="TARGETSEL"
@@ -221,7 +252,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
           <Search className="w-3.5 h-3.5 text-oz-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <Input
             className="w-full pl-8 h-8"
-            placeholder={en ? 'Search devices in the selected pack…' : '搜索所选包内的芯片…'}
+            placeholder={en ? 'Search Cortex-M devices…' : '搜索 Cortex-M 芯片…'}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             disabled={!packId}
@@ -229,7 +260,7 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
         </div>
       </div>
 
-      {(supportPath || imagePath) && (
+      {!builtin && (supportPath || imagePath) && (
         <div className="text-[10px] text-oz-muted break-all">
           {supportPath && <div>$S: {supportPath}</div>}
           {imagePath && <div>image: {imagePath}</div>}
@@ -238,9 +269,14 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
       <div className="grid grid-cols-[210px_1fr] border border-oz-border rounded bg-oz-canvas overflow-hidden h-[230px]">
         <div className="border-r border-oz-border flex flex-col min-h-0">
           <div className="px-2.5 py-1.5 text-[11px] font-semibold text-oz-muted bg-oz-panel border-b border-oz-border uppercase tracking-wide">
-            {en ? 'Installed packs' : '已安装的包'}
+            {en ? 'Device source' : '器件来源'}
           </div>
           <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
+            <button type="button" onClick={() => setPackId(BUILTIN_CORTEX)}
+              aria-pressed={builtin} className={`w-full rounded px-2 py-2 text-left text-xs ${builtin ? 'bg-oz-accent-soft text-oz-accent-text' : 'hover:bg-oz-hover'}`}>
+              {en ? 'Built-in Cortex-M' : '内置 Cortex-M'}
+              <div className="text-[10px] text-oz-muted">{en ? 'No pack required' : '无需导入 DFP'}</div>
+            </button>
             {packs.length > 0 && (
               <button
                 type="button"
@@ -290,9 +326,9 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
                 </div>
               );
             })}
-            {!packs.length && (
+            {!desktop && (
               <div className="px-2 py-6 text-center text-xs text-oz-muted">
-                {en ? 'No DFP pack imported yet' : '尚未导入 DFP 包'}
+                {en ? 'External packs require Desktop.' : '外部 DFP 包需在桌面端导入。'}
               </div>
             )}
           </div>
@@ -300,10 +336,34 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
 
         <div className="flex flex-col min-h-0">
           <div className="px-2.5 py-1.5 text-[11px] font-semibold text-oz-muted bg-oz-panel border-b border-oz-border uppercase tracking-wide">
-            {en ? 'Devices in pack' : '包内器件'}
+            {bankDevice ? bankDevice.name + (en ? ' · Choose Flash algorithm' : ' · 选择 Flash 算法') :
+              (en ? 'Devices' : '器件') + ' · ' + devices.length}
           </div>
           <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
-            {devices.map((device) => (
+            {bankDevice && <>
+              <Button variant="ghost" size="xs" onClick={() => setBankDevice(undefined)}>{en ? 'Back to devices' : '返回器件列表'}</Button>
+              {auto.length > 0 && <button type="button" disabled={busy}
+                onClick={() => void choose(bankDevice, undefined, true)}
+                className="block w-full rounded px-2 py-1.5 text-left text-xs hover:bg-oz-hover">
+                <div>{en ? 'Auto by address' : '按地址自动选择'} · {auto.length} {en ? 'regions' : '个区域'}</div>
+                <div className="text-oz-muted">{auto.map(b => b.name).join(' · ')}</div>
+              </button>}
+              {bankDevice.banks.map(bank => {
+                const state = bankDevice.coreProfile.trustZone === 'optional' ? security : 'disabled';
+                const incompatible = bank.securityStates && !bank.securityStates.includes(state);
+                return <button type="button" disabled={busy || incompatible} key={bank.start + ':' + bank.name}
+                  onClick={() => void choose(bankDevice, bank)}
+                  className="block w-full rounded px-2 py-1.5 text-left text-xs hover:bg-oz-hover disabled:opacity-45">
+                  <div className="font-mono">{bank.name}
+                    {bank.boardProfile && (en ? ' · Board' : ' · 板级算法')}
+                    {bank.physicalStart !== undefined && bank.physicalStart !== bank.start &&
+                      (en ? ' · Alias of ' : ' · 映射至 ') + '0x' + bank.physicalStart.toString(16)}</div>
+                  <div className="text-oz-muted">0x{bank.start.toString(16).padStart(8, '0')} · {(bank.size ?? 0) / 1024} KiB
+                    {incompatible && (en ? ' · Check TrustZone setting' : ' · 请核对 TrustZone 配置')}</div>
+                </button>;
+              })}
+            </>}
+            {!bankDevice && devices.slice(0, visible).map((device) => (
               <button
                 key={`${device.packId ?? packId}:${device.vendor}:${device.name}:${device.core}:${device.processor ?? ''}:${device.ap}`}
                 type="button"
@@ -330,12 +390,15 @@ export function CortexPackPicker({ onSelect }: { onSelect: (targetId: string) =>
                   </div>
                 </div>
                 <div className="truncate text-[10px] text-oz-muted">
-                  {device.vendor} · {device.core} · {device.coreProfile.architecture}
+                  {device.vendor} · {device.core} · AP{device.ap} · {device.coreProfile.architecture}
                   {device.processor ? ` · ${device.processor}` : ''}
                   {packId === '*' && device.packId ? ` · pack ${device.packId.slice(0, 8)}` : ''}
                 </div>
               </button>
             ))}
+            {!bankDevice && visible < devices.length && (
+              <Button variant="ghost" onClick={() => setVisible(n => n + 80)}>{en ? 'Show more' : '显示更多'}</Button>
+            )}
             {!devices.length && !busy && packId && (
               <div className="px-2 py-6 text-center text-xs text-oz-muted">
                 {en ? 'No matching devices' : '没有匹配的器件'}

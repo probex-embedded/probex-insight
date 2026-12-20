@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{borrow::Cow, collections::BTreeMap, time::Duration};
 
+use probex_core::clock::{self as thread, Instant};
 #[cfg(test)]
 use probex_core::Session;
 use probex_core::{
@@ -26,6 +22,8 @@ use super::{
     Range,
 };
 
+#[path = "batch.rs"]
+pub mod batch;
 #[path = "dfp_flash.rs"]
 pub mod dfp_flash;
 #[path = "dfp_runtime.rs"]
@@ -160,6 +158,7 @@ pub fn check_flash_ownership(
     ))
 }
 
+#[derive(Clone)]
 pub struct Settings {
     pub security_state: Option<CortexSecurityState>,
     pub debugger: String,
@@ -174,7 +173,16 @@ pub struct Settings {
     pub dfp_inputs: DfpInputs,
 }
 
+impl Settings {
+    pub(crate) fn uses_dfp_flash(&self) -> bool {
+        self.script
+            .as_ref()
+            .is_some_and(|s| s.has("DfpFlashEraseSetup") || s.has("DfpFlashProgramSetup"))
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum FlashMethod {
     Flm(Loader, Bank),
     Sequence(DfpFlashRegion),
@@ -207,10 +215,39 @@ struct Layout {
 
 impl Layout {
     fn new(loader: &Loader, ram: Range, stack_bytes: u32) -> Result<Self, String> {
+        loader.validate()?;
+        Range::new(ram.start, ram.size)?;
         if let Some(pinned) = loader.pinned {
-            let end = (pinned.buffer + loader.page).max(pinned.stack);
-            let scratch = Range::new(pinned.base, end - pinned.base)?;
-            if !ram.contains(scratch) || stack_bytes > pinned.stack_size {
+            let end = pinned
+                .buffer
+                .checked_add(loader.page)
+                .ok_or("Flashloader buffer overflow")?
+                .max(pinned.stack);
+            let scratch = Range::new(
+                pinned.base,
+                end.checked_sub(pinned.base).ok_or("Invalid pinned RAM")?,
+            )?;
+            let code = Range::new(pinned.base, 4 + loader.code.len() as u32)?;
+            let buffer = Range::new(pinned.buffer, loader.page)?;
+            let stack = Range::new(
+                pinned
+                    .stack
+                    .checked_sub(pinned.stack_size)
+                    .ok_or("Invalid pinned stack")?,
+                pinned.stack_size,
+            )?;
+            if loader.fixed.is_some()
+                || !ram.contains(scratch)
+                || u64::from(scratch.size) > SCRATCH_CAP
+                || stack_bytes > pinned.stack_size
+                || !scratch.contains(code)
+                || !scratch.contains(buffer)
+                || !scratch.contains(stack)
+                || code.overlaps(buffer)
+                || stack.overlaps(code)
+                || stack.overlaps(buffer)
+                || 4 + u64::from(loader.static_offset) > u64::from(scratch.size)
+            {
                 return Err("The Flashloader needs its original RAM layout and stack".into());
             }
             return Ok(Self {
@@ -221,8 +258,17 @@ impl Layout {
             });
         }
         if let Some(fixed) = loader.fixed {
-            let fixed_ram = Range::new(fixed.trap, fixed.buffer + loader.page - fixed.trap)?;
-            if !ram.contains(fixed_ram) || fixed.trap + 4 + loader.code.len() as u32 > fixed.stack {
+            let size = fixed
+                .buffer
+                .checked_add(loader.page)
+                .and_then(|end| end.checked_sub(fixed.trap))
+                .ok_or("Invalid fixed Flashloader RAM")?;
+            let fixed_ram = Range::new(fixed.trap, size)?;
+            if !ram.contains(fixed_ram)
+                || u64::from(size) > SCRATCH_CAP
+                || fixed.stack > fixed.buffer
+                || u64::from(fixed.trap) + 4 + loader.code.len() as u64 > u64::from(fixed.stack)
+            {
                 return Err("PSoC 6 needs its fixed Flashloader RAM region".into());
             }
             return Ok(Self {
@@ -306,9 +352,7 @@ fn flm_layout(
     {
         return Err("PSoC 6 JTAG programming requires the 18-bit IOSS TAP in BYPASS".into());
     }
-    if settings.script.as_ref().is_some_and(|script| {
-        script.has("DfpFlashEraseSetup") || script.has("DfpFlashProgramSetup")
-    }) {
+    if settings.uses_dfp_flash() {
         return Err("This script selects its programming backend in DFP Flash setup. Choose the DFP programming method for the selected region.".into());
     }
     if let Some(setup) = &bank.setup {
@@ -437,43 +481,16 @@ pub fn program_with_cancel<'a>(
     bank: &Bank,
     segments: &[Segment],
     settings: Settings,
-    mut report: impl FnMut(Progress),
+    report: impl FnMut(Progress),
     check_cancel: impl Fn() -> Result<(), String> + 'a,
 ) -> Result<(), String> {
     check_cancel()?;
     let plan = plan(loader, bank, segments, &[], &settings)?;
-    report(Progress::Stage("Attach", 0, 1));
-    let mut arm = Arm::from_wire(
+    batch::Prepared::single(batch::Operation::Flm(loader, plan), segments, settings).program(
         wire,
-        settings.clock_hz,
-        settings.link,
-        settings.ap,
-        loader.fixed.map(|f| f.memory_ap),
-    );
-    let mut globals = None;
-    arm.set_cancel_check(check_cancel);
-    arm.set_dfp_inputs(settings.dfp_inputs.clone());
-    let script = settings.script.as_ref();
-    let result = (|| {
-        let dpidr = arm.attach(script, &mut globals, &mut report)?;
-        arm.check_debug_authentication(settings.security_state)?;
-        if let Some(audit) = secure_debug_audit(settings.security_state, script) {
-            report(Progress::Message(audit));
-        }
-        arm.program_attached_flm(
-            loader,
-            &plan,
-            segments,
-            &settings,
-            dpidr,
-            FlashHooks {
-                script,
-                globals: &mut globals,
-                report: &mut report,
-            },
-        )
-    })();
-    arm.disconnect(script, &mut globals, &mut report, result)
+        report,
+        check_cancel,
+    )
 }
 
 fn error(e: impl std::fmt::Display) -> String {
@@ -685,15 +702,7 @@ impl<'a> Arm<'a> {
         } else {
             &settings.core
         })?;
-        if let Some(expected) = plan.stm32f1_device_id {
-            // Some STM32F1 revisions expose DBGMCU_IDCODE only over the debug interface.
-            let actual = self.word(0xe004_2000)? as u16 & 0x0fff;
-            if actual != expected {
-                return Err(format!(
-                    "STM32F1 device ID expected {expected:#05x}, got {actual:#05x}"
-                ));
-            }
-        }
+        self.check_device_id(plan)?;
         self.halt()?;
         if loader.fixed.is_some() {
             report(Progress::Message(
@@ -708,46 +717,83 @@ impl<'a> Arm<'a> {
         }
         self.hook(script, "AfterHalt", globals, report)?;
         self.hook(script, "HandleBeforeFlashProg", globals, report)?;
-        let outcome = (|| {
-            if script.is_some_and(|script| script.has("PrepareFlashWorkArea")) {
-                let ram = plan.layout.ram;
-                let prepared = self.hook_with_args(
-                    script,
-                    "PrepareFlashWorkArea",
-                    globals,
-                    report,
-                    [u64::from(ram.start), u64::from(ram.size), 0, 0],
-                );
-                let released = self.hook(script, "FinishFlashWorkArea", globals, report);
-                combine(
-                    prepared,
-                    released,
-                    "Releasing Flashloader RAM initialization resources",
-                )?;
-            }
-            self.with_flash_work_area(
-                loader,
-                &plan.layout,
-                core_may_have_fpu(&settings.core),
-                core_has_cache(&settings.core),
-                |arm| {
-                    arm.run_loader(
-                        loader,
-                        &plan.layout,
-                        &plan.sectors,
-                        image,
-                        settings.cpu_hz,
-                        FlashHooks {
-                            script,
-                            globals,
-                            report,
-                        },
-                    )
-                },
-            )
-        })();
+        let outcome = self.program_flm_work(
+            loader,
+            plan,
+            image,
+            settings,
+            FlashHooks {
+                script,
+                globals,
+                report,
+            },
+        );
         let after = self.hook(script, "HandleAfterFlashProg", globals, report);
         combine(outcome, after, "HandleAfterFlashProg")
+    }
+
+    fn check_device_id(&mut self, plan: &FlashPlan) -> Result<(), String> {
+        if let Some(expected) = plan.stm32f1_device_id {
+            // Some STM32F1 revisions expose DBGMCU_IDCODE only over the debug interface.
+            let actual = self.word(0xe004_2000)? as u16 & 0x0fff;
+            if actual != expected {
+                return Err(format!(
+                    "STM32F1 device ID expected {expected:#05x}, got {actual:#05x}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn program_flm_work(
+        &mut self,
+        loader: &Loader,
+        plan: &FlashPlan,
+        image: &[Segment],
+        settings: &Settings,
+        hooks: FlashHooks<'_>,
+    ) -> Result<(), String> {
+        let FlashHooks {
+            script,
+            globals,
+            report,
+        } = hooks;
+        if script.is_some_and(|script| script.has("PrepareFlashWorkArea")) {
+            let ram = plan.layout.ram;
+            let prepared = self.hook_with_args(
+                script,
+                "PrepareFlashWorkArea",
+                globals,
+                report,
+                [u64::from(ram.start), u64::from(ram.size), 0, 0],
+            );
+            let released = self.hook(script, "FinishFlashWorkArea", globals, report);
+            combine(
+                prepared,
+                released,
+                "Releasing Flashloader RAM initialization resources",
+            )?;
+        }
+        self.with_flash_work_area(
+            loader,
+            &plan.layout,
+            core_may_have_fpu(&settings.core),
+            core_has_cache(&settings.core),
+            |arm| {
+                arm.run_loader(
+                    loader,
+                    &plan.layout,
+                    &plan.sectors,
+                    image,
+                    settings.cpu_hz,
+                    FlashHooks {
+                        script,
+                        globals,
+                        report,
+                    },
+                )
+            },
+        )
     }
     pub fn native_points_supported(&mut self) -> Result<bool, String> {
         // The native point command only carries an 8-bit AP selector.
@@ -1783,7 +1829,9 @@ impl<'a> Arm<'a> {
         if field != 3 {
             let reason = match field {
                 2 => "disabled",
-                0 if state == CortexSecurityState::Secure => "not implemented or not visible through this AP",
+                0 if state == CortexSecurityState::Secure => {
+                    "not implemented or not visible through this AP"
+                }
                 _ => "unconfirmed (reserved encoding)",
             };
             return Err(format!(
@@ -3209,5 +3257,18 @@ mod tests {
                 && (layout.code + 4).is_multiple_of(8)
         );
         assert!(Layout::new(&loader, ram, 4096).is_err());
+        let mut pinned = loader;
+        pinned.pinned = Some(crate::flm::PinnedLayout {
+            base: ram.start,
+            stack: ram.start + 4096,
+            stack_size: 1024,
+            buffer: ram.start + 1024,
+            header: [0; 4],
+        });
+        assert!(Layout::new(&pinned, ram, 1024).is_ok());
+        for address in [ram.start - 4, ram.start + 4, ram.start + 3072, u32::MAX] {
+            pinned.pinned.as_mut().unwrap().buffer = address;
+            assert!(Layout::new(&pinned, ram, 1024).is_err());
+        }
     }
 }
