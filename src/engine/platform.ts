@@ -18,6 +18,19 @@ export function targetChoices(vendor: string, category: 'chip' | 'board', family
     .filter((t) => t.vendor === vendor && t.category === category && (!family || t.family === family))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
+export function searchTargets(query: string, preferred: 'chip' | 'board') {
+  const q = query.trim().toLowerCase();
+  const chip = new Set<string>();
+  const board = new Set<string>();
+  for (const t of supportedTargets) {
+    if (q && ![t.vendor, t.family, t.id, t.name, t.package].join(' ').toLowerCase().includes(q)) continue;
+    (t.category === 'chip' ? chip : board).add(t.id);
+  }
+  const other = preferred === 'chip' ? 'board' : 'chip';
+  const counts = { chip, board };
+  const category = q && !counts[preferred].size && counts[other].size ? other : preferred;
+  return { chip, board, category, matches: counts[category] };
+}
 export function supportedTarget(chip: string | undefined) {
   const resolved = resolveChipId(chip);
   if (!resolved) return undefined;

@@ -2076,3 +2076,27 @@ test('WebUSB transport pipelines 64 ordered Bulk IN transfers only while streami
     else Reflect.deleteProperty(globalThis, 'navigator');
   }
 });
+
+test('WebUSB never prompts or opens another probe when a selected serial is missing or ambiguous', async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let prompts = 0, opens = 0;
+  const device = (serialNumber: string) => ({ serialNumber, vendorId: 0x34b7, productId: 0x8003,
+    open: async () => { opens++; throw Error('stop before claiming USB'); } });
+  let granted = [device('B')];
+  const usb = { getDevices: async () => granted, requestDevice: async () => { prompts++; return device('B'); } };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { usb } });
+  try {
+    const open = () => new ProbeXWebUsbTransport('A').open(() => {}, () => {});
+    await assert.rejects(open, /ProbeX.*A/);
+    granted = [device('A'), device('A')];
+    await assert.rejects(open, /ProbeX.*A/);
+    assert.equal(opens, 0);
+    granted = [device('A')];
+    await assert.rejects(open, /stop before claiming USB/);
+    assert.equal(opens, 1);
+    assert.equal(prompts, 0);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved);
+    else Reflect.deleteProperty(globalThis, 'navigator');
+  }
+});

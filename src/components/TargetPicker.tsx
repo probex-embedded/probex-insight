@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Cpu, Search, SlidersHorizontal, X } from 'lucide-react';
-import { chipFamilies, supportedTarget, targetChoices, vendors } from '../engine/platform';
+import { chipFamilies, searchTargets, supportedTarget, targetChoices, vendors } from '../engine/platform';
 import type { CatalogTarget } from '../engine/chipDatabase';
 import { targetProfile } from '../engine/targetProfile';
 import type { HpmXpiFlashOptions } from '../engine/hpmXpiLoader';
@@ -15,12 +15,6 @@ type Category = CatalogTarget['category'];
 
 const hex32 = (n: number) => '0x' + (n >>> 0).toString(16).toUpperCase().padStart(8, '0');
 const hexShort = (n: number) => '0x' + (n >>> 0).toString(16).toUpperCase();
-
-function matchesQuery(target: CatalogTarget, q: string): boolean {
-  if (!q) return true;
-  const hay = `${target.vendor} ${target.family} ${target.id} ${target.name} ${target.package ?? ''}`.toLowerCase();
-  return hay.includes(q);
-}
 
 function initialFlashDraft(
   chipId: string,
@@ -51,7 +45,7 @@ export function TargetSelectorDialog({
   const setXpiFlashOptions = useSessionStore((s) => s.setXpiFlashOptions);
   const current = supportedTarget(value);
 
-  const [category, setCategory] = useState<Category>(() => current?.category ?? 'chip');
+  const [preferredCategory, setCategory] = useState<Category>(() => current?.category ?? 'chip');
   const [query, setQuery] = useState('');
   const [vendor, setVendor] = useState<string>(() => current?.vendor ?? vendors[0] ?? 'HPMicro');
   const [family, setFamily] = useState<string>(
@@ -63,12 +57,13 @@ export function TargetSelectorDialog({
   );
   const [flashError, setFlashError] = useState<string | null>(null);
 
-  const q = query.trim().toLowerCase();
+  const q = query.trim();
+  const { category, matches, chip, board } = useMemo(() => searchTargets(q, preferredCategory), [q, preferredCategory]);
 
   // Filtered vendors that have at least one matching target in the active category.
   const visibleVendors = useMemo(
-    () => vendors.filter((v) => targetChoices(v, category).some((t) => matchesQuery(t, q))),
-    [category, q],
+    () => vendors.filter((v) => targetChoices(v, category).some((t) => matches.has(t.id))),
+    [category, matches],
   );
   const activeVendor = visibleVendors.includes(vendor) ? vendor : (visibleVendors[0] ?? '');
 
@@ -76,21 +71,21 @@ export function TargetSelectorDialog({
   const visibleFamilies = useMemo(() => {
     if (!activeVendor || category !== 'chip') return [];
     return chipFamilies(activeVendor).filter((f) =>
-      targetChoices(activeVendor, 'chip', f).some((t) => matchesQuery(t, q)),
+      targetChoices(activeVendor, 'chip', f).some((t) => matches.has(t.id)),
     );
-  }, [activeVendor, category, q]);
+  }, [activeVendor, category, matches]);
   const activeFamily = visibleFamilies.includes(family) ? family : (visibleFamilies[0] ?? '');
 
   // Filtered models / boards for the final column.
   const visibleChips = useMemo(() => {
     if (!activeVendor || !activeFamily || category !== 'chip') return [];
-    return targetChoices(activeVendor, 'chip', activeFamily).filter((t) => matchesQuery(t, q));
-  }, [activeVendor, activeFamily, category, q]);
+    return targetChoices(activeVendor, 'chip', activeFamily).filter((t) => matches.has(t.id));
+  }, [activeVendor, activeFamily, category, matches]);
 
   const visibleBoards = useMemo(() => {
     if (!activeVendor || category !== 'board') return [];
-    return targetChoices(activeVendor, 'board').filter((t) => matchesQuery(t, q));
-  }, [activeVendor, category, q]);
+    return targetChoices(activeVendor, 'board').filter((t) => matches.has(t.id));
+  }, [activeVendor, category, matches]);
 
   const finalList = category === 'chip' ? visibleChips : visibleBoards;
   const activeTarget = finalList.find((t) => t.id === selectedId) ?? finalList[0] ?? null;
@@ -161,8 +156,8 @@ export function TargetSelectorDialog({
               setFlashError(null);
             }}
             options={[
-              { id: 'chip', label: tr('芯片') },
-              { id: 'board', label: tr('开发板') },
+              { id: 'chip', label: q ? `${tr('芯片')} (${chip.size})` : tr('芯片'), disabled: !!q && !chip.size },
+              { id: 'board', label: q ? `${tr('开发板')} (${board.size})` : tr('开发板'), disabled: !!q && !board.size },
             ]}
           />
           <div className="relative flex-1 min-w-[200px]">
@@ -201,7 +196,7 @@ export function TargetSelectorDialog({
             </div>
             <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
               {visibleVendors.map((v) => {
-                const count = targetChoices(v, category).filter((t) => matchesQuery(t, q)).length;
+                const count = targetChoices(v, category).filter((t) => matches.has(t.id)).length;
                 const active = v === activeVendor;
                 return (
                   <button
@@ -235,7 +230,7 @@ export function TargetSelectorDialog({
                 <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
                   {visibleFamilies.map((f) => {
                     const count = targetChoices(activeVendor, 'chip', f).filter((t) =>
-                      matchesQuery(t, q),
+                      matches.has(t.id),
                     ).length;
                     const active = f === activeFamily;
                     return (

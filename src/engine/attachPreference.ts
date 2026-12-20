@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { supportsTransport } from './platform';
+import { mapChipDefaultTransport } from './chipDatabase';
+import { supportedTarget, supportsTransport } from './platform';
 import { PROBEX_TRANSPORT_KIND_META, type ProbeXDebugTransportRecord } from './probexProtocol';
 import type { WorkspaceView } from './workspaceCache';
 
@@ -55,4 +56,16 @@ export function pickSupportedClockHz(supportedHz: readonly number[], desiredHz: 
     }
   }
   return bestBelow ?? lowest;
+}
+
+// Resolve the same interface and clock for preselection and for the live HELLO response.
+export function resolveProbeLink(chip: string, transports: ProbeXDebugTransportRecord[], preference?: AttachPreference) {
+  const target = supportedTarget(chip);
+  if (!target) return;
+  const available = transports.filter(t => supportsTransport(chip, t.kind) && transportFrequenciesHz(t).length);
+  const preferredKind = preference?.kind ?? mapChipDefaultTransport(target);
+  const record = available.find(t => t.kind === preferredKind) ?? available[0];
+  if (!record) return;
+  const clockHz = pickSupportedClockHz(transportFrequenciesHz(record), preference?.clockHz ?? target.defaultClockHz);
+  if (clockHz !== undefined) return { kind: record.kind, clockHz };
 }

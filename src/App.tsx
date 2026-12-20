@@ -202,7 +202,7 @@ export default function App() {
             <Select
               aria-label={t('toolbar.selectProbe')}
               className="max-w-[180px]"
-              disabled={!!sess.probexSession || sess.connectionStatus === 'connecting'}
+              disabled={sess.isFlashing || !!sess.probexSession || sess.connectionStatus === 'connecting'}
               value={sess.selectedProbeSerial}
               onChange={(e) => sess.setSelectedProbeSerial(e.target.value)}
             >
@@ -218,6 +218,7 @@ export default function App() {
               variant="secondary"
               title={sess.hostEnvironment === 'tauri' ? t('toolbar.refreshProbe') : tr('授权 / 扫描 ProbeX WebUSB 设备')}
               aria-label={t('toolbar.refreshProbe')}
+              disabled={sess.isFlashing || !!sess.probexSession || sess.connectionStatus === 'connecting'}
               onClick={sess.hostEnvironment === 'tauri' ? scanProbes : requestWebUsbProbe}
             >
               <RefreshCw className="w-3.5 h-3.5 text-oz-muted" />
@@ -226,9 +227,9 @@ export default function App() {
             <Button
               variant={sess.probexSession ? 'warning' : 'secondary'}
               title={!sess.probexSession && !sess.selectedChipId ? tr('请先选择目标设备') : undefined}
-              disabled={fw.isParsingElf || sess.connectionStatus === 'connecting' ||
+              disabled={sess.isFlashing || fw.isParsingElf || sess.connectionStatus === 'connecting' ||
                 (!sess.probexSession && (!sess.selectedChipId ||
-                  (sess.hostEnvironment === 'tauri' && (offline || !sess.selectedProbeSerial))))}
+                  offline || (sess.hostEnvironment === 'tauri' && !sess.selectedProbeSerial)))}
               onClick={asyncCallback(async () =>
                 sess.probexSession
                   ? disconnectProbeX()

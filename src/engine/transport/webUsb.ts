@@ -189,11 +189,14 @@ export class ProbeXWebUsbTransport implements IProbeXFrameTransport {
     }
 
     let dev: WebUsbDevice | undefined;
-    if (this.preferredSerialNumber && typeof usb.getDevices === 'function') {
-      const granted = await usb.getDevices();
-      dev = granted.filter(isProbeX).find(d => webUsbKey(d) === this.preferredSerialNumber);
-    }
-    if (!dev) {
+    if (this.preferredSerialNumber) {
+      const granted = await usb.getDevices?.() ?? [];
+      const matches = granted.filter(d => isProbeX(d) && webUsbKey(d) === this.preferredSerialNumber);
+      if (matches.length !== 1) {
+        throw Error(`无法唯一匹配已授权的 ProbeX 调试器 ${this.preferredSerialNumber}，请重新选择设备`);
+      }
+      dev = matches[0]!;
+    } else {
       if (!this.promptIfNotFound) {
         throw new Error('WebUSB device not yet authorized');
       }
