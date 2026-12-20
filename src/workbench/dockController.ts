@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import type { DockviewApi, SerializedDockview } from 'dockview-react';
+import type { DockviewApi, IDockviewPanel, SerializedDockview } from 'dockview-react';
+import { translate, useI18nStore } from '../i18n';
+import { newWindowToken, openPopoutPanelWindow, type PopoutPanelState } from '../services/windowSync';
+import { useUiStore } from '../stores';
 import { getPanelDefinition, PanelId } from './panelRegistry';
 import {
   buildDefaultPerspectiveLayout,
@@ -9,12 +12,290 @@ import {
 
 export const STORAGE_ACTIVE_PERSPECTIVE_KEY = 'probex.dock.activePerspective';
 
+type Edge = 'left' | 'right' | 'above' | 'below';
+type PanelState = ReturnType<IDockviewPanel['toJSON']>;
+type ParkedTab = {
+  panel: PanelState;
+  groupId: string;
+  order: string[];
+  fallback?: { groupId: string; direction: Edge };
+  size: { initialWidth: number; initialHeight: number };
+  state?: PopoutPanelState;
+};
+type DetachedPanel = { scope: string; panelId: string; tab?: ParkedTab };
+type Layout = SerializedDockview & {
+  parkedTabs?: ParkedTab[];
+  inspectorTab?: ReturnType<typeof useUiStore.getState>['inspectorTab'];
+};
+
+// Locate a logical tab slot by surviving siblings, without reordering any
+// tabs the user moved while this one was out of the dock.
+function tabIndex(order: string[], id: string, visible: string[]) {
+  const i = order.indexOf(id);
+  for (let n = i + 1; n < order.length; n++) {
+    const next = visible.indexOf(order[n]!);
+    if (next !== -1) return next;
+  }
+  for (let n = i - 1; n >= 0; n--) {
+    const previous = visible.indexOf(order[n]!);
+    if (previous !== -1) return previous + 1;
+  }
+  return Math.min(i < 0 ? visible.length : i, visible.length);
+}
+
+const validAddress = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
+
+function rememberPanelState(tab: ParkedTab, state: PopoutPanelState): ParkedTab | undefined {
+  if (tab.panel.contentComponent !== state.panel) return;
+  if (state.panel === 'memory-hex') {
+    if (tab.panel.params?.followGlobalFocus !== false || !validAddress(state.address)) return;
+    return {
+      ...tab, state,
+      panel: {
+        ...tab.panel, title: 'Mem 0x' + state.address.toString(16).padStart(8, '0'),
+        params: { ...tab.panel.params, initialBaseAddr: state.address, followGlobalFocus: false },
+      },
+    };
+  }
+  if (state.panel === 'inspector' && (state.tab === 'registers' || state.tab === 'peripherals'))
+    return { ...tab, state };
+}
+
+function closestGroup(api: DockviewApi, panel: IDockviewPanel) {
+  const box = panel.group.element.getBoundingClientRect();
+  let best: { groupId: string; direction: Edge; distance: number } | undefined;
+  for (const group of api.groups) {
+    if (group === panel.group || group.api.location.type !== 'grid') continue;
+    const target = group.element.getBoundingClientRect();
+    if (!target.width || !target.height) continue;
+    const dx = (box.left + box.right - target.left - target.right) / 2;
+    const dy = (box.top + box.bottom - target.top - target.bottom) / 2;
+    const distance = Math.hypot(dx, dy);
+    const overlapsVertically = box.top < target.bottom && target.top < box.bottom;
+    const overlapsHorizontally = box.left < target.right && target.left < box.right;
+    const horizontal = overlapsVertically !== overlapsHorizontally ? overlapsVertically : Math.abs(dx) >= Math.abs(dy);
+    const direction = horizontal ? (dx < 0 ? 'left' : 'right') : (dy < 0 ? 'above' : 'below');
+    if (!best || distance < best.distance) best = { groupId: group.id, direction, distance };
+  }
+  return best;
+}
+
 class WorkbenchDockController {
   private api: DockviewApi | null = null;
   private suffix = '';
   private activePerspective: PerspectiveId = this.readStoredPerspective();
   private memoryInstanceCounter = 1;
   private listeners = new Set<() => void>();
+  private detached = new Map<string, DetachedPanel>();
+  // Keep failed recoveries in the persisted journal rather than dropping them
+  // on the next ordinary layout edit.
+  private unrestored = new Map<string, ParkedTab[]>();
+  private unsavedLayouts = new Map<string, Layout>();
+
+  private get scope() { return storageKeyForPerspective(this.activePerspective) + this.suffix; }
+
+  private isDetached(panelId?: string) {
+    return [...this.detached.values()].some(p => !!p.tab && p.scope === this.scope &&
+      (panelId === undefined || panelId === p.panelId));
+  }
+
+  private journal() {
+    return [
+      ...(this.unrestored.get(this.scope) ?? []),
+      ...[...this.detached.values()].flatMap(p => p.scope === this.scope && p.tab ? [p.tab] : []),
+    ];
+  }
+
+  private snapshot(): Layout | undefined {
+    const api = this.api;
+    if (!api) return;
+    const layout = api.toJSON();
+    const tabs = this.journal().filter(tab => !Object.hasOwn(layout.panels, tab.panel.id));
+    return {
+      ...layout,
+      parkedTabs: tabs.length ? tabs : undefined,
+      inspectorTab: useUiStore.getState().inspectorTab,
+    };
+  }
+
+  private readLayout(scope: string): Layout | undefined {
+    const unsaved = this.unsavedLayouts.get(scope);
+    if (unsaved) return unsaved;
+    try {
+      const raw = localStorage.getItem(scope);
+      if (!raw) return;
+      const layout = JSON.parse(raw) as Layout;
+      if (!layout?.grid || !layout.panels) return;
+      return layout;
+    } catch { /* use a default layout for invalid or inaccessible storage */ }
+  }
+
+  private writeLayout(scope: string, layout: Layout) {
+    try {
+      localStorage.setItem(scope, JSON.stringify(layout));
+      this.unsavedLayouts.delete(scope);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private persistInactive(scope: string, tab: ParkedTab) {
+    const layout = this.readLayout(scope);
+    if (!layout) return false;
+    const id = tab.panel.id;
+    if (!layout.parkedTabs?.some(item => item.panel.id === id)) return false;
+    return this.writeLayout(scope, {
+      ...layout,
+      parkedTabs: layout.parkedTabs.map(item => item.panel.id === id ? tab : item),
+    });
+  }
+
+  private parkPanel(panel: IDockviewPanel, state?: PopoutPanelState): ParkedTab {
+    const group = panel.group;
+    const order = group.panels.map(p => p.id);
+    // A second detach from the same group must still see the first tab's
+    // position. Reinsert the parked IDs into the logical order, not the UI.
+    for (const tab of this.journal()) {
+      if (tab.groupId === group.id && !order.includes(tab.panel.id)) {
+        order.splice(tabIndex(tab.order, tab.panel.id, order), 0, tab.panel.id);
+      }
+    }
+    return {
+      panel: panel.toJSON(), groupId: group.id, order, state,
+      fallback: closestGroup(this.api!, panel),
+      size: { initialWidth: group.api.width, initialHeight: group.api.height },
+    };
+  }
+
+  private restoreTab(api: DockviewApi, tab: ParkedTab, activate = false) {
+    const { panel, groupId, order, fallback, size } = tab;
+    if (api.getPanel(panel.id)) return;
+    // When the last tab left, Dockview may have removed the group. If a
+    // sibling already returned, join its new group rather than creating a
+    // second group for the same original row.
+    const group = api.getGroup(groupId) ?? order.map(id => api.getPanel(id)?.group).find(Boolean);
+    const relative = fallback && api.getGroup(fallback.groupId);
+    const position = group
+      ? { referenceGroup: group.id, direction: 'within' as const, index: tabIndex(order, panel.id, group.panels.map(p => p.id)) }
+      : relative && fallback
+        ? { referenceGroup: relative.id, direction: fallback.direction }
+        : undefined;
+    const restored = api.addPanelFromJSON(panel, {
+      position, inactive: !activate, ...(!group && relative ? size : {}),
+    });
+    if (activate) restored.api.setActive();
+    if (tab.state?.panel === 'inspector') useUiStore.setState({ inspectorTab: tab.state.tab });
+    return restored;
+  }
+
+  private restoreLayout(layout: Layout) {
+    const api = this.api;
+    if (!api) return;
+    api.fromJSON(layout);
+    if (layout.inspectorTab === 'registers' || layout.inspectorTab === 'peripherals')
+      useUiStore.setState({ inspectorTab: layout.inspectorTab });
+    for (const panel of api.panels) {
+      if (this.isDetached(panel.id)) api.removePanel(panel);
+    }
+    const unresolved: ParkedTab[] = [];
+    if (Array.isArray(layout.parkedTabs)) {
+      for (const tab of layout.parkedTabs) {
+        if (!tab?.panel?.id || !Array.isArray(tab.order) || this.isDetached(tab.panel.id)) continue;
+        try { this.restoreTab(api, tab); }
+        catch { unresolved.push(tab); }
+      }
+    }
+    if (unresolved.length) this.unrestored.set(this.scope, unresolved);
+    else this.unrestored.delete(this.scope);
+    for (const panel of api.panels) {
+      const match = /^memory-hex-(\d+)$/.exec(panel.id);
+      if (match) this.memoryInstanceCounter = Math.max(this.memoryInstanceCounter, Number(match[1]));
+    }
+  }
+
+  async detachPanel(panel: IDockviewPanel) {
+    const api = this.api;
+    if (!api || api.getPanel(panel.id) !== panel) return;
+    const component = panel.api.component as PanelId;
+    const title = panel.title || getPanelDefinition(component).title;
+    const detachId = newWindowToken();
+    const record: DetachedPanel = { scope: this.scope, panelId: panel.id };
+    if ([...this.detached.values()].some(p => p.scope === record.scope && p.panelId === record.panelId)) return;
+    this.detached.set(detachId, record);
+    const base = panel.params?.initialBaseAddr;
+    const initial: PopoutPanelState | undefined = component === 'inspector'
+      ? { panel: 'inspector', tab: useUiStore.getState().inspectorTab }
+      : component === 'memory-hex' && panel.params?.followGlobalFocus === false && validAddress(base)
+        ? { panel: 'memory-hex', address: base } : undefined;
+    const persist = (tab: ParkedTab) => this.api && this.scope === record.scope
+      ? this.saveActiveLayout()
+      : this.persistInactive(record.scope, tab);
+    const onState = (state: PopoutPanelState) => {
+      const old = record.tab;
+      if (!old) return false;
+      const updated = rememberPanelState(old, state);
+      if (!updated) return false;
+      record.tab = updated;
+      if (persist(updated)) return true;
+      record.tab = old;
+      return false;
+    };
+    try {
+      await openPopoutPanelWindow(component, title, panel.params, {
+        detachId, state: initial, onState,
+        onReady: () => {
+          if (record.tab) return true;
+          if (this.api !== api || this.scope !== record.scope || api.getPanel(panel.id) !== panel) return false;
+          // Checkpoint the existing dock before moving a live panel, then
+          // atomically store its absence together with its recovery slot.
+          if (!this.saveActiveLayout()) return false;
+          const tab = this.parkPanel(panel, initial);
+          record.tab = tab;
+          api.removePanel(panel);
+          if (this.saveActiveLayout()) return true;
+          record.tab = undefined;
+          this.restoreTab(api, tab, true);
+          this.saveActiveLayout(); // replace the provisional volatile snapshot after rollback
+          return false;
+        },
+        onReturn: state => {
+          if (state && !onState(state)) return false;
+          const tab = record.tab;
+          const current = this.api;
+          if (!tab) {
+            this.detached.delete(detachId);
+            return true;
+          }
+          if (!current || this.scope !== record.scope) {
+            // The original view is not displayed. Keep the journal entry so
+            // its next activation restores the panel (not the current view).
+            if (!this.persistInactive(record.scope, tab)) return false;
+            this.detached.delete(detachId);
+            return true;
+          }
+          try {
+            const inspectorTab = useUiStore.getState().inspectorTab;
+            const restored = this.restoreTab(current, tab, true);
+            this.detached.delete(detachId);
+            if (this.saveActiveLayout()) return true;
+            this.detached.set(detachId, record);
+            if (restored) current.removePanel(restored);
+            if (tab.state?.panel === 'inspector') useUiStore.setState({ inspectorTab });
+            this.saveActiveLayout(); // preserve the still-detached state in memory
+            return false;
+          } catch (error) {
+            useUiStore.getState().setErrorBanner(String(error));
+            return false;
+          }
+        },
+      });
+    } catch (error) {
+      if (!record.tab) this.detached.delete(detachId);
+      throw error;
+    }
+  }
 
   private readStoredPerspective(): PerspectiveId {
     const saved = localStorage.getItem(STORAGE_ACTIVE_PERSPECTIVE_KEY + this.suffix);
@@ -32,10 +313,13 @@ class WorkbenchDockController {
   bindWorkspace(key: string, inherit: boolean) {
     const suffix = '.' + key;
     if (this.suffix === suffix) return;
-    this.saveActiveLayout();
+    const inherited = inherit ? this.snapshot() : undefined;
+    this.checkpointBeforeNavigation();
     this.suffix = suffix;
     const existing = localStorage.getItem(STORAGE_ACTIVE_PERSPECTIVE_KEY + suffix);
-    if (!existing && this.api && inherit) {
+    if (!existing && this.api && inherited) {
+      // New builds inherit the logical workspace, not just the visible tabs.
+      this.restoreLayout(inherited);
       this.saveActiveLayout();
       return;
     }
@@ -66,25 +350,37 @@ class WorkbenchDockController {
     this.api = null;
   }
 
-  saveActiveLayout(): void {
-    if (!this.api) return;
+  saveActiveLayout(): boolean {
     try {
-      const serialized = this.api.toJSON();
-      localStorage.setItem(STORAGE_ACTIVE_PERSPECTIVE_KEY + this.suffix, this.activePerspective);
-      localStorage.setItem(
-        storageKeyForPerspective(this.activePerspective) + this.suffix,
-        JSON.stringify(serialized)
-      );
+      const layout = this.snapshot();
+      if (!layout) return false;
+      if (!this.writeLayout(this.scope, layout)) {
+        this.unsavedLayouts.set(this.scope, layout);
+        return false;
+      }
+      try { localStorage.setItem(STORAGE_ACTIVE_PERSPECTIVE_KEY + this.suffix, this.activePerspective); }
+      catch { /* layout and recovery slots have already been saved */ }
+      return true;
     } catch {
-      // ignore storage quota errors
+      return false;
+    }
+  }
+
+  private checkpointBeforeNavigation() {
+    if (this.api && !this.saveActiveLayout()) {
+      const zh = useI18nStore.getState().locale === 'zh-CN';
+      useUiStore.getState().setErrorBanner(zh
+        ? '布局未能写入存储，仅在本次打开期间保留。'
+        : 'Layout storage is unavailable. Changes will be retained only while this window remains open.');
     }
   }
 
   switchPerspective(id: PerspectiveId): void {
     if (this.activePerspective === id && this.api && this.api.panels.length > 0) return;
-    this.saveActiveLayout();
+    this.checkpointBeforeNavigation();
     this.activePerspective = id;
-    localStorage.setItem(STORAGE_ACTIVE_PERSPECTIVE_KEY + this.suffix, id);
+    try { localStorage.setItem(STORAGE_ACTIVE_PERSPECTIVE_KEY + this.suffix, id); }
+    catch { /* the active perspective still changes in this window */ }
     this.emit();
     if (this.api) {
       this.loadPerspectiveIntoApi(id, false);
@@ -92,7 +388,12 @@ class WorkbenchDockController {
   }
 
   resetActivePerspective(): void {
-    localStorage.removeItem(storageKeyForPerspective(this.activePerspective) + this.suffix);
+    if (this.isDetached()) {
+      useUiStore.getState().setErrorBanner(translate(useI18nStore.getState().locale, 'dock.returnBeforeReset'));
+      return;
+    }
+    this.unsavedLayouts.delete(this.scope);
+    localStorage.removeItem(this.scope);
     if (this.api) {
       this.loadPerspectiveIntoApi(this.activePerspective, true);
     }
@@ -102,23 +403,18 @@ class WorkbenchDockController {
     if (!this.api) return;
     if (!forceDefault) {
       try {
-        const raw = localStorage.getItem(storageKeyForPerspective(id) + this.suffix);
-        if (raw) {
-          const parsed = JSON.parse(raw) as SerializedDockview;
-          if (parsed && parsed.grid && Object.keys(parsed.panels || {}).length > 0) {
-            this.api.fromJSON(parsed);
-            for (const panel of this.api.panels) {
-              const match = /^memory-hex-(\d+)$/.exec(panel.id);
-              if (match) this.memoryInstanceCounter = Math.max(this.memoryInstanceCounter, Number(match[1]));
-            }
-            return;
-          }
+        const saved = this.readLayout(this.scope);
+        if (saved && (Object.keys(saved.panels).length > 0 || saved.parkedTabs?.length)) {
+          this.restoreLayout(saved);
+          this.saveActiveLayout();
+          return;
         }
       } catch {
         // fall back to default layout
       }
     }
     buildDefaultPerspectiveLayout(this.api, id);
+    this.unrestored.delete(this.scope);
     this.saveActiveLayout();
   }
 
@@ -129,7 +425,7 @@ class WorkbenchDockController {
       params?: Record<string, unknown>;
     }
   ): void {
-    if (!this.api) return;
+    if (!this.api || this.isDetached(panelId)) return;
     const def = getPanelDefinition(panelId);
 
     // If singleton or default focus requested, activate existing panel first
@@ -211,6 +507,7 @@ class WorkbenchDockController {
   ): string | null {
     if (!this.api) return null;
     const panelId = `live-scope-ch-${encodeURIComponent(watch.id)}`;
+    if (this.isDetached(panelId)) return null;
     const title = `Scope · ${watch.name}`;
     const existing = this.api.getPanel(panelId);
     if (existing) {

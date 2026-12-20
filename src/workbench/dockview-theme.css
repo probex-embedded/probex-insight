@@ -5,6 +5,8 @@
    ========================================================================== */
 
 .dockview-theme-probex {
+  /* Dockview popovers use this token without a fallback in their inline z-index. */
+  --dv-overlay-z-index: 999;
   --dv-paneview-active-outline-color: var(--oz-accent);
   --dv-tabs-and-actions-container-font-size: 11px;
   --dv-tabs-and-actions-container-height: 29px;

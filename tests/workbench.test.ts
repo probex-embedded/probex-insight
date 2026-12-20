@@ -338,7 +338,7 @@ test('every HPMicro family exposes catalog ISA data and matching extension capab
 });
 
 test('popout sync sends ELF only on handshake and firmware replacement', async () => {
-  const { startMainWindowSyncHost } = await import('../src/services/windowSync');
+  const { startMainWindowSyncHost, windowSyncOwnerId } = await import('../src/services/windowSync');
   const messages: import('../src/services/windowSync').WindowSyncSnapshot[] = [];
   const { useDebugStore, useUiStore } = await import('../src/stores');
   const initial = useDebugStore.getState();
@@ -351,12 +351,14 @@ test('popout sync sends ELF only on handshake and firmware replacement', async (
   let bye = () => {};
   let flush: (() => void) | undefined;
   class Channel {
-    onmessage?: (event: { data: { kind: string; client: string; panel?: string } }) => void;
+    onmessage?: (event: { data: { kind: string; client: string; owner: string; panel?: string } }) => void;
     constructor() {
-      hello = panel => this.onmessage?.({ data: { kind: 'POPOUT_HELLO', client: 'test', panel } });
-      bye = () => this.onmessage?.({ data: { kind: 'POPOUT_BYE', client: 'test' } });
+      hello = panel => this.onmessage?.({ data: { kind: 'POPOUT_HELLO', owner: windowSyncOwnerId, client: 'test', panel } });
+      bye = () => this.onmessage?.({ data: { kind: 'POPOUT_BYE', owner: windowSyncOwnerId, client: 'test' } });
     }
-    postMessage(msg: typeof messages[number]) { messages.push(msg); }
+    postMessage(msg: import('../src/services/windowSync').SyncMessage) {
+      if (msg.kind === 'STATE_SNAPSHOT') messages.push(msg);
+    }
     close() {}
   }
   Object.defineProperty(globalThis, 'window', {configurable:true, value:{
@@ -426,6 +428,85 @@ test('popout sync sends ELF only on handshake and firmware replacement', async (
     useFirmwareStore.setState(fw);
     globalThis.BroadcastChannel = savedChannel;
     if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('detached tabs transfer ownership only after their own popup and return acknowledgement', async () => {
+  const { openPopoutPanelWindow, startMainWindowSyncHost, windowSyncOwnerId } = await import('../src/services/windowSync');
+  type SyncMessage = import('../src/services/windowSync').SyncMessage;
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevChannel = globalThis.BroadcastChannel;
+  let host: { onmessage?: (event: { data: SyncMessage }) => void } | undefined;
+  const messages: SyncMessage[] = [];
+  let opened = '';
+  let ready = 0;
+  let returned = 0;
+  let allowReturn = false;
+  let restoredAddress = 0;
+  let operations = 0;
+  const firmware = useFirmwareStore.getState();
+  class Channel {
+    onmessage?: (event: { data: SyncMessage }) => void;
+    constructor() { host = this; }
+    postMessage(msg: SyncMessage) { messages.push(msg); }
+    close() {}
+  }
+  Object.defineProperty(globalThis, 'window', {configurable: true, value: {
+    location: { origin: 'https://localhost', pathname: '/' },
+    setTimeout, clearTimeout,
+    open(url: string) { opened = url; return { closed: false, close() {} }; },
+  }});
+  globalThis.BroadcastChannel = Channel as unknown as typeof BroadcastChannel;
+  useFirmwareStore.setState({ elf: { ...firmware.elf, workspaceKey: 'detach-workspace-a' } });
+  const stop = startMainWindowSyncHost(() => { operations++; });
+  const detachId = 'panel-instance-test';
+  try {
+    const opening = openPopoutPanelWindow('memory-hex', 'Memory', { initialBaseAddr: 0x20000000 }, {
+      detachId, onReady: () => { ready++; },
+      onReturn: state => {
+        if (!allowReturn) return false;
+        returned++;
+        if (state?.panel === 'memory-hex') restoredAddress = state.address;
+      },
+    });
+    const url = new URL(opened);
+    assert.equal(url.searchParams.get('owner'), windowSyncOwnerId);
+    assert.equal(url.searchParams.get('detachId'), detachId);
+    const msg = { kind: 'POPOUT_HELLO' as const, owner: 'other-main-tab', client: 'popup', panel: 'memory-hex', detachId };
+    host?.onmessage?.({ data: msg });
+    assert.equal(ready, 0);
+    host?.onmessage?.({ data: { ...msg, owner: windowSyncOwnerId } });
+    assert.equal(ready, 0);
+    host?.onmessage?.({ data: { ...msg, owner: windowSyncOwnerId, kind: 'POPOUT_READY' } });
+    await opening;
+    assert.equal(ready, 1);
+    const rpc = { kind: 'POPOUT_RPC' as const, owner: windowSyncOwnerId, client: 'popup', command: { op: 'resetProfiling' as const } };
+    host?.onmessage?.({ data: rpc });
+    assert.equal(operations, 1);
+    useFirmwareStore.setState({ elf: { ...firmware.elf, workspaceKey: 'detach-workspace-b' } });
+    host?.onmessage?.({ data: rpc });
+    assert.equal(operations, 1, 'an inactive ELF window must not act on the new workspace');
+    host?.onmessage?.({ data: { ...msg, owner: windowSyncOwnerId, kind: 'POPOUT_RETURN', client: 'other-popup' } });
+    assert.equal(returned, 0);
+    const dockBack = { ...msg, owner: windowSyncOwnerId, kind: 'POPOUT_RETURN' as const, state: { panel: 'memory-hex' as const, address: 0x20002000 } };
+    host?.onmessage?.({ data: dockBack });
+    assert.equal(returned, 0);
+    assert.deepEqual(messages.at(-1), { kind: 'POPOUT_RETURN_ACK', owner: windowSyncOwnerId, client: 'popup', accepted: false });
+    allowReturn = true;
+    host?.onmessage?.({ data: dockBack });
+    assert.equal(returned, 1);
+    assert.equal(restoredAddress, 0x20002000);
+    assert.deepEqual(messages.at(-1), { kind: 'POPOUT_RETURN_ACK', owner: windowSyncOwnerId, client: 'popup', accepted: true });
+    // A lost ACK must not restore the panel a second time or strand a valid retry.
+    host?.onmessage?.({ data: { ...msg, owner: windowSyncOwnerId, kind: 'POPOUT_RETURN' } });
+    assert.equal(returned, 1);
+    assert.deepEqual(messages.at(-1), { kind: 'POPOUT_RETURN_ACK', owner: windowSyncOwnerId, client: 'popup', accepted: true });
+  } finally {
+    stop();
+    useFirmwareStore.setState(firmware);
+    globalThis.BroadcastChannel = prevChannel;
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
     else Reflect.deleteProperty(globalThis, 'window');
   }
 });
@@ -1695,6 +1776,140 @@ test('persisted investigation evidence rejects malformed and tampered rows on lo
   assert.deepEqual(rows.map((r) => r.id), ['ok', 'cmp']);
   assert.equal(rows[1]!.comparison?.tasks[0]!.name, 'worker');
   assert.deepEqual(parseEvidenceRows('not-an-array'), []);
+});
+
+test('detached Fault Inspector routes its read to the current owner, not a child probe', async () => {
+  const { runProbeQuickAction } = await import('../src/controllers/debugExecutionController');
+  const { startPopoutWindowSyncClient, windowSyncOwnerId } = await import('../src/services/windowSync');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const oldChannel = globalThis.BroadcastChannel;
+  const oldClient = telemetryBus.probexClient;
+  const dbg = useDebugStore.getState();
+  const session = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const sent: import('../src/services/windowSync').SyncMessage[] = [];
+  type Msg = import('../src/services/windowSync').SyncMessage;
+  let incoming: ((msg: Msg) => void) | undefined;
+  class Channel {
+    onmessage?: (event: { data: Msg }) => void;
+    constructor() { incoming = data => this.onmessage?.({ data }); }
+    postMessage(msg: Msg) { sent.push(msg); }
+    close() {}
+  }
+  const owner = 'fault-worksheet-owner';
+  Object.defineProperty(globalThis, 'window', {configurable: true, value: {
+    location: { search: '?popout=fault-inspector&owner=' + owner + '&detachId=fault-1' },
+    addEventListener() {}, removeEventListener() {}, setInterval: () => 1,
+    clearInterval() {}, close() {},
+  }});
+  globalThis.BroadcastChannel = Channel as unknown as typeof BroadcastChannel;
+  telemetryBus.probexClient = null;
+  const stop = startPopoutWindowSyncClient();
+  try {
+    useDebugStore.setState({ status: 'halted' });
+    useSessionStore.setState({
+      probexSession: { link: 'tauri-usb', activeTransport: { arch: 'RISCV_RV32' } } as NonNullable<typeof session.probexSession>,
+      isFlashing: false,
+      gdbServerStatus: { ...session.gdbServerStatus, clientConnected: false },
+    });
+    const rpc = () => sent.filter(msg => msg.kind === 'POPOUT_RPC');
+    runProbeQuickAction('read-fault');
+    assert.equal(rpc().length, 0, 'unacknowledged owner cannot receive commands');
+    incoming?.({ kind: 'POPOUT_ACK', owner, client: windowSyncOwnerId, accepted: true });
+    runProbeQuickAction('read-fault');
+    assert.deepEqual(rpc(), [{
+      kind: 'POPOUT_RPC', owner, client: windowSyncOwnerId,
+      command: { op: 'runProbeQuickAction', action: 'read-fault' },
+    }]);
+    useDebugStore.setState({ status: 'running' });
+    runProbeQuickAction('read-fault');
+    assert.equal(rpc().length, 1, 'a running target does not dispatch a read');
+    incoming?.({ kind: 'HOST_CLOSED', owner });
+    useDebugStore.setState({ status: 'halted' });
+    runProbeQuickAction('read-fault');
+    assert.equal(rpc().length, 1, 'a departed owner cannot receive commands');
+  } finally {
+    stop();
+    telemetryBus.probexClient = oldClient;
+    useDebugStore.setState(dbg, true);
+    useUiStore.setState(ui, true);
+    useSessionStore.setState(session, true);
+    globalThis.BroadcastChannel = oldChannel;
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('fault CSR reads require a hardware halt and discard results from a superseded stop', async () => {
+  const { runProbeQuickAction } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const oldClient = telemetryBus.probexClient;
+  const oldEpoch = telemetryBus.controlEpoch;
+  const dbg = useDebugStore.getState();
+  const session = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const attached = { link: 'tauri-usb', activeTransport: { arch: 'RISCV_RV32' }, streaming: false } as NonNullable<typeof session.probexSession>;
+  const csr = {arch: 'RISCV_RV32', mcause: 2, mepc: 0x3380, mtval: 0, mstatus: 0, mtvec: 0, mie: 0, mip: 0} as const;
+  let physicalHalt = false;
+  let pollCalls = 0;
+  let readCalls = 0;
+  let finishRead: ((value: typeof csr) => void) | undefined;
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    useDebugStore.setState({ status: 'running', hardwareFaultReport: null });
+    useSessionStore.setState({
+      probexSession: attached,
+      isFlashing: false,
+      gdbServerStatus: { ...session.gdbServerStatus, clientConnected: false },
+    });
+    telemetryBus.probexClient = {
+      isConnected: () => true,
+      getSession: () => attached,
+      pollTargetHalted: async () => { pollCalls++; return { halted: physicalHalt }; },
+      readFaultRegisters: () => {
+        readCalls++;
+        return new Promise<typeof csr>(resolve => { finishRead = resolve; });
+      },
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+
+    runProbeQuickAction('read-fault');
+    useDebugStore.setState({ status: 'uncertain' });
+    runProbeQuickAction('read-fault');
+    assert.equal(pollCalls, 0, 'running/unknown state never touches the probe');
+
+    useDebugStore.setState({ status: 'halted' });
+    useSessionStore.setState({ probexSession: null });
+    runProbeQuickAction('read-fault');
+    assert.equal(pollCalls, 0, 'a disconnected workbench never touches the probe');
+    useSessionStore.setState({ probexSession: attached });
+    runProbeQuickAction('read-fault');
+    await settle();
+    assert.equal(pollCalls, 1);
+    assert.equal(readCalls, 0, 'a stale halted display cannot authorize CSR reads');
+
+    physicalHalt = true;
+    runProbeQuickAction('read-fault');
+    await settle();
+    assert.equal(readCalls, 1);
+    telemetryBus.controlEpoch++;
+    finishRead?.(csr);
+    await settle();
+    assert.equal(useDebugStore.getState().hardwareFaultReport, null);
+
+    runProbeQuickAction('read-fault');
+    await settle();
+    assert.equal(readCalls, 2);
+    finishRead?.(csr);
+    await settle();
+    assert.ok(useDebugStore.getState().hardwareFaultReport, 'valid fault report is published by its owner');
+  } finally {
+    telemetryBus.probexClient = oldClient;
+    telemetryBus.controlEpoch = oldEpoch;
+    useDebugStore.setState(dbg, true);
+    useUiStore.setState(ui, true);
+    useSessionStore.setState(session, true);
+  }
 });
 
 test('controlStep freshness guard discards queued work if the stop changed', async () => {

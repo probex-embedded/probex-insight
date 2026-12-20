@@ -2,6 +2,8 @@
 import { ramPolicy } from './targetMemory';
 import type { ParsedElfImage, WatchValueType } from '../types/debugger';
 
+export const scopeChannelTypes = ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'f32', 'f64'] as const;
+
 export function widthOf(type: WatchValueType) {
   switch (type) {
     case 'i8': case 'u8': return 1;

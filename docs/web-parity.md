@@ -37,3 +37,9 @@ node scripts/snapshot-bridge.mjs --gdb
 4. 设置环境变量 `DESKTOP` 为上述二进制的绝对路径，`SERIAL` 为 OB 序列号，`SDK` 为 HPM SDK 绝对路径，`ELF` 为测试 RAM hello_world.elf。运行 `npm run hil:parity`。该固定样例要求 main、F10、F11、Shift+F11 分别为 0x2c44、0x2c48、0x3680、0x2c4c。脚本还会对照源码行、混合视图和实际引擎。若主动测试 TypeScript 回退，使用不包含 WASM 的构建并设置 `WEB_ENGINE=typescript`。
 5. 使用 SystemView 固件时指定对应 ELF 和十六进制 main 地址，例如 `TRACE=1 PC=3358 npm run hil:parity`。对照两端事件是否持续增长，以及停机后任务列表中的名称。采样时间和事件总量可能不同。
 6. 可选的 `XIP_CONFIRM=1` 模式使用 XIP ELF，比对两端确认框中的探针序列号和写入范围并取消。该模式只验证确认流程。结束后关闭测试进程。
+
+## Dockview 双端窗口回归
+
+`npm run test:dockview` 不需要接板或加载 ELF。按上方步骤 1 至 3 启动 WebKitWebDriver、静态服务器和 Chrome，跳过 USB 授权。使用独立空白测试配置，保留一个工作台页面，设置 `DESKTOP` 指向当前构建的二进制文件。测试会切换为英文并修改布局。可用 `DRIVER`、`CDP` 和 `WEB_URL` 指定测试端口及回环地址。
+
+测试先在 Desktop 再在 WebUI 分离全部 13 类面板，确认原标签移出、独立窗口加载、回挂后只恢复一个标签。另测最大化和还原、多实例内存地址、直接关窗、同时收回两个窗口和存在分离面板时重载工作台。真实探针操作需另做 HIL 验证。

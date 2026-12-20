@@ -7,7 +7,7 @@ import { SwoItmStreamDecoder, semihostingPacketsForHalt } from '../engine/swoCap
 import { useI18nStore, workspaceNotice } from '../i18n';
 import { ramPolicy } from '../engine/targetMemory';
 import { dockController } from '../workbench/dockController';
-import { stoppedWatches, widthOf, watchSpan, watchPath, sizedType, encodeScalar } from '../engine/watchTypes';
+import { scopeChannelRejection, scopeChannelTypes, stoppedWatches, widthOf, watchSpan, watchPath, sizedType, encodeScalar } from '../engine/watchTypes';
 import { localHover, watchedHover, unavailableMessage, type HoverValue } from '../engine/sourceInspection';
 import { ramPageSize, ramRange, encodeField, localBytes } from '../engine/inspection';
 import { publishingStep } from '../engine/stepTiming';
@@ -492,7 +492,22 @@ export function resumeHardware(client: ProbeXSessionClient, current: () => boole
     useDebugStore.getState().breakpoints.flatMap(bp => compileNativeRule(bp) ?? []), cursor);
 }
 
+function canReadFaultNow(): boolean {
+  const session = useSessionStore.getState();
+  const status = useDebugStore.getState().status;
+  return isHardwareAttachedNow() && (status === 'halted' || status === 'fault') &&
+    !session.isFlashing && !session.gdbServerStatus.clientConnected &&
+    !useFirmwareStore.getState().offlineCrashDump && !telemetryBus.switchingCore &&
+    !telemetryBus.executingStep && !telemetryBus.controlPending;
+}
+
 export function runProbeQuickAction(action: ProbeXQuickAction): void {
+  // The popup uses its synchronized view to check eligibility. The main
+  // workbench repeats the check when handling the RPC, with its actual probe.
+  if (action === 'read-fault' && !canReadFaultNow()) {
+    useUiStore.getState().setErrorBanner('请先连接并暂停目标');
+    return;
+  }
   if (dispatchPopoutRpc({ op: 'runProbeQuickAction', action })) return;
   if (telemetryBus.switchingCore) return;
   if (action === 'step') return void controlStep('inst');
@@ -505,7 +520,8 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
   }
   if (useSessionStore.getState().isFlashing || useFirmwareStore.getState().offlineCrashDump) return;
   const client = telemetryBus.probexClient;
-  if (!client || !client.getSession()?.activeTransport) return;
+  const transport = client?.getSession()?.activeTransport;
+  if (!client || !transport) return;
 
   if (control) {
     const caps = deviceCapabilities(client.targetId, client.getSession());
@@ -519,6 +535,8 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
     const elf = useFirmwareStore.getState().elf;
     const { rttCtrlAddr, setProbe } = useSessionStore.getState();
     const dbg = useDebugStore.getState();
+    const currentFault = () => current() && canReadFaultNow() &&
+      client.getSession()?.activeTransport === transport && useFirmwareStore.getState().elf === elf;
 
     try {
       if (client.getSession()?.streaming) await client.stopPeriodicSampling();
@@ -569,7 +587,12 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
         if (!client.nativeSession) dbg.setSnapshot(telemetryBus.snapshotCache.cache(base, bytes));
         appendRttInfo(`ProbeX ReadMemory 256B @ 0x${base.toString(16).padStart(8, '0')} ok`);
       } else if (action === 'read-fault') {
+        if (!currentFault()) return;
+        const stop = await client.pollTargetHalted();
+        if (!currentFault()) return;
+        if (!stop.halted) throw Error('请先连接并暂停目标');
         const f = await client.readFaultRegisters();
+        if (!currentFault()) return;
         const curSnap = telemetryBus.snapshotCache.getSnapshot();
         if (f.arch === 'ARM_CORTEX_M') {
           const regs = await client.readCoreRegisters();
@@ -624,7 +647,7 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
       setProbe((prev) => ({ ...prev, errorMessage: undefined }));
     } catch (err) {
       if (control) await reconcileFailure(client, epoch);
-      if (!current()) return;
+      if (!current() || (action === 'read-fault' && !currentFault())) return;
       setProbe((prev) => ({
         ...prev,
         errorMessage: err instanceof Error ? err.message : String(err),
@@ -1207,17 +1230,18 @@ export async function writeBytes(addr: number, bytes: Uint8Array, valid?: () => 
   }
 }
 
-export function sendTerminal(cmd: string): void {
-  if (dispatchPopoutRpc({ op: 'sendTerminal', cmd })) return;
+export function sendTerminal(cmd: string, channel: 0 | 1): void {
+  if (channel !== 0 && channel !== 1) return;
+  if (dispatchPopoutRpc({ op: 'sendTerminal', cmd, channel })) return;
   const c = telemetryBus.probexClient;
   const { offlineCrashDump } = useFirmwareStore.getState();
   const { rttCtrlAddr } = useSessionStore.getState();
-  const { terminalChannel, setErrorBanner } = useUiStore.getState();
+  const { setErrorBanner } = useUiStore.getState();
   if (!c || !isHardwareAttachedNow() || offlineCrashDump) return requireHardware();
   if (c.getSession()?.streaming) return setErrorBanner('请先停止采集再使用 RTT');
   void c
-    .writeRttDown(rttCtrlAddr, cmd, terminalChannel)
-    .then(() => appendRttInfo('> ' + cmd, 'CMD', terminalChannel ? 'RTT1' : 'RTT0'))
+    .writeRttDown(rttCtrlAddr, cmd, channel)
+    .then(() => appendRttInfo('> ' + cmd, 'CMD', channel ? 'RTT1' : 'RTT0'))
     .catch((err) => setErrorBanner(String(err)));
 }
 
@@ -1730,6 +1754,25 @@ export async function evaluateHoverToken(token: string): Promise<HoverValue | nu
   if (!type || (resolved && resolved.address !== address)) return null;
   const pin = address !== undefined && size && canPin(address,type) ? {name:token,address,type} : undefined;
   return { ...result, origin:decl ? '全局变量' : undefined, pin };
+}
+
+/** Resolves the channel in the window that owns the active ELF and sampler. */
+export function addScopeChannel(input: string, type: WatchValueType): string | null {
+  if (typeof input !== 'string' || !scopeChannelTypes.some(candidate => candidate === type))
+    return '请填写有效变量名或与采样类型对齐的地址';
+  const { selectedChipId, activeCoreIndex, probexSession } = useSessionStore.getState();
+  if (probexSession?.streaming || telemetryBus.probexClient?.getActiveStreamTag() != null)
+    return '请先停止采集再添加通道';
+  const { elf } = useFirmwareStore.getState();
+  const name = input.trim();
+  const sym = elf.symbols.find(s => s.name === name);
+  const address = sym?.value ?? elf.dwarfVariables?.find(v => v.name === name && !v.array)?.address ??
+    (/^(0x)?[0-9a-f]{1,8}$/i.test(name) ? parseInt(name, 16) : NaN);
+  const typeName = elf.dwarfVariables?.find(v => v.name === name && v.address === address)?.typeName;
+  const rejection = scopeChannelRejection(selectedChipId, elf, activeCoreIndex, name, address, type, typeName);
+  if (rejection) return rejection;
+  useDebugStore.getState().setSnapshot(telemetryBus.snapshotCache.addWatchVariable(name, address, type));
+  return null;
 }
 
 export function addWatchSymbol(sym: ElfSymbol): void {

@@ -36,7 +36,7 @@
 
 ### 1. Dockable Instrument Workbench & Multi-Monitor Pop-Out
 - **Flexible Perspectives**: Powered by Dockview with four built-in perspectives (**Debug**, **Trace & Scope**, **Hardware & Flash**, **Diagnostics**) and multi-instance **Memory Viewers**.
-- **Native Multi-Window Pop-Out**: Detach any panel into an independent OS window with full real-time state sync and bidirectional RPC back to the live USB session.
+- **Detachable panels** – In WebUI and Desktop, detach a tab from its group or context menu. Windows share the main debug session. Dock a panel back individually or recover all detached panels together.
 - **Ergonomic Craft**: Five synchronized workbench/oscilloscope themes, Standard & Compact densities, Chinese/English UI toggle, and a global `Ctrl+K` Command & Symbol Palette.
 
 ### 2. Source, Mixed Disassembly & Optimized DWARF4/5 Debugging

@@ -3,77 +3,12 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { once } from 'node:events';
+import { chrome, desktop, wait } from './ui-driver.mjs';
 
-const { SERIAL, ELF, DESKTOP, SDK, PC = '2c44', TRACE, XIP_CONFIRM, CDP = '38122', DRIVER = '17444',
-  WEB_URL = 'http://127.0.0.1:38121/' } = process.env;
-assert(SERIAL && ELF && DESKTOP && (TRACE || XIP_CONFIRM || SDK), 'Require SERIAL, ELF, DESKTOP, and SDK, TRACE=1 or XIP_CONFIRM=1');
+const { SERIAL, ELF, SDK, PC = '2c44', TRACE, XIP_CONFIRM } = process.env;
+assert(SERIAL && ELF && (TRACE || XIP_CONFIRM || SDK), 'Require SERIAL, ELF, and SDK, TRACE=1 or XIP_CONFIRM=1');
 assert.match(SERIAL, /^PXOB-[A-Z0-9]+$/);
-assert.match(WEB_URL, /^http:\/\/127\.0\.0\.1:\d+\/$/);
 const bytes = (await readFile(ELF)).toString('base64');
-async function desktop() {
-  let base = 'http://127.0.0.1:' + DRIVER;
-  async function request(path, data, method = 'POST') {
-    const r = await fetch(base + path, {method, body: JSON.stringify(data),
-      headers: {'Content-Type': 'application/json'}, signal: AbortSignal.timeout(30000)});
-    const {value} = await r.json();
-    if (!r.ok) throw Error(value.message);
-    return value;
-  }
-  const session = await request('/session', {capabilities: {alwaysMatch: {
-    'webkitgtk:browserOptions': {binary: DESKTOP, args: []},
-  }}});
-  base += '/session/' + session.sessionId;
-  return {
-    js: (script, ...args) => request('/execute/sync', {script,args}),
-    reload: () => request('/refresh', {}),
-    close: () => request('', undefined, 'DELETE'),
-  };
-}
-async function chrome() {
-  const pages = await (await fetch('http://127.0.0.1:' + CDP + '/json/list')).json();
-  const page = pages.find(p => p.url === WEB_URL && p.type === 'page');
-  assert(page, 'Open the test URL in a dedicated Chrome profile');
-  const socket = new WebSocket(page.webSocketDebuggerUrl);
-  await once(socket, 'open');
-  let id = 0;
-  // Commands are issued sequentially, never concurrently with the desktop session.
-  function call(method, params = {}) {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(Error(method + ' timed out')), 30000);
-      socket.onmessage = event => {
-        const msg = JSON.parse(event.data);
-        if (msg.id !== id) return;
-        clearTimeout(timer);
-        if (msg.error || msg.result.exceptionDetails) reject(Error(msg.error?.message ?? msg.result.exceptionDetails.text));
-        else resolve(msg.result);
-      };
-      socket.send(JSON.stringify({id: ++id, method, params}));
-    });
-  }
-  return {
-    async js(script, ...args) {
-      const expression = '(function(){' + script + '}).apply(null,' + JSON.stringify(args) + ')';
-      const reply = await call('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true});
-      return reply.result.value;
-    },
-    async sources() {
-      const {root} = await call('DOM.getDocument');
-      const {nodeId} = await call('DOM.querySelector', {nodeId: root.nodeId, selector: 'input[aria-label="Open source files"]'});
-      await call('DOM.setFileInputFiles', {nodeId, files: [SDK + '/samples/hello_world/src/hello_world.c', SDK + '/boards/hpm5100evk/board.c']});
-    },
-    reload: () => call('Page.reload'),
-    close: () => socket.close(),
-  };
-}
-async function wait(label, check) {
-  for (let n = 0; n < 200; n++) {
-    const result = await check();
-    if (result) return result;
-    await delay(150);
-  }
-  throw Error('Timeout: ' + label);
-}
 async function run(ui) {
   const {js} = ui;
   const click = (selector, text = '') => js(`

@@ -26,17 +26,148 @@ use probex_usb::{
 use serial::{
     probex_serial_close, probex_serial_list, probex_serial_open, probex_serial_write, SerialState,
 };
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+#[derive(Clone, Copy)]
+enum PanelWindow {
+    Opening { owned: bool, cancelled: bool },
+    Open { owned: bool },
+    Cancelled(Instant),
+}
+
+#[derive(Default)]
+struct PanelRegistry(HashMap<String, PanelWindow>);
+
+impl PanelRegistry {
+    fn omit_old_tombstones(&mut self) {
+        self.0.retain(|_, state| {
+            !matches!(state, PanelWindow::Cancelled(at) if at.elapsed() >= Duration::from_secs(120))
+        });
+    }
+
+    fn remember_cancelled(&mut self, label: String) {
+        self.omit_old_tombstones();
+        let mut count = 0;
+        let oldest = self
+            .0
+            .iter()
+            .filter_map(|(label, state)| {
+                if let PanelWindow::Cancelled(at) = state {
+                    count += 1;
+                    Some((label.clone(), *at))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(_, at)| *at);
+        if count >= 256 {
+            if let Some((label, _)) = oldest {
+                self.0.remove(&label);
+            }
+        }
+        self.0.insert(label, PanelWindow::Cancelled(Instant::now()));
+    }
+
+    fn begin(&mut self, label: String, owned: bool) -> Result<(), String> {
+        self.omit_old_tombstones();
+        if self.0.contains_key(&label) {
+            return Err("Panel window already open or cancelled".into());
+        }
+        self.0.insert(
+            label,
+            PanelWindow::Opening {
+                owned,
+                cancelled: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn complete(&mut self, label: &str, created: bool) -> bool {
+        let Some(PanelWindow::Opening { owned, cancelled }) = self.0.get(label).copied() else {
+            return false;
+        };
+        if created {
+            // Keep the native window registered until its Destroyed event,
+            // even when a cancelled open must immediately destroy its shell.
+            self.0.insert(label.to_owned(), PanelWindow::Open { owned });
+        } else if cancelled {
+            self.remember_cancelled(label.to_owned());
+        } else {
+            self.0.remove(label);
+        }
+        created && !cancelled
+    }
+
+    fn retire(&mut self, label: &str) {
+        match self.0.get_mut(label) {
+            Some(PanelWindow::Opening { cancelled, .. }) => *cancelled = true,
+            Some(PanelWindow::Open { owned: true }) => self.remember_cancelled(label.to_owned()),
+            Some(PanelWindow::Open { owned: false }) => {
+                self.0.remove(label);
+            }
+            _ => {}
+        }
+    }
+
+    fn recover(&mut self, caller: &str, label: &str, is_open: bool) -> Result<bool, String> {
+        if caller != "main"
+            || !label
+                .strip_prefix("popout-")
+                .is_some_and(|id| !id.is_empty())
+        {
+            return Err("Only the main workbench can recover a detached panel".into());
+        }
+        match self.0.get_mut(label) {
+            Some(PanelWindow::Opening {
+                owned: true,
+                cancelled,
+            }) => {
+                *cancelled = true;
+                Ok(true)
+            }
+            Some(PanelWindow::Open { owned: true }) => Ok(true),
+            Some(PanelWindow::Cancelled(_)) => Ok(false),
+            None if !is_open => {
+                // The async open command may not have reached the Rust
+                // scheduler yet. Refuse that label if the open arrives late.
+                self.remember_cancelled(label.to_owned());
+                Ok(false)
+            }
+            _ => Err("Not a detachable workbench panel window".into()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DetachedWindows(Mutex<PanelRegistry>);
+
 #[tauri::command]
-fn probex_open_panel_window(
-    app: tauri::AppHandle,
+// Named Tauri IPC arguments are part of the frontend contract.
+#[allow(clippy::too_many_arguments)]
+async fn probex_open_panel_window(
+    window: tauri::WebviewWindow,
+    detached: tauri::State<'_, DetachedWindows>,
     label: String,
     title: String,
     url_path: String,
     width: Option<f64>,
     height: Option<f64>,
+    recoverable: Option<bool>,
 ) -> Result<(), String> {
+    let app = window.app_handle();
+    let recoverable = recoverable.unwrap_or(false);
+    if recoverable && window.label() != "main" {
+        return Err("Only the main window can detach workbench panels".into());
+    }
+    if app.get_webview_window("main").is_none() {
+        return Err("Main workbench window closed".into());
+    }
     let safe_label = if label.starts_with("popout-") {
         label
     } else {
@@ -44,19 +175,140 @@ fn probex_open_panel_window(
     };
 
     if let Some(existing) = app.get_webview_window(&safe_label) {
-        existing.set_focus().map_err(|e| e.to_string())?;
-        return Ok(());
+        if recoverable {
+            return Err("A panel window already uses this label".into());
+        }
+        return existing.set_focus().map_err(|e| e.to_string());
     }
+    detached
+        .0
+        .lock()
+        .map_err(|_| "Detached window registry unavailable")?
+        .begin(safe_label.clone(), recoverable)?;
 
-    WebviewWindowBuilder::new(&app, &safe_label, WebviewUrl::App(url_path.into()))
+    let created = WebviewWindowBuilder::new(app, &safe_label, WebviewUrl::App(url_path.into()))
         .title(format!("ProbeX Insight — {title}"))
         .inner_size(width.unwrap_or(920.0), height.unwrap_or(620.0))
         .min_inner_size(520.0, 360.0)
         .resizable(true)
-        .build()
-        .map_err(|e| format!("创建独立面板窗口失败: {e}"))?;
-
+        .build();
+    let committed = detached
+        .0
+        .lock()
+        .map_err(|_| "Detached window registry unavailable")?
+        .complete(&safe_label, created.is_ok());
+    let child = created.map_err(|error| format!("创建独立面板窗口失败: {error}"))?;
+    // Async IPC can race explicit cancellation or owner shutdown. The
+    // renderer may never have connected, so close at the native layer.
+    if !committed || app.get_webview_window("main").is_none() {
+        child.destroy().map_err(|error| error.to_string())?;
+        return Err("Panel window opening cancelled".into());
+    }
     Ok(())
+}
+
+#[tauri::command]
+async fn probex_close_panel_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    // A panel may close itself after the main workbench confirms reattach.
+    // Never take a label from the caller: do not allow closing the main window
+    // or an unrelated popout through this command.
+    if !window.label().starts_with("popout-") {
+        return Err("Not a panel window".into());
+    }
+    window.close().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn probex_recover_panel_window(
+    window: tauri::WebviewWindow,
+    detached: tauri::State<'_, DetachedWindows>,
+    label: String,
+) -> Result<(), String> {
+    let app = window.app_handle();
+    let is_open = app.get_webview_window(&label).is_some();
+    let should_close = detached
+        .0
+        .lock()
+        .map_err(|_| "Detached window registry unavailable")?
+        .recover(window.label(), &label, is_open)?;
+    if should_close {
+        // Look up the exact window again after claiming cancellation: it
+        // could have appeared between the prior lookup and registry update.
+        if let Some(child) = app.get_webview_window(&label) {
+            // Queue shell destruction, without involving its renderer. The
+            // parent confirms disappearance through the window inventory.
+            child.destroy().map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn panel_recovery_is_scoped_to_main_owned_detaches() {
+    let mut registry = PanelRegistry::default();
+    registry.begin("popout-memory-7".into(), true).unwrap();
+    registry.begin("popout-scope-copy".into(), false).unwrap();
+    assert!(registry.complete("popout-memory-7", true));
+    assert!(registry.complete("popout-scope-copy", true));
+    assert_eq!(registry.recover("main", "popout-memory-7", true), Ok(true));
+    assert!(registry.recover("main", "popout-scope-copy", true).is_err());
+    assert!(registry
+        .recover("popout-other", "popout-memory-7", true)
+        .is_err());
+    assert!(registry.recover("main", "main", true).is_err());
+    registry.retire("popout-memory-7");
+    assert_eq!(
+        registry.recover("main", "popout-memory-7", false),
+        Ok(false)
+    );
+}
+
+#[test]
+fn panel_recovery_cancels_pending_and_late_native_opens() {
+    let mut registry = PanelRegistry::default();
+    registry.begin("popout-pending".into(), true).unwrap();
+    assert_eq!(registry.recover("main", "popout-pending", false), Ok(true));
+    // A shell can appear despite cancellation. The opener must destroy it.
+    assert!(!registry.complete("popout-pending", true));
+    assert_eq!(registry.recover("main", "popout-pending", true), Ok(true));
+    registry.retire("popout-pending");
+    assert!(registry.begin("popout-pending".into(), true).is_err());
+    // Cancellation delivered before the opening IPC reaches Rust.
+    assert_eq!(
+        registry.recover("main", "popout-not-started", false),
+        Ok(false)
+    );
+    assert!(registry.begin("popout-not-started".into(), true).is_err());
+    registry.begin("popout-other".into(), false).unwrap();
+    assert!(registry.recover("main", "popout-other", false).is_err());
+    assert!(registry.complete("popout-other", true));
+}
+
+#[test]
+fn panel_recovery_bounds_tombstones_without_evicting_pending_cancellation() {
+    let mut registry = PanelRegistry::default();
+    registry.begin("popout-pending".into(), true).unwrap();
+    registry.recover("main", "popout-pending", false).unwrap();
+    for n in 0..300 {
+        registry
+            .recover("main", &format!("popout-missing-{n}"), false)
+            .unwrap();
+    }
+    assert_eq!(registry.0.len(), 257);
+    assert!(!registry.complete("popout-pending", true));
+    registry.0.insert(
+        "popout-expired".into(),
+        PanelWindow::Cancelled(Instant::now() - Duration::from_secs(121)),
+    );
+    assert!(registry.begin("popout-expired".into(), true).is_ok());
+}
+
+#[tauri::command]
+fn probex_panel_windows(app: tauri::AppHandle) -> Vec<String> {
+    app.webview_windows()
+        .into_keys()
+        .filter(|label| label.starts_with("popout-"))
+        .collect()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -67,6 +319,7 @@ pub fn run() {
         .manage(trace::TraceFile::default())
         .manage(ProbeXUsbState::default())
         .manage(GdbServerState::default())
+        .manage(DetachedWindows::default())
         .manage(mcp::Bridge::default())
         .on_page_load(|webview, _| {
             if webview.label() == "main" {
@@ -74,8 +327,25 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+            if !matches!(event, tauri::WindowEvent::Destroyed) {
+                return;
+            }
+            if window.label().starts_with("popout-") {
+                if let Ok(mut registry) = window.state::<DetachedWindows>().0.lock() {
+                    registry.retire(window.label());
+                }
+            }
+            if window.label() == "main" {
                 window.state::<mcp::Bridge>().stop();
+                // Popouts borrow the main workbench session. Don't leave them
+                // alive with stale data once their owning window is gone.
+                for (label, popout) in window.app_handle().webview_windows() {
+                    if label.starts_with("popout-") {
+                        if let Err(error) = popout.destroy() {
+                            eprintln!("Failed to close panel window {label}: {error}");
+                        }
+                    }
+                }
             }
         })
         .manage(SerialState::default())
@@ -130,7 +400,10 @@ pub fn run() {
             probex_serial_open,
             probex_serial_write,
             probex_serial_close,
-            probex_open_panel_window
+            probex_open_panel_window,
+            probex_close_panel_window,
+            probex_recover_panel_window,
+            probex_panel_windows
         ])
         .build(tauri::generate_context!())
         .expect("error while running ProbeX Insight Desktop")

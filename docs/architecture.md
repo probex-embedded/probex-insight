@@ -9,7 +9,7 @@ ProbeX Insight 采用 **前后端职责严格分离** 的桌面架构：前端�
 ```mermaid
 flowchart TB
   subgraph UI["WebView 前端层（React 19 + TypeScript + Tailwind v4）"]
-    Dock["Dockview 可停靠工作台 · 4 视角 · 多屏 Pop-out (BroadcastChannel v2)"]
+    Dock["Dockview 可停靠工作台 · 4 视角 · 多屏 Pop-out (BroadcastChannel v4)"]
     Panels["专业仪器面板：Code/Disasm · Watch/Locals · SignalWave · RTOS/SystemView · SVD · Memory · RTT · MCP 活动条"]
     Stores["Zustand 分域状态（Debug / Firmware / Session / UI） + telemetryBus 高频通道"]
     Ctrl["业务控制器：debugExecution · probeSession · workspaceIo · mcpController · popoutController"]
@@ -51,7 +51,7 @@ flowchart TB
 
 - **状态分域**：`src/stores/` 将状态拆分为 `useDebugStore`（执行态/寄存器/断点/观察值）、`useFirmwareStore`（ELF/DWARF/源码/SVD）、`useSessionStore`（调试器连接/能力/采流健康）与 `useUiStore`（主题/密度/弹窗/提示）。
 - **零 React 抖动的高频通道**：65,536 组示波器环形缓存（`WaveformRingBuffer`）、指令覆盖率表与 SystemView 事件归档驻留在 [`src/services/telemetryBus.ts`](../src/services/telemetryBus.ts)，由 Canvas `requestAnimationFrame` 与分帧订阅器（`useFrameValue`）按需拉取，避免 5 kHz 采流阻塞 React 主树。
-- **多屏双向同步**：[`src/services/windowSync.ts`](../src/services/windowSync.ts) 通过 `BroadcastChannel` 向独立弹出的 Tauri 原生窗口同步整包状态（保留栈帧引用一致性），并由 [`src/controllers/popoutController.ts`](../src/controllers/popoutController.ts) 承接 22 项副屏交互 RPC。
+- **多屏双向同步**。[windowSync.ts](../src/services/windowSync.ts) 通过 BroadcastChannel 同步浏览器和 Tauri 窗口，按主窗口、工作区和分离实例区分消息。子窗口就绪后，[dockController.ts](../src/workbench/dockController.ts) 保存标签位置和面板状态。主窗口通过 [popoutController.ts](../src/controllers/popoutController.ts) 执行受支持的调试操作。
 
 ### 2.3 安全与防误操作边界
 

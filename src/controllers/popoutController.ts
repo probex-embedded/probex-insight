@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { selectCore, togglePeriodicStream } from './probeSessionController';
 import { openSignalDockPanel, openWatchWaveform } from './watchWaveform';
-import type { PopoutRpcCommand } from '../services/windowSync';
-import { useDebugStore, useFirmwareStore, useSessionStore } from '../stores';
+import { dispatchPopoutRpc, type PopoutRpcCommand } from '../services/windowSync';
+import { rttPollPeriods } from '../engine/rttPoll';
+import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
+import { telemetryBus } from '../services/telemetryBus';
 import {
   addWatchpoint,
   addWatchSymbol,
@@ -24,6 +26,22 @@ import {
   writeBytes,
   writeRegister,
 } from './debugExecutionController';
+
+export function clearTerminalLogs(source: 'RTT' | 'SWO'): void {
+  if (dispatchPopoutRpc({ op: 'clearTerminalLogs', source })) return;
+  const debug = useDebugStore.getState();
+  if (source === 'RTT') debug.setRttLogs([]);
+  if (source === 'SWO') debug.setSwoPackets([]);
+}
+
+export function setRttPolling(settings: Omit<Extract<PopoutRpcCommand, { op: 'setRttPolling' }>, 'op'>): void {
+  if (dispatchPopoutRpc({ op: 'setRttPolling', ...settings })) return;
+  const { enabled, channel, period } = settings;
+  if (typeof enabled === 'boolean') useSessionStore.getState().setRttAutoPoll(enabled);
+  if (channel === 0 || channel === 1) useUiStore.getState().setTerminalChannel(channel);
+  if (rttPollPeriods.some(candidate => candidate === period))
+    useUiStore.getState().setTerminalPeriod(period!);
+}
 
 /**
  * Executes an incoming bidirectional RPC command from a detached multi-monitor pop-out window.
@@ -63,8 +81,12 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
       requestHardwareMemoryPage(cmd.baseAddr, cmd.explicit);
       break;
     case 'sendTerminal':
-      sendTerminal(cmd.cmd);
+      sendTerminal(cmd.cmd, cmd.channel);
       break;
+    case 'clearTerminalLogs':
+      return clearTerminalLogs(cmd.source);
+    case 'setRttPolling':
+      return setRttPolling(cmd);
     case 'jumpToAddress':
       jumpToAddress(cmd.addr, cmd.isData);
       break;
@@ -102,7 +124,15 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
     case 'openSignalDockPanel':
       return openSignalDockPanel(cmd.id);
     case 'togglePeriodicStream':
-      return togglePeriodicStream(cmd.enable, cmd.periodUs);
+      return togglePeriodicStream(cmd.enable, cmd.periodUs, cmd.trace);
+    case 'clearTrace':
+      if (telemetryBus.traceCapture) {
+        useUiStore.getState().setErrorBanner('请先停止采集再清空时间轴');
+        return;
+      }
+      telemetryBus.traceArchive = null;
+      useDebugStore.getState().bumpTraceVersion();
+      break;
     case 'toggleWatchPlot':
       toggleWatchPlot(cmd.id);
       break;

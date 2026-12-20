@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { ProbeXSessionClient } from './probexClient';
 
+export const rttPollPeriods = [50, 100, 200, 500] as const;
+
 type Reader = Pick<ProbeXSessionClient, 'pollRttUp'>;
 // A replacement effect may start while the old channel is still draining.
 const pending = new WeakSet<Reader>();

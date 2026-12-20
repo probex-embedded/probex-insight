@@ -7,6 +7,7 @@ import {
   DockviewTheme,
   GetTabContextMenuItemsParams,
   IDockviewHeaderActionsProps,
+  IDockviewPanel,
   IWatermarkPanelProps,
   ReactContextMenuItemConfig,
 } from 'dockview-react';
@@ -15,11 +16,15 @@ import './dockview-theme.css';
 import { ExternalLink, Maximize2, Minimize2, Plus, RotateCcw } from 'lucide-react';
 import { getThemeById } from '../theme/themes';
 import { useUiStore } from '../stores';
-import { buildDockviewComponentsMap, PanelId, WORKBENCH_PANELS } from './panelRegistry';
+import { buildDockviewComponentsMap, WORKBENCH_PANELS } from './panelRegistry';
 import { dockController } from './dockController';
-import { openPopoutPanelWindow } from '../services/windowSync';
 import { useI18n } from '../i18n';
 import { Button } from '../ui';
+
+const detachPanel = (panel: IDockviewPanel) => {
+  void dockController.detachPanel(panel).catch(error =>
+    useUiStore.getState().setErrorBanner(error instanceof Error ? error.message : String(error)));
+};
 
 const RightGroupActions: React.FC<IDockviewHeaderActionsProps> = ({ containerApi, group }) => {
   const { t } = useI18n();
@@ -45,9 +50,7 @@ const RightGroupActions: React.FC<IDockviewHeaderActionsProps> = ({ containerApi
   const handlePopoutActive = () => {
     const active = group.activePanel;
     if (!active) return;
-    const compId = (active.api.component as PanelId) || 'code-disasm';
-    const title = active.title || compId;
-    void openPopoutPanelWindow(compId, title, active.params as Record<string, unknown> | undefined);
+    detachPanel(active);
   };
 
   return (
@@ -119,6 +122,7 @@ const EmptyWorkbenchWatermark: React.FC<IWatermarkPanelProps> = () => {
 };
 
 export const WorkbenchDock: React.FC = React.memo(function WorkbenchDock() {
+  const { t } = useI18n();
   const themeId = useUiStore((s) => s.themeId);
   const density = useUiStore((s) => s.density);
   const activeTheme = useMemo(() => getThemeById(themeId), [themeId]);
@@ -169,15 +173,8 @@ export const WorkbenchDock: React.FC = React.memo(function WorkbenchDock() {
       const panel = params.panel;
       return [
         {
-          label: '弹出至独立多屏窗口 (Pop Out)',
-          action: () => {
-            const compId = (panel.api.component as PanelId) || 'code-disasm';
-            void openPopoutPanelWindow(
-              compId,
-              panel.title || compId,
-              panel.params as Record<string, unknown> | undefined
-            );
-          },
+          label: t('dock.popout'),
+          action: () => detachPanel(panel),
         },
         {
           label: '新建独立 Memory 窗口',
@@ -194,7 +191,7 @@ export const WorkbenchDock: React.FC = React.memo(function WorkbenchDock() {
         },
       ];
     },
-    []
+    [t]
   );
 
   return (
