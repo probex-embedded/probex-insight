@@ -706,6 +706,11 @@ async fn serve_session(
                             let result = if cmd == "invalid-encoding"
                                 || (ctx.awaiting_stop && !cmd.starts_with("vCont;t"))
                             {
+                                // Binary vFlashWrite payloads were recognized above. A rejected
+                                // Flash packet must also invalidate any earlier staged erase.
+                                if raw.starts_with(b"vFlash") && usb.flash_region().is_some() {
+                                    ctx.flash.reject();
+                                }
                                 "E01".into()
                             } else {
                                 let reply = handle_gdb_command(cmd, &raw, usb, &mut ctx).await;

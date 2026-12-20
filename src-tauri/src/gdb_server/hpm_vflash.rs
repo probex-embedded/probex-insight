@@ -699,6 +699,19 @@ mod tests {
             let xml = packet(&mut client, b"qXfer:memory-map:read::0,400").await;
             assert!(xml.contains(r#"type="flash" start="0x80000000""#));
             assert!(xml.contains(r#"name="blocksize">0x1000"#));
+            // A checksum-valid malformed command must poison the whole batch.
+            // Done consumes the error so the next clean download can succeed.
+            for invalid in [b"vFlashErase:80003000,\xff".as_slice(), b"vFlashDone\xff"] {
+                assert_eq!(
+                    packet(&mut client, b"vFlashErase:80002000,1000").await,
+                    "OK"
+                );
+                assert_eq!(packet(&mut client, invalid).await, "E01");
+                assert_eq!(packet(&mut client, b"vFlashDone").await, "E01");
+                let nor = probe.0.lock().unwrap();
+                assert!(nor.calls.is_empty());
+                assert!(nor.flash[0x2000..0x3000].iter().all(|&byte| byte == 0));
+            }
             assert_eq!(
                 packet(&mut client, b"vFlashErase:80001000,1000").await,
                 "OK"

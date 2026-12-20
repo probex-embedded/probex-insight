@@ -194,6 +194,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const [isRunningScript, setIsRunningScript] = useState(false);
 
   useEffect(() => {
+    setAllowGdbFlash(false);
     setSelectedPresetId('');
     setScriptDraft('');
     setScriptResults([]);
@@ -757,7 +758,12 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                       <label className="flex items-start gap-2 text-[11px] text-oz-muted">
                         <input type="checkbox" checked={allowGdbFlash}
                           onChange={(event) => setAllowGdbFlash(event.target.checked)} />
-                        {tr("允许 GDB 下载 Flash（会擦除镜像涉及的扇区）")}
+                        <span>
+                          {tr("允许 GDB 下载 Flash（会擦除镜像涉及的扇区）")}
+                          {caps.gdbFlashExperimental && (
+                            <strong className="block text-oz-warning-text">{tr("实验性功能：此开发板尚未通过 GDB Flash 实机验证。")}</strong>
+                          )}
+                        </span>
                       </label>
                     )}
                     <div className="text-[11px] font-mono text-oz-muted tabular-nums">

@@ -9,7 +9,8 @@ profile. It confirms the real NOR capacity and erase size before any erase.
 The current adapter enables explicit single-hart, single-bank profiles:
 HPM5100EVK, HPM5301EVK-Lite, HPM5300EVK, HPM6300EVK and HPM6800EVK.
 HPM5100EVK is the first hardware-validated board; the other listed profiles
-are enabled from the board catalog and are not yet HIL-qualified. Flash
+are enabled from the board catalog and marked experimental in Probe Bridge
+until they pass hardware testing. Flash
 downloads remain disabled for multi-hart and multi-bank boards until their
 isolation or bank routing is implemented. GDB Flash downloads are off by default.
 
