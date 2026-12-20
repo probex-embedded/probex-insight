@@ -43,9 +43,11 @@ export async function chrome() {
     socket = new WebSocket(page.webSocketDebuggerUrl);
     await once(socket, 'open');
     selected = handle;
+    // Connecting a CDP socket alone leaves the previous popup focused.
+    await call('Page.bringToFront');
   }
-  await select(main.id);
   let id = 0;
+  await select(main.id);
   // Commands are issued sequentially, never concurrently with the desktop session.
   function call(method, params = {}) {
     return new Promise((resolve, reject) => {

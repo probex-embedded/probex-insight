@@ -365,6 +365,9 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
             body.extend_from_slice(&write_data.to_le_bytes());
         }
         let reply = self.arm(OP_TRANSFER_SWD, &body, FRAME_TIMEOUT_MS)?;
+        if reply.first() != Some(&1) {
+            return Err(protocol("ARM DAP transfer not acknowledged"));
+        }
         if reply.len() < if read { 8 } else { 1 } {
             return Err(protocol(format!(
                 "short ARM DAP transfer reply: {} bytes",
@@ -389,12 +392,17 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
                 .unwrap_or(0);
             let debug_powered = ctrl_stat & (1 << 29) != 0;
             let system_powered = ctrl_stat & (1 << 31) != 0;
-            if (debug_powered && system_powered) || Instant::now() >= deadline {
+            if debug_powered && system_powered {
                 return Ok(ArmPowerUpResult {
                     ctrl_stat,
                     debug_powered,
                     system_powered,
                 });
+            }
+            if Instant::now() >= deadline {
+                return Err(protocol(format!(
+                    "DAP power-up timed out (CTRL/STAT={ctrl_stat:#010x})"
+                )));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -762,6 +770,26 @@ mod tests {
         let probe = bridge.arm_swd_probe(4_000_000).unwrap();
         assert_eq!(probe.ack, 1);
         assert_eq!(probe.dpidr, 0x2ba01477);
+    }
+
+    #[test]
+    fn dap_power_up_requires_ack_and_both_domains() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![2, 0, 0, 0])],
+        });
+        assert!(bridge.arm_dap_power_up(1_000_000).is_err());
+        let mut replies = (0..3).map(|_| ok(vec![1])).collect::<Vec<_>>();
+        replies.extend((0..128).map(|_| ok(vec![1, 0, 0, 0, 0, 0, 0, 0x70])));
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies,
+        });
+        assert!(bridge
+            .arm_dap_power_up(1_000_000)
+            .unwrap_err()
+            .to_string()
+            .contains("timed out"));
     }
 
     #[test]

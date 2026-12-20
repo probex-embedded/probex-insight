@@ -127,7 +127,8 @@ type LiveElfView = {
 export function stoppedWatches(watches: import('../types/debugger').WatchVariable[], chip: string,
   elf: LiveElfView, hart = 0) {
   const blocked = new Set<string>();
-  if (elf.header.architecture !== 'RISCV_RV32') return blocked;
+  const arm = elf.header.architecture === 'ARM_CORTEX_M';
+  if (!arm && elf.header.architecture !== 'RISCV_RV32') return blocked;
   const ranges = watches.map(w => {
     const layout = w.typeName && elf.dwarfTypes?.[w.typeName];
     const size = layout && layout.fields ? Math.min(64, layout.byteSize) : widthOf(w.type);
@@ -140,7 +141,7 @@ export function stoppedWatches(watches: import('../types/debugger').WatchVariabl
     const bus = range?.bus ?? address;
     const uncached = range?.uncached;
     const declared = elf.noncacheable?.some(([start,limit]) => start <= address && end <= limit);
-    return {w, address: bus, end: bus + length, stopped: w.haltOnly || !knownRam || !(uncached || declared)};
+    return {w, address: bus, end: bus + length, stopped: w.haltOnly || !knownRam || (!arm && !(uncached || declared))};
   });
   const restricted = ranges.filter(r => r.stopped);
   for (const {w, address, end} of ranges) {

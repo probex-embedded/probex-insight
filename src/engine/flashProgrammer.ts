@@ -452,30 +452,40 @@ export function parseIntelHex(text: string, fileName = 'firmware.hex'): FlashSeg
   let upperBase = 0;
   const chunks: Array<{ addr: number; bytes: Uint8Array }> = [];
 
-  for (const rawLine of lines) {
+  let eof = false;
+  for (const [index, rawLine] of lines.entries()) {
     const line = rawLine.trim();
-    if (!line.startsWith(':') || line.length < 11) continue;
+    if (!line) continue;
+    const invalid = () => new Error(`Invalid Intel HEX record at ${fileName}:${index + 1}`);
+    if (eof || !/^:[0-9a-f]{10,520}$/i.test(line)) throw invalid();
     const byteCount = Number.parseInt(line.slice(1, 3), 16);
     const offset = Number.parseInt(line.slice(3, 7), 16);
     const recType = Number.parseInt(line.slice(7, 9), 16);
-    if (Number.isNaN(byteCount) || Number.isNaN(offset) || Number.isNaN(recType)) continue;
+    if (line.length !== 11 + byteCount * 2) throw invalid();
+    let sum = 0;
+    for (let at = 1; at < line.length; at += 2) sum += Number.parseInt(line.slice(at, at + 2), 16);
+    if ((sum & 255) || (recType !== 0 && offset !== 0)) throw invalid();
 
     if (recType === 0x00) {
+      if (!byteCount || upperBase + offset + byteCount > 0x1_0000_0000) throw invalid();
       const data = new Uint8Array(byteCount);
       for (let i = 0; i < byteCount; i++) {
         data[i] = Number.parseInt(line.slice(9 + i * 2, 11 + i * 2), 16) & 0xff;
       }
       chunks.push({ addr: (upperBase + offset) >>> 0, bytes: data });
-    } else if (recType === 0x01) {
-      break;
+    } else if (recType === 0x01 && byteCount === 0) {
+      eof = true;
     } else if (recType === 0x02 && byteCount === 2) {
       const seg = Number.parseInt(line.slice(9, 13), 16);
       upperBase = (seg << 4) >>> 0;
     } else if (recType === 0x04 && byteCount === 2) {
       const ext = Number.parseInt(line.slice(9, 13), 16);
       upperBase = (ext << 16) >>> 0;
+    } else if ((recType !== 3 && recType !== 5) || byteCount !== 4) {
+      throw invalid();
     }
   }
+  if (!eof) throw Error('Missing Intel HEX EOF record');
 
   if (chunks.length === 0) {
     throw new Error(`未在 ${fileName} 中解析到有效的 Intel HEX 数据记录。`);
@@ -504,7 +514,8 @@ export function parseIntelHex(text: string, fileName = 'firmware.hex'): FlashSeg
 
   for (let i = 1; i < chunks.length; i++) {
     const ch = chunks[i]!;
-    if (ch.addr === ((curStart + curLen) >>> 0)) {
+    if (ch.addr < curStart + curLen) throw Error('Overlapping Intel HEX records');
+    if (ch.addr === curStart + curLen) {
       curParts.push(ch.bytes);
       curLen += ch.bytes.byteLength;
     } else {
@@ -523,6 +534,8 @@ export function parseBinImage(
   baseAddr: number,
   fileName = 'firmware.bin'
 ): FlashSegment[] {
+  if (!Number.isInteger(baseAddr) || baseAddr < 0 || baseAddr + bytes.length > 0x1_0000_0000)
+    throw Error('Invalid BIN address range');
   if (bytes.byteLength === 0) {
     throw new Error(`${fileName} 为空文件。`);
   }
@@ -784,6 +797,7 @@ export async function programAndVerifyTarget(
   }
   const expectedCrc = crc32Segments(segments);
   const hpmProfile = targetProfile(options.chipId);
+  if (hpmProfile.cortexEngine) throw Error('Imported Cortex-M images require the DFP download path');
   if (hpmProfile.memory) {
     if (client.targetId !== options.chipId) throw Error('下载目标与调试会话不一致');
     const kind = hpmImageKind(segments, options.chipId);
@@ -1025,7 +1039,7 @@ export async function programAndVerifyTarget(
       await client.writeMemory(builtinDriver.crAddr, u32Le(builtinDriver.pgBits));
     }
 
-    for (const seg of segments) {
+    for (const seg of programSegments) {
       for (let off = 0; off < seg.data.byteLength; off += chunkSize) {
         const slice = seg.data.subarray(off, Math.min(seg.data.byteLength, off + chunkSize));
         // Pad to 4-byte boundary for 32-bit SWD/JTAG MEM_WRITE
@@ -1097,6 +1111,7 @@ export async function programAndVerifyTarget(
     const finalReadCrc = (readCrc ^ 0xffffffff) >>> 0;
     verified = mismatches === 0 && finalReadCrc === expectedCrc;
     if (!verified) {
+      if (cortexM) throw Error(`STM32F1 verification failed (${mismatches} mismatched bytes)`);
       // Note: On read-only simulated Flash segments, warn cleanly while surfacing CRC mismatch
       options.onProgress({
         stage: 'done',
@@ -1117,8 +1132,9 @@ export async function programAndVerifyTarget(
     }
   }
 
-  // 5. Optional Reset & Halt after programming
-  if (options.resetAfter) {
+  // A RAM-only STM32 image stays halted even when the file picker uses
+  // the default reset-after-flash setting.
+  if (options.resetAfter && (!cortexM || programSegments.length)) {
     await client.resetHalt();
   }
 

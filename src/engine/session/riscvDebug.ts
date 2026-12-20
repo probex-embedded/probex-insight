@@ -176,6 +176,7 @@ export abstract class RiscvDebug extends SessionState {
       ap: this.armAp(),
       link: active.kind === ProbeXDebugTransportKind.ArmJtag ? 'jtag' : 'swd',
       action,
+      programming: this.programmingLoader,
       ...args,
     });
   }
@@ -402,9 +403,11 @@ export abstract class RiscvDebug extends SessionState {
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     const out: Record<string, number> = {};
     if (active.arch === 'ARM_CORTEX_M') {
+      const checkTarget = this.pinArmTarget();
       const engine = this.desktopCortexDebug<number[]>('registers');
       if (engine) {
         const values = await engine;
+        checkTarget();
         const names = [
           'R0', 'R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11', 'R12',
           'SP', 'LR', 'PC', 'xPSR', 'MSP', 'PSP', 'PRIMASK',
@@ -424,7 +427,7 @@ export abstract class RiscvDebug extends SessionState {
         buildArmCoreRegBatchPayload(
           active.clockHz,
           batch1Names.map((_, sel) => ({ kind: 0 as const, selector: sel })),
-          this.armAp()
+          checkTarget()
         )
       );
       const vals1 = parseArmCoreRegBatchResponse(res1.payload);
@@ -441,8 +444,9 @@ export abstract class RiscvDebug extends SessionState {
           { kind: 0, selector: 0x11 }, // MSP
           { kind: 0, selector: 0x12 }, // PSP
           { kind: 0, selector: 0x14 }, // SPECIAL/PRIMASK
-        ], this.armAp())
+        ], checkTarget())
       );
+      checkTarget();
       const vals2 = parseArmCoreRegBatchResponse(res2.payload);
       const special = ['xPSR', 'MSP', 'PSP', 'PRIMASK'];
       if (vals2.length !== special.length) throw new Error('Incomplete Cortex-M special register reply');
@@ -469,11 +473,17 @@ export abstract class RiscvDebug extends SessionState {
   public async armStackBank(secure: boolean, process: boolean): Promise<number> {
     const active = this.session?.activeTransport;
     if (active?.arch !== 'ARM_CORTEX_M') throw Error('No active Cortex-M session');
+    const checkTarget = this.pinArmTarget();
     const selector = (secure ? 0x1a : 0x18) + Number(process);
     const engine = this.desktopCortexDebug<number>('read_stack', { selector });
-    if (engine) return engine;
+    if (engine) {
+      const value = await engine;
+      checkTarget();
+      return value;
+    }
     const res = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.CORE_REGISTER_BATCH,
-      buildArmCoreRegBatchPayload(active.clockHz, [{ kind: 0, selector }], this.armAp()));
+      buildArmCoreRegBatchPayload(active.clockHz, [{ kind: 0, selector }], checkTarget()));
+    checkTarget();
     const values = parseArmCoreRegBatchResponse(res.payload);
     if (values.length !== 1 || values[0]!.status !== ProbeXStatus.OK) throw Error('Cannot read stack bank');
     return values[0]!.value;
@@ -485,6 +495,7 @@ export abstract class RiscvDebug extends SessionState {
     const cleanVal = value >>> 0;
 
     if (active.arch === 'ARM_CORTEX_M') {
+      const checkTarget = this.pinArmTarget();
       const armSelMap: Record<string, number> = {
         R0: 0, R1: 1, R2: 2, R3: 3, R4: 4, R5: 5, R6: 6, R7: 7,
         R8: 8, R9: 9, R10: 10, R11: 11, R12: 12, SP: 13, LR: 14,
@@ -505,26 +516,28 @@ export abstract class RiscvDebug extends SessionState {
           const res = await this.request(
             ProbeXTunnel.ArmCoreSight,
             ProbeXArmOp.CORE_REGISTER_BATCH,
-            buildArmCoreRegBatchPayload(active.clockHz, [{ kind: 0, selector: 0x14 }], this.armAp())
+            buildArmCoreRegBatchPayload(active.clockHz, [{ kind: 0, selector: 0x14 }], checkTarget())
           );
           const items = parseArmCoreRegBatchResponse(res.payload);
           if (items.length !== 1 || items[0]!.status !== ProbeXStatus.OK) throw Error('Cannot read Cortex-M CFBP');
           packed = items[0]!.value;
         }
+        checkTarget();
         writeValue = ((packed & ~1) | (cleanVal & 1)) >>> 0;
       }
       const engine = this.desktopCortexDebug<Record<string, never>>('write_register', {
         selector: sel,
         value: writeValue,
       });
-      if (engine) { await engine; return; }
+      if (engine) { await engine; checkTarget(); return; }
       const reply = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.CORE_REGISTER_BATCH,
         buildArmCoreRegBatchPayload(active.clockHz, [
           { kind: 1, selector: sel, value: writeValue },
-        ], this.armAp())
+        ], checkTarget())
       );
+      checkTarget();
       const items = parseArmCoreRegBatchResponse(reply.payload);
       if (items.length !== 1 || items[0]!.status !== ProbeXStatus.OK) throw Error('Cortex-M register write failed');
       return;
@@ -893,11 +906,16 @@ export abstract class RiscvDebug extends SessionState {
         !Number.isSafeInteger(length) || length < 0 || addr + length > 0x100000000) {
       throw Error(`Invalid Cortex-M ${operation} range`);
     }
+    return this.pinArmTarget();
+  }
+
+  private pinArmTarget() {
+    const chip = this.targetId;
     const active = this.session?.activeTransport;
     const ap = this.armAp();
     return () => {
-      if (this.session?.activeTransport !== active || this.armAp() !== ap)
-        throw Error('Cortex-M memory transfer target changed');
+      if (this.targetId !== chip || this.session?.activeTransport !== active || this.armAp() !== ap)
+        throw Error('Cortex-M transfer target changed');
       return ap;
     };
   }
@@ -1003,7 +1021,7 @@ export abstract class RiscvDebug extends SessionState {
         address: addr >>> 0,
         data: Array.from(data),
       });
-      if (engine) { await engine; return; }
+      if (engine) { await engine; checkTarget(); return; }
       const aligned = (addr & ~3) >>> 0;
       const offset = addr & 3;
       const words = Math.ceil((offset + data.byteLength) / 4);
@@ -1030,6 +1048,7 @@ export abstract class RiscvDebug extends SessionState {
         ProbeXArmOp.MEM_WRITE,
         buildArmMemWritePayload(active.clockHz, aligned, bytes, checkTarget())
       );
+      checkTarget();
       return;
     }
     await this.writeRvMemory(addr, data, ProbeXRiscvOp.WRITE_MEMORY);

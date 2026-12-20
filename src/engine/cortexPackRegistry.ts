@@ -107,7 +107,8 @@ export function registerImportedCortexTarget(
   cores?: readonly [number, string][],
 ) {
   load();
-  const id = targetId(packId, device, securityState);
+  const base = targetId(packId, device, securityState);
+  const id = paths.swdTargetSel === undefined ? base : base + ':swd-' + paths.swdTargetSel.toString(16);
   const target: ImportedCortexTarget = {
     id, packId, device: { ...device, packId }, cores, securityState,
     supportPath: paths.supportPath, imagePath: paths.imagePath, swdTargetSel: paths.swdTargetSel,

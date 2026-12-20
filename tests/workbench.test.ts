@@ -2716,9 +2716,9 @@ test('run to main preserves unsigned RV32 addresses and only strips the Thumb fl
   assert.ok(atMain(0x80001000, 0x80001001, 'ARM_CORTEX_M'));
 });
 
-test('approved Cortex-M RAM download verifies bytes and never resumes the old PC', async () => {
+test('Cortex-M RAM stays halted and DFP Flash releases debug before acquiring the lease', async () => {
   const { registerImportedCortexTarget } = await import('../src/engine/cortexPackRegistry');
-  const { programCurrentElf } = await import('../src/controllers/probeSessionController');
+  const { programCurrentElf, flashExternalFile } = await import('../src/controllers/probeSessionController');
   const { cancelTaskRefresh } = await import('../src/controllers/debugExecutionController');
   const { useDebugStore, useUiStore } = await import('../src/stores');
   const target = registerImportedCortexTarget('6'.repeat(64), {
@@ -2759,13 +2759,16 @@ test('approved Cortex-M RAM download verifies bytes and never resumes the old PC
   let halted = true;
   let writeCalls = 0;
   let ap = 0;
+  let session = 7;
   let cleanups = 0;
+  const host = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
   try {
     telemetryBus.probexClient = {
       isConnected: () => true,
-      getDesktopSessionId: () => 7,
+      targetId: target.id,
+      getDesktopSessionId: () => session,
       getActiveCoreIndex: () => ap,
-      clearCortexDebugPoints: async () => {
+      releaseTransport: async () => {
         cleanups++;
         assert.equal(useSessionStore.getState().isFlashing, true);
         ap = 3;
@@ -2800,7 +2803,26 @@ test('approved Cortex-M RAM download verifies bytes and never resumes the old PC
     assert.equal(writeCalls, 2);
     assert.equal(executionCalls, 0);
     await programCurrentElf(true, true);
-    assert.ok(useUiStore.getState().confirmDownload);
+    assert.equal(useUiStore.getState().confirmDownload?.kind, 'ram');
+    assert.equal(writeCalls, 2);
+    session++;
+    await programCurrentElf(true, true, true);
+    assert.equal(useUiStore.getState().confirmDownload?.session, session);
+    assert.equal(writeCalls, 2);
+    halted = true;
+    const fromUi = await programCurrentElf(true, true, true);
+    assert.ok(fromUi && 'started' in fromUi && fromUi.started === false);
+    assert.equal(writeCalls, 3);
+    assert.equal(executionCalls, 0);
+    assert.equal(useUiStore.getState().confirmDownload, null);
+    assert.equal(cleanups, 0);
+    const flash = { ...elf, programHeaders: [{ ...elf.programHeaders[0]!, paddr: 0x0800_0000 }] };
+    useFirmwareStore.setState({ elf: flash });
+    await programCurrentElf(true, true, false, true);
+    assert.match(useUiStore.getState().errorBanner ?? '', /Only RAM/);
+    assert.equal(writeCalls, 3);
+    await programCurrentElf(true, true);
+    assert.equal(useUiStore.getState().confirmDownload?.kind, 'flash');
     ap = 3;
     await programCurrentElf(true, true, true);
     assert.match(useUiStore.getState().errorBanner ?? '', /AP0/);
@@ -2810,7 +2832,49 @@ test('approved Cortex-M RAM download verifies bytes and never resumes the old PC
     assert.equal(cleanups, 1);
     assert.match(useUiStore.getState().errorBanner ?? '', /DFP download session changed/);
     assert.equal(useSessionStore.getState().isFlashing, false);
+
+    ap = 0;
+    const calls: string[] = [];
+    let attached = true;
+    const active = { arch: 'ARM_CORTEX_M', kind: 3, clockHz: 1_000_000 };
+    Object.assign(telemetryBus.probexClient, {
+      getSession: () => ({ activeTransport: attached ? active : null }),
+      releaseTransport: async () => { calls.push('release'); attached = false; },
+      programming: async (acquire: boolean) => { calls.push(acquire ? 'acquire' : 'unlock'); },
+      attachTransport: async (kind: number, hz: number) => {
+        assert.equal(kind, active.kind);
+        assert.equal(hz, active.clockHz);
+        calls.push('reattach');
+        attached = true;
+      },
+      resetHalt: async () => { calls.push('reset'); return { pc }; },
+      configureSession: async () => { calls.push('restore'); return true; },
+      runToTemporaryBreakpoint: async (address: number) => { calls.push('main'); return { pc: address & ~1 }; },
+    });
+    Object.defineProperty(globalThis, '__TAURI_INTERNALS__', {
+      configurable: true,
+      value: { invoke: async (command: string) => { calls.push(command); } },
+    });
+    useFirmwareStore.setState({ elf: { ...flash, symbols: [{ ...main, value: 0x0800_0041 }] } });
+    await programCurrentElf(true, true);
+    assert.deepEqual(calls, []);
+    const result = await programCurrentElf(true, true, true);
+    assert.deepEqual(calls, ['release', 'acquire', 'cortex_program', 'unlock', 'reattach', 'reset', 'restore', 'main']);
+    assert.ok(result?.verified);
+    assert.equal(useSessionStore.getState().isFlashing, false);
+    calls.length = 0;
+    await flashExternalFile(new File([Uint8Array.of(1, 2, 3)], 'update.bin'), 0x0800_0010, true, true);
+    const external = useUiStore.getState().confirmDownload?.external;
+    assert.equal(external?.name, 'update.bin');
+    assert.equal(external?.segments[0]?.address, 0x0800_0010);
+    assert.deepEqual(calls, []);
+    const bin = await programCurrentElf(true, true, true);
+    assert.equal(bin?.totalBytes, 3);
+    assert.deepEqual(calls, ['release', 'acquire', 'cortex_program', 'unlock', 'reattach', 'reset', 'restore']);
+    assert.equal(writeCalls, 3);
   } finally {
+    if (host) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', host);
+    else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
     cancelTaskRefresh();
     telemetryBus.probexClient = oldClient;
     telemetryBus.snapshotCache = oldCache;
@@ -2909,5 +2973,49 @@ test('probe selection drains the latest query and locks before awaiting discover
     useSessionStore.setState(before);
     useUiStore.setState(ui);
     Object.assign(telemetryBus, { probexClient, manualDisconnect });
+  }
+});
+
+test('Cortex-M Scope refreshes live watch values but preserves halt-only words and aliases', async () => {
+  const { scopeLayout, stoppedWatches } = await import('../src/engine/watchTypes');
+  const { handlePeriodicProbeBatch } = await import('../src/controllers/probeSessionController');
+  const { useDebugStore } = await import('../src/stores');
+  const { WaveformRingBuffer } = await import('../src/engine/waveformRingBuffer');
+  const previous = { ...telemetryBus };
+  const oldDebug = useDebugStore.getState();
+  const oldFirmware = useFirmwareStore.getState();
+  const oldSession = useSessionStore.getState();
+  try {
+    const elf = { ...emptyElf, header: { ...emptyElf.header, architecture: 'ARM_CORTEX_M' as const } };
+    const chip = 'stm32f103zet6';
+    useFirmwareStore.setState({ elf });
+    useSessionStore.setState({ selectedChipId: chip });
+    const cache = telemetryBus.resetSnapshotCache(elf);
+    cache.addWatchVariable('running', 0x20000000, 'u32', 0);
+    cache.addWatchVariable('held', 0x20000004, 'u32', 7);
+    cache.addWatchVariable('alias', 0x20000005, 'u8', 8);
+    cache.toggleHaltOnly(cache.getSnapshot().watchVariables[1]!.id, false);
+    const watches = cache.getSnapshot().watchVariables;
+    assert.deepEqual([...stoppedWatches(watches, chip, elf)], watches.slice(1).map(w => w.id));
+    useDebugStore.setState({ status: 'running', liveRunningWatch: true, snapshot: cache.getSnapshot() });
+    telemetryBus.probexClient = {
+      getSession: () => ({ activeTransport: { arch: 'ARM_CORTEX_M' } }),
+      getActiveCoreIndex: () => 0,
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    telemetryBus.waveformRing = new WaveformRingBuffer(16);
+    telemetryBus.sampleMetrics = { seq: undefined, gaps: 0, late: 0 };
+    telemetryBus.streamWatches = watches;
+    telemetryBus.streamLayout = scopeLayout(watches);
+    telemetryBus.lastLivePublish = -100;
+    handlePeriodicProbeBatch({
+      arch: 'ARM_CORTEX_M', timerHz: 1000, sampleBytes: 8,
+      records: [{ timestampMs: 1, data: Uint8Array.of(42, 0, 0, 0, 100, 101, 0, 0) }],
+    });
+    assert.deepEqual(useDebugStore.getState().snapshot.watchVariables.map(w => w.value), [42, 7, 8]);
+  } finally {
+    Object.assign(telemetryBus, previous);
+    useDebugStore.setState(oldDebug);
+    useSessionStore.setState(oldSession);
+    useFirmwareStore.setState(oldFirmware);
   }
 });

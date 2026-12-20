@@ -31,7 +31,8 @@ async function check(ui) {
   async function detach(name) {
     const before = await ui.windows();
     await js(`const tab=[...document.querySelectorAll('.dv-tab')].find(t=>t.textContent.trim()===arguments[0]);
-      for (const type of ['pointerdown','mousedown','mouseup','click']) tab.dispatchEvent(new PointerEvent(type,{bubbles:true}));`, name);
+      for (const type of ['pointerdown','mousedown','pointerup','mouseup','click'])
+        tab.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerType:'mouse',isPrimary:true}));`, name);
     await wait('active tab ' + name, () => js(`const tab=[...document.querySelectorAll('.dv-tab.dv-active-tab')].find(t=>t.textContent.trim()===arguments[0]);
       const b=tab?.closest('.dv-groupview')?.querySelector('button[title^=Detach]');
       if (!b) return false; b.click(); return true;`,name));

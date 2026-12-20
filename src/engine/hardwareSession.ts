@@ -2,7 +2,7 @@
 import type { ParsedElfImage, ProbeXUsbDeviceInfo } from '../types/debugger';
 import { ramPolicy } from './targetMemory';
 import { targetProfile } from './targetProfile';
-import { extractElfFlashSegments } from './flashProgrammer';
+import { extractElfFlashSegments, type FlashSegment } from './flashProgrammer';
 import { hpmImageKind } from './hpmXpiLoader';
 import { planStm32F1Program } from './stm32f1Loader';
 
@@ -17,8 +17,19 @@ export function inspectFirmware(elf: ParsedElfImage, chip: string) {
   const main = elf.symbols.find((s) => s.name === 'main' && s.type === 'FUNC')?.value;
   const rtt = elf.symbols.find((s) => /^_?SEGGER_RTT$/i.test(s.name) && s.sectionIndex !== 0)?.value;
   const segments = extractElfFlashSegments(elf, chip);
+  return { elf, main, rtt, ...inspectSegments(segments, chip) };
+}
+
+export function inspectSegments(segments: FlashSegment[], chip: string) {
+  const profile = targetProfile(chip);
   let kind: string;
   if (profile.cortexEngine) {
+    let end = 0;
+    for (const { address, data } of segments) {
+      if (address < end) throw Error('Overlapping Cortex-M image segments');
+      end = address + data.byteLength;
+      if (end > 0x1_0000_0000) throw Error('Cortex-M image exceeds address space');
+    }
     kind = segments.length && segments.every(({ address, data }) =>
       ramPolicy(chip, address, data.byteLength)) ? 'ram' : 'flash';
   } else if (profile.cortexM) {
@@ -38,5 +49,5 @@ export function inspectFirmware(elf: ParsedElfImage, chip: string) {
     else ranges.push({ start: address, end: address + data.length });
   }
   const bytes = segments.reduce((sum, s) => sum + s.data.length, 0);
-  return { elf, main, rtt, kind, segments, ranges, bytes };
+  return { kind, segments, ranges, bytes };
 }

@@ -132,9 +132,16 @@ export abstract class SessionState extends RequestQueue {
     if (this.transport instanceof ProbeXTauriUsbTransport) return this.transport.publishTasks(stop, tasks);
   }
 
+  protected programmingLoader = false;
+
   async programming(active: boolean) {
     if (active) await this.readySession();
-    if (this.transport instanceof ProbeXTauriUsbTransport) await this.transport.programming(active);
+    if (this.transport instanceof ProbeXTauriUsbTransport) {
+      await this.transport.programming(active);
+      // The built-in STM32 loader drives the halted core via individual
+      // engine commands. Imported DFP programming owns a separate Rust pump.
+      this.programmingLoader = active && !!targetProfile(this.targetId).cortexM;
+    }
   }
 
   public async discoverTransportsOnly(): Promise<ProbeXDebugTransportRecord[]> {

@@ -174,6 +174,12 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const engineProfile = targetProfile(selectedChipId).cortexEngine;
   const halted = useDebugStore(s => s.status === 'halted');
   const managedDownload = !!selectedChip && (!!caps.loader || !!targetProfile(selectedChipId).memory);
+  const downloadMethod = engineProfile ? 'DFP' : selectedChip?.arch === 'ARM_CORTEX_M' ? 'Flash' : caps.loader ? 'XPI' : 'RAM';
+  const downloadRequirement = engineProfile
+    ? tr('DFP 下载需要桌面端 USB 连接，请停止采样并选择 AP') + engineProfile.ap
+    : selectedChip?.arch === 'ARM_CORTEX_M'
+    ? tr('请连接匹配的 Cortex-M 目标，选择核 0 并停止采样')
+    : tr("下载需要复位和 FENCE.I 支持，请选择核 0 并停止采样");
   const [streamPeriodUs, setStreamPeriodUs] = useState<number>(1000);
   const [templateTab, setTemplateTab] = useState<TemplateTab>('spec');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -424,7 +430,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               {tr("可用功能")} · {[caps.runControl && tr("单步"), caps.reset && tr("复位"), caps.liveWatch && 'Live Watch',
                 caps.progbuf && 'Progbuf', caps.periodic && tr("周期采样"), caps.gdb && 'GDB',
                 caps.rttRead && 'RTT ↑', caps.rttWrite && 'RTT ↓', caps.systemView && 'SystemView',
-                caps.rtos && 'RTOS ABI', caps.canDownload && (caps.loader ? 'XPI' : 'RAM'), caps.swo && 'SWO'].filter(Boolean).join(' · ') || '—'}
+                caps.rtos && 'RTOS ABI', caps.canDownload && downloadMethod, caps.swo && 'SWO'].filter(Boolean).join(' · ') || '—'}
             </div>
           )}
         </section>
@@ -443,10 +449,11 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
             onChange={(e) => {
               const f = e.target.files?.[0];
               if (f) {
-                const parsedBase = Number.parseInt(binBaseAddrDraft.trim().replace(/^0x/i, ''), 16);
+                const base = binBaseAddrDraft.trim().replace(/^0x/i, '');
+                const parsedBase = /^[0-9a-f]{1,8}$/i.test(base) ? Number.parseInt(base, 16) : NaN;
                 onFlashExternalFile(
                   f,
-                  Number.isNaN(parsedBase) ? 0x08000000 : parsedBase >>> 0,
+                  parsedBase,
                   verifyAfterFlash,
                   resetAfterFlash,
                 );
@@ -484,7 +491,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               <div className="text-xs font-mono text-oz-text truncate" title={firmwareName}>
                 {firmwareName || tr("请在顶部工具栏打开 ELF")}
               </div>
-              {managedDownload && active && !caps.canDownload ? <div className="text-xs text-oz-muted">{tr("下载需要复位和 FENCE.I 支持，请选择核 0 并停止采样")}</div> : downloadSummary && (
+              {managedDownload && active && !caps.canDownload ? <div className="text-xs text-oz-muted">{downloadRequirement}</div> : downloadSummary && (
                 <div className="mt-1 text-xs text-oz-muted break-words">{downloadSummary}</div>
               )}
             </div>

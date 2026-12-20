@@ -5,6 +5,9 @@ import { cortexTargetAp, supportsSwo, targetProfile } from './targetProfile';
 import {
   buildArmAttachJtagPayload,
   buildArmDpSelectPayload,
+  buildArmDpTransfer,
+  buildSwdTargetSelect,
+  parseSwdTargetSelect,
   buildArmProbeSwdPayload,
   buildConfigurePayload,
   checkArmDpWriteReceipt,
@@ -127,6 +130,27 @@ export class ProbeXSessionClient extends RiscvDebug {
       throw Error('调试器不支持所选时钟');
   }
 
+  // A successful DPIDR read alone does not establish MEM-AP access.
+  private async powerUpSwd(clockHz: number) {
+    const transfer = (offset: 0 | 4 | 8, value?: number) => this.request(
+      ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, buildArmDpTransfer(clockHz, offset, value),
+    );
+    // Clear sticky errors, select bank 0 and request both power domains.
+    for (const [offset, value] of [[0, 0x1e], [8, 0], [4, 0x5000_0000]] as const) {
+      const { payload } = await transfer(offset, value);
+      if (payload[0] !== 1 || (payload.length !== 4 && payload.length !== 1))
+        throw Error('SWD power request not acknowledged');
+    }
+    const deadline = performance.now() + 200;
+    do {
+      const { payload } = await transfer(4);
+      if (payload.length !== 8 || payload[0] !== 1) throw Error('Invalid SWD CTRL/STAT response');
+      if ((payload[7]! & 0xa0) === 0xa0) return;
+      await new Promise(resolve => setTimeout(resolve, 2));
+    } while (performance.now() < deadline);
+    throw Error('SWD debug/system power-up timed out');
+  }
+
   public async attachTransport(
     kind: ProbeXDebugTransportKind,
     clockHz: number
@@ -143,14 +167,20 @@ export class ProbeXSessionClient extends RiscvDebug {
     let idcodeOrDpidr: number;
 
     if (kind === ProbeXDebugTransportKind.ArmSwd) {
-      const res = await this.request(
-        ProbeXTunnel.ArmCoreSight,
-        ProbeXArmOp.PROBE_SWD,
-        buildArmProbeSwdPayload(clockHz)
-      );
-      const parsed = parseArmProbeSwdResponse(res.payload);
-      if (parsed.ack !== 1) throw Error('SWD probe was not acknowledged');
-      idcodeOrDpidr = parsed.dpidr;
+      const target = targetProfile(this.targetId).cortexEngine?.swdTargetSel;
+      if (target !== undefined) {
+        const res = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.EXECUTE_DAP_BATCH,
+          buildSwdTargetSelect(clockHz, target));
+        idcodeOrDpidr = parseSwdTargetSelect(res.payload, target);
+      } else {
+        const res = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.PROBE_SWD,
+          buildArmProbeSwdPayload(clockHz));
+        const parsed = parseArmProbeSwdResponse(res.payload);
+        if (parsed.ack !== 1) throw Error('SWD probe was not acknowledged');
+        idcodeOrDpidr = parsed.dpidr;
+      }
+      if (!(idcodeOrDpidr & 1) || idcodeOrDpidr === 0xffff_ffff) throw Error('Invalid SWD DPIDR');
+      await this.powerUpSwd(clockHz);
     } else if (kind === ProbeXDebugTransportKind.ArmJtag) {
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,

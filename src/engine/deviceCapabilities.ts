@@ -33,10 +33,9 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
   const dataWatchpoints = engine?.dataWatchpoints
     ?? (target?.arch === 'ARM_CORTEX_M' && /Cortex-M0(?:\+|plus)?\b/i.test(legacyCore) ? 'none' : 'full');
   const watchpointSlots = dataWatchpoints === 'none' ? 0 : dataWatchpoints === 'limited' ? 2 : 4;
-  const loader = target ? (profile.loader ?? (engine ? 'cortex-engine' : undefined)) : undefined;
-  const primaryCore = profile.cores?.[0]?.[0] ?? 0;
+  const loader = target ? (profile.loader ?? profile.cortexM?.loader ?? (engine ? 'cortex-engine' : undefined)) : undefined;
   const canDownload = engine
-    ? session?.link === 'tauri-usb' && core === primaryCore && !session?.streaming
+    ? attached && session?.link === 'tauri-usb' && core === engine.ap && !session?.streaming
     : cortexM
     ? !!profile.cortexM?.loader && core === 0 && !session?.streaming
     : !!target &&

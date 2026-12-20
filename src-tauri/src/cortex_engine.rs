@@ -493,6 +493,7 @@ pub async fn cortex_debug_arm(
     ap: u8,
     link: Option<String>,
     action: String,
+    programming: Option<bool>,
     selector: Option<u8>,
     value: Option<u32>,
     address: Option<u32>,
@@ -518,6 +519,22 @@ pub async fn cortex_debug_arm(
     // Keep multi-frame read/modify/write sequences under one owner.
     let usb = app.state::<ProbeXUsbState>();
     let _operation = usb.cortex_operation.lock().await;
+    let programming = programming.unwrap_or(false);
+    if programming
+        && !matches!(
+            action.as_str(),
+            "halt"
+                | "resume"
+                | "status"
+                | "reset_halt"
+                | "registers"
+                | "write_register"
+                | "read_memory"
+                | "write_memory"
+        )
+    {
+        return Err("Invalid loader operation".into());
+    }
     let controls = matches!(
         action.as_str(),
         "halt" | "step" | "resume" | "reset_halt" | "select_ap"
@@ -528,7 +545,8 @@ pub async fn cortex_debug_arm(
     std::thread::Builder::new()
         .name("cortex-debug-transport".into())
         .spawn(move || {
-            if let Err(error) = pump_debug(transport_app, session_id, requests) {
+            let exchange_frames = if programming { pump } else { pump_debug };
+            if let Err(error) = exchange_frames(transport_app, session_id, requests) {
                 eprintln!("cortex debug transport: {error}");
             }
         })
@@ -660,6 +678,7 @@ pub async fn cortex_debug_arm(
                 app.state::<ProbeXUsbState>()
                     .cortex_debug_update_state(
                         session_id,
+                        programming,
                         Some(crate::debug_engine::Target::Uncertain),
                         None,
                         true,
@@ -670,7 +689,13 @@ pub async fn cortex_debug_arm(
         }
     };
     app.state::<ProbeXUsbState>()
-        .cortex_debug_update_state(session_id, target, Some(u32::from(ap)), mutated)
+        .cortex_debug_update_state(
+            session_id,
+            programming,
+            target,
+            Some(u32::from(ap)),
+            mutated,
+        )
         .await?;
     Ok(value)
 }
@@ -1164,8 +1189,8 @@ fn run_engine(
         _ => None,
     };
     if let Some(targetsel) = request.swd_targetsel {
-        if targetsel & 1 == 0 {
-            return Err("SWD TARGETSEL must have bit 0 set".into());
+        if targetsel & 1 == 0 || targetsel == u32::MAX {
+            return Err("SWD TARGETSEL must have bit 0 set and cannot be 0xffffffff".into());
         }
         settings.dfp_inputs.swd_targets.insert(0, targetsel);
     }
@@ -1203,10 +1228,10 @@ fn run_engine(
     // A base address disambiguates multi-bank devices without assuming that
     // the image starts at the bank's first byte.
     let matches_image = |start: u32, size: u32| {
-        let end = start.saturating_add(size);
+        let end = u64::from(start) + u64::from(size);
         segments
             .iter()
-            .all(|segment| segment.region.start >= start && segment.region.end() <= u64::from(end))
+            .all(|segment| segment.region.start >= start && segment.region.end() <= end)
     };
     let bank_base = device
         .banks

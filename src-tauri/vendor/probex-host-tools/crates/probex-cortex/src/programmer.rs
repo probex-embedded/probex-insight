@@ -1774,38 +1774,21 @@ impl<'a> Arm<'a> {
         let status = self
             .word(DAUTHSTATUS)
             .map_err(|error| format!("Cannot read DAUTHSTATUS for secure debug access: {error}"))?;
-        // Secure invasive debug occupies the SID field at bits [5:4].
-        // OpenOCD identifies a TrustZone core with this same 0x30 mask.
-        let spiden_impl = status & (1 << 4) != 0;
-        let spiden_enabled = status & (1 << 5) != 0;
-        let dbgen_impl = status & 1 != 0;
-        let dbgen_enabled = status & 2 != 0;
-        match state {
-            CortexSecurityState::Secure => {
-                if !spiden_impl {
-                    return Err(format!(
-                        "Secure invasive debug is not implemented or not visible through this AP (DAUTHSTATUS={status:#010x})"
-                    ));
-                }
-                if !spiden_enabled {
-                    return Err(format!(
-                        "Secure invasive debug is disabled (DAUTHSTATUS={status:#010x}); authenticate or enable secure debug before programming"
-                    ));
-                }
-            }
-            CortexSecurityState::NonSecure => {
-                if !dbgen_impl {
-                    return Err(format!(
-                        "Non-secure invasive debug is not implemented or not visible through this AP (DAUTHSTATUS={status:#010x})"
-                    ));
-                }
-                if !dbgen_enabled {
-                    return Err(format!(
-                        "Non-secure invasive debug is disabled (DAUTHSTATUS={status:#010x}); enable DBGEN before programming"
-                    ));
-                }
-            }
-            CortexSecurityState::Disabled => {}
+        // Armv8-M D1.2.21: decode SID[5:4] and NSID[1:0] as fields.
+        let (name, field) = match state {
+            CortexSecurityState::Secure => ("Secure", (status >> 4) & 3),
+            CortexSecurityState::NonSecure => ("Non-secure", status & 3),
+            CortexSecurityState::Disabled => return Ok(()),
+        };
+        if field != 3 {
+            let reason = match field {
+                2 => "disabled",
+                0 if state == CortexSecurityState::Secure => "not implemented or not visible through this AP",
+                _ => "unconfirmed (reserved encoding)",
+            };
+            return Err(format!(
+                "{name} invasive debug is {reason} (DAUTHSTATUS={status:#010x})"
+            ));
         }
         Ok(())
     }

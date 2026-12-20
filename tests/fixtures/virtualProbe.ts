@@ -367,6 +367,11 @@ export class ProbeXVirtualTransport implements IProbeXFrameTransport {
       return;
     }
 
+    if (req.opcode === ProbeXArmOp.TRANSFER_SWD) {
+      this.ok(req, req.payload[4] === 6 ? Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0xf0) : Uint8Array.of(1, 0, 0, 0));
+      return;
+    }
+
     if (req.opcode === ProbeXArmOp.ATTACH_JTAG) {
       const dvIn = new DataView(req.payload.buffer, req.payload.byteOffset, req.payload.byteLength);
       this.activeKind = ProbeXDebugTransportKind.ArmJtag;

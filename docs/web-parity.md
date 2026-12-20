@@ -42,4 +42,6 @@ node scripts/snapshot-bridge.mjs --gdb
 
 `npm run test:dockview` 不需要接板或加载 ELF。按上方步骤 1 至 3 启动 WebKitWebDriver、静态服务器和 Chrome，跳过 USB 授权。使用独立空白测试配置，保留一个工作台页面，设置 `DESKTOP` 指向当前构建的二进制文件。测试会切换为英文并修改布局。可用 `DRIVER`、`CDP` 和 `WEB_URL` 指定测试端口及回环地址。
 
+在没有窗口管理器的 Xvfb 中，建议用 `--headless=new --disable-popup-blocking` 启动独立的 Chrome 测试实例。否则打开第一个子窗口后，即使主窗口已获得焦点，Chrome 仍可能暂停主窗口的动画帧，使 Dockview 无法激活下一个标签。Desktop 仍用 Xvfb 中的 WebKitWebDriver。
+
 测试先在 Desktop 再在 WebUI 分离全部 13 类面板，确认原标签移出、独立窗口加载、回挂后只恢复一个标签。另测最大化和还原、多实例内存地址、直接关窗、同时收回两个窗口和存在分离面板时重载工作台。真实探针操作需另做 HIL 验证。

@@ -110,6 +110,8 @@ test('imported Cortex devices expose their default AP and accept ARM ELF segment
     },
   } as never, 2);
   assert.equal(caps.canDownload, true);
+  assert.equal(caps.loader, 'cortex-engine');
+  assert.equal(deviceCapabilities(target.id, { link: 'tauri-usb', streaming: false, activeTransport: null }, 2).canDownload, false);
   assert.equal(caps.reset, true);
   assert.equal(caps.gdb, true);
   assert.equal(cortexTargetAp(profile, 0), 2);
@@ -135,8 +137,13 @@ test('imported Cortex devices expose their default AP and accept ARM ELF segment
   assert.equal(inspectFirmware(elf, target.id).kind, 'flash');
   elf.programHeaders[0]!.paddr = 0x200000fc;
   assert.equal(inspectFirmware(elf, target.id).kind, 'ram');
+  elf.programHeaders[0]!.paddr = 0xffff_fffe;
+  assert.throws(() => inspectFirmware(elf, target.id), /exceeds address space/);
   elf.programHeaders[0]!.paddr = 0x200000fe;
   assert.equal(inspectFirmware(elf, target.id).kind, 'flash');
+  elf.header.phNum = 2;
+  elf.programHeaders.push({ ...elf.programHeaders[0]!, paddr: 0x200000fc });
+  assert.throws(() => inspectFirmware(elf, target.id), /Overlapping/);
 });
 
 

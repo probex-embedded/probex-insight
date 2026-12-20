@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
-import { ProbeXSessionClient } from '../src/engine/probexClient';
+import { ProbeXSessionClient, ProbeXTauriUsbTransport } from '../src/engine/probexClient';
 import type { IProbeXFrameTransport, ProbeXDiscoveredSession, ProbeXPeriodicSampleBatch } from '../src/engine/probeTypes';
 import {
   decodeProbeXFrame, encodeProbeXFrame, ProbeXArmOp, ProbeXControlOp, ProbeXDebugTransportKind as Link,
@@ -50,7 +50,7 @@ test('Cortex-M batches and debug receipts reject incomplete or unsuccessful oper
   assert.throws(() => parseArmNativeDebugResponse(reply, 3));
 });
 
-function mockCortexSession(kind = Link.ArmSwd) {
+function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number) {
   const target = registerImportedCortexTarget('a'.repeat(64), {
     vendor: 'Example', family: 'Dual', name: 'STUB_DUAL', core: 'Cortex-M7', processor: 'CM7', ap: 0,
     coreProfile: {
@@ -58,7 +58,7 @@ function mockCortexSession(kind = Link.ArmSwd) {
       dsp: 'yes', helium: 'no', cache: 'yes', dataWatchpoints: 'full', cpuidPart: 0xc27,
     },
     jtagDebug: true, banks: [], hasScript: false, hasDfpFlash: false,
-  }, undefined, {}, [[0, 'CM7'], [3, 'CM4']]);
+  }, undefined, { swdTargetSel }, [[0, 'CM7'], [3, 'CM4']]);
   const sent: ProbeXFrame[] = [];
   const streamDepth: boolean[] = [];
   const batches: ProbeXPeriodicSampleBatch[] = [];
@@ -70,6 +70,11 @@ function mockCortexSession(kind = Link.ArmSwd) {
     setStreaming(value) { streamDepth.push(value); },
   };
   class TestSession extends ProbeXSessionClient {
+    setDetached() {
+      this.session = { ...this.session!, activeTransport: null, transports: [
+        { kind, available: true, supportedFrequenciesHz: [1_000_000] },
+      ] } as ProbeXDiscoveredSession;
+    }
     setAttachedArm() {
       this.session = {
         activeTransport: { kind, arch: 'ARM_CORTEX_M', clockHz: 1_000_000 },
@@ -436,4 +441,104 @@ test('failed WebUSB installation retains the dirty point ID until firmware confi
   await cleanup;
   await client.clearCortexDebugPoints();
   assert.equal(sent.length, 3);
+});
+
+test('SWD attach selects the requested DP and waits for both power acknowledgements', async () => {
+  for (const target of [undefined, 0x12345677]) {
+    const { client, sent, reply } = mockCortexSession(Link.ArmSwd, target);
+    client.setDetached();
+    const attached = client.attachTransport(Link.ArmSwd, 1_000_000);
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    await tick();
+    const first = sent[0]!;
+    if (target !== undefined) {
+      assert.equal(first.opcode, ProbeXArmOp.EXECUTE_DAP_BATCH);
+      assert.equal(hex(first.payload), '40420f000300010007087756341201000000');
+      reply(first, Buffer.from('0100ffff00000000010000007724a02b77563412', 'hex'));
+    } else {
+      assert.equal(first.opcode, ProbeXArmOp.PROBE_SWD);
+      reply(first, Buffer.from('010000007724a02b', 'hex'));
+    }
+    for (const body of ['000000001e000000', '0800000000000000', '0400000000000050']) {
+      await tick();
+      const frame = sent.at(-1)!;
+      assert.equal(frame.opcode, ProbeXArmOp.TRANSFER_SWD);
+      assert.equal(hex(frame.payload), '40420f00' + body);
+      reply(frame, Uint8Array.of(1, 0, 0, 0));
+    }
+    for (const status of [0x70, 0xf0]) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      assert.equal(client.getSession()?.activeTransport, null);
+      const frame = sent.at(-1)!;
+      assert.equal(hex(frame.payload), '40420f0006000000');
+      reply(frame, Uint8Array.of(1, 0, 0, 0, 0, 0, 0, status));
+    }
+    assert.equal((await attached).idcodeOrDpidr, 0x2ba02477);
+    assert.equal(sent.length, 6);
+  }
+});
+
+test('SWD attach never falls back to another DP on unconfirmed TARGETSEL', async () => {
+  for (const receipt of ['0100ffff00000000010000007724a02b77563422', '0100ffff', '0100ffff00000000010100007724a02b77563412']) {
+    const { client, sent, reply } = mockCortexSession(Link.ArmSwd, 0x12345677);
+    client.setDetached();
+    const rejected = assert.rejects(client.attachTransport(Link.ArmSwd, 1_000_000), /TARGETSEL/);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    reply(sent[0]!, Buffer.from(receipt, 'hex'));
+    await rejected;
+    assert.equal(sent.length, 1);
+    assert.equal(client.getSession()?.activeTransport, null);
+  }
+  const { client, sent } = mockCortexSession(Link.ArmSwd, 0xffffffff);
+  client.setDetached();
+  await assert.rejects(client.attachTransport(Link.ArmSwd, 1_000_000), /TARGETSEL/);
+  assert.equal(sent.length, 0);
+});
+
+test('register batches and PRIMASK RMW cannot cross AP changes', async () => {
+  for (const write of [true, false]) {
+    const { client, sent, reply } = mockCortexSession();
+    const result = write ? client.writeCoreRegister('PRIMASK', 1) : client.readCoreRegisters();
+    const change = client.selectTargetCore(3);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    reply(sent[1]!, Uint8Array.of(1, 0, 0, 0));
+    await change;
+    const count = write ? 1 : 16;
+    const payload = new Uint8Array(1 + 5 * count);
+    payload[0] = count;
+    reply(sent[0]!, payload);
+    await assert.rejects(result, /target changed/);
+    assert.equal(sent.length, 2);
+  }
+});
+
+test('only STM32 loader commands use the programming lease during a Desktop download', async () => {
+  const transport = new ProbeXTauriUsbTransport();
+  Object.defineProperty(transport, 'usbSessionId', { value: 42 });
+  transport.programming = async () => {};
+  const calls: boolean[] = [];
+  const previous = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
+  try {
+    Object.defineProperty(globalThis, '__TAURI_INTERNALS__', { configurable: true, value: {
+      invoke: async (command: string, args: { programming: boolean }) => {
+        assert.equal(command, 'cortex_debug_arm');
+        calls.push(args.programming);
+        return { pc: 0x08000100 };
+      },
+    } });
+    const client = new ProbeXSessionClient(transport, {
+      targetChipId: () => 'stm32f103zet6', onSessionUpdate() {}, onWireLog() {}, onPeriodicBatch() {},
+      onMetricsDelta() {}, onDisconnected() {},
+    });
+    Object.assign(client, { session: { activeTransport: { arch: 'ARM_CORTEX_M', kind: Link.ArmSwd, clockHz: 1_000_000 } } });
+    await client.halt();
+    await client.programming(true);
+    await client.halt();
+    await client.programming(false);
+    await client.halt();
+    assert.deepEqual(calls, [false, true, false]);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', previous);
+    else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
+  }
 });

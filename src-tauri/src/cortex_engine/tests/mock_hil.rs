@@ -533,31 +533,45 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
     );
     drop(state);
 
-    let mut denied = profile
-        .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
-        .unwrap();
-    let _ = profile
-        .flash_method(&mut denied, Some(FLASH_START))
-        .unwrap();
-    denied.security_state = Some(CortexSecurityState::Secure);
-    let denied_state = Arc::new(Mutex::new(MockState::new(&loader)));
-    denied_state.lock().unwrap().dauthstatus = 1 << 4;
-    let error = program(
-        Box::new(CortexWireBridge::new(MockFirmware {
-            state: denied_state.clone(),
-        })),
-        &loader,
-        &bank,
-        &segments,
-        denied,
-        |_| {},
-    )
-    .unwrap_err();
-    assert!(
-        error.contains("Secure invasive debug is disabled"),
-        "{error}"
-    );
-    assert_eq!(denied_state.lock().unwrap().erase_calls, 0);
+    for (security, status, reason) in [
+        (CortexSecurityState::Secure, 0x03, "not implemented"),
+        (CortexSecurityState::Secure, 0x13, "reserved encoding"),
+        (
+            CortexSecurityState::Secure,
+            0x23,
+            "Secure invasive debug is disabled",
+        ),
+        (CortexSecurityState::NonSecure, 0x30, "reserved encoding"),
+        (CortexSecurityState::NonSecure, 0x31, "reserved encoding"),
+        (
+            CortexSecurityState::NonSecure,
+            0x32,
+            "Non-secure invasive debug is disabled",
+        ),
+    ] {
+        let mut denied = profile
+            .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
+            .unwrap();
+        let _ = profile
+            .flash_method(&mut denied, Some(FLASH_START))
+            .unwrap();
+        denied.security_state = Some(security);
+        let denied_state = Arc::new(Mutex::new(MockState::new(&loader)));
+        denied_state.lock().unwrap().dauthstatus = status;
+        let error = program(
+            Box::new(CortexWireBridge::new(MockFirmware {
+                state: denied_state.clone(),
+            })),
+            &loader,
+            &bank,
+            &segments,
+            denied,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(denied_state.lock().unwrap().erase_calls, 0);
+    }
 
     let mut nonsecure = profile
         .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)

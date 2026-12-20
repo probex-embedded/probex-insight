@@ -42,16 +42,20 @@ export function decodeTrustZoneSnapshot(reads: TrustZoneReads): RegisterInfo[] {
   const rows: RegisterInfo[] = [];
   const auth = u32(reads.dauthstatus);
   if (auth !== undefined) {
-    rows.push(row('DAUTHSTATUS', auth, [
-      { name: 'DBGEN_IMP', bitRange: '0', value: bit(auth, 0), description: 'Non-secure invasive debug implemented' },
-      { name: 'DBGEN_EN', bitRange: '1', value: bit(auth, 1), description: 'Non-secure invasive debug enabled' },
-      { name: 'NIDEN_IMP', bitRange: '2', value: bit(auth, 2), description: 'Non-secure non-invasive debug implemented' },
-      { name: 'NIDEN_EN', bitRange: '3', value: bit(auth, 3), description: 'Non-secure non-invasive debug enabled' },
-      { name: 'SPIDEN_IMP', bitRange: '4', value: bit(auth, 4), description: 'Secure invasive debug implemented' },
-      { name: 'SPIDEN_EN', bitRange: '5', value: bit(auth, 5), description: 'Secure invasive debug enabled' },
-      { name: 'SPNIDEN_IMP', bitRange: '6', value: bit(auth, 6), description: 'Secure non-invasive debug implemented' },
-      { name: 'SPNIDEN_EN', bitRange: '7', value: bit(auth, 7), description: 'Secure non-invasive debug enabled' },
-    ]));
+    // Armv8-M D1.2.21: 10 means prohibited, 11 allowed. Reserved
+    // encodings must not light up an enabled indicator.
+    const fields = [
+      ['DBGEN', 'Non-secure invasive'], ['NIDEN', 'Non-secure non-invasive'],
+      ['SPIDEN', 'Secure invasive'], ['SPNIDEN', 'Secure non-invasive'],
+    ] as const;
+    rows.push(row('DAUTHSTATUS', auth, fields.flatMap(([name, label], index) => {
+      const shift = 2 * index;
+      const field = (auth >>> shift) & 3;
+      return [
+        { name: name + '_IMP', bitRange: String(shift + 1), value: field >>> 1, description: label + ' debug implemented' },
+        { name: name + '_EN', bitRange: (shift + 1) + ':' + shift, value: Number(field === 3), description: label + ' debug allowed' },
+      ];
+    })));
   }
 
   const aircr = u32(reads.aircr);
@@ -86,7 +90,7 @@ export function decodeTrustZoneSnapshot(reads: TrustZoneReads): RegisterInfo[] {
         { name: 'ALLNS', bitRange: '1', value: bit(sauCtrl, 1), description: 'All memory non-secure by default' },
       ]),
       row('SAU_TYPE', sauType, [
-        { name: 'SREGION', bitRange: '7:0', value: sauType & 0xff, description: 'Implemented regions minus one' },
+        { name: 'SREGION', bitRange: '7:0', value: sauType & 0xff, description: 'Number of implemented SAU regions' },
       ]),
       row('SAU_RNR', sauRnr),
       row('SAU_RBAR', sauRbar),

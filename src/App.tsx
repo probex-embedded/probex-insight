@@ -115,6 +115,8 @@ export default function App() {
     : downloadPlan?.error
     ? tr("地址无效")
     : downloadPlan?.label;
+  const confirmation = ui.confirmDownload;
+  const external = confirmation?.external;
   const destinationHint = downloadPlan?.error ?? downloadPlan?.detail;
 
   const displayedPeripherals = fw.customSvd
@@ -284,7 +286,8 @@ export default function App() {
 
       <McpActivity />
       {/* Contextual Status & Confirmation Banners */}
-      {ui.confirmDownload && downloadPlan?.kind === 'flash_xip' && (
+      {confirmation && confirmation.chip === sess.selectedChipId &&
+        (external || (downloadPlan?.segments && confirmation.kind === downloadPlan.kind)) && (
         <Banner
           tone="warning"
           role="alertdialog"
@@ -297,16 +300,18 @@ export default function App() {
               <Button
                 variant="warning"
                 size="xs"
-                disabled={ui.confirmDownload.elf !== fw.elf || !hardwareAttachedNow || !canDownload}
+                disabled={confirmation.elf !== fw.elf || !hardwareAttachedNow ||
+                  (external ? fw.diskElfPending || fw.isParsingElf || sess.isFlashing : !canDownload)}
                 onClick={() => flashCurrentElf(true, true, true)}
               >
-                {tr("确认烧录")}
+                {confirmation.kind === 'ram' ? tr("确认写入 RAM") : tr("确认烧录")}
               </Button>
             </>
           }
         >
           <span className="font-mono">
-            {tr("即将写入 Flash XIP ·")} {ui.confirmDownload.elf.fileName} · {destinationHint} ·{' '}
+            {confirmation.kind === 'ram' ? tr("即将写入 RAM，校验后保持暂停 ·")
+              : confirmation.kind === 'flash' ? tr("即将写入 Flash ·") : tr("即将写入 Flash XIP ·")} {external?.name ?? confirmation.elf.fileName} · {external?.detail ?? destinationHint} ·{' '}
             {sess.probexSession?.deviceLabel}
           </span>
         </Banner>

@@ -7,13 +7,29 @@ import {
   planStm32F1Program,
   verifyStm32F103ZET6Identity,
 } from '../src/engine/stm32f1Loader';
-import { executeFlmStubFunction, parseCmsisFlm } from '../src/engine/flashProgrammer';
+import { executeFlmStubFunction, parseCmsisFlm, programAndVerifyTarget, parseIntelHex, parseBinImage } from '../src/engine/flashProgrammer';
 import { supportedTarget, supportsFrame, supportsTransport } from '../src/engine/platform';
 import { targetProfile } from '../src/engine/targetProfile';
+import { deviceCapabilities } from '../src/engine/deviceCapabilities';
 import { ProbeXDebugTransportKind as Link, ProbeXTunnel } from '../src/engine/protocol/frame';
 import type { ProbeXSessionClient } from '../src/engine/probexClient';
 
 const profile = targetProfile('stm32f103zet6').cortexM!;
+
+test('the flash panel exposes the STM32F1 loader on both SWD clients', () => {
+  for (const link of ['tauri-usb', 'webusb'] as const) {
+    const session = {
+      link, streaming: false, activeTransport: {
+        arch: 'ARM_CORTEX_M' as const, kind: Link.ArmSwd, clockHz: 1_000_000,
+        idcodeOrDpidr: 0x2ba01477, name: 'SWD', generation: 1,
+      },
+    };
+    const caps = deviceCapabilities('stm32f103zet6', session);
+    assert.equal(caps.loader, profile.loader);
+    assert.equal(caps.canDownload, true);
+    assert.equal(deviceCapabilities('stm32f103zet6', { ...session, streaming: true }).canDownload, false);
+  }
+});
 
 test('STM32F103ZET6 is a qualified SWD target, not a catalog-only ARM entry', () => {
   assert.equal(supportedTarget('stm32f103zet6')?.arch, 'ARM_CORTEX_M');
@@ -124,4 +140,49 @@ test('a Flash algorithm call ignores the halted state it resumed from', async ()
   assert.equal(result, 42);
   assert.ok(polls >= 2);
   assert.deepEqual(writes.filter(([name]) => name === 'PRIMASK'), [['PRIMASK', 1], ['PRIMASK', 0]]);
+});
+
+test('STM32F1 SRAM-only images preserve adjacent bytes without a preliminary padded write', async () => {
+  const ram = Uint8Array.of(1, 2, 3, 4);
+  const base = 0x2000_0000;
+  let writes = 0;
+  const client = {
+    targetId: 'stm32f103zet6',
+    getLinkKind: () => 'webusb',
+    getSession: () => ({ activeTransport: { arch: 'ARM_CORTEX_M' } }),
+    async halt() {},
+    async resetHalt() { assert.fail('SRAM-only downloads must stay halted without reset'); },
+    async readMemory(address: number, length: number) {
+      if (address === 0xe004_2000) return Uint8Array.of(0x14, 4, 0, 0x20);
+      if (address === 0x1fff_f7e0) return Uint8Array.of(0, 2);
+      return ram.slice(address - base, address - base + length);
+    },
+    async writeMemory(address: number, data: Uint8Array) {
+      writes++;
+      assert.equal(address, base);
+      ram.set(data);
+    },
+  } as unknown as ProbeXSessionClient;
+  const result = await programAndVerifyTarget(client, [
+    { address: base + 1, data: Uint8Array.of(9), name: 'data' },
+  ], { chipId: client.targetId, verify: true, resetAfter: true, onProgress() {} });
+  assert.equal(result.verified, true);
+  assert.equal(writes, 1);
+  assert.deepEqual([...ram], [1, 9, 3, 4]);
+});
+
+test('HEX and BIN input validates complete records and addresses before programming', () => {
+  const eof = ':00000001FF';
+  const data = ':0400000001020304F2';
+  const hex = [':020000040800F2', data, eof].join('\n');
+  const [segment] = parseIntelHex(hex);
+  assert.equal(segment?.address, 0x08000000);
+  assert.deepEqual(segment?.data, Uint8Array.of(1, 2, 3, 4));
+  for (const invalid of [hex.replace('04F2', '04F1'), hex.replace('04F2', 'F2'), data,
+    [data, data, eof].join('\n'), [eof, data].join('\n')]) {
+    assert.throws(() => parseIntelHex(invalid), /HEX/);
+  }
+  for (const addr of [NaN, -1, 0xfffffffe, 0x100000000]) {
+    assert.throws(() => parseBinImage(new Uint8Array(4), addr), /BIN/);
+  }
 });

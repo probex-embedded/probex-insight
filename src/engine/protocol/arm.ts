@@ -16,6 +16,28 @@ export function parseArmProbeSwdResponse(payload: Uint8Array): { ack: number; dp
   return { ack: dv.getUint8(0), dpidr: dv.getUint32(4, true) };
 }
 
+// DFP batch with one SwdTargetSelect operation. Firmware verifies TARGETID
+// and DLPIDR and returns the selected identity above DPIDR in the u64 result.
+export function buildSwdTargetSelect(clockHz: number, target: number) {
+  if (!Number.isInteger(target) || target <= 0 || target >= 0xffff_ffff || !(target & 1))
+    throw Error('Invalid SWD TARGETSEL');
+  const body = new Uint8Array(18);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, clockHz, true);
+  body.set([3, 0, 1, 0, 7, 8], 4); // SWD, one operation, kind 7, eight bytes
+  view.setUint32(10, target, true);
+  body[14] = 1; // wake from dormant
+  return body;
+}
+
+export function parseSwdTargetSelect(payload: Uint8Array, target: number) {
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  if (payload.length !== 20 || view.getUint16(0, true) !== 1 || view.getUint16(2, true) !== 0xffff ||
+      payload[8] !== 1 || payload[9] !== 0 || view.getUint32(16, true) !== target)
+    throw Error('SWD TARGETSEL not confirmed');
+  return view.getUint32(12, true);
+}
+
 export function buildArmAttachJtagPayload(clockHz: number, bypassIrBits = 0, flags = 0): Uint8Array {
   const buf = new Uint8Array(8);
   const dv = new DataView(buf.buffer);
@@ -31,13 +53,17 @@ export function parseArmAttachJtagResponse(payload: Uint8Array): { idcode: numbe
 }
 
 // Raw DAP DP SELECT write, shared by the SWD and active JTAG paths.
-export function buildArmDpSelectPayload(clockHz: number, ap: number): Uint8Array {
-  const payload = new Uint8Array(12);
+export function buildArmDpTransfer(clockHz: number, offset: 0 | 4 | 8, value?: number) {
+  const payload = new Uint8Array(value === undefined ? 8 : 12);
   const view = new DataView(payload.buffer);
   view.setUint32(0, clockHz, true);
-  payload[4] = 0x08; // A[3:2] = SELECT, DP, write
-  payload[11] = ap; // SELECT.APSEL[31:24]
+  payload[4] = offset | (value === undefined ? 2 : 0);
+  if (value !== undefined) view.setUint32(8, value, true);
   return payload;
+}
+
+export function buildArmDpSelectPayload(clockHz: number, ap: number) {
+  return buildArmDpTransfer(clockHz, 8, ap << 24);
 }
 
 export function checkArmDpWriteReceipt(payload: Uint8Array): void {

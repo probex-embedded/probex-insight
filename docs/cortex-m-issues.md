@@ -91,7 +91,7 @@
 | P3-32 | DFP 查询解析回调异常时未取消等待导致引擎挂起 | Fixed | resolver 抛错时回答 null 取消，避免等待至超时 |
 | P3-33 | FreeRTOS ARM_CM4F R14/S16–S31 帧与栈对齐未解析 | Fixed | 识别保存的 EXC_RETURN/扩展 FP 帧、加入 xPSR 对齐填充，新增测试 |
 | P3-34 | ARM MCP 表达式求值走 RV32 Rust 批量求值，Thumb 目标地址未规范化 | Fixed | TS ARM 本地表达式求值（两阶段目标内存读取）、goal/symbol 地址去除 Thumb 位并测试 |
-| P3-35 | RAM 恢复未运行到 main；原始 ARM 非对齐读写未 RMW | Fixed | 引擎 RAM 恢复完整性校验后运行到 main；raw ARM 读对齐/写 RMW 并增加测试 |
+| P3-35 | RAM 载入后的执行状态与原始 ARM 非对齐读写 | Fixed | Cortex-M 纯 RAM 载入回读校验后保持暂停，不复位、不运行到 main。raw ARM 读对齐、写 RMW 并增加测试。 |
 | P3-36 | 多核切核未迁移断点/观察点；烧录前断点清理在编程租约内被拒 | Fixed | 切核前移除旧 AP 断点/观察点并在新核停驻后重建；清理移至租约获取前 |
 | P3-37 | 源行多地址断点在 ARM 兼容路径被禁用 | Fixed | `bpExtraSlots` 多令牌安装/移除/恢复，重定位、启用/禁用、删除和烧录恢复均支持 |
 | P3-38 | ARM 数据观察点无指令级 writer 证据 | Fixed（可确认时） | `findArmStoreWriter` 从停机 PC 前一存储指令与寄存器有效地址确认 writer，事件与 `capture.writer` 输出，无法确认时保持缺失 |
@@ -143,9 +143,21 @@
 | 内存 | 拒绝 32 位地址回绕。分段传输和非对齐读改写期间核对 AP 与连接。 | `tests/armProtocolVectors.test.ts` |
 | ARM GDB | GNU GDB 连接模拟目标，验证多线程寄存器、FPB、DWT、单步及分离。 | `src-tauri/src/gdb_server/replay.rs` |
 
+### 分支复审
+
+对照 `origin/main`（`f5bceec`）检查了截至 `552bd18` 的 38 个提交。下表首尾提交均计入范围。复审重点是分支合并后的执行路径，随仓库引入的 host-tools 仅核对相关模块。
+
+| 首个至末个提交 | 复审与修复 | 回归位置 |
+| --- | --- | --- |
+| `68a373a` 至 `381decd` | 按 [Armv8-M 架构手册 D1.2.21](https://community.arm.com/cfs-file/__key/communityserver-discussions-components-files/471/DDI0553B_5F00_y_5F00_armv8m_5F00_arm.pdf#page=1500) 校正 DAUTHSTATUS 显示和诊断。二进制 `10` 表示禁止，`11` 表示允许，保留值不得视为授权。 | `tests/trustZoneSnapshot.test.ts`、`src-tauri/src/cortex_engine/tests/mock_hil.rs` |
+| `f24c3d5` 至 `6ebe124` | 普通 SWD 连接和重连使用选定的 TARGETSEL，等待调试与系统上电应答。核对寄存器读写期间 AP 和会话是否变化。 | `tests/armProtocolVectors.test.ts`、`tests/cortexPackTargets.test.ts` |
+| `defc7b7` 至 `143b70d` | 在 DFP 独占编程前清理调试点并释放连接。Flash 写入后重新附加、复位暂停，再恢复调试点。外部 HEX/BIN 也使用目标下载算法。 | `tests/workbench.test.ts` |
+| `374e77e` 至 `20ff483` | 修正 STM32F1 烧录期间的桌面引擎命令路由、纯 SRAM 载入和校验失败处理，避免非对齐写入覆盖相邻字节。检查 ARM Scope 更新 Live Watch 的条件。 | `tests/stm32f1.test.ts`、`tests/workbench.test.ts` |
+| `d7dd7f4`、`552bd18` | 核对两端的下载入口、WebUSB 能力和面板分离、回收、刷新恢复。导入的 DFP 仍需要桌面端 USB 会话。 | `tests/cortexPackTargets.test.ts`、`scripts/check-dockview.mjs` |
+
 ### 仍需验证的边界
 
-- 多点 SWD 的 TARGETSEL 已传递给 DFP 编程序列。普通连接和编程后重新连接走单独的 SWD probe 路径，当前请求只包含时钟。需用多点目标确认选中的 DP 在两条路径上一致。
-- 普通界面下载和 MCP 的 RAM 载入路径不同。`programCurrentElf` 的 `ramOnly` 分支执行 RAM 写入和回读，普通确认下载会调用 DFP 引擎。应使用同一 RAM ELF 分别验证下载目的地、最终 PC 和是否运行。
+- 普通 SWD 连接、DFP 编程和重新连接均传入 TARGETSEL。需用多点目标确认三次操作选中相同的 DP，并验证上电超时处理。
+- 普通界面和 MCP 对纯 RAM 镜像均执行写入和回读，并保持暂停。需用同一 RAM ELF 在实板上核对写入地址、最终 PC 与暂停状态。
 - TrustZone 安全态与非安全态的栈指针读取、附加状态签名和嵌套异常仅有模型覆盖。处理函数修改 MSP 或 LR 后，可能无法从当前寄存器确定原始栈帧。
 - GNU GDB 回放覆盖 RV32 和 ARM 模拟目标。仍需连接真实 Cortex-M 板，验证硬件停机及比较器恢复。

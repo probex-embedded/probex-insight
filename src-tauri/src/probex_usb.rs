@@ -620,6 +620,7 @@ impl ProbeXUsbState {
     pub async fn cortex_debug_update_state(
         &self,
         session: u32,
+        programming: bool,
         target: Option<crate::debug_engine::Target>,
         hart: Option<u32>,
         mutated: bool,
@@ -627,7 +628,7 @@ impl ProbeXUsbState {
         let mut guard = self.active.lock().await;
         self.order()?.verify(session)?;
         let handle = guard.as_mut().ok_or("USB closed")?;
-        if handle.engine.programming
+        if handle.engine.programming != programming
             || handle.engine.gdb_active()
             || handle.engine.temporary
             || handle.trace.is_some()
