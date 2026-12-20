@@ -19,30 +19,40 @@ export const RtosTasksPanel: React.FC<IDockviewPanelProps> = () => {
   const traceVersion = useDebugStore((s) => s.traceVersion);
   const inspectedTaskId = useDebugStore((s) => s.inspectedTaskId);
 
-  const issue = useDebugStore((s) => s.rtosIssue);
+  const walk = useDebugStore((s) => s.rtosIssue);
   const zh = useI18nStore((s) => s.locale === 'zh-CN');
   const activeTheme = useMemo(() => getThemeById(themeId), [themeId]);
   const activeRtos = offlineCrashDump ? offlineCrashDump.bundle.rtos : (hardwareRtosSnapshot ?? rtos);
 
-  if (!offlineCrashDump && issue?.list && (status === 'halted' || status === 'fault')) {
+  const detail = walk?.issue;
+  if (!offlineCrashDump && walk && (walk.list || detail) && (status === 'halted' || status === 'fault')) {
     return (
       <section className="p-3 text-xs space-y-2 overflow-auto" data-rtos-invalid>
         <p className="text-oz-warning-text">
-          {issue.kernel} ·{' '}
+          {walk.kernel} ·{' '}
           {zh
             ? '线程列表校验失败，已隐藏不完整的任务表'
             : 'Thread list validation failed. Incomplete table hidden.'}
         </p>
-        <p>
-          {zh ? '通过校验' : 'Validated'} {issue.list.accepted} / {issue.list.expected ?? issue.list.visited}
+        {detail?.code === 'unsupported_tcb_layout' && (
+          <p>{zh ? '无法确认 OS_TCB 布局' : 'Cannot verify OS_TCB layout'}</p>
+        )}
+        {detail?.code === 'invalid_tcb_signature' && (
+          <p>TCB 0x{detail.address.toString(16)} · {zh ? '无效标识' : 'Invalid signature'} 0x{detail.signature.toString(16)}</p>
+        )}
+        {detail?.code === 'invalid_task_stack' && (
+          <p>TCB 0x{detail.address.toString(16)} · {zh ? '无效栈范围' : 'Invalid stack range'} 0x{detail.stackBase.toString(16)} · {detail.stackSize} B</p>
+        )}
+        {walk.list && <p>
+          {zh ? '通过校验' : 'Validated'} {walk.list.accepted} / {walk.list.expected ?? walk.list.visited}
           {' · '}
-          {zh ? '链表闭合' : 'Closed'} {String(issue.list.closed)} · 0x{issue.list.stoppedAt.toString(16)}
-        </p>
-        {issue.active && (
+          {zh ? '链表闭合' : 'Closed'} {String(walk.list.closed)} · 0x{walk.list.stoppedAt.toString(16)}
+        </p>}
+        {walk.active && (
           <p className="font-mono">
-            {zh ? '当前线程' : 'Current thread'} {issue.active.name}
+            {zh ? '当前线程' : 'Current thread'} {walk.active.name}
             {' · TCB 0x'}
-            {issue.active.tcbAddr.toString(16)} · {issue.active.stackSize} B
+            {walk.active.tcbAddr.toString(16)} · {walk.active.stackSize} B
           </p>
         )}
       </section>

@@ -368,7 +368,7 @@ export async function syncHardwareSnapshotOnHalt(
       const hwRtos = await readHardwareRtosSnapshot(reader, elf, evidence);
       if (!valid()) return;
       if (!hwRtos) {
-        if (evidence.list) useDebugStore.setState({rtosIssue: evidence});
+        if (evidence.list || evidence.issue) useDebugStore.setState({rtosIssue: evidence});
         return;
       }
       hwRtos.hart = stop?.hart ?? client.getActiveCoreIndex();

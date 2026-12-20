@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { freeRtosAbi, savedFrameAbi, sdkThreads } from './rtosAbi';
+import { freeRtosAbi, savedFrameAbi, sdkThreads, ucosAbi, ucosTcb } from './rtosAbi';
 import { ramPolicy } from './targetMemory';
 import { hardwareFrameBatch, type FrameContext } from './nativeDebug';
 /**
@@ -47,6 +47,10 @@ export interface RtosWalkEvidence {
   current?: number;
   active?: Pick<RtosTaskInfo, 'id' | 'name' | 'tcbAddr' | 'stackBase' | 'stackSize'>;
   list?: { expected?: number; visited: number; accepted: number; closed: boolean; stoppedAt: number };
+  issue?:
+    | { code: 'unsupported_tcb_layout'; address?: never }
+    | { code: 'invalid_tcb_signature'; address: number; signature: number }
+    | { code: 'invalid_task_stack'; address: number; stackBase: number; stackSize: number };
   partial?: boolean;
 }
 
@@ -323,13 +327,18 @@ export async function readHardwareRtosSnapshot(
       );
       const root = findSym(kernelSymbol)!.value;
       currentTaskPointerAddress = root;
-      const size = sdkThreads[kernel].size;
+      const abi = kernel === 'ucos-iii' ? ucosAbi(elf) : sdkThreads[kernel];
+      if (!abi) {
+        evidence.issue = { code: 'unsupported_tcb_layout' };
+        return null;
+      }
+      const size = abi.size;
       const walked = await client.readCurrentTask?.(tick ? [root, tick.value] : [root], size);
       if (tick) tickCount = walked?.roots[1] ?? readU32LE(await client.readMemory(tick.value, 4), 0);
       const current = walked?.roots[0] ?? readU32LE(await client.readMemory(root, 4), 0);
       evidence.current = current;
       if (tick) evidence.tick = tickCount;
-      tasks.push(...(await readSdkThreads(client, elf.symbols, kernel, current, evidence, walked?.task)));
+      tasks.push(...(await readSdkThreads(client, elf.symbols, kernel, abi, current, evidence, walked?.task)));
       if (current && !tasks.some((t) => t.tcbAddr === current)) return null;
     } else {
       const result = await readDynamicThreads(client, elf, kernel, evidence);
@@ -379,6 +388,7 @@ async function readSdkThreads(
   client: HaltedTaskReader,
   symbols: ElfSymbol[],
   kernel: 'rt-thread' | 'threadx' | 'ucos-iii',
+  abi: (typeof sdkThreads)[keyof typeof sdkThreads],
   current: number,
   evidence: RtosWalkEvidence,
   currentTask?: Uint8Array,
@@ -388,19 +398,27 @@ async function readSdkThreads(
   const sym = (name: string) => symbols.find((s) => s.name === name && s.value);
   const rt = kernel === 'rt-thread';
   const tx = kernel === 'threadx';
-  const abi = sdkThreads[kernel];
   const size = abi.size;
   const seen = new Set<number>();
   const read = async (addr: number, label = '') => {
     if (!inRam(addr, size) || addr % 4 || seen.has(addr) || seen.size >= 64) return 0;
     seen.add(addr);
     const bytes = addr === current && currentTask ? currentTask : await client.readMemory(addr, size);
+    if (bytes.length !== size) throw new Error('Short task control block');
     const word = (offset: number) => readU32LE(bytes, offset);
-    if (tx && word(0) !== 0x54485244) return 0;
+    if (tx && word(0) !== 0x54485244) {
+      evidence.issue = { code: 'invalid_tcb_signature', address: addr, signature: word(0) };
+      return 0;
+    }
     const next = abi.next ? word(abi.next) : 0;
     const stackBase = word(abi.stack);
     const stackSize = word(abi.length) * abi.unit;
-    if (!stackSize || !inRam(stackBase, stackSize)) return next;
+    if (!stackSize || !inRam(stackBase, stackSize)) {
+      if (kernel === 'ucos-iii' && addr !== current && !bytes.some(Boolean)) return 0;
+      evidence.issue = { code: 'invalid_task_stack', address: addr, stackBase, stackSize };
+      return 0;
+    }
+    const highWater = 'used' in abi ? word(abi.used) * abi.unit : 0;
     const sp = word(abi.sp);
     const priority = tx ? word(abi.priority) : bytes[abi.priority]!;
     const status = (tx ? word(abi.status) : bytes[abi.status]!) & abi.mask;
@@ -420,7 +438,7 @@ async function readSdkThreads(
       stackBase,
       stackSize,
       stackUsed,
-      stackHighWater: !rt && !tx ? word(160) * 4 : 0,
+      stackHighWater: highWater <= stackSize ? highWater : 0,
       cpuPercent: 0,
       runtimeUs: 0,
       pc: 0,
@@ -440,7 +458,7 @@ async function readSdkThreads(
     if (readU32LE(info, 12) !== size) return [];
     let link = readU32LE(info, 4);
     while (link && link !== container.value + 4) link = await read(link - abi.next);
-    evidence.list = {visited: seen.size, accepted: tasks.length, closed: link === container.value + 4, stoppedAt: link};
+    evidence.list = {visited: seen.size, accepted: tasks.length, closed: link === container.value + 4, stoppedAt: evidence.issue?.address ?? link};
     if (!link || seen.size !== tasks.length) return [];
   } else if (tx) {
     const head = sym('_tx_thread_created_ptr');
@@ -454,11 +472,18 @@ async function readSdkThreads(
     do {
       link = await read(link);
     } while (link && link !== first);
-    evidence.list = {expected, visited: seen.size, accepted: tasks.length, closed: !!first && link === first, stoppedAt: link};
+    evidence.list = {expected, visited: seen.size, accepted: tasks.length, closed: !!first && link === first, stoppedAt: evidence.issue?.address ?? link};
     if (!evidence.list.closed || tasks.length !== expected || seen.size !== expected) return [];
   } else {
-    // OS_CFG_DBG_EN is off, so there is no task name or global debug list.
-    for (const s of symbols) if (s.size === size && /TCB$/i.test(s.name)) await read(s.value, s.name);
+    for (const s of symbols.filter(ucosTcb)) {
+      if (seen.has(s.value)) continue;
+      if (seen.size >= 64 || !inRam(s.value, size)) {
+        evidence.issue = { code: 'unsupported_tcb_layout' };
+        return [];
+      }
+      await read(s.value, s.name);
+      if (evidence.issue) return [];
+    }
   }
   return tasks;
 }
@@ -518,6 +543,7 @@ export async function readPausedContexts(
   const headerSize = port.heapHeader ?? 0;
   const heap = elf.symbols.find((s) => s.name === 'ucHeap');
   const contexts: (FrameContext & { task: RtosTaskInfo })[] = [];
+  const opt = snapshot.kernel === 'ucos-iii' ? ucosAbi(elf)?.opt : undefined;
   for (const task of snapshot.tasks) {
     const running = task.state === 'Running';
     const sp = running ? regs.x2 : task.sp;
@@ -549,7 +575,7 @@ export async function readPausedContexts(
       task.stackSize &&
       taskRam(client, task.stackBase, task.stackSize) &&
       task.stackSize <= 16384 &&
-      (snapshot.kernel !== 'ucos-iii' || ((await client.readMemory(task.tcbAddr + 60, 4))[0]! & 3) === 3)
+      (snapshot.kernel !== 'ucos-iii' || (opt !== undefined && ((await client.readMemory(task.tcbAddr + opt, 4))[0]! & 3) === 3))
     ) {
       const pattern =
         snapshot.kernel === 'ucos-iii'

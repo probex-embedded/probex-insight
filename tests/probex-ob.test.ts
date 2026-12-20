@@ -702,6 +702,8 @@ test('SDK task layouts reject broken lists and missing current TCBs', async () =
   word(tcb, 0);
   assert.equal(await tx(), null);
   assert.equal(evidence!.active, undefined);
+  assert.equal(evidence!.list?.stoppedAt, tcb);
+  assert.deepEqual(evidence!.issue, {code: 'invalid_tcb_signature', address: tcb, signature: 0});
 
   bytes.fill(0, 4);
   const uc = () => parse([['OSTCBCurPtr', base], ['OSTickCtr', base + 4], ['PrintTaskTCB', tcb, 168]]);
@@ -710,6 +712,58 @@ test('SDK task layouts reject broken lists and missing current TCBs', async () =
   assert.equal((await uc())?.tasks[0]!.stackSize, 512);
   word(base, tcb + 8);
   assert.equal(await uc(), null);
+});
+
+test('µC/OS-III checks SystemView offsets before walking and rejects damaged static tasks', async () => {
+  const { inspectStop } = await import('../src/engine/stopDiagnostics');
+  const base = 0x200000, tcb = base + 256, other = base + 512;
+  const bytes = new Uint8Array(1024);
+  const word = (offset: number, value: number) => new DataView(bytes.buffer).setUint32(offset, value, true);
+  word(256 + 32, base + 1024);
+  word(256 + 68, 256);
+  word(256 + 184, 64);
+  bytes.set([0, 9, 11], 256 + 58);
+  const walks: number[] = [];
+  const client = {
+    isConnected: () => true,
+    getSession: () => ({ activeTransport: {} }),
+    readCurrentTask: async (_roots: number[], size: number) => {
+      walks.push(size);
+      return {roots: [tcb, 42], task: bytes.slice(256, 256 + size)};
+    },
+    readMemory: async (address: number, size: number) => bytes.slice(address - base, address - base + size),
+  } as unknown as ProbeXSessionClient;
+  const fields = Object.entries({StkPtr: 0, StkBasePtr: 32, TaskState: 58, Prio: 59, BasePrio: 60,
+    StkSize: 68, Opt: 72, StkUsed: 184}).map(([name, offset]) => ({
+    name, offset, typeName: '', kind: 'uint' as const, byteSize: name.startsWith('Stk') ? 4 : name === 'Opt' ? 2 : 1,
+  }));
+  const elf: typeof emptyElf = {
+    ...emptyElf,
+    dwarfTypes: {os_tcb: {name: 'os_tcb', byteSize: 208, kind: 'struct', fields}},
+    symbols: ['OSTCBCurPtr', 'OSTickCtr', 'StartTaskTCB', 'OtherTCB', 'OS_TaskInitTCB'].map((name, index) => ({
+      name, index, value: [base, base + 4, tcb, other, base + 768][index]!, size: index < 2 ? 4 : 208,
+      type: index === 4 ? 'FUNC' : 'OBJECT', bind: 'GLOBAL', sectionIndex: 1, sectionName: '.bss',
+    })),
+  };
+  let evidence: import('../src/engine/hardwareRtosParser').RtosWalkEvidence;
+  const parse = () => readHardwareRtosSnapshot(Object.assign(client, {chip: 'hpm5100evk', hart: 0}), elf, evidence = {});
+  word(768, 1);
+  const snapshot = await parse();
+  assert.equal(snapshot?.tasks.length, 1);
+  const task = snapshot!.tasks[0]!;
+  assert.deepEqual([task.priority, task.basePriority, task.stackSize, task.stackHighWater], [9, 11, 1024, 256]);
+  word(512 + 68, 0xffffffff);
+  assert.equal(await parse(), null);
+  assert.deepEqual(evidence!.issue, {code: 'invalid_task_stack', address: other, stackBase: 0, stackSize: 0xffffffff * 4});
+  const result = inspectStop(elf, {pc: 0, registers: []}, null, null, evidence!);
+  assert.equal(result.kernel.state, 'inconsistent');
+  assert.equal(result.diagnosis.findings[0]?.code, 'invalid_task_stack');
+  fields[1]!.offset = 28;
+  assert.equal(await parse(), null);
+  assert.equal(evidence!.issue?.code, 'unsupported_tcb_layout');
+  delete elf.dwarfTypes;
+  assert.equal(await parse(), null);
+  assert.deepEqual(walks, [208, 208]);
 });
 
 import { SystemViewDecoder } from '../src/engine/systemView';

@@ -69,6 +69,8 @@ export const sdkThreads = {
   },
   'ucos-iii': {
     size: 168,
+    opt: 60,
+    used: 160,
     next: 0,
     stack: 28,
     length: 56,
@@ -81,6 +83,36 @@ export const sdkThreads = {
     ready: 0,
   },
 };
+
+export function ucosTcb(s: ParsedElfImage['symbols'][number]) {
+  return s.type === 'OBJECT' && s.sectionIndex !== 0 && !!s.value && /TCB$/i.test(s.name);
+}
+
+// SystemView changes several independent offsets. Require matching DWARF for
+// the extended layout. Only the original SDK layout has a symbol-only fallback.
+export function ucosAbi(elf: ParsedElfImage) {
+  const standard = sdkThreads['ucos-iii'];
+  const types = elf.dwarfTypes;
+  const tcb = types?.os_tcb ?? types?.OS_TCB;
+  const abi = tcb?.byteSize === 208
+    ? { ...standard, size: 208, stack: 32, status: 58, priority: 59, base: 60, length: 68, opt: 72, used: 184 }
+    : standard;
+  const objects = elf.symbols.filter(ucosTcb);
+  if (!objects.length || objects.some(s => s.size !== abi.size)) return;
+  if (!tcb) return abi;
+  if (tcb.byteSize !== abi.size) return;
+  const fields = { StkPtr: abi.sp, StkBasePtr: abi.stack, StkSize: abi.length, StkUsed: abi.used,
+    TaskState: abi.status, Prio: abi.priority, BasePrio: abi.base, Opt: abi.opt };
+  for (const [name, offset] of Object.entries(fields)) {
+    const field = tcb.fields?.find(f => f.name === name);
+    if (!field || field.offset !== offset) return;
+    // Browser DWARF can report an unresolved SDK scalar typedef as four bytes.
+    const width = name.startsWith('Stk') ? 4 : name === 'Opt' ? 2 : 1;
+    if (field.byteSize !== width && !(field.byteSize === 4 &&
+      field.typeName === (name === 'Opt' ? 'OS_OPT' : name === 'TaskState' ? 'OS_STATE' : 'OS_PRIO'))) return;
+  }
+  return abi;
+}
 
 // Default List_t / ListItem_t without integrity bytes and with a mini end marker.
 const standard = {
