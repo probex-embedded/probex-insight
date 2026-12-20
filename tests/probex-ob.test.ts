@@ -1486,6 +1486,14 @@ test('target capability intersection follows the attached link, not a debugger m
   const board = deviceCapabilities('hpm5100evk',session);
   assert.ok(board.canDownload && board.liveWatch && board.gdb && board.periodic && board.progbuf);
   assert.ok(!board.swo && !board.switchCore);
+  assert.equal(board.gdbFlash, false, 'missing Program Buffer method');
+  for (const id of ['hpm5100evk', 'hpm5301evklite', 'hpm5300evk', 'hpm6300evk', 'hpm6800evk', 'hpm6750evk']) {
+    const caps = deviceCapabilities(id, { ...session, activeTransport: {
+      ...activeTransport, idcodeOrDpidr: targetProfile(id).idcode!, rv: { ...rv, progbufMethod: true },
+    } });
+    assert.equal(caps.gdbFlash, id !== 'hpm6750evk', id);
+    assert.equal(caps.gdbFlashExperimental, !['hpm5100evk', 'hpm6750evk'].includes(id), id);
+  }
   assert.equal(deviceCapabilities('hpm5151',session).canDownload,true);
   assert.equal(deviceCapabilities('hpm5100evk',session,1).canDownload,false);
   assert.equal(deviceCapabilities('hpm5100evk',{...session,streaming:true}).canDownload,false);

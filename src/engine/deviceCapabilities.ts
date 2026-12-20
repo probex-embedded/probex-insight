@@ -35,6 +35,8 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     rv.fenceI &&
     core === 0 &&
     !session?.streaming;
+  const gdbFlash = attached && session?.link === 'tauri-usb' && !!rv?.sba && !!rv.progbufMethod &&
+    canDownload && hpmGdbFlashBoards.has(id);
   return {
     attached,
     loader,
@@ -49,8 +51,9 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     rttWrite: !!rv?.rttWrite,
     systemView: !!rv?.rttRead && rv.rttWrite && session?.link === 'tauri-usb' && !!profile.memory,
     swo: !!target && supportsSwo(id, active?.arch),
-    gdbFlash: attached && session?.link === 'tauri-usb' && !!rv?.sba && !!rv.progbufMethod &&
-      canDownload && hpmGdbFlashBoards.has(id),
+    gdbFlash,
+    // Newly added catalog profiles remain experimental until hardware qualification.
+    gdbFlashExperimental: gdbFlash && id !== 'hpm5100evk',
     gdb: attached && session?.link === 'tauri-usb' && !!profile.memory && runControl,
     rtos: attached && !!profile.rtosAbi,
   };
