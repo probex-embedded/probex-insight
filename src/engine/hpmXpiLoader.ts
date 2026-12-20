@@ -17,6 +17,29 @@ export interface HpmXpiFlashOptions {
   readonly opt1: number;
 }
 
+export type XpiController = 'xpi0' | 'xpi1';
+export type HpmXpiOverrides = Partial<Record<XpiController, HpmXpiFlashOptions>> & {
+  // A damaged saved selection must never silently enable a different window.
+  enabled?: XpiController | 'xpi0_hybrid' | 'both' | 'none';
+};
+
+export function defaultXpiWindows(banks?: readonly XpiBankConfig[]) {
+  return banks?.some(b => b.name === 'xpi0_hybrid') ? 'both' : 'xpi0';
+}
+
+export function validateXpiSelection(banks: readonly XpiBankConfig[], overrides: HpmXpiOverrides) {
+  const enabled = overrides.enabled === undefined ? defaultXpiWindows(banks) : overrides.enabled;
+  if ((enabled === 'both' ? banks.length !== 2 : !banks.some(b => b.name === enabled)) ||
+      (overrides.xpi1 !== undefined && !banks.some(b => b.name === 'xpi1'))) {
+    throw Error('Invalid XPI selection or secondary options for this target');
+  }
+  return enabled;
+}
+
+export function xpiWindowLabel(name: string) {
+  return name === 'xpi0_hybrid' ? 'XPI0 Hybrid' : name.toUpperCase();
+}
+
 export function normalizeXpiFlashOptions(raw: {
   header: number;
   opt0: number;
@@ -97,7 +120,7 @@ export function resolveXpiBank(chip: string, segments: FlashSegment[]): XpiBankC
 }
 
 // Validate the entire physical load map before halting the target or writing a byte.
-export function hpmImageKind(segments: FlashSegment[], chip = xpiReferenceTarget): 'ram' | 'flash_xip' {
+export function hpmImageKind(segments: FlashSegment[], chip = xpiReferenceTarget, overrides?: HpmXpiOverrides): 'ram' | 'flash_xip' {
   const sorted = validateSegments(segments);
   const profile = targetProfile(chip);
   const device = findChipById(chip);
@@ -127,6 +150,17 @@ export function hpmImageKind(segments: FlashSegment[], chip = xpiReferenceTarget
     kind = next;
   }
   if (!kind) throw new Error('Empty image');
+  // Callers inspecting raw addresses can omit overrides. Download preview and
+  // execution always supply a selection, including the default empty profile.
+  if (kind === 'flash_xip' && overrides && profile.xpiBanks?.length) {
+    const banks = profile.xpiBanks;
+    const enabled = validateXpiSelection(banks, overrides);
+    for (const bank of controllers.values()) {
+      if (enabled !== 'both' && enabled !== bank.name) {
+        throw Error(`${xpiWindowLabel(bank.name)} 未启用，请在目标设备的 XPI Flash 参数中勾选后再烧录。`);
+      }
+    }
+  }
   return kind;
 }
 
@@ -248,12 +282,12 @@ export async function programHpmXpi(
   segments: FlashSegment[],
   progress: XpiProgress,
   image?: Uint8Array,
-  xpiOverride?: HpmXpiFlashOptions,
+  xpiOverrides: HpmXpiOverrides = {},
 ): Promise<number> {
   checkHpmTarget(client);
   const chip = client.targetId;
   segments = validateSegments(segments);
-  if (hpmImageKind(segments, chip) !== 'flash_xip') throw Error('Not an XPI image');
+  if (hpmImageKind(segments, chip, xpiOverrides) !== 'flash_xip') throw Error('Not an XPI image');
   const banks = targetProfile(chip).xpiBanks;
   if (!banks?.length) throw Error('Missing XPI bank configuration');
   const groups = new Map<XpiBankConfig, FlashSegment[]>();
@@ -272,10 +306,11 @@ export async function programHpmXpi(
       groups.get(target)!.push({ ...src, address: src.address + offset, data: src.data.subarray(offset, offset + length) });
     }
   }
-  const jobs = [...groups].map(([bank, parts]) => ({
-    bank: bank.name === 'xpi0' && xpiOverride ? { ...bank, ...normalizeXpiFlashOptions(xpiOverride) } : bank,
-    parts,
-  }));
+  const jobs = [...groups].map(([bank, parts]) => {
+    const override = bank.name === 'xpi0_hybrid' ? xpiOverrides.xpi0 :
+      bank.name === 'xpi0' || bank.name === 'xpi1' ? xpiOverrides[bank.name] : undefined;
+    return { bank: override ? { ...bank, ...normalizeXpiFlashOptions(override) } : bank, parts };
+  });
   if (!jobs.length) throw Error('Empty XPI plan');
   let bank = jobs[0]!.bank;
   if (client.hasRvTriggers()) throw new Error('XPI 算法使用 ILM 和工作栈，请先停用硬件断点和观察点。');

@@ -3,6 +3,7 @@ import { create } from 'zustand';
 import { readStoredThemeId, STORAGE_THEME_KEY, ThemeId } from '../theme/themes';
 import { ParsedElfImage, UiDensity, WatchValueType, WorkspaceView } from '../types/debugger';
 import type { ProbeXDiscoveredSession } from '../engine/probeTypes';
+import type { HpmXpiOverrides } from '../engine/hpmXpiLoader';
 import type { FlashSegment } from '../engine/flashProgrammer';
 import { ProbeXSessionClient } from '../engine/probexClient';
 
@@ -27,6 +28,7 @@ export interface PanelLayout {
 }
 
 export interface ConfirmDownloadState {
+  xpiOverrides?: HpmXpiOverrides;
   external?: { name: string; segments: FlashSegment[]; detail: string };
   chip: string;
   session?: number;

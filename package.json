@@ -24,6 +24,7 @@
     "hil:parity": "node scripts/hil-ui-parity.mjs",
     "bridge": "node scripts/snapshot-bridge.mjs",
     "test:web": "node scripts/build-web-debug.mjs && tsx --test tests/webDebug.test.ts tests/webCortex.test.ts tests/snapshotBridge.test.mjs",
+    "test:xpi": "node scripts/check-xpi-targets.mjs",
     "test:cortex": "node scripts/check-cortex-targets.mjs",
     "test:dockview": "node scripts/check-dockview.mjs"
   },

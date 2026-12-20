@@ -438,9 +438,10 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
     () => computeCoreSlots(elf.header.architecture, selectedChipId),
     [elf.header.architecture, selectedChipId]
   );
+  const xpiOverrides = useSessionStore(s => s.xpiFlashOverrides[selectedChipId]);
   const downloadPlan = useMemo(
-    () => computeDownloadPlan(elf, selectedChipId, importFailed, isParsingElf, offlineCrashDump),
-    [elf, selectedChipId, importFailed, isParsingElf, offlineCrashDump]
+    () => computeDownloadPlan(elf, selectedChipId, importFailed, isParsingElf, offlineCrashDump, xpiOverrides),
+    [elf, selectedChipId, importFailed, isParsingElf, offlineCrashDump, xpiOverrides]
   );
   const diskElfPending = useFirmwareStore((s) => s.diskElfPending);
   const canDownload = Boolean(!diskElfPending && downloadPlan?.segments && !isFlashing && !isParsingElf);

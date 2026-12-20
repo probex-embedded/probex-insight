@@ -27,14 +27,31 @@ impl Options {
     }
 }
 
+#[derive(Clone, Copy, Default, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Enabled {
+    #[default]
+    Auto,
+    Xpi0,
+    #[serde(rename = "xpi0_hybrid")]
+    Hybrid,
+    Xpi1,
+    Both,
+}
+
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
+    #[serde(default)]
+    enabled: Enabled,
     board: String,
     options: Option<Options>,
+    secondary_options: Option<Options>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Config {
+    enabled: Enabled,
     primary: Controller,
     secondary: Option<Controller>,
 }
@@ -74,6 +91,7 @@ struct Board {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Bank {
+    name: String,
     flash_base: u32,
     length: u32,
     controller_base: u32,
@@ -96,10 +114,17 @@ pub(super) fn resolve(memory: &str, request: Request) -> Result<Config, String> 
             })
         })
         .ok_or("GDB Flash requires a matching HPM board profile")?;
+    let hybrid = matches!(board.xpi_banks.as_slice(), [a,b]
+        if a.name == "xpi0" && b.name == "xpi0_hybrid" && a.controller_base == b.controller_base);
+    if hybrid && (request.secondary_options.is_some() || request.enabled == Enabled::Xpi1)
+        || !hybrid && request.enabled == Enabled::Hybrid
+    {
+        return Err("Invalid Hybrid XPI selection or separate controller options".into());
+    }
     let (bank, secondary) = match board.xpi_banks.as_slice() {
-        [primary] => (primary, None),
+        [primary] if request.secondary_options.is_none() => (primary, None),
         [primary, secondary]
-            if primary.controller_base != secondary.controller_base
+            if (hybrid || primary.controller_base != secondary.controller_base)
                 && secondary.controller_base != 0
                 && secondary.options.valid()
                 && u64::from(primary.flash_base) + u64::from(primary.length)
@@ -116,7 +141,11 @@ pub(super) fn resolve(memory: &str, request: Request) -> Result<Config, String> 
                     )
                     .ok_or("Invalid secondary XPI window")?,
                     controller: secondary.controller_base,
-                    options: secondary.options,
+                    options: if hybrid {
+                        request.options.unwrap_or(primary.options)
+                    } else {
+                        request.secondary_options.unwrap_or(secondary.options)
+                    },
                 }),
             )
         }
@@ -137,10 +166,14 @@ pub(super) fn resolve(memory: &str, request: Request) -> Result<Config, String> 
     let region =
         vflash::Region::new(bank.flash_base, size, ERASE_BLOCK).ok_or("Invalid GDB NOR range")?;
     let options = request.options.unwrap_or(bank.options);
-    if !options.valid() {
+    if !options.valid() || secondary.is_some_and(|bank| !bank.options.valid()) {
         return Err("Invalid XPI option header or option words".into());
     }
+    if secondary.is_none() && !matches!(request.enabled, Enabled::Auto | Enabled::Xpi0) {
+        return Err("XPI1 is not available on this target".into());
+    }
     Ok(Config {
+        enabled: request.enabled,
         primary: Controller {
             onboard: true,
             region,
@@ -359,10 +392,27 @@ pub(super) async fn program(
     config: Config,
     sectors: &vflash::Sectors,
 ) -> Result<(), String> {
-    let banks: Vec<_> = config.banks().collect();
+    // Advertise all NOR as Flash so GDB never treats a disabled window as RAM.
+    // Plan against the enabled controllers only, before any target operations.
+    let banks: Vec<_> = config
+        .banks()
+        .filter(|b| match config.enabled {
+            Enabled::Auto => b.controller == config.primary.controller,
+            Enabled::Xpi0 => b.onboard,
+            Enabled::Xpi1 | Enabled::Hybrid => !b.onboard,
+            Enabled::Both => true,
+        })
+        .collect();
     let windows: Vec<_> = banks
         .iter()
-        .map(|b| [b.region.base, b.region.size, b.region.base])
+        .map(|b| {
+            let physical = if b.controller == config.primary.controller {
+                config.primary.region.base
+            } else {
+                b.region.base
+            };
+            [b.region.base, b.region.size, physical]
+        })
         .collect();
     let spans: Vec<_> = sectors
         .iter()
@@ -472,6 +522,8 @@ mod tests {
             Request {
                 board: "hpm5100evk".into(),
                 options: None,
+                secondary_options: None,
+                enabled: Enabled::Xpi0,
             },
         )
         .unwrap()
@@ -486,6 +538,8 @@ mod tests {
                 Request {
                     board: board.into(),
                     options: None,
+                    secondary_options: None,
+                    enabled: Enabled::Xpi0,
                 },
             )
         };
@@ -500,11 +554,7 @@ mod tests {
                 .size,
             16 * 1024 * 1024
         );
-        for (memory, board) in [
-            ("hpm5151xpex", "hpm5300evk"),
-            ("hpm5e31xgnx", "hpm5e00evk"),
-            ("hpm5151xpex", "unknown"),
-        ] {
+        for (memory, board) in [("hpm5151xpex", "hpm5300evk"), ("hpm5151xpex", "unknown")] {
             assert!(get(memory, board).is_err());
         }
     }
@@ -653,8 +703,12 @@ mod tests {
                         }
                         rv32::READ_CPU => Ok(n.ilm[addr..addr + len].to_vec()),
                         _ => {
-                            let offset = if addr >= 0x9000_0000 {
-                                addr - 0x9000_0000 + SIZE as usize
+                            let offset = if let Some(bank) = n
+                                .config
+                                .secondary
+                                .filter(|b| b.region.contains(addr as u32))
+                            {
+                                addr - bank.region.base as usize + SIZE as usize
                             } else {
                                 addr - BASE as usize
                             };
@@ -705,13 +759,117 @@ mod tests {
         )
     }
 
+    #[test]
+    fn gdb_routes_secondary_options_only_to_a_real_xpi1() {
+        let request = |board: &str, header: u32| {
+            serde_json::from_value(serde_json::json!({
+                "board": board,
+                "secondaryOptions": {"header": header, "opt0": 4, "opt1": 270}
+            }))
+            .unwrap()
+        };
+        let config = resolve("hpm6750xvmx", request("hpm6750evk", 0xfcf90002)).unwrap();
+        assert_eq!(config.primary.options.opt0, 7);
+        let secondary = config.secondary.unwrap().options;
+        assert_eq!((secondary.opt0, secondary.opt1), (4, 270));
+        assert!(resolve("hpm6750xvmx", request("hpm6750evk", 0xfcf90001)).is_err());
+        assert!(resolve("hpm5151xpex", request("hpm5100evk", 0xfcf90002)).is_err());
+    }
+
+    #[test]
+    fn reject_mismatched_gdb_window_and_option_fields() {
+        for (memory, board, enabled) in [
+            ("hpm5151xpex", "hpm5100evk", "both"),
+            ("hpm6750xvmx", "hpm6750evk", "xpi0_hybrid"),
+            ("hpm5e31xgnx", "hpm5e00evk", "xpi1"),
+        ] {
+            let request = serde_json::json!({"board":board,"enabled":enabled});
+            assert!(resolve(memory, serde_json::from_value(request).unwrap()).is_err());
+        }
+        // A misspelled selection or options key must not silently select defaults.
+        for key in ["enable", "secondary_options"] {
+            let mut request = serde_json::json!({"board":"hpm6750evk"});
+            request[key] = "xpi1".into();
+            assert!(serde_json::from_value::<Request>(request).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_windows_share_options_but_cannot_be_programmed_together() {
+        let request = serde_json::json!({"board":"hpm5e00evk",
+            "options":{"header":0xfcf90001u32, "opt0":4, "opt1":0}});
+        let config = resolve("hpm5e31xgnx", serde_json::from_value(request).unwrap()).unwrap();
+        assert_eq!(config.secondary.unwrap().options.opt0, 4);
+        let probe = Probe(Mutex::new(FakeNor::new(config)));
+        let mut sectors = vflash::Sectors::new();
+        sectors.insert(0xb0001000, vec![1; 4096]);
+        sectors.insert(0x80002000, vec![2; 4096]);
+        assert!(program(&probe, config, &sectors).await.is_err());
+        assert!(probe.0.lock().unwrap().calls.is_empty());
+        sectors.remove(&0x80002000);
+        assert!(program(
+            &probe,
+            Config {
+                enabled: Enabled::Xpi0,
+                ..config
+            },
+            &sectors
+        )
+        .await
+        .is_err());
+        program(&probe, config, &sectors).await.unwrap();
+        let hybrid_only = Config {
+            enabled: Enabled::Hybrid,
+            ..config
+        };
+        program(&probe, hybrid_only, &sectors).await.unwrap();
+        sectors.clear();
+        sectors.insert(0x80002000, vec![2; 4096]);
+        let previous_calls = probe.0.lock().unwrap().calls.len();
+        assert!(program(&probe, hybrid_only, &sectors).await.is_err());
+        assert_eq!(probe.0.lock().unwrap().calls.len(), previous_calls);
+        program(&probe, config, &sectors).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_bank_refuses_the_whole_gdb_load_before_erase() {
+        for (selection, disabled, allowed) in [
+            (None, 0x90001000, 0x80001000),
+            (Some("xpi1"), 0x80001000, 0x90001000),
+        ] {
+            let mut request = serde_json::json!({"board": "hpm6750evk"});
+            if let Some(name) = selection {
+                request["enabled"] = name.into();
+            }
+            let config = resolve("hpm6750xvmx", serde_json::from_value(request).unwrap()).unwrap();
+            let probe = Probe(Mutex::new(FakeNor::new(config)));
+            let mut sectors = vflash::Sectors::new();
+            sectors.insert(allowed, vec![1; 4096]);
+            sectors.insert(disabled, vec![2; 4096]);
+            assert!(program(&probe, config, &sectors).await.is_err());
+            assert!(probe.0.lock().unwrap().calls.is_empty());
+            sectors.remove(&disabled);
+            program(&probe, config, &sectors).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn dual_xpi_uses_independent_offsets_and_preflights_before_erase() {
         let config = resolve(
             "hpm6750xvmx",
             Request {
                 board: "hpm6750evk".into(),
-                options: None,
+                options: Some(Options {
+                    header: 0xfcf90001,
+                    opt0: 5,
+                    opt1: 0,
+                }),
+                enabled: Enabled::Both,
+                secondary_options: Some(Options {
+                    header: 0xfcf90002,
+                    opt0: 4,
+                    opt1: 270,
+                }),
             },
         )
         .unwrap();
@@ -774,6 +932,8 @@ mod tests {
             Request {
                 board: "hpm5300evk".into(),
                 options: None,
+                secondary_options: None,
+                enabled: Enabled::Xpi0,
             },
         )
         .unwrap();

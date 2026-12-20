@@ -19,6 +19,13 @@ erase and checks the requested sectors against the detected capacities.
 The Desktop server requires 4 KiB erase sectors and runs the loader on
 hart 0 without checking or halting the other hart.
 
+The Desktop target picker enables only XPI0 by default on dual-controller
+boards. HPM5E00EVK enables both XPI0 and XPI0 Hybrid (`0xB0000000`) by
+default. These two windows share the XPI0 settings. Each load must use a
+single window on HPM5E00EVK. GDB sees both Flash windows in the memory map.
+The server rejects loads that touch a disabled window before any erase.
+Restart the server to apply changes to the selected windows or option words.
+
 1. Select the exact supported board, connect via JTAG or cJTAG, and halt hart 0.
 2. Stop capture and remove Workbench hardware breakpoints and watchpoints.
 3. In **Probe Bridge → Built-in GDB RSP Server**, select **Allow GDB Flash

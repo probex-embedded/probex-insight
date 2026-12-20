@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Cpu, Search, SlidersHorizontal, X } from 'lucide-react';
 import { chipFamilies, searchTargets, supportedTarget, targetChoices, vendors } from '../engine/platform';
 import type { CatalogTarget } from '../engine/chipDatabase';
-import { targetProfile } from '../engine/targetProfile';
-import type { HpmXpiFlashOptions } from '../engine/hpmXpiLoader';
+import { targetProfile, type XpiBankConfig } from '../engine/targetProfile';
+import { defaultXpiWindows, xpiWindowLabel, type HpmXpiFlashOptions, type HpmXpiOverrides } from '../engine/hpmXpiLoader';
 import { formatXpiSummary } from '../engine/hpmXpiOptions';
 import { HpmXpiFlashConfig, parseHexU32, type XpiFlashDraft } from './HpmXpiFlashConfig';
 import { CortexPackPicker } from './CortexPackPicker';
@@ -17,17 +17,18 @@ type Category = CatalogTarget['category'];
 const hex32 = (n: number) => '0x' + (n >>> 0).toString(16).toUpperCase().padStart(8, '0');
 const hexShort = (n: number) => '0x' + (n >>> 0).toString(16).toUpperCase();
 
-function initialFlashDraft(
-  chipId: string,
-  overrides: Record<string, HpmXpiFlashOptions>,
-): XpiFlashDraft | null {
-  const bank = targetProfile(chipId).xpiBanks?.[0];
-  if (!bank) return null;
-  const ov = overrides[chipId];
+type Controller = 'xpi0' | 'xpi1';
+
+function initialFlashDraft(bank: XpiBankConfig, ov?: HpmXpiFlashOptions): XpiFlashDraft {
   const header = ov?.header ?? (bank.header === 0xfcf90002 ? 0xfcf90002 : 0xfcf90001);
   const opt0 = ov?.opt0 ?? bank.opt0;
   const opt1 = header === 0xfcf90002 ? (ov?.opt1 ?? bank.opt1) : 0;
   return { header, opt0: hexShort(opt0), opt1: hexShort(opt1) };
+}
+
+function isCustomFlash(bank: XpiBankConfig, draft: XpiFlashDraft) {
+  return draft.header !== bank.header || parseHexU32(draft.opt0) !== bank.opt0 ||
+    (draft.header === 0xfcf90002 && parseHexU32(draft.opt1) !== bank.opt1);
 }
 
 export function TargetSelectorDialog({
@@ -53,9 +54,12 @@ export function TargetSelectorDialog({
     () => current?.family ?? chipFamilies(current?.vendor ?? vendors[0] ?? 'HPMicro')[0] ?? '',
   );
   const [selectedId, setSelectedId] = useState<string>(() => current?.id ?? '');
-  const [flashDraft, setFlashDraft] = useState<XpiFlashDraft | null>(() =>
-    current?.category === 'chip' ? initialFlashDraft(current.id, xpiFlashOverrides) : null,
-  );
+  const [edit, setEdit] = useState<{
+    target: string;
+    controller: Controller;
+    enabled: Record<Controller, boolean>;
+    drafts: Partial<Record<Controller, XpiFlashDraft>>;
+  }>();
   const [flashError, setFlashError] = useState<string | null>(null);
   const [showPacks, setShowPacks] = useState(() => value.startsWith('pack:'));
 
@@ -92,52 +96,55 @@ export function TargetSelectorDialog({
   const finalList = category === 'chip' ? visibleChips : visibleBoards;
   const activeTarget = finalList.find((t) => t.id === selectedId) ?? finalList[0] ?? null;
 
-  useEffect(() => {
-    if (activeTarget?.category === 'chip' && activeTarget.vendor === 'HPMicro') {
-      setFlashDraft(initialFlashDraft(activeTarget.id, xpiFlashOverrides));
-      setFlashError(null);
-    } else {
-      setFlashDraft(null);
-      setFlashError(null);
-    }
-  }, [activeTarget?.id, activeTarget?.category, activeTarget?.vendor, xpiFlashOverrides]);
-
-  const bank = activeTarget ? targetProfile(activeTarget.id).xpiBanks?.[0] : undefined;
-
-  const isCustomFlash = useMemo(() => {
-    if (!bank || !flashDraft) return false;
-    const o0 = parseHexU32(flashDraft.opt0);
-    const o1 = flashDraft.header === 0xfcf90002 ? parseHexU32(flashDraft.opt1) : 0;
-    return flashDraft.header !== bank.header || o0 !== bank.opt0 || o1 !== bank.opt1;
-  }, [bank, flashDraft]);
+  const banks = activeTarget?.vendor === 'HPMicro' ? targetProfile(activeTarget.id).xpiBanks : undefined;
+  const primary = banks?.find(b => b.name === 'xpi0');
+  const hybrid = banks?.find(b => b.name === 'xpi0_hybrid');
+  const secondary = hybrid ?? banks?.find(b => b.name === 'xpi1');
+  const configurable = primary && (activeTarget?.category === 'chip' || secondary);
+  const targetId = activeTarget?.id ?? '';
+  const saved = xpiFlashOverrides[targetId] ?? {};
+  const editing = edit?.target === targetId ? edit : undefined;
+  const selection = saved.enabled ?? defaultXpiWindows(banks);
+  const enabled = editing?.enabled ?? {
+    xpi0: !secondary || selection === 'both' || selection === 'xpi0',
+    xpi1: !!secondary && (selection === 'both' || selection === secondary.name),
+  };
+  const controller = editing?.controller ?? (enabled.xpi0 ? 'xpi0' : 'xpi1');
+  const bank = controller === 'xpi1' ? secondary : primary;
+  const draftFor = (name: Controller, config: XpiBankConfig) =>
+    editing?.drafts[hybrid ? 'xpi0' : name] ?? initialFlashDraft(config, saved[hybrid ? 'xpi0' : name]);
+  const flashDraft = bank && draftFor(controller, bank);
+  const selectController = (name: Controller, draft?: XpiFlashDraft) => {
+    setEdit({ target: targetId, controller: name, enabled,
+      drafts: draft ? { ...editing?.drafts, [hybrid ? 'xpi0' : name]: draft } : editing?.drafts ?? {} });
+    setFlashError(null);
+  };
 
   const confirm = (target: CatalogTarget | null = activeTarget) => {
     if (!target) return;
-    if (target.category === 'chip' && target.vendor === 'HPMicro' && bank && flashDraft) {
-      const parsed0 = parseHexU32(flashDraft.opt0);
-      const parsed1 = flashDraft.header === 0xfcf90002 ? parseHexU32(flashDraft.opt1) : 0;
-      if (parsed0 === null || parsed1 === null) {
-        setFlashError(tr('请输入有效的 32 位十六进制值'));
-        return;
+    if (configurable && target.id === targetId) {
+      if (!enabled.xpi0 && !enabled.xpi1) return;
+      const options: HpmXpiOverrides = {
+        enabled: enabled.xpi0 ? (enabled.xpi1 ? 'both' : 'xpi0') : hybrid ? 'xpi0_hybrid' : 'xpi1',
+      };
+      for (const name of ['xpi0', 'xpi1'] as const) {
+        const config = name === 'xpi0' ? primary : secondary;
+        if (hybrid && name === 'xpi1') continue;
+        if (!config) continue;
+        const draft = draftFor(name, config);
+        const opt0 = parseHexU32(draft.opt0);
+        const opt1 = draft.header === 0xfcf90002 ? parseHexU32(draft.opt1) : 0;
+        if (opt0 === null || opt1 === null) {
+          selectController(hybrid ? controller : name);
+          setFlashError(name.toUpperCase() + ' · ' + tr('请输入有效的 32 位十六进制值'));
+          return;
+        }
+        if (isCustomFlash(config, draft)) options[name] = { header: draft.header, opt0, opt1 };
       }
-      if (flashDraft.header === bank.header && parsed0 === bank.opt0 && parsed1 === bank.opt1) {
-        setXpiFlashOptions(target.id, null);
-      } else {
-        setXpiFlashOptions(target.id, { header: flashDraft.header, opt0: parsed0, opt1: parsed1 });
-      }
+      setXpiFlashOptions(target.id, options);
     }
     onSelect(target.id);
     onDismiss();
-  };
-
-  const resetFlashToDefault = () => {
-    if (!bank) return;
-    setFlashDraft({
-      header: bank.header === 0xfcf90002 ? 0xfcf90002 : 0xfcf90001,
-      opt0: hexShort(bank.opt0),
-      opt1: bank.header === 0xfcf90002 ? hexShort(bank.opt1) : '0x0',
-    });
-    setFlashError(null);
   };
 
   if (showPacks) {
@@ -363,23 +370,69 @@ export function TargetSelectorDialog({
           )}
         </div>
 
-        {/* Level 4 (HPMicro Chip mode): XPI Flash Parameters */}
-        {activeTarget?.category === 'chip' && activeTarget.vendor === 'HPMicro' && bank && flashDraft && (
+        {configurable && bank && flashDraft && (
           <HpmXpiFlashConfig
+            key={targetId}
             bank={bank}
             draft={flashDraft}
-            isCustom={isCustomFlash}
-            error={flashError}
-            onChange={(next) => {
-              setFlashDraft(next);
-              setFlashError(null);
-            }}
-            onReset={resetFlashToDefault}
+            isCustom={isCustomFlash(bank, flashDraft)}
+            error={editing ? flashError : null}
+            onChange={next => selectController(controller, next)}
+            onReset={() => selectController(controller, initialFlashDraft(bank))}
+            enabled={enabled[controller]}
+            controllers={secondary && primary && (
+              <div className="grid grid-cols-2 gap-2 px-3 pt-2.5" role="group" aria-label="XPI">
+                {(['xpi0', 'xpi1'] as const).map(name => {
+                  const config = name === 'xpi0' ? primary : secondary;
+                  const selected = name === controller;
+                  const custom = isCustomFlash(config, draftFor(name, config));
+                  return (
+                    <div key={name}
+                      className={`flex items-center gap-1 rounded border px-2 text-xs transition-colors ${selected
+                        ? 'bg-oz-accent-soft border-oz-accent text-oz-accent-text'
+                        : 'bg-oz-canvas border-oz-border text-oz-muted hover:bg-oz-hover'}`}>
+                      <label className="flex p-1 cursor-pointer">
+                        <input type="checkbox" data-xpi-enable={config.name} className="size-3.5 cursor-pointer accent-oz-accent"
+                          aria-label={en ? 'Enable ' + xpiWindowLabel(config.name) : '启用 ' + xpiWindowLabel(config.name)}
+                          checked={enabled[name]}
+                          onChange={event => {
+                            const checked = event.target.checked;
+                            const next = { ...enabled, [name]: checked };
+                            const other = name === 'xpi0' ? 'xpi1' : 'xpi0';
+                            setEdit({ target: targetId, enabled: next, drafts: editing?.drafts ?? {},
+                              controller: checked || !next[other] ? name : other });
+                            setFlashError(null);
+                          }} />
+                      </label>
+                      <button type="button" data-xpi-bank={config.name} aria-pressed={selected}
+                        onClick={() => selectController(name)}
+                        className="flex flex-1 items-center gap-2 py-2 pr-1">
+                        <span className="font-semibold">{xpiWindowLabel(config.name)}</span>
+                        <span className="font-mono text-[11px]">{hex32(config.flashBase)}</span>
+                        <span className="ml-auto text-[11px]">{!enabled[name] ? (en ? 'Disabled' : '未启用')
+                          : custom ? tr('自定义参数') : tr('默认参数')}</span>
+                      </button>
+                    </div>
+                  );
+                })}
+                {hybrid && (
+                  <p className="col-span-2 text-[11px] text-oz-secondary">
+                    {en ? 'Both windows share XPI0 settings. Use only one window per image.'
+                      : '两个地址窗口共享 XPI0 参数。每次烧录的镜像只能使用其中一个窗口。'}
+                  </p>
+                )}
+                {!enabled.xpi0 && !enabled.xpi1 && (
+                  <p role="alert" className="col-span-2 text-[11px] text-oz-danger-text">
+                    {en ? 'Select at least one XPI window.' : '请至少勾选一个 XPI 地址窗口。'}
+                  </p>
+                )}
+              </div>
+            )}
           />
         )}
 
         {/* Board summary strip */}
-        {activeTarget?.category === 'board' && bank && (
+        {activeTarget?.category === 'board' && !configurable && bank && (
           <div className="bg-oz-panel border border-oz-border rounded px-3 py-2 space-y-1 text-[11px]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-oz-text font-medium">
@@ -419,7 +472,7 @@ export function TargetSelectorDialog({
             <Button variant="ghost" onClick={onDismiss}>
               {tr('取消')}
             </Button>
-            <Button variant="accent" disabled={!activeTarget} onClick={() => confirm()}>
+            <Button variant="accent" disabled={!activeTarget || (!enabled.xpi0 && !enabled.xpi1)} onClick={() => confirm()}>
               {tr('确认选择')}
             </Button>
           </div>
@@ -447,12 +500,9 @@ export function TargetPicker({
   const [open, setOpen] = useState(false);
   const current = supportedTarget(value);
   const banks = current ? targetProfile(current.id).xpiBanks : undefined;
-  const bank = banks?.[0];
-  const secondary = banks?.find(b => b.name === 'xpi1');
-  const override = useSessionStore((s) => (current ? s.xpiFlashOverrides[current.id] : undefined));
-  const effHeader = override?.header ?? bank?.header;
-  const effOpt0 = override?.opt0 ?? bank?.opt0;
-  const effOpt1 = effHeader === 0xfcf90002 ? (override?.opt1 ?? bank?.opt1 ?? 0) : 0;
+  const saved = useSessionStore(s => s.xpiFlashOverrides);
+  const overrides = saved[current?.id ?? ''] ?? {};
+  const dual = banks?.length === 2;
 
   return (
     <>
@@ -478,22 +528,26 @@ export function TargetPicker({
                   ISA · {current.coreArch}
                 </div>
               )}
-              {current.vendor === 'HPMicro' && bank && effHeader !== undefined && effOpt0 !== undefined && (
-                <div className="flex flex-wrap items-center gap-2 text-[11px] text-oz-muted">
-                  <span className="text-oz-secondary">
-                    {formatXpiSummary(effHeader, effOpt0, effOpt1, en)}
-                  </span>
-                  <span className="font-mono text-oz-faint">
-                    ({bank.name.toUpperCase()} · {hex32(effHeader)} / {hexShort(effOpt0)} / {hexShort(effOpt1)})
-                  </span>
-                  {current.category === 'chip' && override && <Badge tone="accent">{tr('自定义参数')}</Badge>}
-                  {secondary && (
+              {current.vendor === 'HPMicro' && banks?.map(bank => {
+                if (bank.name !== 'xpi0' && bank.name !== 'xpi1' && bank.name !== 'xpi0_hybrid') return null;
+                const selected = overrides.enabled ?? defaultXpiWindows(banks);
+                if (dual && selected !== 'both' && selected !== bank.name) return null;
+                const override = overrides[bank.name === 'xpi0_hybrid' ? 'xpi0' : bank.name];
+                const { header, opt0, opt1 } = override ?? bank;
+                return (
+                  <div key={bank.name} className="flex flex-wrap items-center gap-2 text-[11px] text-oz-muted">
                     <span className="font-mono">
-                      XPI1 · {hex32(secondary.flashBase)} · {en ? 'Probe when used' : '按需探测'}
+                      {xpiWindowLabel(bank.name)} · {hex32(bank.flashBase)}
+                      {dual && (en ? ' · Probe when used' : ' · 按需探测')}
                     </span>
-                  )}
-                </div>
-              )}
+                    <span className="text-oz-secondary">{formatXpiSummary(header, opt0, opt1, en)}</span>
+                    <span className="font-mono text-oz-faint">
+                      {hex32(header)} / {hexShort(opt0)} / {hexShort(opt1)}
+                    </span>
+                    {override && <Badge tone="accent">{tr('自定义参数')}</Badge>}
+                  </div>
+                );
+              })}
             </>
           ) : (
             <span className="text-oz-muted">{tr('尚未选择目标设备')}</span>

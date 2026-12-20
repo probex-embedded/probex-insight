@@ -10,7 +10,8 @@ const hpmGdbFlashBoards = new Set<string>(
     .filter(({ flashSizeKB, xpiBanks }) => {
       if (!flashSizeKB) return false;
       if (xpiBanks.length === 1) return part.cores === 1;
-      return xpiBanks.length === 2 && xpiBanks[0]!.controllerBase !== xpiBanks[1]!.controllerBase;
+      return xpiBanks.length === 2 && (xpiBanks[0]!.controllerBase !== xpiBanks[1]!.controllerBase ||
+        (part.cores === 1 && xpiBanks[1]!.name === 'xpi0_hybrid'));
     })
     .map(board => board.id)),
 );

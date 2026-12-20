@@ -21,7 +21,7 @@ import { getThemeById, THEMES } from '../src/theme/themes';
 import { translate, MessageKey } from '../src/i18n';
 import { telemetryBus } from '../src/services/telemetryBus';
 import { computeActiveSourceFiles, computeDownloadPlan, useFirmwareStore } from '../src/stores/useFirmwareStore';
-import { computeCoreSlots, useSessionStore } from '../src/stores/useSessionStore';
+import { computeCoreSlots, useSessionStore, loadXpiOptions } from '../src/stores/useSessionStore';
 import { emptyElf } from '../src/engine/workbenchSnapshot';
 import type { ParsedElfImage, SourceFile } from '../src/types/debugger';
 
@@ -1357,10 +1357,32 @@ test('HPMicro product catalog separates part capabilities from board wiring and 
   assert.equal(targetProfile('hpm5e00evk').xpiBanks?.length,2);
   assert.equal(computeCoreSlots('RISCV_RV32','hpm6750evk2').length,2);
   assert.equal(computeCoreSlots('RISCV_RV32','hpm6e00evk').length,2);
-  useSessionStore.getState().setXpiFlashOptions('hpm6750', { header: 0xfcf90002, opt0: 5, opt1: 0x100 });
-  assert.deepEqual(useSessionStore.getState().xpiFlashOverrides['hpm6750'], { header: 0xfcf90002, opt0: 5, opt1: 0x100 });
-  useSessionStore.getState().setXpiFlashOptions('hpm6750', null);
-  assert.equal(useSessionStore.getState().xpiFlashOverrides['hpm6750'], undefined);
+});
+
+test('XPI settings keep legacy primary values, validate both before saving and reset independently', () => {
+  const id = 'hpm6750xvmx';
+  const xpi0 = { header: 0xfcf90002 as const, opt0: 5, opt1: 0x100 };
+  const xpi1 = { header: 0xfcf90001 as const, opt0: 4, opt1: 0 };
+  const save = useSessionStore.getState().setXpiFlashOptions;
+  const read = () => useSessionStore.getState().xpiFlashOverrides[id];
+  assert.deepEqual(loadXpiOptions(null, JSON.stringify({ [id]: xpi0 })), { [id]: { xpi0 } });
+  const damaged = loadXpiOptions(JSON.stringify({
+    [id]: { enabled: 'xpi1', xpi1: { ...xpi1, opt0: -1 } },
+    hpm5e00evk: { enabled: 'xpi1' },
+    hpm6300evk: { enabled: 'xpi1', xpi1 },
+  }));
+  assert.deepEqual(damaged[id], { enabled: 'none' });
+  assert.deepEqual(damaged.hpm5e00evk, { enabled: 'none' });
+  assert.deepEqual(damaged.hpm6300evk, { enabled: 'xpi1', xpi1 });
+  assert.throws(() => save(id, { enabled: 'xpi0_hybrid' }), /Invalid XPI/);
+  save(id, { xpi0, xpi1 });
+  assert.deepEqual(read(), { xpi0, xpi1 });
+  assert.throws(() => save(id, { xpi1: { ...xpi1, opt0: -1 } }), /option0/);
+  assert.deepEqual(read(), { xpi0, xpi1 });
+  save(id, { enabled: 'xpi1', xpi1 });
+  assert.deepEqual(read(), { enabled: 'xpi1', xpi1 });
+  save(id, {});
+  assert.equal(read(), undefined);
 });
 
 test('unsupported platforms cannot enter via saved selection, raw transport or an incompatible ELF', () => {
@@ -1422,6 +1444,54 @@ test('disconnected workbench rejects execution and download without changing the
     }
   } finally {
     ui.setErrorBanner(ui.errorBanner);
+  }
+});
+
+test('XPI preview and confirmation follow the selected windows and option words', async () => {
+  const { useFirmwareStore, useUiStore } = await import('../src/stores');
+  const { programCurrentElf } = await import('../src/controllers/probeSessionController');
+  const elf = buildRiscvRv32gcbDemoElf();
+  elf.header.phNum = 1;
+  const ph = { ...elf.programHeaders[0]!, type: 1, filesz: 4, memsz: 4, paddr: 0x90000000 };
+  elf.programHeaders = [ph];
+  const id = 'hpm6750evk';
+  const plan = (chip: string, enabled?: 'xpi0' | 'xpi1' | 'both' | 'xpi0_hybrid') =>
+    computeDownloadPlan(elf, chip, false, false, null, { enabled });
+  assert.match(plan(id)?.error ?? '', /XPI1 未启用/);
+  assert.equal(plan(id, 'xpi1')?.kind, 'flash_xip');
+  ph.paddr = 0xb0000000;
+  assert.equal(plan('hpm5e00evk')?.kind, 'flash_xip');
+  assert.match(plan('hpm5e00evk', 'xpi0')?.error ?? '', /Hybrid/);
+  ph.paddr = 0x80000000;
+  assert.match(plan('hpm5e00evk', 'xpi0_hybrid')?.error ?? '', /XPI0 未启用/);
+  assert.match(plan('hpm5100evk', 'xpi1')?.error ?? '', /Invalid XPI/);
+  const original = telemetryBus.probexClient;
+  const session = useSessionStore.getState();
+  const fw = useFirmwareStore.getState();
+  const ui = useUiStore.getState();
+  try {
+    telemetryBus.probexClient = {
+      isConnected: () => true, getSession: () => ({ activeTransport: {} }),
+    } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+    useFirmwareStore.setState({ elf, diskElfPending: false, importFailed: false, isParsingElf: false, offlineCrashDump: null });
+    useSessionStore.setState({ selectedChipId: id, xpiFlashOverrides: {} });
+    await programCurrentElf(true, true);
+    const first = useUiStore.getState().confirmDownload;
+    assert.equal(first?.kind, 'flash_xip');
+    const updated = { enabled: 'both' as const, xpi0: { header: 0xfcf90001 as const, opt0: 4, opt1: 0 } };
+    useSessionStore.setState({ xpiFlashOverrides: { [id]: updated } });
+    await programCurrentElf(true, true, true);
+    assert.equal(useUiStore.getState().confirmDownload?.xpiOverrides, updated);
+    assert.notEqual(useUiStore.getState().confirmDownload, first);
+    useSessionStore.setState({ xpiFlashOverrides: { [id]: { enabled: 'xpi1' } } });
+    await programCurrentElf(true, true, true);
+    assert.equal(useUiStore.getState().confirmDownload, null);
+    assert.match(useUiStore.getState().errorBanner ?? '', /XPI0 未启用/);
+  } finally {
+    telemetryBus.probexClient = original;
+    useSessionStore.setState(session);
+    useFirmwareStore.setState(fw);
+    useUiStore.setState(ui);
   }
 });
 

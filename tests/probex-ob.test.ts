@@ -14,7 +14,7 @@ import {
   ProbeXRiscvOp, ProbeXTunnel, rv32TriggerArgs, rv32RemovalArgs, rv32StepPastArgs, parseRv32StepPast,
 } from '../src/engine/probexProtocol';
 import { extractElfFlashSegments, programAndVerifyTarget, massEraseTargetChip } from '../src/engine/flashProgrammer';
-import { checkBytes, hpmImageKind, hpmSectors, normalizeXpiFlashOptions, overlaySector, programHpmXpi, resolveXpiBank, SECTOR_SIZE, verifiedHpmLoader, XPI_BASE, XPI_SIZE, XpiExecutionUnknown, type HpmXpiFlashOptions } from '../src/engine/hpmXpiLoader';
+import { checkBytes, hpmImageKind, hpmSectors, normalizeXpiFlashOptions, overlaySector, programHpmXpi, resolveXpiBank, SECTOR_SIZE, verifiedHpmLoader, XPI_BASE, XPI_SIZE, XpiExecutionUnknown, type HpmXpiOverrides } from '../src/engine/hpmXpiLoader';
 
 const bytes = (hex: string) => new Uint8Array(Buffer.from(hex.replaceAll(' ', ''), 'hex'));
 const callbacks = { onWireLog() {}, onSessionUpdate() {}, onMetricsDelta() {}, onDisconnected() {}, onPeriodicBatch() {} };
@@ -259,7 +259,7 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
     probedPageSize?: number;
     probedSectorSize?: number;
     progbufMethod?: boolean;
-    xpiOverride?: HpmXpiFlashOptions;
+    xpiOverrides?: HpmXpiOverrides;
   }) {
     const bank = resolveXpiBank(options.targetId, [options.segments[0]!]);
     const pageSize = options.probedPageSize ?? 256;
@@ -364,7 +364,7 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
       },
     } as unknown as ProbeXSessionClient;
 
-    const changed = await programHpmXpi(client, options.segments, () => {}, loader, options.xpiOverride);
+    const changed = await programHpmXpi(client, options.segments, () => {}, loader, options.xpiOverrides);
     return { bank, changed, initArgs, calls, progbufReads, progbufWrites, memReads, memWrites, sbaReads };
   }
 
@@ -388,8 +388,12 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
   } });
   try {
     const options = { targetId: 'hpm6300evk', segments: dual, probedTotalSize: 0x1000000,
-      xpiOverride: { header: 0xfcf90002 as const, opt0: 5, opt1: 0x100 } };
+      xpiOverrides: { enabled: 'both' as const, xpi0: { header: 0xfcf90002 as const, opt0: 5, opt1: 0x100 } } };
     const erases: number[] = [];
+    await assert.rejects(runUnifiedFlash({ ...options, erases, xpiOverrides: {} }), /XPI1 未启用/);
+    await assert.rejects(runUnifiedFlash({ ...options, erases, xpiOverrides: { enabled: 'xpi1' } }), /XPI0 未启用/);
+    await assert.rejects(runUnifiedFlash({ ...options, erases, segments: [dual[0]!], xpiOverrides: {} }), /XPI1 未启用/);
+    assert.deepEqual(erases, []);
     await assert.rejects(runUnifiedFlash({ ...options, erases, secondarySize: 4096 }), /exceeds probed/);
     assert.deepEqual(erases, []);
     const result = await runUnifiedFlash({ ...options, erases });
@@ -403,6 +407,17 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
     const only = await runUnifiedFlash({ ...options, segments: [dual[0]!] });
     assert.deepEqual(only.initArgs, secondary);
     assert.equal(only.calls.filter(c => c.pc === 0).length, 1);
+    const xpi1 = { header: 0xfcf90002 as const, opt0: 4, opt1: 0x10e };
+    const custom = [0x90000000, xpi1.header, 4, 0x10e, 0xf3044000];
+    const both = await runUnifiedFlash({ ...options, xpiOverrides: { ...options.xpiOverrides, xpi1 } });
+    assert.deepEqual(both.calls.filter(c => c.pc === 0).map(c => [c.a0, c.a1, c.a2, c.a3, c.a4]),
+      [primary, custom, primary, custom]);
+    const single = await runUnifiedFlash({ ...options, segments: [dual[0]!], xpiOverrides: { enabled: 'xpi1', xpi1 } });
+    assert.deepEqual(single.initArgs, custom);
+    const rejected: number[] = [];
+    await assert.rejects(runUnifiedFlash({ ...options, erases: rejected,
+      xpiOverrides: { enabled: 'both', xpi1: { ...xpi1, opt1: -1 } } }), /option1/);
+    assert.deepEqual(rejected, []);
   } finally {
     if (native) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', native);
     else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
@@ -439,6 +454,22 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
     segments: [{ address: 0xb0000100, name: 'hybrid', data: bytes('01020304') }],
     probedTotalSize: 4 * 1024 * 1024,
   });
+  const hybrid = { address: 0xb0000100, name: 'hybrid', data: bytes('01020304') };
+  const normal = { ...hybrid, address: 0x80000100 };
+  const shared = { header: 0xfcf90001 as const, opt0: 4, opt1: 0 };
+  for (const targetId of ['hpm5e00evk', 'hpm5e31xgnx']) {
+    const args = { targetId, probedTotalSize: 4 * 1024 * 1024, erases: [] as number[] };
+    await assert.rejects(runUnifiedFlash({ ...args, segments: [hybrid, normal] }), /mixed/);
+    await assert.rejects(runUnifiedFlash({ ...args, segments: [hybrid],
+      xpiOverrides: { xpi1: { header: 0xfcf90001, opt0: 5, opt1: 0 } } }), /secondary options/);
+    await assert.rejects(runUnifiedFlash({ ...args, segments: [hybrid], xpiOverrides: { enabled: 'xpi0' } }), /Hybrid/);
+    await assert.rejects(runUnifiedFlash({ ...args, segments: [normal], xpiOverrides: { enabled: 'xpi0_hybrid' } }), /XPI0/);
+    assert.deepEqual(args.erases, []);
+    for (const segment of [normal, hybrid]) {
+      const result = await runUnifiedFlash({ ...args, segments: [segment], xpiOverrides: { xpi0: shared } });
+      assert.deepEqual(result.initArgs, [segment.address - 0x100, shared.header, 4, 0, 0xf3000000]);
+    }
+  }
   assert.equal(evk5e.changed, 1);
   assert.deepEqual(evk5e.initArgs, [0xb0000000, 0xfcf90002, 5, 0x1000, 0xf3000000]);
 
@@ -464,7 +495,7 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
     targetId: 'hpm6750',
     segments: [{ address: 0x80000000, name: 'custom-chb', data: bytes('cafebabe') }],
     probedTotalSize: 8 * 1024 * 1024,
-    xpiOverride: { header: 0xfcf90002, opt0: 5, opt1: 0x100 },
+    xpiOverrides: { xpi0: { header: 0xfcf90002, opt0: 5, opt1: 0x100 } },
   });
   assert.equal(custom6750.changed, 1);
   assert.deepEqual(custom6750.initArgs, [0x80000000, 0xfcf90002, 5, 0x100, 0xf3040000]);

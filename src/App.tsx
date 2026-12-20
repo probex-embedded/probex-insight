@@ -76,6 +76,7 @@ export default function App() {
     setOfflineCrashDump: s.setOfflineCrashDump,
   })));
   const sess = useSessionStore(useShallow(s => ({
+    xpiOverrides: s.xpiFlashOverrides[s.selectedChipId],
     selectedChipId: s.selectedChipId, probexSession: s.probexSession, isFlashing: s.isFlashing,
     hostEnvironment: s.probe.hostEnvironment, connectionStatus: s.probe.status,
     discoveredProbes: s.discoveredProbes, selectedProbeSerial: s.selectedProbeSerial,
@@ -101,9 +102,10 @@ export default function App() {
         sess.selectedChipId,
         fw.importFailed,
         fw.isParsingElf,
-        fw.offlineCrashDump
+        fw.offlineCrashDump,
+        sess.xpiOverrides
       ),
-    [fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump]
+    [fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump, sess.xpiOverrides]
   );
 
   const offline = !!sess.selectedProbeSerial && !sess.probexSession &&
@@ -289,6 +291,7 @@ export default function App() {
       <McpActivity />
       {/* Contextual Status & Confirmation Banners */}
       {confirmation && confirmation.chip === sess.selectedChipId &&
+        (confirmation.kind !== 'flash_xip' || confirmation.xpiOverrides === sess.xpiOverrides) &&
         (external || (downloadPlan?.segments && confirmation.kind === downloadPlan.kind)) && (
         <Banner
           tone="warning"

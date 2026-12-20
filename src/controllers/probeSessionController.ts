@@ -764,10 +764,12 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     ui.setErrorBanner('DFP download session changed');
     return;
   }
+  const xpiOverrides = sess.xpiFlashOverrides[sess.selectedChipId];
   const downloadPlan = external
     ? { segments: external.segments, kind: ui.confirmDownload?.kind, main: undefined, error: undefined }
-    : computeDownloadPlan(fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump);
+    : computeDownloadPlan(fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump, xpiOverrides);
   if (sess.isFlashing || fw.isParsingElf || !downloadPlan?.segments) {
+    if (confirmed && ui.confirmDownload?.kind === 'flash_xip') ui.setConfirmDownload(null);
     ui.setErrorBanner(downloadPlan?.error ?? '请先成功加载 ELF');
     return;
   }
@@ -970,9 +972,10 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   if (
     downloadPlan.kind === 'flash_xip' &&
     (!confirmed || ui.confirmDownload?.client !== client || ui.confirmDownload.elf !== fw.elf ||
-      ui.confirmDownload.chip !== sess.selectedChipId || ui.confirmDownload.kind !== downloadPlan.kind)
+      ui.confirmDownload.chip !== sess.selectedChipId || ui.confirmDownload.kind !== downloadPlan.kind ||
+      ui.confirmDownload.xpiOverrides !== xpiOverrides)
   ) {
-    ui.setConfirmDownload({ elf: fw.elf, client, chip: sess.selectedChipId, kind: downloadPlan.kind });
+    ui.setConfirmDownload({ elf: fw.elf, client, chip: sess.selectedChipId, kind: downloadPlan.kind, xpiOverrides });
     return;
   }
 
@@ -1000,15 +1003,11 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     dbg.setSamples([]);
     dbg.setRttLogs([]);
 
-    const xpiOverride =
-      findChipById(chipId)?.category === 'chip'
-        ? useSessionStore.getState().xpiFlashOverrides[chipId]
-        : undefined;
     const result = await programAndVerifyTarget(client, segments, {
       entryPoint: targetElf.header.entryPoint,
       flm,
       chipId,
-      xpiOverride,
+      xpiOverrides,
       verify: effectiveVerify,
       resetAfter: effectiveReset,
       onProgress: (p) => useSessionStore.getState().setFlashProgress(p),
@@ -1043,7 +1042,7 @@ export async function flashExternalFile(
     useUiStore.getState().setErrorBanner('请先连接 ProbeX 并 Attach 调试接口后再执行烧录。');
     return;
   }
-  const { selectedChipId } = useSessionStore.getState();
+  const { selectedChipId, xpiFlashOverrides } = useSessionStore.getState();
   const { loadedFlm } = useFirmwareStore.getState();
 
   const readFile = async () => {
@@ -1077,14 +1076,10 @@ export async function flashExternalFile(
   }
   return withProgrammingLease(client, async () => {
     const segments = await readFile();
-    const xpiOverride =
-      findChipById(selectedChipId)?.category === 'chip'
-        ? useSessionStore.getState().xpiFlashOverrides[selectedChipId]
-        : undefined;
     const res = await programAndVerifyTarget(client, segments, {
       flm: loadedFlm,
       chipId: selectedChipId,
-      xpiOverride,
+      xpiOverrides: xpiFlashOverrides[selectedChipId],
       verify,
       resetAfter,
       onProgress: (p) => useSessionStore.getState().setFlashProgress(p),
@@ -1260,9 +1255,14 @@ export function toggleGdbServer(port: number, allowFlash = false): void {
         );
     } else {
       const currentCore = telemetryBus.probexClient?.getActiveCoreIndex() ?? -1;
+      const overrides = state.xpiFlashOverrides[state.selectedChipId] ?? {};
+      if (allowFlash && overrides.enabled === 'none') {
+        useUiStore.getState().setErrorBanner('请重新选择并保存 XPI Flash 地址窗口。');
+        return;
+      }
       const flash = allowFlash && arch === 'RISCV_RV32' &&
         deviceCapabilities(state.selectedChipId, state.probexSession, currentCore).gdbFlash
-        ? { board: state.selectedChipId, options: state.xpiFlashOverrides[state.selectedChipId] }
+        ? { board: state.selectedChipId, options: overrides.xpi0, secondaryOptions: overrides.xpi1, enabled: overrides.enabled }
         : undefined;
       if (allowFlash && !flash) {
         useUiStore.getState().setErrorBanner('GDB Flash requires a supported HPM board with SBA, Program Buffer and FENCE.I.');

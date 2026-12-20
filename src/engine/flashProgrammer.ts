@@ -14,7 +14,7 @@ import { targetProfile } from './targetProfile';
 import { ParsedElfImage } from '../types/debugger';
 import { parseElfBinary } from './elfParser';
 import { ProbeXSessionClient } from './probexClient';
-import { hpmImageKind, loadHpmRam, programHpmXpi, type HpmXpiFlashOptions } from './hpmXpiLoader';
+import { hpmImageKind, loadHpmRam, programHpmXpi, type HpmXpiOverrides } from './hpmXpiLoader';
 import { fetchStm32F1Algorithm, planStm32F1Program, verifyStm32F103ZET6Identity } from './stm32f1Loader';
 
 export interface FlashSegment {
@@ -785,7 +785,7 @@ export async function programAndVerifyTarget(
     forceFlmExecution?: boolean;
     entryPoint?: number;
     hpmLoader?: Uint8Array;
-    xpiOverride?: HpmXpiFlashOptions;
+    xpiOverrides?: HpmXpiOverrides;
     beforeXpiErase?: (address: number) => void;
     onProgress: (p: FlashProgress) => void;
   }
@@ -817,7 +817,7 @@ export async function programAndVerifyTarget(
       const changed = await programHpmXpi(client, segments, (stage, i, count, address) => {
         if (stage === 'erase') options.beforeXpiErase?.(address);
         update(stage, Math.floor(95 * i / count), `XPI NOR · ${stage} @ 0x${address.toString(16)}`);
-      }, options.hpmLoader, options.xpiOverride);
+      }, options.hpmLoader, options.xpiOverrides);
       if (options.resetAfter) await client.resetHalt();
       detail = `XPI NOR · 已更新 ${changed} 个扇区`;
     }
