@@ -2,13 +2,15 @@
 
 ## Built-in Flash algorithms
 
-The Desktop and WebUI **Cortex-M / DFP…** picker uses the same Rust catalog. The current bundle exposes **4,841 device and processor records** with **5,333 Flash bank entries**. A multicore part can have several records. Of these records, 3,887 include a setup script and 954 use an algorithm without a script. These targets have model coverage. Hardware qualification is pending.
+The Desktop and WebUI **Cortex-M / DFP…** picker uses the same Rust catalog. The current bundle exposes **6,814 device and processor records** with **7,707 Flash bank entries**. A multicore part can have several records. Of these records, 3,887 include a setup script and 2,927 use an algorithm without a script. These targets have model coverage. Hardware qualification is pending.
 
 - Search by vendor, family, part, core, processor or AP. Select the processor that will program the device. For optional TrustZone, specify the current security state.
-- Of the 355 records with multiple bank entries, 54 offer **Auto by address** for distinct regions on the selected AP and security view. In 145 records two or more algorithms share a start address. Choose the board-specific algorithm by name and base address when the board determines the storage device.
+- Of the 756 records with multiple bank entries, 54 offer **Auto by address** for distinct regions on the selected AP and security view. In 145 records two or more algorithms share a start address. Choose the board-specific algorithm by name and base address when the board determines the storage device.
 - A manual selection locks all writes to one bank. Automatic selection splits ELF, Intel HEX or BIN data at adjacent bank boundaries. Sparse segments may skip gaps. A segment spanning a hole, conflicting algorithms or multiple aliases of the same storage fails preflight. Check the BIN base address and all destination ranges before confirming.
 - The native and Wasm engines check the target identity, bank, ownership and image ranges. The regression suite plans a four-byte write for each bank and advertised security state. It compares simulated native and browser programming for GD32F303RC and STM32F407VG, including verification and cleanup. See [WebUI setup and parity tests](web-parity.md).
 - Desktop also supports importing an external pack. The existing STM32F103ZET6 profile remains available separately.
+
+See the [229-pack review](dfp-229-review.md) and [algorithm notices](../public/dfp-flash-NOTICE.txt) for the 1,514 entries added in batches 05–08. ADuCM410.FLM is licensed solely for use with processors manufactured by or for ADI.
 
 ## Multi-region programming
 

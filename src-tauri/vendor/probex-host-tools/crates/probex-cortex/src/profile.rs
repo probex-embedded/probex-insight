@@ -526,6 +526,157 @@ mod tests {
     const GD32_NS_BASE: u32 = 0x0800_0000;
     const GD32_SECURE_BASE: u32 = 0x0c00_0000;
 
+    const HT32_PACK: &str = "https://www.holtek.com.tw/pack/Holtek.HT32_DFP.1.0.81.pack";
+
+    const M23_PACK: &str = "https://github.com/OpenNuvoton/cmsis-packs/raw/master/Nuvoton_DFP/Nuvoton.NuMicroM23_DFP.1.0.9.pack";
+
+    #[test]
+    fn unapproved_dfps_remain_inventory_only() {
+        let catalog = Catalog::bundled_shared();
+        for (url, vendor, count) in [(HT32_PACK, "Holtek", 512), (M23_PACK, "Nuvoton", 177)] {
+            let entries: Vec<_> = catalog
+                .devices
+                .iter()
+                .filter(|d| d.pack_url.as_deref() == Some(url))
+                .collect();
+            assert_eq!(entries.len(), count);
+            assert!(entries
+                .iter()
+                .all(|d| d.vendor == vendor && d.banks.is_empty()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local Nuvoton.NuMicroM23_DFP.1.0.9.pack"]
+    fn numicro_m23_external_aprom_boundaries() {
+        let path = PathBuf::from(std::env::var_os("NUMICRO_M23_PACK").unwrap());
+        let catalog = std::sync::Arc::new(Catalog::open(&path).unwrap());
+        let bundled = Catalog::bundled_shared();
+        let mut expected: std::collections::HashSet<_> = bundled
+            .devices
+            .iter()
+            .filter(|d| d.pack_url.as_deref() == Some(M23_PACK))
+            .map(|d| (&d.vendor, &d.name, &d.core, &d.processor, d.ap))
+            .collect();
+        assert_eq!(expected.len(), 177);
+        let mut loaders = std::collections::HashSet::new();
+        let mut total = 0;
+        for (index, d) in catalog.devices.iter().enumerate() {
+            assert!(expected.remove(&(&d.vendor, &d.name, &d.core, &d.processor, d.ap)));
+            let profile = Profile {
+                catalog: catalog.clone(),
+                index,
+            };
+            let mut settings = profile
+                .settings("offline".into(), 1_000_000, ArmLink::Swd, None, None)
+                .unwrap();
+            let mut count = 0;
+            for bank in d
+                .banks
+                .iter()
+                .filter(|b| matches!(b.start, 0 | 0x1000_0000))
+            {
+                let state = if bank.start == 0 {
+                    assert!(bank.name.contains("_AP_"));
+                    CortexSecurityState::Disabled
+                } else {
+                    assert!(bank.name.contains("_NS"));
+                    settings.security_state = Some(CortexSecurityState::Disabled);
+                    assert!(profile
+                        .flm_method(&mut settings, Some(bank.start), Some(&bank.name))
+                        .is_err());
+                    CortexSecurityState::NonSecure
+                };
+                settings.security_state = Some(state);
+                let bindings = profile
+                    .bindings(&mut settings, Some(bank.start), Some(&bank.name), None)
+                    .unwrap();
+                assert_eq!(bindings[0].physical_start, 0);
+                let end = bank.start + bank.size.unwrap();
+                let segment = |start| image::Segment {
+                    region: crate::Range::new(start, 4).unwrap(),
+                    bytes: vec![1, 2, 3, 4],
+                };
+                let image = [segment(bank.start), segment(end - 4)];
+                batch::prepare(&bindings, &image, &[], &settings)
+                    .unwrap_or_else(|e| panic!("{} {}: {e}", d.name, bank.name));
+                assert!(batch::prepare(&bindings, &[segment(end)], &[], &settings).is_err());
+                loaders.insert(&bank.name);
+                count += 1;
+            }
+            let wanted = match d.family.as_str() {
+                "M2351" => {
+                    settings.security_state = Some(CortexSecurityState::NonSecure);
+                    assert!(profile
+                        .flm_method(&mut settings, Some(0x1000_0000), None)
+                        .is_err());
+                    3
+                }
+                "M2354" => 2,
+                _ => 1,
+            };
+            assert_eq!(count, wanted, "{}", d.name);
+            total += count;
+        }
+        assert!(expected.is_empty());
+        assert_eq!((total, loaders.len()), (197, 30));
+    }
+
+    #[test]
+    #[ignore = "requires a local Holtek.HT32_DFP.1.0.81.pack"]
+    fn holtek_ht32_external_main_flash_boundaries() {
+        let path = PathBuf::from(std::env::var_os("HOLTEK_HT32_PACK").unwrap());
+        let catalog = std::sync::Arc::new(Catalog::open(&path).unwrap());
+        let bundled = Catalog::bundled_shared();
+        let mut expected: std::collections::HashSet<_> = bundled
+            .devices
+            .iter()
+            .filter(|d| d.pack_url.as_deref() == Some(HT32_PACK))
+            .map(|d| (&d.vendor, &d.name, &d.core, &d.processor, d.ap))
+            .collect();
+        assert_eq!(expected.len(), 512);
+        let mut special = 0;
+        for (index, d) in catalog.devices.iter().enumerate() {
+            assert!(expected.remove(&(&d.vendor, &d.name, &d.core, &d.processor, d.ap)));
+            let profile = Profile {
+                catalog: catalog.clone(),
+                index,
+            };
+            let mut settings = profile
+                .settings("offline".into(), 1_000_000, ArmLink::Swd, None, None)
+                .unwrap();
+            settings.security_state = Some(CortexSecurityState::Disabled);
+            let bindings = profile.bindings(&mut settings, None, None, None).unwrap();
+            assert_eq!(bindings.len(), 1, "{}", d.name);
+            let FlashMethod::Flm(_, bank) = &bindings[0].method else {
+                panic!("expected main Flash loader");
+            };
+            if d.name == "HT32F67593_28LGA" {
+                special += 1;
+                assert_eq!(bank.name, "HT32F675xx_FLASH_V2.0.FLM");
+                assert_eq!(bank.start, 0x1000_0000);
+            } else {
+                assert_eq!(bank.name, "HT32F.FLM");
+                assert_eq!(bank.start, 0);
+                assert!(d
+                    .banks
+                    .iter()
+                    .any(|b| b.name == "HT32F_OPT.FLM" && !d.auto_bank(b)));
+            }
+            let end = bank.start + bank.size.unwrap();
+            let segment = |start| image::Segment {
+                region: crate::Range::new(start, 4).unwrap(),
+                bytes: vec![1, 2, 3, 4],
+            };
+            let image = [segment(bank.start), segment(end - 4)];
+            batch::prepare(&bindings, &image, &[], &settings)
+                .unwrap_or_else(|e| panic!("{}: {e}", d.name));
+            assert!(batch::prepare(&bindings, &[segment(end)], &[], &settings).is_err());
+        }
+        assert!(expected.is_empty());
+        assert_eq!(special, 1);
+    }
+
     #[test]
     fn daemon_preserves_both_regions_and_rejects_a_locked_cross_bank_image() {
         let device = Catalog::bundled_shared();

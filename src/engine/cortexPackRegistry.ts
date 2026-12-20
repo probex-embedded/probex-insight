@@ -105,14 +105,26 @@ function persist() {
   }
 }
 
-/** Only offer automatic routing for distinct storage on one AP and security view. */
+/** A TrustZone-capable core does not imply that both security views are accessible. */
+export function bankMatchesSecurity(device: CortexCatalogDevice, bank: CortexCatalogBank, state?: CortexSecurityState) {
+  if (!state) return false;
+  return bank.securityStates?.includes(state) ?? (state === 'disabled' || device.coreProfile.trustZone !== 'optional');
+}
+
+/** Route only within the selected AP and security state. */
 export function automaticBanks(device: CortexCatalogDevice, state?: CortexSecurityState) {
   if (!state) return [];
   const banks = device.banks.filter(bank => bank.autoSelect && bank.size && !bank.jtagBypassIrBits &&
-    (!bank.securityStates || bank.securityStates.includes(state))).sort((a, b) => a.start - b.start);
+    bankMatchesSecurity(device, bank, state)).sort((a, b) => a.start - b.start);
   if (banks.length < 2) return [];
   const physical = (bank: CortexCatalogBank) => bank.physicalStart ?? bank.start;
   if (banks.some((bank, i) => i > 0 && banks[i - 1]!.start + banks[i - 1]!.size! > bank.start)) return [];
+  // Explicitly declared alternate windows may be selected individually by address.
+  // The image planner still rejects use of both aliases in the same operation.
+  if (device.coreProfile.trustZone === 'optional' && banks.every(bank =>
+    bank.securityStates?.includes(state) && physical(bank) === physical(banks[0]!) && bank.size === banks[0]!.size)) {
+    return banks;
+  }
   // A program bank can be combined with either view of a data bank.
   return banks.some(a => banks.some(b => physical(a) + a.size! <= physical(b))) ? banks : [];
 }
@@ -134,7 +146,7 @@ export function registerImportedCortexTarget(
   } else if (packId === BUILTIN_CORTEX || paths.flashBank) {
     const selected = paths.flashBank ?? (device.banks.length === 1 ? device.banks[0] : undefined);
     flashBank = device.banks.find(b => b.name === selected?.name && b.start === selected.start);
-    if (!flashBank?.size || !securityState || (flashBank.securityStates && !flashBank.securityStates.includes(securityState)))
+    if (!flashBank?.size || !securityState || !bankMatchesSecurity(device, flashBank, securityState))
       throw Error('Choose a compatible Flash algorithm and security state');
     base += ':flash-' + flashBank.start.toString(16) + ':' + encodeURIComponent(flashBank.name);
   }

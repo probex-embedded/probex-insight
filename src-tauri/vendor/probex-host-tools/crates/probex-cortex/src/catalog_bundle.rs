@@ -604,6 +604,7 @@ mod tests {
                     && name.ends_with(".hpscript")
                     && name.matches('/').count() == 3)
                 || (name.starts_with("algorithms/") && name.to_ascii_lowercase().ends_with(".flm"))
+                || (name.starts_with("algorithms/Inventory/dfp/") && name.ends_with(".xldr"))
         }));
 
         let catalog = Catalog::bundled();

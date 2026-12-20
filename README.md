@@ -83,7 +83,7 @@
 | 功能 | 浏览器 WebUSB | Desktop |
 | --- | --- | --- |
 | 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与会话管理，支持原生单步采集 |
-| Cortex-M 烧录 | 4,841 条内置器件与处理器记录，使用 WebAssembly JSPI 和 WebUSB，待实板验证 | 同一套内置算法与选择流程，另可导入 DFP，待实板验证 |
+| Cortex-M 烧录 | 6,814 条内置器件与处理器记录，使用 WebAssembly JSPI 和 WebUSB，待实板验证 | 同一套内置算法与选择流程，另可导入 DFP，待实板验证 |
 | ELF 与源码 | 手动授权源码，build:web 使用共享 Rust/WASM 索引，保留 TypeScript 回退 | 使用 object 和 gimli，支持授权目录内按需关联源码及优化变量求值 |
 | 调用栈 | WASM 共享回溯，回退模式使用基础 CFI | 原生回溯与任务上下文解析 |
 | 采集与外部工具 | 支持符合条件的 HPM RTT/SystemView，可选本机只读 GDB/MCP 快照 | 支持符合条件的 SystemView 采集、GDB 服务及本机 MCP，LAN 禁用 |
@@ -197,4 +197,5 @@ npm run build:web
 - ProbeX Insight 项目源码采用 [BSD 3-Clause License](LICENSE)。以下内置资源另附许可声明。
   - [ProbeX 目录数据许可声明](docs/PROBEX-SOLUTION-NOTICE.txt)
   - [内置 XPI Flash 加载器许可声明](public/loaders/LICENSE.txt)
+  - [Cortex-M 第 05 至 08 批算法许可及来源](public/dfp-flash-NOTICE.txt)
 - 欢迎通过 Issue 与 Pull Request 反馈问题、提交新芯片适配或参与功能开发，请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。

@@ -2415,6 +2415,14 @@ impl Catalog {
                 let data = bundle::algorithm(source, &bank.loader)?;
                 let mut loader =
                     Loader::parse(&data).map_err(|error| format!("{}: {error}", bank.loader))?;
+                // Both G5 XLDRs accept the Secure alias but export only the
+                // plain FlashDevice base. Sector offsets are relative to it.
+                if bank.is_bundled_stm32g5() && bank.ownership == FlashOwnership::Secure {
+                    if loader.flash.start != 0x0800_0000 || bank.start != 0x0c00_0000 {
+                        return Err("Unexpected STM32G5 Flash alias".into());
+                    }
+                    loader.flash.start = bank.start;
+                }
                 loader.external_flash = bank.is_external_flash();
                 return Ok(loader);
             }
@@ -3219,6 +3227,27 @@ fn parse_pdsc(
             if inventory || !banks.is_empty() || !dfp_flash.is_empty() {
                 let mut banks: Vec<_> = banks.into_values().collect();
                 banks.sort_by_key(|bank| (!bank.default, bank.start, bank.name.clone()));
+                // NuMicroM23 1.0.9 lists IROM2 without an alias attribute.
+                // The two M2351 Non-Secure loaders share the same APROM window.
+                if vendor == "Nuvoton" && matches!(family, "M2351" | "M2354") {
+                    for bank in &mut banks {
+                        if bank.start == 0x1000_0000 && bank.name == "M2351_NS_MKROM.FLM" {
+                            bank.ownership = FlashOwnership::NonSecure;
+                        }
+                    }
+                    if let Some(view) = flash_regions.iter().find(|r| r.start == 0x1000_0000) {
+                        if flash_regions
+                            .iter()
+                            .any(|r| r.start == 0 && r.size == view.size)
+                            && !flash_aliases.iter().any(|(r, _)| r.start == view.start)
+                            && banks.iter().any(|b| {
+                                b.start == view.start && b.ownership == FlashOwnership::NonSecure
+                            })
+                        {
+                            flash_aliases.push((*view, 0));
+                        }
+                    }
+                }
                 devices.push(Device {
                     vendor: vendor.to_owned(),
                     family: family.to_owned(),
@@ -3458,6 +3487,29 @@ mod tests {
     }
 
     #[test]
+    fn m2351_mkrom_and_standard_loaders_share_one_non_secure_window() {
+        let doc = parse_xml(
+            br#"<package><devices><family Dfamily="M2351" Dvendor="Nuvoton">
+            <device Dname="M2351CIAAE"><processor Dcore="Cortex-M23"/>
+            <memory id="IROM1" start="0" size="0x80000"/>
+            <memory id="IROM2" start="0x10000000" size="0x80000"/>
+            <algorithm name="Flash/M2351_AP_512.FLM" start="0" size="0x80000"/>
+            <algorithm name="Flash/M2351_NS.FLM" start="0x10000000" size="0x80000"/>
+            <algorithm name="Flash/M2351_NS_MKROM.FLM" start="0x10000000" size="0x80000"/>
+            </device></family></devices></package>"#,
+        )
+        .unwrap();
+        let dev = parse_pdsc(&doc, false, false).unwrap().remove(0);
+        assert_eq!(dev.banks.len(), 3);
+        assert_eq!(dev.banks[0].ownership, FlashOwnership::Unknown);
+        for bank in &dev.banks[1..] {
+            assert_eq!(bank.ownership, FlashOwnership::NonSecure);
+        }
+        assert_eq!(dev.physical_start(0x1007_ffff), 0x7ffff);
+        assert_eq!(dev.physical_start(0x1008_0000), 0x1008_0000);
+    }
+
+    #[test]
     fn flash_aliases_resolve_transitively_and_never_become_loader_ram() {
         let doc = parse_xml(
             br#"<package><devices><family Dfamily="Example" Dvendor="NXP">
@@ -3572,6 +3624,7 @@ mod tests {
     #[cfg(feature = "bundled-catalog")]
     #[test]
     fn every_bundled_flash_bank_has_a_usable_flashloader() {
+        use crate::programmer::CortexSecurityState;
         let catalog = Catalog::bundled();
         assert!(catalog.devices.len() >= 700);
         assert!(
@@ -3589,7 +3642,13 @@ mod tests {
                     let loader = catalog.loader(bank)?;
                     let script = device.default_script()?;
                     let settings = Settings {
-                        security_state: None,
+                        security_state: Some(match bank.ownership {
+                            FlashOwnership::Secure => CortexSecurityState::Secure,
+                            FlashOwnership::NonSecure => CortexSecurityState::NonSecure,
+                            FlashOwnership::Disabled
+                            | FlashOwnership::DisabledOrNonSecure
+                            | FlashOwnership::Unknown => CortexSecurityState::Disabled,
+                        }),
                         debugger: String::new(),
                         core: device.core.clone(),
                         clock_hz: 1_000_000,

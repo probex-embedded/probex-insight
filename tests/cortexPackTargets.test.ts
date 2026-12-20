@@ -246,6 +246,20 @@ test('automatic Flash routing persists independently and accepts sparse writes b
   };
   const segment = (address: number) => ({ address, name: 'app', data: Uint8Array.of(1, 2, 3, 4) });
   const crossing = [segment(high.start - 2)];
+  for (const core of ['Cortex-M23', 'Cortex-M33', 'Cortex-M35P', 'Cortex-M42', 'Cortex-M52', 'Cortex-M55', 'Cortex-M85']) {
+    const secure = { ...low, securityStates: ['secure'] };
+    const view = { ...secure, name: 'Alias', start: 0x0c000000, physicalStart: secure.start };
+    const nonSecure = { ...low, name: 'NS', start: 0x10000000, securityStates: ['non-secure'] };
+    const part: CortexCatalogDevice = { ...device, name: core + '-TZ', core,
+      coreProfile: { ...device.coreProfile, name: core, trustZone: 'optional' }, banks: [secure, view, nonSecure] };
+    const route = registerImportedCortexTarget(BUILTIN_CORTEX, part, 'secure', { autoFlash: true });
+    assert.deepEqual(targetProfile(route.id).cortexEngine?.autoBanks, [secure, view]);
+    assert.equal(inspectSegments([segment(view.start)], route.id).kind, 'flash');
+    assert.throws(() => inspectSegments([segment(nonSecure.start)], route.id), /outside/);
+    assert.throws(() => inspectSegments([segment(secure.start), segment(view.start)], route.id), /aliases/);
+    assert.throws(() => registerImportedCortexTarget(BUILTIN_CORTEX, part, 'non-secure', { autoFlash: true }), /compatible/);
+    assert.throws(() => registerImportedCortexTarget(BUILTIN_CORTEX, part, undefined, { autoFlash: true }), /compatible/);
+  }
   for (const source of [BUILTIN_CORTEX, 'b'.repeat(64)]) {
     const { id } = registerImportedCortexTarget(source, device, 'disabled', { autoFlash: true });
     const locked = registerImportedCortexTarget(source, device, 'disabled', { flashBank: low });

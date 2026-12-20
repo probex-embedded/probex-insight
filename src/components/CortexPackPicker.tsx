@@ -16,6 +16,7 @@ import {
 } from '../engine/cortexEngine';
 import {
   automaticBanks,
+  bankMatchesSecurity,
   BUILTIN_CORTEX,
   buildImportedCores,
   manualImportedCores,
@@ -342,6 +343,12 @@ export function CortexPackPicker({ onSelect, initialQuery = '' }: { onSelect: (t
           <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
             {bankDevice && <>
               <Button variant="ghost" size="xs" onClick={() => setBankDevice(undefined)}>{en ? 'Back to devices' : '返回器件列表'}</Button>
+              {bankDevice.coreProfile.trustZone === 'optional' && (
+                <div className="px-2 py-1.5 text-[11px] text-oz-muted">
+                  {en ? 'Only windows compatible with the selected security state are available. Use one alias per physical Flash region.'
+                    : '仅可使用与当前安全状态兼容的窗口。同一物理 Flash 区域的多个别名每次只能使用一个。'}
+                </div>
+              )}
               {auto.length > 0 && <button type="button" disabled={busy}
                 onClick={() => void choose(bankDevice, undefined, true)}
                 className="block w-full rounded px-2 py-1.5 text-left text-xs hover:bg-oz-hover">
@@ -350,7 +357,7 @@ export function CortexPackPicker({ onSelect, initialQuery = '' }: { onSelect: (t
               </button>}
               {bankDevice.banks.map(bank => {
                 const state = bankDevice.coreProfile.trustZone === 'optional' ? security : 'disabled';
-                const incompatible = bank.securityStates && !bank.securityStates.includes(state);
+                const incompatible = !bankMatchesSecurity(bankDevice, bank, state || undefined);
                 return <button type="button" disabled={busy || incompatible} key={bank.start + ':' + bank.name}
                   onClick={() => void choose(bankDevice, bank)}
                   className="block w-full rounded px-2 py-1.5 text-left text-xs hover:bg-oz-hover disabled:opacity-45">

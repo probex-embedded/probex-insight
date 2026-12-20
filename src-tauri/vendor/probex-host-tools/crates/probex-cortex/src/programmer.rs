@@ -132,6 +132,10 @@ pub fn flash_ownership_matches(
             Some(CortexSecurityState::Disabled) => true,
             _ => !core.is_some_and(core_has_trust_zone),
         },
+        (
+            Some(CortexSecurityState::Disabled | CortexSecurityState::NonSecure),
+            FlashOwnership::DisabledOrNonSecure,
+        ) => true,
         (Some(CortexSecurityState::Disabled), FlashOwnership::Disabled) => true,
         (Some(CortexSecurityState::Secure), FlashOwnership::Secure) => true,
         (Some(CortexSecurityState::NonSecure), FlashOwnership::NonSecure) => true,
@@ -381,6 +385,18 @@ fn flm_layout(
         settings.ram.ok_or("Configure the Flashloader work RAM")?,
         settings.stack_bytes,
     )?;
+    if bank.requires_declared_work_ram() && !bank.ram.is_some_and(|area| area.contains(layout.ram))
+    {
+        return Err("Flashloader work RAM must stay in the selected bank's declared RAM".into());
+    }
+    if bank.is_bundled_stm32g5() {
+        if settings.security_state.is_none() {
+            return Err("Select the STM32G5 TrustZone state before programming".into());
+        }
+        if !bank.ram.is_some_and(|area| area.contains(layout.ram)) {
+            return Err("STM32G5 work RAM must stay in the selected TrustZone view".into());
+        }
+    }
     if let Some(size) = bank.stm32h7_dtcm_size() {
         let dtcm = Range::new(0x2000_0000, size)?;
         if !dtcm.contains(layout.ram) {

@@ -517,9 +517,43 @@ mod tests {
     }
 
     #[test]
+    fn stm32g5_routes_one_view_with_matching_work_ram() {
+        for (part, ram_size) in [("STM32G534C8T3", 0xf000), ("STM32G553CB", 0x1c000)] {
+            let profile =
+                Profile::bundled_flash(part, "STMicroelectronics", "Cortex-M33", None, 1).unwrap();
+            let mut settings = profile
+                .settings("probe".into(), 1_000_000, ArmLink::Swd, None, None)
+                .unwrap();
+            for (state, flash, ram) in [
+                (CortexSecurityState::Disabled, 0x0800_0000, 0x2000_0000),
+                (CortexSecurityState::NonSecure, 0x0800_0000, 0x2000_0000),
+                (CortexSecurityState::Secure, 0x0c00_0000, 0x3000_0000),
+            ] {
+                settings.security_state = Some(state);
+                let mut bindings = profile.bindings(&mut settings, None, None, None).unwrap();
+                assert_eq!(bindings.len(), 1);
+                let binding = &bindings[0];
+                assert_eq!(binding.physical_start, 0x0800_0000);
+                assert_eq!(binding.region().unwrap().window.start, u64::from(flash));
+                assert_eq!(binding.ram, Some(Range::new(ram, ram_size).unwrap()));
+                let image = [Segment {
+                    region: Range::new(flash, 4).unwrap(),
+                    bytes: vec![1, 2, 3, 4],
+                }];
+                batch::prepare(&bindings, &image, &[], &settings).unwrap();
+                settings.security_state = None;
+                assert!(batch::prepare(&bindings, &image, &[], &settings).is_err());
+                settings.security_state = Some(state);
+                bindings[0].ram = Some(Range::new(ram ^ 0x1000_0000, ram_size).unwrap());
+                assert!(batch::prepare(&bindings, &image, &[], &settings).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn every_bundled_target_resolves_and_plans_a_flash_write() {
         let targets = bundled_targets(&Catalog::bundled_shared());
-        assert_eq!(targets.len(), 4841);
+        assert_eq!(targets.len(), 6814);
         let mut seen = HashSet::new();
         let mut failed = Vec::new();
         for target in &targets {

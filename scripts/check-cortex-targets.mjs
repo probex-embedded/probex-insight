@@ -16,7 +16,7 @@ async function check({js, reload}) {
     assert(await js(`const b=document.querySelector('[data-target-model]');if(!b||b.disabled)return false;
       b.click();return true`));
     await wait('Cortex-M selector', async () => await js('return !!document.querySelector("input[placeholder=TARGETSEL]")') || await click('Cortex-M / DFP'));
-    await wait('4,841 built-in targets', () => js('return [...document.querySelectorAll("[data-target-dialog]")].some(e=>e.textContent.includes("4841"))'));
+    await wait('6,814 built-in targets', () => js('return [...document.querySelectorAll("[data-target-dialog]")].some(e=>e.textContent.includes("6814"))'));
   }
   async function search(value) {
     await js(`const el=document.querySelector('[data-target-dialog] input[placeholder*="Cortex-M"]');
@@ -28,6 +28,12 @@ async function check({js, reload}) {
     return js('return localStorage.getItem("probex.manualTarget.v1")');
   }
   await wait('workbench',()=>js('return !!document.querySelector("[data-target-model]")'));
+  await open();
+  await search('STM32H7P4IGK6');
+  await wait('H7P4 1 MiB', () => click('STM32H7P4IGK6'));
+  const h7p = await selected('STM32H7P4IGK6');
+  assert.match(h7p, /:1:disabled:.*STM32H7Pxx\.xldr$/);
+  console.log('PASS STM32H7P built-in XLDR selection on AP1');
   await open();
   await search('STM32H747XIHx CM4');
   await wait('H747 CM4',()=>click('STM32H747XIHx'));
@@ -64,7 +70,57 @@ async function check({js, reload}) {
   const tz=await selected('STM32U575RITx');
   assert.match(tz,/:disabled:/);
   console.log('PASS explicit TrustZone choice');
-  return [dual,automatic,bank,tz];
+  await open();
+  await search('GD32W515PIQ6');
+  const security = state => js(`const el=document.querySelector('[data-target-dialog] select');
+    el.value=arguments[0]; el.dispatchEvent(new Event('change',{bubbles:true}));`, state);
+  await security('secure');
+  await wait('GD32W515', () => click('GD32W515PIQ6'));
+  const available = () => js(`return [...document.querySelectorAll('[data-target-dialog] button')]
+    .filter(b=>b.innerText.includes('SiP Flash') && !b.disabled).map(b=>b.innerText.split('\\n')[0])`);
+  await wait('secure view', async () => (await available()).length === 1);
+  assert.deepEqual(await available(), ['SiP Flash (TrustZone Secure)']);
+  await security('non-secure');
+  await wait('non-secure view', async () => (await available())[0]?.includes('Non-secure'));
+  assert.deepEqual(await available(), ['SiP Flash (TrustZone Non-secure)']);
+  await click('SiP Flash (TrustZone Non-secure)');
+  const nonSecure = await selected('GD32W515PIQ6');
+  assert.match(nonSecure, /:non-secure:/);
+  console.log('PASS TrustZone views stay mutually exclusive');
+  const g5 = [];
+  for (const state of ['disabled', 'non-secure', 'secure']) {
+    await open();
+    await search('STM32G534C8T3');
+    await security(state);
+    await wait('G534', () => click('STM32G534C8T3'));
+    const start = state === 'secure' ? '0c000000' : '08000000';
+    await wait('G5 ' + state, () => js(`const banks = [...document.querySelectorAll('[data-target-dialog] button')]
+      .filter(b => b.innerText.includes('STM32G5[34]xx.xldr') && !b.disabled);
+      return banks.length === 1 && banks[0].innerText.includes(arguments[0]);`, '0x' + start));
+    assert(await click('STM32G5[34]xx.xldr'));
+    const id = await selected('STM32G534C8T3');
+    assert(id.includes(':1:' + state + ':flash-' + start.slice(1) + ':'));
+    g5.push(id);
+  }
+  console.log('PASS STM32G5 TrustZone Flash alias selection');
+  const reviewed = [];
+  for (const [part, algorithm] of [
+    ['EFM32G200F16', 'EFM32.FLM'],
+    ['LPC1101LVUK', 'LPC1xxx_32.FLM'],
+    ['MK10DN512xxx10', 'MK_P512.FLM'],
+    ['BGM13P22F512GA', 'GECKOS1.FLM'],
+    ['ADuCM410', 'ADuCM410.FLM'],
+  ]) {
+    await open();
+    await search(part);
+    if (part === 'ADuCM410') await security('disabled');
+    await wait(part, () => click(part));
+    const id = await selected(part);
+    assert(id.endsWith(':0:disabled:flash-0:' + algorithm), id);
+    reviewed.push(id);
+  }
+  console.log('PASS reviewed DFP batches and shared algorithms');
+  return [h7p,dual,automatic,bank,tz,nonSecure,...g5,...reviewed];
 }
 
 async function replay({js}) {

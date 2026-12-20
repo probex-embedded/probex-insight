@@ -107,6 +107,8 @@ pub enum FlashOwnership {
     Unknown,
     /// TrustZone is disabled and the algorithm targets the plain Flash alias.
     Disabled,
+    /// One physical window is used both before TZEN and in the Non-secure view.
+    DisabledOrNonSecure,
     /// Secure Flash, visible through the AP's Secure view.
     Secure,
     /// Non-secure Flash, visible through the AP's Non-secure view.
@@ -147,6 +149,7 @@ impl FlashOwnership {
         match self {
             Self::Unknown => "unspecified",
             Self::Disabled => "TrustZone-off",
+            Self::DisabledOrNonSecure => "TrustZone-off or Non-secure",
             Self::Secure => "Secure",
             Self::NonSecure => "Non-secure",
         }
@@ -220,6 +223,26 @@ pub struct Bank {
 }
 
 impl Bank {
+    // Reviewed FLMs use the PDSC work area, including Kinetis binaries
+    // shared with the NXP catalog. Imported packs keep their manual overrides.
+    pub(crate) fn requires_declared_work_ram(&self) -> bool {
+        match self.origin {
+            Origin::Bundled(Source::Inventory) => {
+                self.loader.starts_with("dfp/") && self.loader.ends_with(".flm")
+            }
+            Origin::Bundled(Source::Nxp) => self.loader.starts_with("mcux-devices-kinetis/"),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_bundled_stm32g5(&self) -> bool {
+        matches!(self.origin, Origin::Bundled(Source::Inventory))
+            && matches!(
+                self.name.as_str(),
+                "STM32G5[34]xx.xldr" | "STM32G5[56]xx.xldr"
+            )
+    }
+
     pub(crate) fn stm32h7_dtcm_size(&self) -> Option<u32> {
         match self.origin {
             Origin::Stm32H7(_) => Some(128 << 10),

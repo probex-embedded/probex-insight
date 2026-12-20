@@ -25,7 +25,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   };
   wasm.catalog();
   const catalog = result as CortexCatalogDevice[];
-  assert.equal(catalog.length, 4841);
+  assert.equal(catalog.length, 6814);
   const ids = new Set<string>();
   for (const device of catalog) {
     const flashBank = device.banks.find(b => b.size && b.securityStates?.length);
@@ -59,6 +59,84 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     const response = result as unknown as { complete: boolean; error: string };
     assert.equal(response.complete, true);
     return response.error;
+  }
+  // The review includes partial packs and inventory-only devices.
+  const reviewed = readFileSync(new URL('../scripts/dfp-review/targets.tsv', import.meta.url), 'utf8')
+    .trimEnd().split(/\r?\n/).slice(1);
+  assert.equal(reviewed.length, 3084);
+  const index = new Map(catalog.map(d => [[d.vendor, d.name, d.core, d.processor, d.ap].join('|'), d]));
+  let added = 0;
+  for (const row of reviewed) {
+    const [pack, vendor, part, core, processor, ap, name, base, length] = row.split('\t');
+    const device = index.get([vendor, part, core, processor, ap].join('|'));
+    const label = pack + ' ' + part;
+    if (name === '-') {
+      assert.equal(device, undefined, label);
+      continue;
+    }
+    assert.ok(device && name, label);
+    assert.equal(device.banks.length, 1, label);
+    const start = Number(base);
+    const size = Number(length);
+    const bank = device.banks[0]!;
+    assert.deepEqual([bank.name, bank.start, bank.size, bank.securityStates], [name, start, size, ['disabled']], label);
+    const write = (address: number, extra: Partial<CortexProgramRequest> = {}) => preflight(device.name, {
+      vendor: device.vendor, core: device.core, processor: device.processor, ap: device.ap,
+      flashBank: { name, start }, segments: [{ address, data: [1, 2, 3, 4] }], ...extra,
+    });
+    assert.match(write(start), /cancelled/, label);
+    assert.match(write(start + size - 4), /cancelled/, label);
+    assert.match(write(start + size), /outside/, label);
+    assert.match(write(start, { ramStart: 0x40000000, ramSize: 0x10000 }), /work RAM/, label);
+    if (part === 'ADuCM410') {
+      // The M33 in this DFP explicitly has Dtz="NO_TZ".
+      for (const securityState of ['secure', 'non-secure'] as const) {
+        assert.match(write(start, { securityState }), /ownership/, label);
+      }
+    }
+    added++;
+  }
+  assert.equal(added, 1514);
+  const h7p = catalog.filter(d => d.name.startsWith('STM32H7P'));
+  assert.equal(h7p.length, 58);
+  for (const device of h7p) {
+    const size = device.name[10] === 'G' ? 0x100000 : 0x200000;
+    assert.equal(device.ap, 1);
+    assert.equal(device.banks.length, 1);
+    const flashBank = { name: 'STM32H7Pxx.xldr', start: 0x08000000 };
+    assert.equal(device.banks[0]!.size, size, device.name);
+    const write = (address: number) => preflight(device.name, {
+      flashBank, segments: [{ address, data: [1, 2, 3, 4] }],
+    });
+    assert.match(write(flashBank.start + size - 4), /cancelled/, device.name);
+    assert.match(write(flashBank.start + size), /outside/, device.name);
+  }
+  const g5 = catalog.filter(d => d.name.startsWith('STM32G5'));
+  assert.equal(g5.length, 401);
+  for (const device of g5) {
+    assert.equal(device.ap, 1);
+    assert.equal(device.banks.length, 2);
+    for (const securityState of ['disabled', 'non-secure', 'secure'] as const) {
+      const secure = securityState === 'secure';
+      const start = secure ? 0x0c000000 : 0x08000000;
+      const compatible = device.banks.filter(b => b.securityStates?.includes(securityState));
+      assert.deepEqual(compatible.map(b => b.start), [start], device.name);
+      assert.equal(compatible[0]!.physicalStart, 0x08000000);
+      assert.deepEqual(automaticBanks(device, securityState), []);
+      const { name, size } = compatible[0]!;
+      const flashBank = { name, start };
+      const write = (address: number, extra: Partial<CortexProgramRequest> = {}) => preflight(device.name, {
+        securityState, flashBank, segments: [{ address, data: [1, 2, 3, 4] }], ...extra,
+      });
+      assert.match(write(start + size! - 4), /cancelled/, device.name);
+      assert.match(write(start + size!), /outside/, device.name);
+      if (device === g5[0]) {
+        const other = secure ? 0x08000000 : 0x0c000000;
+        assert.match(write(other, { flashBank: { name, start: other } }), /ownership/);
+        assert.match(write(start, { ramStart: secure ? 0x20000000 : 0x30000000, ramSize: 0xf000 }), /work RAM/);
+        assert.match(write(start, { segments: [start, other].map(address => ({ address, data: [1, 2, 3, 4] })) }), /outside/);
+      }
+    }
   }
   let multiCount = 0;
   for (const device of catalog) {
