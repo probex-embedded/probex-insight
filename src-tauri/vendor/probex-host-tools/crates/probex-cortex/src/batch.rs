@@ -10,6 +10,10 @@ pub struct Binding {
     /// Known Flash outside the routed image, including alternate views.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) work_exclusions: Vec<Range>,
+    /// Other automatic algorithms skipped by image routing. Their windows
+    /// may still intersect a sector after expansion to erase boundaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) erase_exclusions: Vec<Range>,
     pub ram: Option<Range>,
     pub stack_bytes: u32,
 }
@@ -24,6 +28,7 @@ impl Binding {
             method,
             physical_start,
             work_exclusions: Vec::new(),
+            erase_exclusions: Vec::new(),
             ram: settings.ram,
             stack_bytes: settings.stack_bytes,
         }
@@ -32,13 +37,16 @@ impl Binding {
         settings.ram = self.ram;
         settings.stack_bytes = self.stack_bytes;
     }
-    pub fn region(&self) -> Result<Region, String> {
-        let window = match &self.method {
+    pub(crate) fn window(&self) -> Result<Range, String> {
+        match &self.method {
             FlashMethod::Flm(loader, bank) => {
-                Range::new(bank.start, bank.size.unwrap_or(loader.flash.size))?
+                Range::new(bank.start, bank.size.unwrap_or(loader.flash.size))
             }
-            FlashMethod::Sequence(f) => Range::new(f.region.start, f.region.size)?,
-        };
+            FlashMethod::Sequence(f) => Range::new(f.region.start, f.region.size),
+        }
+    }
+    pub fn region(&self) -> Result<Region, String> {
+        let window = self.window()?;
         Range::new(self.physical_start, window.size)?;
         Ok(Region {
             window: u64::from(window.start)..window.end(),
@@ -147,6 +155,35 @@ pub fn prepare<'a>(
                 Operation::Sequence(flash, sectors)
             }
         };
+        // An unambiguous byte can still require erasing a sector that
+        // straddles another algorithm. Check the expanded ranges too.
+        let check_sector = |sector: Range| {
+            if binding
+                .erase_exclusions
+                .iter()
+                .any(|other| other.overlaps(sector))
+                || regions.iter().enumerate().any(|(other, r)| {
+                    other != i
+                        && r.window.start < sector.end()
+                        && u64::from(sector.start) < r.window.end
+                })
+            {
+                return Err(format!(
+                    "Erase sector at {:#010x} overlaps another Flash algorithm",
+                    sector.start
+                ));
+            }
+            Ok(())
+        };
+        if bindings.len() > 1 || !binding.erase_exclusions.is_empty() {
+            match &operation {
+                Operation::Flm(_, p) => p.sectors.iter().copied().try_for_each(check_sector)?,
+                Operation::Sequence(_, sectors) => sectors
+                    .iter()
+                    .map(|s| s.region)
+                    .try_for_each(check_sector)?,
+            }
+        }
         if multi && total > MAX_WORK_BYTES {
             return Err("Combined Flash sectors exceed 64 MiB".into());
         }
@@ -305,7 +342,13 @@ impl<'a> Prepared<'a> {
                     globals,
                     report,
                 ),
-            }
+            }.map_err(|error| {
+                let start = match &task.operation {
+                    Operation::Flm(_, p) => p.sectors[0].start,
+                    Operation::Sequence(_, sectors) => sectors[0].region.start,
+                };
+                format!("Flash region {}/{} at {start:#010x} failed ({index} prior regions completed): {error}", index+1, self.tasks.len())
+            })
         });
         let after = arm.hook(script, "HandleAfterFlashProg", globals, report);
         arm.dfp_algorithm = None;

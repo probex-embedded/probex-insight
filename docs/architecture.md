@@ -1,5 +1,7 @@
 # ProbeX Insight 系统架构总览
 
+烧录路径的地址映射、擦除边界与失败处理见 [Flashloader 的地址与执行约束](flashloader-invariants.md)。
+
 ProbeX Insight 采用 **前后端职责严格分离** 的桌面架构：前端聚焦高密度、低抖动的专业仪器界面与布局编排；Rust 后端独占 USB 句柄、调试状态机、DWARF 解析、原生单步流水线、内置 GDB RSP 服务与 MCP 协议网关。
 
 ---

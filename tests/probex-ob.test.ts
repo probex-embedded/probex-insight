@@ -255,6 +255,9 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
     segments: { address: number; name: string; data: Uint8Array }[];
     probedTotalSize: number;
     secondarySize?: number;
+    shortRead?: number;
+    failCalls?: number[];
+    failProgramAt?: number;
     erases?: number[];
     probedPageSize?: number;
     probedSectorSize?: number;
@@ -272,7 +275,7 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
     let progbufReads = 0, progbufWrites = 0, memReads = 0, memWrites = 0, sbaReads = 0;
 
     function readBuf(addr: number, len: number) {
-      if (addr + len <= ilm.length) return ilm.slice(addr, addr + len);
+      if (addr + len <= ilm.length) return ilm.slice(addr, addr + len - (len === options.shortRead ? 1 : 0));
       const out = new Uint8Array(len).fill(0xff);
       for (let i = 0; i < len; i++) {
         const b = nor.get(addr + i);
@@ -357,7 +360,7 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
         }
         regs.set(0x7b1, pc + 4);
         regs.set(0x7b0, ((regs.get(0x7b0) ?? 0) & ~(7 << 6)) | (1 << 6));
-        regs.set(0x100a, 0);
+        regs.set(0x100a, options.failCalls?.includes(pc) || (pc === 12 && a0 === options.failProgramAt) ? 1 : 0);
       },
       async pollTargetHalted() {
         return { halted: true, pc: regs.get(0x7b1) };
@@ -414,6 +417,12 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
       [primary, custom, primary, custom]);
     const single = await runUnifiedFlash({ ...options, segments: [dual[0]!], xpiOverrides: { enabled: 'xpi1', xpi1 } });
     assert.deepEqual(single.initArgs, custom);
+    for (const failure of [0x80000000, 0x90000000]) {
+      const touched: number[] = [];
+      await assert.rejects(runUnifiedFlash({ ...options, erases: touched, failProgramAt: failure }),
+        failure === 0x80000000 ? /XPI0.*0 sectors updated.*program returned/ : /XPI1.*1 sectors updated.*program returned/);
+      assert.deepEqual(touched, failure === 0x80000000 ? [0x80001000] : [0x80001000, 0x90001000]);
+    }
     const rejected: number[] = [];
     await assert.rejects(runUnifiedFlash({ ...options, erases: rejected,
       xpiOverrides: { enabled: 'both', xpi1: { ...xpi1, opt1: -1 } } }), /option1/);
@@ -448,8 +457,19 @@ test('unified HPM XPI loader passes target-specific flash_init arguments, auto-p
   assert.deepEqual(evk6800.initArgs, [0x80000000, 0xfcf90001, 7, 0, 0xf3000000]);
   assert.equal(evk6800.calls.find((c) => c.pc === 6)?.a2, 8192);
 
+  const fault = { targetId: 'hpm5100evk', probedTotalSize: 1 << 20, erases: [] as number[],
+    segments: [{ address: XPI_BASE, name: 'partial', data: bytes('1234') }] };
+  for (const shortRead of [0x50a0, 4096, 16]) {
+    await assert.rejects(runUnifiedFlash({ ...fault, shortRead }), /Short XPI RAM read/);
+  }
+  await assert.rejects(runUnifiedFlash({ ...fault, probedSectorSize: 65536, shortRead: 12288 }), /Short XPI RAM read/);
+  await assert.rejects(runUnifiedFlash({ ...fault, failCalls: [24, 36] }), /info returned.*cleanup failed.*deinit returned/);
+  assert.deepEqual(fault.erases, []);
+  assert.throws(() => hpmSectors(fault.segments, fault.targetId, 2 << 20), /exceeds the selected bank/);
+
   // HPM5E00EVK hybrid bank @ 0xB0000000: controller 0xF3000000, header 0xFCF90002, opt0=5, opt1=0x1000
   const evk5e = await runUnifiedFlash({
+  await assert.rejects(runUnifiedFlash({ ...fault, probedTotalSize: 0x80001000 }), /Unexpected XPI geometry/);
     targetId: 'hpm5e00evk',
     segments: [{ address: 0xb0000100, name: 'hybrid', data: bytes('01020304') }],
     probedTotalSize: 4 * 1024 * 1024,

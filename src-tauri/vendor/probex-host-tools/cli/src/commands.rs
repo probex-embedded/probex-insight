@@ -893,7 +893,7 @@ pub fn flash(
         ));
     }
     let session = session(held, target, true)?;
-    xpi::preflight(
+    let prepared = xpi::preflight(
         &runs,
         session.id(),
         |bank| bank.config.manifest(board),
@@ -903,15 +903,17 @@ pub fn flash(
         exit: Exit::Refused,
         message,
     })?;
-    for run in runs {
-        flash_chunk(
-            session,
-            run.address.into(),
-            run.bytes,
-            verify,
-            run.bank.config.manifest(board).map_err(Failure::usage)?,
-            "XPI",
-        )?;
+    for group in prepared {
+        for run in group.runs {
+            flash_chunk(
+                session,
+                run.address.into(),
+                run.bytes,
+                verify,
+                group.manifest.clone(),
+                "XPI",
+            )?;
+        }
     }
     Ok(())
 }
@@ -1385,7 +1387,7 @@ mod scripted {
         )
         .unwrap();
         for available in [false, true] {
-            let trace = Arc::new(Mutex::new(Vec::new()));
+            let trace = Arc::new(Mutex::new(Vec::<(&str, u64)>::new()));
             let events = trace.clone();
             let client = RuntimeClient::with_responder(move |request, bulk| {
                 let mut events = events.lock().unwrap();
@@ -1407,6 +1409,13 @@ mod scripted {
                             assert_eq!(v["xpi_nor"]["controller_base"], "0xf3044000");
                             0x90000000
                         };
+                        if events.iter().filter(|event| event.0 == "probe").count() == 2 {
+                            assert_eq!(
+                                v["xpi_nor"]["expected_geometry"],
+                                serde_json::json!([0x1000000, 256, 4096])
+                            );
+                            assert!(v["xpi_nor"]["window_size"].as_u64().unwrap() > 0);
+                        }
                         events.push(("select", addr));
                         IpcResponse::Ok
                     }

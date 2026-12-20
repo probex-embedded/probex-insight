@@ -254,6 +254,14 @@ async fn set(usb: &impl Target, regs: &[(u16, u32)]) -> Result<(), String> {
     Ok(())
 }
 
+fn with_cleanup<T>(result: Result<T, String>, cleanup: Result<(), String>) -> Result<T, String> {
+    match (result, cleanup) {
+        (Err(error), Err(other)) => Err(format!("{error}; XPI cleanup failed: {other}")),
+        (result, Ok(())) => result,
+        (Ok(_), Err(other)) => Err(format!("XPI cleanup failed: {other}")),
+    }
+}
+
 struct Invocation<'a, T> {
     usb: &'a T,
     uncertain: bool,
@@ -308,10 +316,12 @@ impl<T: Target> Invocation<'_, T> {
     ) -> Result<(u32, u32), String> {
         let result = self.run_bank(config, sectors, probe_only, expected).await;
         // A loader on an uncertain PC may still be using the workspace.
-        if !self.uncertain {
-            self.call(36, &[]).await?;
-        }
-        result
+        let result = if self.uncertain {
+            result
+        } else {
+            with_cleanup(result, self.call(36, &[]).await)
+        };
+        result.map_err(|error| format!("XPI window {:#010x}: {error}", config.region.base))
     }
 
     async fn run_bank(
@@ -340,6 +350,7 @@ impl<T: Target> Invocation<'_, T> {
         let sector = word(8);
         // Fail before erase if the board disagrees with the RSP memory map.
         if total == 0
+            || u64::from(config.region.base) + u64::from(total) > 1u64 << 32
             || expected.is_some_and(|old| old != (total, page))
             || (config.onboard && total < config.region.size)
             || sectors.keys().any(|&addr| {
@@ -479,23 +490,27 @@ pub(super) async fn program(
             result.unwrap_err()
         ));
     }
-    write(usb, 0, &ilm).await?;
-    fence(usb).await?;
-    let mut restore: Vec<_> = (1..=31).map(|i| (0x1000 + i as u16, before[i])).collect();
-    restore.extend([
-        (0x7b0, before[41]),
-        (0x300, before[33]),
-        (0x7b1, before[32]),
-    ]);
-    set(usb, &restore).await?;
-    let after = registers(usb).await?;
-    if before[..34] != after[..34]
-        || (before[41] ^ after[41]) & !0x1c0 != 0
-        || read(usb, rv32::READ_CPU, 0, ILM).await? != ilm
-    {
-        return Err("XPI target context restore mismatch".into());
+    let restore_context = async {
+        write(usb, 0, &ilm).await?;
+        fence(usb).await?;
+        let mut restore: Vec<_> = (1..=31).map(|i| (0x1000 + i as u16, before[i])).collect();
+        restore.extend([
+            (0x7b0, before[41]),
+            (0x300, before[33]),
+            (0x7b1, before[32]),
+        ]);
+        set(usb, &restore).await?;
+        let after = registers(usb).await?;
+        if before[..34] != after[..34]
+            || (before[41] ^ after[41]) & !0x1c0 != 0
+            || read(usb, rv32::READ_CPU, 0, ILM).await? != ilm
+        {
+            return Err("XPI target context restore mismatch".into());
+        }
+        Ok(())
     }
-    result?;
+    .await;
+    with_cleanup(result, restore_context)?;
     for (&addr, expected) in sectors {
         if read(usb, 0x27, addr, expected.len()).await? != *expected {
             return Err(format!(
@@ -961,6 +976,26 @@ mod tests {
             .await
             .unwrap_err()
             .contains("readback mismatch"));
+    }
+
+    #[tokio::test]
+    async fn deinit_failure_preserves_geometry_error_and_blocks_restore_if_uncertain() {
+        let (probe, options, sectors) = fixture();
+        {
+            let mut n = probe.0.lock().unwrap();
+            n.bad_erase_block = true;
+            n.lose = Some(36);
+        }
+        let error = program(&probe, options, &sectors).await.unwrap_err();
+        assert!(
+            error.contains("capacity or block size")
+                && error.contains("cleanup failed")
+                && error.contains("completion unknown"),
+            "{error}"
+        );
+        let n = probe.0.lock().unwrap();
+        assert_eq!(n.calls, [0, 24, 36]);
+        assert_eq!(&n.ilm[..LOADER.len()], LOADER);
     }
 
     #[tokio::test]

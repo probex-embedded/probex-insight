@@ -178,8 +178,10 @@ function usesProgbufMemory(client: ProbeXSessionClient): boolean {
   );
 }
 
-function readCpuLocalRam(client: ProbeXSessionClient, address: number, length: number): Promise<Uint8Array> {
-  return usesProgbufMemory(client) ? client.readProgbuf(address, length) : client.readMemory(address, length);
+async function readCpuLocalRam(client: ProbeXSessionClient, address: number, length: number): Promise<Uint8Array> {
+  const bytes = await (usesProgbufMemory(client) ? client.readProgbuf(address, length) : client.readMemory(address, length));
+  if (bytes.length !== length) throw Error(`Short XPI RAM read at 0x${address.toString(16)}: ${bytes.length}/${length}`);
+  return bytes;
 }
 
 function writeCpuLocalRam(client: ProbeXSessionClient, address: number, data: Uint8Array): Promise<void> {
@@ -253,6 +255,8 @@ export function hpmSectors(
     if (!bank) throw Error('Invalid mixed or out-of-range image');
     const startOffset = address - bank.flashBase;
     const endOffset = startOffset + data.length;
+    if (Math.ceil(endOffset / sectorSize) * sectorSize > bankStaticLimit(chip, bank))
+      throw Error('XPI erase sector exceeds the selected bank');
     for (let offset = startOffset - (startOffset % sectorSize); offset < endOffset; offset += sectorSize) {
       sectors.add(bank.flashBase + offset);
     }
@@ -368,8 +372,26 @@ export async function programHpmXpi(
     }
   }
 
+  // A missing EBREAK leaves the loader potentially running. Never deinit
+  // or restore its code in that state. Keep both errors if cleanup fails.
+  async function withCleanup(run: () => Promise<void>, cleanup: () => Promise<void>) {
+    try {
+      await run();
+    } catch (failure) {
+      if (!executing) {
+        try {
+          await cleanup();
+        } catch (secondary) {
+          throw Error(`${failure}; XPI cleanup failed: ${secondary}`, { cause: secondary });
+        }
+      }
+      throw failure;
+    }
+    await cleanup();
+  }
+
   let changed = 0;
-  try {
+  await withCleanup(async () => {
     await writeCpuLocalRam(client, 0, loader);
     checkBytes(loader, await readCpuLocalRam(client, 0, loader.length), 0);
     await client.fenceI();
@@ -388,7 +410,7 @@ export async function programHpmXpi(
     const visit = async (job: typeof jobs[number], probeOnly: boolean) => {
       bank = job.bank;
       const parts = job.parts;
-      try {
+      await withCleanup(async () => {
         await call('init', bank.header, bank.opt0, bank.opt1, bank.controllerBase);
         await call('info', WORK);
         const info = await readCpuLocalRam(client, WORK, 16);
@@ -397,7 +419,7 @@ export async function programHpmXpi(
         const pageSize = dv.getUint32(4, true);
         const sectorSize = dv.getUint32(8, true);
         if (
-          totalSize === 0 ||
+          totalSize === 0 || bank.flashBase + totalSize > 0x1_0000_0000 ||
           !isPowerOfTwo(pageSize) ||
           !isPowerOfTwo(sectorSize) ||
           sectorSize < pageSize || sectorSize > bankStaticLimit(chip, bank) ||
@@ -415,8 +437,6 @@ export async function programHpmXpi(
         }
         const chunkSize = Math.min(sectorSize, Math.floor(WORK_SIZE / pageSize) * pageSize);
         const sectors = hpmSectors(parts, chip, sectorSize);
-        if (sectors.some(base => base + sectorSize > bank.flashBase + bankStaticLimit(chip, bank)))
-          throw Error('XPI erase sector exceeds the selected bank');
         const prior = probed.get(bank.flashBase);
         if (prior && (prior.totalSize !== totalSize || prior.pageSize !== pageSize || prior.sectorSize !== sectorSize))
           throw Error('XPI geometry changed after preflight');
@@ -443,35 +463,28 @@ export async function programHpmXpi(
           }
           progress('verify', ++done, count, base);
         }
-      } finally {
-        // On a lost USB session or a still-busy ROM call, never overwrite running code.
-        if (!executing) await call('deinit');
-      }
+      }, () => call('deinit'));
     };
     if (jobs.length > 1) for (const job of jobs) await visit(job, true);
     for (const job of jobs) await visit(job, false);
-  } catch (error) {
-    if (executing) {
-      throw new XpiExecutionUnknown('XPI 操作完成状态未知，已停止后续写入和复位。' + String(error));
+  }, async () => {
+    await writeCpuLocalRam(client, 0, ilm);
+    await client.fenceI();
+    await client.writeRv32Registers(regs.map((r, i) => [r, saved[i]!]));
+    checkBytes(ilm, await readCpuLocalRam(client, 0, ilm.length), 0);
+    const restored = await client.readRv32Registers(regs);
+    // DCSR.cause is read-only, and describes the most recent ebreak.
+    if (
+      restored.length !== saved.length ||
+      restored.some((v, i) => ((v ^ saved[i]!) & (i === 0 ? ~0x1c0 : -1)) !== 0)
+    ) {
+      throw new Error('XPI register restore mismatch');
     }
-    throw error;
-  } finally {
-    if (!executing) {
-      await writeCpuLocalRam(client, 0, ilm);
-      await client.fenceI();
-      await client.writeRv32Registers(regs.map((r, i) => [r, saved[i]!]));
-      checkBytes(ilm, await readCpuLocalRam(client, 0, ilm.length), 0);
-      const restored = await client.readRv32Registers(regs);
-      // DCSR.cause is read-only, and describes the most recent ebreak.
-      if (
-        restored.length !== saved.length ||
-        restored.some((v, i) => ((v ^ saved[i]!) & (i === 0 ? ~0x1c0 : -1)) !== 0)
-      ) {
-        // eslint-disable-next-line no-unsafe-finally -- a failed register restore takes priority.
-        throw new Error('XPI register restore mismatch');
-      }
-    }
-  }
+  }).catch(error => {
+    const detail = `${xpiWindowLabel(bank.name)} @ 0x${bank.flashBase.toString(16)}, ${changed} sectors updated: ${error}`;
+    if (executing) throw new XpiExecutionUnknown('XPI 操作完成状态未知，已停止后续写入和复位。' + detail);
+    throw Error(detail, { cause: error });
+  });
   const useSba = Boolean(client.getSession()?.activeTransport?.rv?.sba && typeof client.readSba === 'function');
   for (const { address, data } of segments) {
     const actual = useSba ? await client.readSba(address, data.length) : await readCpuLocalRam(client, address, data.length);

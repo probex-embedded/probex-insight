@@ -148,6 +148,10 @@ impl Stage {
         let Some(end) = start.checked_add(bytes.len() as u32) else {
             return false;
         };
+        // GDB may emit an empty section. It must not advance the write cursor.
+        if bytes.is_empty() {
+            return true;
+        }
         if !(region.base..region.base + region.size).contains(&start)
             || end > region.base + region.size
             || self
@@ -193,6 +197,7 @@ mod tests {
     fn binary_write_across_two_sectors_and_duplicate_erase() {
         let mut stage = Stage::default();
         assert!(stage.stage(REGION, "vFlashErase:80000000,2000", b""));
+        assert!(stage.stage(REGION, "vFlashWrite", b"vFlashWrite:80001fff:"));
         assert!(stage.stage(
             REGION,
             "vFlashWrite",

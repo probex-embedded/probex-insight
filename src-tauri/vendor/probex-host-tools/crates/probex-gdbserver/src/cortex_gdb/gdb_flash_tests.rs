@@ -1145,15 +1145,69 @@ fn gdb_load_runs_dfp_programming_sequences_and_readback() {
     mem.store(0x1000, &[0xa5; 48]);
     // A vFlashErase can span two DFP regions even if vFlashWrite only
     // touches the first. Preserve the original single-region case below.
-    let config = settings("Cortex-M4", None, script);
-    let regions = [0x1000, 0x1010].map(|start| {
+    let failing = settings(
+        "Cortex-M4",
+        None,
+        &script.replace(
+            "PROBEX_MEM_WriteU32",
+            "if (PROBEX_DFP_HookValue(1) == 0x1010) { return -1; } PROBEX_MEM_WriteU32",
+        ),
+    );
+    let make_region = |start: u32, config: &Settings| {
         let mut region = flash.clone();
         region.region = Range::new(start, 16).unwrap();
         region.blocks[0].start = start;
         region.blocks[0].count = 1;
-        probex_cortex::programmer::batch::Binding::new(FlashMethod::Sequence(region), &config)
-    });
+        probex_cortex::programmer::batch::Binding::new(FlashMethod::Sequence(region), config)
+    };
+    let three = [0x1000, 0x1010, 0x1020].map(|start| make_region(start, &failing));
+    let target = Target::from_bindings(failing, None, Some(three.into()), vec![]).unwrap();
+    let memory = Arc::new(Mutex::new(TargetMemory {
+        bytes: mem.bytes.clone(),
+        regs: mem.regs,
+        loader: None,
+        cpuid: mem.cpuid,
+        erases: Vec::new(),
+        checks: Vec::new(),
+    }));
+    let mut session = Session::new(Box::new(Debugger(memory.clone(), None)));
+    session.init().unwrap();
+    let arm = Arm::from_session(session, 1_000_000, ArmLink::Swd, 0, None);
+    let mut client = Client::default();
+    for cmd in ["vFlashErase:1000,30", "vFlashDone", "D"] {
+        client
+            .commands
+            .get_mut()
+            .extend(rsp::encode(cmd.as_bytes()));
+    }
+    let mut events = Vec::new();
+    target
+        .serve_arm(arm, &mut client, |_| {}, |event| events.push(event))
+        .unwrap();
+    let Some(FlashEvent::Finished(Err(reason))) = events.last() else {
+        panic!("A failed second bank must report failure")
+    };
+    assert!(reason.contains("region 2/3 at 0x00001010"), "{reason}");
+    {
+        let memory = memory.lock().unwrap();
+        assert_eq!(memory.erases, [0x1000]);
+        assert_eq!(memory.data(0x1010, 32), [0xa5; 32]);
+    }
+    let config = settings("Cortex-M4", None, script);
+    let regions = [0x1000, 0x1010].map(|start| make_region(start, &config));
     let multi = Target::from_bindings(config, None, Some(regions.into()), vec![]).unwrap();
+    let profile = multi.flash.as_ref().unwrap();
+    let mut staged = super::flash::Transaction::default();
+    staged
+        .erase(profile, Range::new(0x1010, 16).unwrap())
+        .unwrap();
+    staged.write(profile, b"101f:").unwrap();
+    staged.write(profile, b"100f:ab").unwrap();
+    assert!(staged.validate_coverage().is_err());
+    staged
+        .erase(profile, Range::new(0x1000, 16).unwrap())
+        .unwrap();
+    staged.validate_coverage().unwrap();
     let second = TargetMemory {
         bytes: mem.bytes.clone(),
         regs: mem.regs,

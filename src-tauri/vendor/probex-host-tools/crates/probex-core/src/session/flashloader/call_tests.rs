@@ -29,6 +29,7 @@ struct Model {
     return_a0: u32,
     ram: Vec<u8>,
     geometry_entry: Option<u32>,
+    geometry: [u32; 4],
     workspace: u32,
     fail_fence: bool,
     bad_alias_read: bool,
@@ -114,7 +115,7 @@ impl TunnelTransport for Transport {
                 }
                 if m.geometry_entry == m.registers.get(&REG_PC).copied() {
                     let at = m.workspace as usize;
-                    for (i, value) in [1024 * 1024u32, 256, 4096, 65536].into_iter().enumerate() {
+                    for (i, value) in m.geometry.into_iter().enumerate() {
                         m.ram[at + 4 * i..at + 4 * i + 4].copy_from_slice(&value.to_le_bytes());
                     }
                 }
@@ -256,6 +257,7 @@ fn session(wait: bool, events: Vec<Event>) -> (Session, Arc<Mutex<Model>>) {
         return_a0: 42,
         ram: vec![0; 65536],
         geometry_entry: None,
+        geometry: [1024 * 1024, 256, 4096, 65536],
         workspace: 0,
         fail_fence: false,
         bad_alias_read: false,

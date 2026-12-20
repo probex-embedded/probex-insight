@@ -676,3 +676,116 @@ fn rejected_loan_alias_restores_original_local_ram_before_any_flash_entry() {
     assert!(!m.frames.iter().any(|p| p[0] == 0x28));
     assert!(!s.execution_isolation_status().execution_blocked);
 }
+
+#[test]
+fn erase_modes_share_geometry_and_sector_footprint() {
+    for checked in [false, true] {
+        for geometry in [
+            [4097, 256, 4096, 0],
+            [4096, 256, 0, 0],
+            [0x80001000, 256, 4096, 0],
+            [8192, 256, 4096, 0],
+        ] {
+            let (mut session, model) = flash_session(false);
+            model.lock().unwrap().geometry = geometry;
+            let result = if checked {
+                session.flash_erase_sectors_checked(0x8000_0fff, Some(2), |_, _| Ok(()))
+            } else {
+                session.flash_erase_range(0x8000_0fff, 2)
+            };
+            let state = model.lock().unwrap();
+            let calls = &state.flash.as_ref().unwrap().calls;
+            let intervals: Vec<_> = calls
+                .iter()
+                .filter(|(op, _)| *op == Entry::Erase)
+                .map(|(_, args)| (args[0], args[1]))
+                .collect();
+            if geometry[0] == 8192 {
+                result.unwrap();
+                if checked {
+                    assert_eq!(intervals, [(0, 4096), (4096, 4096)]);
+                } else {
+                    assert_eq!(intervals, [(0, 8192)]);
+                }
+            } else {
+                assert!(result.is_err());
+                assert!(intervals.is_empty());
+            }
+            assert_eq!(calls.last().unwrap().0, Entry::Deinit);
+        }
+    }
+}
+
+#[test]
+fn actual_loader_rechecks_the_selected_window_and_preflight_geometry() {
+    for (window, expected, reason) in [
+        (4097, None, "usable Flash window"),
+        (
+            8192,
+            Some((1024 * 1024, 256, 8192)),
+            "changed after preflight",
+        ),
+        (
+            8192,
+            Some((1024 * 1024, 512, 4096)),
+            "changed after preflight",
+        ),
+        (8192, Some((8192, 256, 4096)), "changed after preflight"),
+    ] {
+        let (mut session, model) = flash_session(false);
+        let manifest = &mut session.flash_loader.as_mut().unwrap().manifest;
+        manifest.window_size = Some(window);
+        manifest.expected_geometry = expected;
+        let error = session
+            .flash_with_policy(
+                &[1],
+                0x8000_1000,
+                crate::FlashPolicy::default(),
+                |_, _, _| {},
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        let state = model.lock().unwrap();
+        let calls = &state.flash.as_ref().unwrap().calls;
+        assert_eq!(
+            calls.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+            [Entry::Init, Entry::GetInfo, Entry::Deinit]
+        );
+    }
+}
+
+#[test]
+fn flash_read_rejects_wrapping_offsets_and_out_of_window_reads_before_io() {
+    let (mut session, model) = flash_session(false);
+    let manifest = &mut session.flash_loader.as_mut().unwrap().manifest;
+    manifest.flash_base = 0xb000_0000;
+    manifest.window_size = Some(4096);
+    let before = model.lock().unwrap().frames.len();
+    for addr in [0x6000_0000, 4096, 0xb000_1000, 0xffff_fffc] {
+        assert!(matches!(
+            session.flash_read(addr, 8),
+            Err(ProberError::InvalidArgument { .. })
+        ));
+    }
+    assert_eq!(model.lock().unwrap().frames.len(), before);
+}
+
+#[test]
+fn restricted_window_cannot_authorize_a_whole_chip_erase() {
+    for chip_command in [false, true] {
+        let (mut session, model) = flash_session(false);
+        session.flash_loader.as_mut().unwrap().manifest.window_size = Some(4096);
+        let result = if chip_command {
+            session.flash_erase_chip()
+        } else {
+            session.flash_erase_sectors_checked(0x8000_0000, None, |_, _| Ok(()))
+        };
+        assert!(result.unwrap_err().to_string().contains("Whole-chip erase"));
+        let state = model.lock().unwrap();
+        let calls = &state.flash.as_ref().unwrap().calls;
+        assert_eq!(
+            calls.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+            [Entry::Init, Entry::GetInfo, Entry::Deinit]
+        );
+    }
+}

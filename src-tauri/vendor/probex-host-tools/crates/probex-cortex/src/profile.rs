@@ -37,6 +37,44 @@ impl Device {
         true
     }
 
+    // A Binding represents exactly one translation (physical = address + delta).
+    // Check all intersecting declarations, including aliases wholly inside a
+    // bank. Uncovered intervals use the identity mapping. The device-specific
+    // fallback below applies only to banks without declared aliases.
+    fn physical_window(&self, window: crate::Range) -> Result<u32, String> {
+        let mut views = Vec::new();
+        for &(view, backing) in &self.flash_aliases {
+            if window.overlaps(view) {
+                crate::Range::new(view.start, view.size)?;
+                crate::Range::new(backing, view.size)?;
+                views.push((view, i64::from(backing) - i64::from(view.start)));
+            }
+        }
+        let Some(&(_, delta)) = views.first() else {
+            let start = self.physical_start(window.start);
+            return Ok(crate::Range::new(start, window.size)?.start);
+        };
+        views.sort_unstable_by_key(|(view, _)| view.start);
+        let mut covered = u64::from(window.start);
+        let invalid = || {
+            format!(
+                "Flash bank at {:#010x} has inconsistent alias mapping",
+                window.start
+            )
+        };
+        for (view, offset) in views {
+            if offset != delta || (delta != 0 && u64::from(view.start) > covered) {
+                return Err(invalid());
+            }
+            covered = covered.max(view.end());
+        }
+        if delta != 0 && covered < window.end() {
+            return Err(invalid());
+        }
+        let start = u32::try_from(i64::from(window.start) + delta).map_err(|_| invalid())?;
+        Ok(crate::Range::new(start, window.size)?.start)
+    }
+
     pub fn physical_start(&self, address: u32) -> u32 {
         for &(window, backing) in &self.flash_aliases {
             if address >= window.start && u64::from(address) < window.end() {
@@ -340,16 +378,28 @@ impl Profile {
     ) -> Result<Vec<Binding>, String> {
         let device = self.device();
         let sequence = settings.uses_dfp_flash();
-        let bind = |method, settings: &Settings| {
+        let bind = |method, settings: &Settings| -> Result<Binding, String> {
             let mut binding = Binding::new(method, settings);
-            binding.physical_start = device.physical_start(binding.physical_start);
+            binding.physical_start = device.physical_window(binding.window()?)?;
+            // A pack may list only algorithms, without any <memory> elements.
+            // Even an unused bank must never become loader RAM.
+            for bank in &device.banks {
+                if let Some(size) = bank.size {
+                    binding
+                        .work_exclusions
+                        .push(crate::Range::new(bank.start, size)?);
+                }
+            }
+            binding
+                .work_exclusions
+                .extend(device.dfp_flash.iter().map(|f| f.region));
             binding
                 .work_exclusions
                 .extend_from_slice(&device.flash_regions);
             binding
                 .work_exclusions
                 .extend(device.flash_aliases.iter().map(|&(view, _)| view));
-            binding
+            Ok(binding)
         };
         if let Some(base) = base {
             let method = if sequence || name.is_none() {
@@ -357,7 +407,7 @@ impl Profile {
             } else {
                 self.flm_method(settings, Some(base), name)?
             };
-            return Ok(vec![bind(method, settings)]);
+            return Ok(vec![bind(method, settings)?]);
         }
         let touched = |start: u32, size: Option<u32>| {
             image.is_none_or(|pieces| {
@@ -373,19 +423,23 @@ impl Profile {
         let compatible =
             |ownership| programmer::flash_ownership_matches(ownership, state, Some(&device.core));
         let mut selected = Vec::new();
+        let mut skipped = Vec::new();
         if sequence {
             for flash in &device.dfp_flash {
-                if compatible(flash.ownership)
-                    && touched(flash.region.start, Some(flash.region.size))
-                    && auto_region(&flash.name)
-                {
+                if compatible(flash.ownership) {
+                    if !auto_region(&flash.name)
+                        || !touched(flash.region.start, Some(flash.region.size))
+                    {
+                        skipped.push(flash.region);
+                        continue;
+                    }
                     let method = self.flash_method(settings, Some(flash.region.start))?;
-                    selected.push(bind(method, settings));
+                    selected.push(bind(method, settings)?);
                 }
             }
         } else {
             for bank in &device.banks {
-                if !compatible(bank.ownership) || !touched(bank.start, bank.size) {
+                if !compatible(bank.ownership) {
                     continue;
                 }
                 if let ArmLink::Jtag { bypass_ir_bits } = settings.link {
@@ -393,22 +447,34 @@ impl Profile {
                         continue;
                     }
                 }
-                if !device.auto_bank(bank) {
-                    if image.is_none() {
-                        continue;
+                if !touched(bank.start, bank.size) || (image.is_none() && !device.auto_bank(bank)) {
+                    if let Some(size) = bank.size {
+                        skipped.push(crate::Range::new(bank.start, size)?);
                     }
+                    continue;
+                }
+                if !device.auto_bank(bank) {
                     return Err(format!(
                         "Select the board or Flash algorithm explicitly for {}",
                         bank.name
                     ));
                 }
                 let method = self.flm_method(settings, Some(bank.start), Some(&bank.name))?;
-                selected.push(bind(method, settings));
+                selected.push(bind(method, settings)?);
             }
         }
         if selected.is_empty() {
             return Err(
                 "No compatible Flash bank for the image and selected security state".into(),
+            );
+        }
+        for binding in &mut selected {
+            let area = binding.region()?.window;
+            binding.erase_exclusions.extend(
+                skipped
+                    .iter()
+                    .copied()
+                    .filter(|r| area.start < r.end() && u64::from(r.start) < area.end),
             );
         }
         Ok(selected)
@@ -529,6 +595,60 @@ mod tests {
     const HT32_PACK: &str = "https://www.holtek.com.tw/pack/Holtek.HT32_DFP.1.0.81.pack";
 
     const M23_PACK: &str = "https://github.com/OpenNuvoton/cmsis-packs/raw/master/Nuvoton_DFP/Nuvoton.NuMicroM23_DFP.1.0.9.pack";
+
+    #[test]
+    fn alias_translation_agrees_with_every_byte_independent_of_declaration_order() {
+        use crate::Range;
+        let mut dev = Catalog::bundled_shared().devices[0].clone();
+        dev.name = "model".into();
+        let mut aliases = Vec::new();
+        for start in 0..5 {
+            for end in start + 1..=5 {
+                for delta in [-8i32, 0, 8] {
+                    aliases.push((
+                        Range::new(8 + start, end - start).unwrap(),
+                        (8 + start).checked_add_signed(delta).unwrap(),
+                    ));
+                }
+            }
+        }
+        // Exhaust all pairs of declarations and subwindows of this small
+        // address space. Compute the reference mapping without interval math.
+        for &a in &aliases {
+            for &b in &aliases {
+                dev.flash_aliases = vec![a, b];
+                for start in 8..13 {
+                    for end in start + 1..=13 {
+                        let window = Range::new(start, end - start).unwrap();
+                        let expected =
+                            [0, 8, 16]
+                                .into_iter()
+                                .map(|base| base + (start - 8))
+                                .find(|&base| {
+                                    (start..end).all(|address| {
+                                        let physical = base + (address - start);
+                                        let mut matched = false;
+                                        for &(view, backing) in &dev.flash_aliases {
+                                            if view.contains(Range::new(address, 1).unwrap()) {
+                                                matched = true;
+                                                if backing + (address - view.start) != physical {
+                                                    return false;
+                                                }
+                                            }
+                                        }
+                                        matched || physical == address
+                                    })
+                                });
+                        assert_eq!(
+                            dev.physical_window(window).ok(),
+                            expected,
+                            "{window:?} {a:?} {b:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn unapproved_dfps_remain_inventory_only() {
@@ -731,6 +851,34 @@ mod tests {
             bytes: vec![1, 2, 3, 4],
         });
         batch::prepare(&bindings, &segments, &[], &settings).unwrap();
+        // The first four bytes have one owner, but their erase sector
+        // extends into the second algorithm's window.
+        let mut overlap: Vec<Binding> =
+            serde_json::from_value(serde_json::to_value(&bindings).unwrap()).unwrap();
+        let FlashMethod::Flm(_, other) = &mut overlap[1].method else {
+            unreachable!()
+        };
+        other.start = 4;
+        assert!(batch::prepare(&overlap, &segments[..1], &[], &settings)
+            .err()
+            .unwrap()
+            .contains("overlaps another"));
+        overlap[0]
+            .erase_exclusions
+            .push(crate::Range::new(4, 4).unwrap());
+        assert!(batch::prepare(&overlap[..1], &segments[..1], &[], &settings).is_err());
+        overlap[0].erase_exclusions.clear();
+        overlap[1].physical_start = 0;
+        let FlashMethod::Flm(_, other) = &mut overlap[1].method else {
+            unreachable!()
+        };
+        other.start = 0x1000_0000;
+        assert!(
+            batch::prepare(&overlap, &segments[..1], &[segments[1].region], &settings)
+                .err()
+                .unwrap()
+                .contains("aliases")
+        );
         for field in [
             "page",
             "page_alignment",

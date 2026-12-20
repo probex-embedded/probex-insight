@@ -52,6 +52,11 @@ impl Session {
     ) -> Result<super::flash_runtime::FlashRuntimeConfig, ProberError> {
         self.with_flash_loader(|session, loader, hart| {
             let address = loader.manifest().workspace_address()?;
+            if loader.manifest().workspace_size < super::flash_runtime::EXPORT_BYTES as u32 {
+                return Err(ProberError::Protocol(
+                    "Flash runtime export exceeds the loader workspace".into(),
+                ));
+            }
             let status = loader.call(
                 session,
                 hart,
@@ -169,10 +174,17 @@ impl Session {
         width: u8,
         length: usize,
     ) -> Result<Vec<u8>, ProberError> {
-        match self.flashloader_memory_method() {
+        let bytes = match self.flashloader_memory_method() {
             Some(method) => self.read_memory_via(address, width, length, method),
             None => self.read_memory(address, width, length),
+        }?;
+        if bytes.len() != length {
+            return Err(ProberError::Protocol(format!(
+                "Short Flashloader RAM read at {address:#x}: expected {length}, got {}",
+                bytes.len()
+            )));
         }
+        Ok(bytes)
     }
 
     pub(super) fn write_flashloader_ram(
@@ -310,6 +322,8 @@ impl Session {
                     old.config_header,
                     old.option0,
                     old.option1,
+                    old.window_size,
+                    old.expected_geometry,
                     old.load_address,
                     &old.image_sha256,
                 ) != (
@@ -318,6 +332,8 @@ impl Session {
                     new.config_header,
                     new.option0,
                     new.option1,
+                    new.window_size,
+                    new.expected_geometry,
                     new.load_address,
                     &new.image_sha256,
                 ) {
@@ -605,13 +621,8 @@ impl Session {
         self.with_flash_loader(|session, loader, hart| {
             let workspace = loader.manifest().workspace_address()?;
             let flash_base = u64::from(loader.manifest().flash_base);
-            if loader.call(session, hart, flashloader::Entry::GetInfo, &[workspace])? != 0 {
-                return Err(ProberError::Protocol(
-                    "Flash checksum geometry unavailable".into(),
-                ));
-            }
-            let geometry = session.read_flash_geometry(workspace)?;
-            if u64::from(addr) < flash_base || end > flash_base + geometry.total_size {
+            let (_, flash_end) = session.checked_flash_geometry(loader, hart, false)?;
+            if u64::from(addr) < flash_base || end > flash_end {
                 return Ok(None);
             }
             let mut checksums = Vec::new();
@@ -661,17 +672,9 @@ impl Session {
         }
         self.with_flash_loader(|session, loader, hart| {
             let workspace = loader.manifest().workspace_address()?;
-            let info = loader.call(session, hart, flashloader::Entry::GetInfo, &[workspace])?;
-            if info != 0 {
-                return Err(ProberError::Protocol(format!(
-                    "the target flashloader could not report flash geometry \
-                     (get_info returned {info:#010x})"
-                )));
-            }
-            let geometry = session.read_flash_geometry(workspace)?;
+            let (_, flash_end) = session.checked_flash_geometry(loader, hart, false)?;
             let flash_base = u64::from(loader.manifest().flash_base);
             let end = u64::from(addr) + u64::from(len);
-            let flash_end = flash_base + geometry.total_size;
             if u64::from(addr) < flash_base || end > flash_end {
                 return Err(ProberError::InvalidArgument {
                     reason: format!(
@@ -724,6 +727,7 @@ impl Session {
     pub fn flash_erase_chip(&mut self) -> Result<(), ProberError> {
         self.check_flash_programming()?;
         self.with_flash_loader(|session, loader, hart| {
+            session.checked_flash_geometry(loader, hart, true)?;
             let status = loader.call(session, hart, flashloader::Entry::EraseChip, &[])?;
             if status != 0 {
                 // **Neither erased nor intact**, and the caller has to know
@@ -777,17 +781,9 @@ impl Session {
             });
         }
         self.with_flash_loader(|session, loader, hart| {
-            let workspace = loader.manifest().workspace_address()?;
-            let info = loader.call(session, hart, flashloader::Entry::GetInfo, &[workspace])?;
-            if info != 0 {
-                return Err(ProberError::Protocol(format!(
-                    "the target flashloader could not report flash geometry \
-                     (get_info returned {info:#010x})"
-                )));
-            }
-            let geometry = session.read_flash_geometry(workspace)?;
+            let (geometry, flash_end) =
+                session.checked_flash_geometry(loader, hart, len.is_none())?;
             let flash_base = u64::from(loader.manifest().flash_base);
-            let flash_end = flash_base + geometry.total_size;
             let start = u64::from(addr);
             let end = len.map_or(flash_end, |len| start + u64::from(len));
             if start < flash_base
@@ -802,18 +798,12 @@ impl Session {
                     ),
                 });
             }
+            // Round once for both modes. Since capacity is sector-aligned,
+            // rounding the exclusive end cannot escape the checked window.
+            let sector = u64::from(geometry.sector_size);
+            let first = (start - flash_base) / sector;
+            let limit = (end - flash_base).div_ceil(sector);
             if let Some(progress) = progress {
-                let sector = u64::from(geometry.sector_size);
-                if sector == 0 || geometry.total_size > u64::from(u32::MAX) + 1 {
-                    return Err(ProberError::Protocol("Invalid Flash erase geometry".into()));
-                }
-                let first = (start - flash_base) / sector;
-                let limit = (end - flash_base).div_ceil(sector);
-                if limit * sector > geometry.total_size {
-                    return Err(ProberError::Protocol(
-                        "Erase sector exceeds the Flash window".into(),
-                    ));
-                }
                 let total = (limit - first) as usize;
                 for index in first..limit {
                     progress((index - first) as usize, total)?;
@@ -834,12 +824,13 @@ impl Session {
                 return progress(total, total);
             }
 
-            let len = len.expect("whole-chip sector erase requires a progress callback");
+            let len = u32::try_from((limit - first) * sector)
+                .map_err(|_| ProberError::Protocol("Erase length exceeds loader ABI".into()))?;
             let status = loader.call(
                 session,
                 hart,
                 flashloader::Entry::Erase,
-                &[(u64::from(addr) - flash_base) as u32, len],
+                &[(first * sector) as u32, len],
             )?;
             if status != 0 {
                 return Err(ProberError::Protocol(format!(
@@ -871,42 +862,25 @@ impl Session {
 
         // ---- LoaderSetup: read geometry ----
         let workspace = loader.manifest().workspace_address()?;
-        let info = loader.call(self, hart, flashloader::Entry::GetInfo, &[workspace])?;
-        if info != 0 {
-            return Err(ProberError::Protocol(format!(
-                "the target flashloader could not report flash geometry \
-                 (get_info returned {info:#010x})"
-            )));
-        }
-        let geometry = self.read_flash_geometry(workspace)?;
-
-        if base_addr
-            .checked_add(requested_bytes as u64)
-            .is_none_or(|end| end > flash_base + geometry.total_size)
+        let (geometry, flash_end) = self.checked_flash_geometry(loader, hart, false)?;
+        if base_addr < flash_base
+            || base_addr
+                .checked_add(requested_bytes as u64)
+                .is_none_or(|end| end > flash_end)
         {
             return Err(ProberError::InvalidArgument {
                 reason: format!(
-                    "image of {requested_bytes} bytes at {base_addr:#x} runs past the end of a {:#x} byte flash",
-                    geometry.total_size
+                    "image of {requested_bytes} bytes at {base_addr:#x} runs past the end of the usable Flash window at {flash_end:#x}"
                 ),
             });
         }
 
         let code_flash = loader.manifest().code_flash;
-        if let Some(profile) = code_flash {
-            let (capacity, sector_size, page_size) = profile.geometry();
-            if !erase
-                || !verify
-                || geometry.total_size != u64::from(capacity)
-                || geometry.sector_size != sector_size
-                || geometry.page_size != page_size
-            {
-                return Err(ProberError::Protocol(
-                    "Code Flash requires erase and verify with its declared geometry".into(),
-                ));
-            }
+        if code_flash.is_some() && (!erase || !verify) {
+            return Err(ProberError::Protocol(
+                "Code Flash requires erase and verify with its declared geometry".into(),
+            ));
         }
-
         let sector = u64::from(geometry.sector_size);
         let sector_aligned = sector != 0 && (base_addr - flash_base) % sector == 0;
         let whole_sectors = sector_aligned && requested_bytes as u64 % sector == 0;
@@ -1004,9 +978,14 @@ impl Session {
         // cannot be programmed into a known state, so a no-erase write is a
         // way to time the programming half and nothing else.
         if erase {
-            let sector = u64::from(geometry.sector_size).max(1);
-            let block = u64::from(geometry.block_size).max(sector);
-            let group = (block * 4).max(sector);
+            // Block size is an optional throughput hint. A malformed hint
+            // must never split an erase sector between loader calls.
+            let block = u64::from(geometry.block_size);
+            let group = if block.is_power_of_two() && block >= sector {
+                block * 4
+            } else {
+                sector
+            };
 
             let first_sector = base_addr - (base_addr - flash_base) % sector;
             let end = base_addr + total as u64;
@@ -1269,15 +1248,36 @@ impl Session {
         let read_addr = if addr >= flash_base {
             u64::from(addr)
         } else {
-            u64::from(flash_base + addr)
+            u64::from(flash_base) + u64::from(addr)
         };
+        let limit = loader.manifest().window_size.map_or(1u64 << 32, |size| {
+            (u64::from(flash_base) + u64::from(size)).min(1u64 << 32)
+        });
+        if read_addr + u64::from(len) > limit {
+            return Err(ProberError::InvalidArgument {
+                reason: "Read exceeds the Flash window".into(),
+            });
+        }
 
         // Read directly from the memory-mapped flash window
         self.read_memory(read_addr, 4, len as usize)
     }
 
-    /// Read the loader's `hpm_flash_info_t` out of its workspace.
-    fn read_flash_geometry(&mut self, workspace: u32) -> Result<FlashGeometry, ProberError> {
+    /// GetInfo must run in the same loader invocation as the operation.
+    /// A preflight result cannot authorize writes after reinitialization.
+    fn checked_flash_geometry(
+        &mut self,
+        loader: &flashloader::Loader,
+        hart: u32,
+        whole_chip: bool,
+    ) -> Result<(FlashGeometry, u64), ProberError> {
+        let workspace = loader.manifest().workspace_address()?;
+        let info = loader.call(self, hart, flashloader::Entry::GetInfo, &[workspace])?;
+        if info != 0 {
+            return Err(ProberError::Protocol(format!(
+                "flashloader get_info returned {info:#010x}"
+            )));
+        }
         let words = self.read_flashloader_ram(u64::from(workspace), 4, 16)?;
         let mut fields = [0u32; 4];
         for (index, field) in fields.iter_mut().enumerate() {
@@ -1288,8 +1288,67 @@ impl Session {
                 words[index * 4 + 3],
             ]);
         }
-        Ok(flashloader::geometry_from_words(&fields))
+        let geometry = flashloader::geometry_from_words(&fields);
+        let end = checked_flash_end(loader.manifest(), &geometry)?;
+        if whole_chip && end != u64::from(loader.manifest().flash_base) + geometry.total_size {
+            return Err(ProberError::InvalidArgument {
+                reason: "Whole-chip erase exceeds the selected Flash window".into(),
+            });
+        }
+        Ok((geometry, end))
     }
+}
+
+/// Both range erase and programming can affect complete sectors. Validate
+/// the same capacity and geometry before either path computes any offsets.
+pub(super) fn checked_flash_end(
+    manifest: &flashloader::Manifest,
+    geometry: &FlashGeometry,
+) -> Result<u64, ProberError> {
+    if let Some(profile) = manifest.code_flash {
+        let (capacity, sector, page) = profile.geometry();
+        if (
+            geometry.total_size,
+            geometry.sector_size,
+            geometry.page_size,
+        ) != (u64::from(capacity), sector, page)
+        {
+            return Err(ProberError::Protocol(
+                "Code Flash requires erase and verify with its declared geometry".into(),
+            ));
+        }
+    } else {
+        crate::flash_map::check_nor_geometry(
+            geometry.total_size,
+            geometry.page_size,
+            geometry.sector_size,
+            manifest.workspace_size,
+        )
+        .map_err(ProberError::Protocol)?;
+    }
+    if manifest.expected_geometry.is_some_and(|expected| {
+        expected
+            != (
+                geometry.total_size,
+                geometry.page_size,
+                geometry.sector_size,
+            )
+    }) {
+        return Err(ProberError::Protocol(
+            "XPI geometry changed after preflight".into(),
+        ));
+    }
+    let base = u64::from(manifest.flash_base);
+    let end = base
+        .checked_add(geometry.total_size)
+        .filter(|&end| end <= 1u64 << 32)
+        .ok_or_else(|| ProberError::Protocol("Flash window exceeds 32-bit address space".into()))?;
+    // A smaller board / script window may end inside a physical sector.
+    // No part of such a sector can be safely erased through this window.
+    let sector = u64::from(geometry.sector_size);
+    Ok(manifest.window_size.map_or(end, |size| {
+        end.min(base + u64::from(size) / sector * sector)
+    }))
 }
 
 fn preserve_sector_edges<'a>(

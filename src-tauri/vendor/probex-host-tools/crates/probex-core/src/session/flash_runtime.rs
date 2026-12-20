@@ -67,13 +67,13 @@ impl FlashRuntimeConfig {
         let page_size = u32::from(u16::from_le_bytes(config[0x24..0x26].try_into().unwrap()));
         let sector_size =
             u32::from(u16::from_le_bytes(config[0x26..0x28].try_into().unwrap())) * 1024;
-        if page_size < 4
-            || !page_size.is_power_of_two()
-            || page_size > sector_size
-            || !sector_size.is_power_of_two()
-            || sector_size > capacity
-            || capacity % sector_size != 0
-        {
+        // The ROM export describes the whole chip. A software breakpoint
+        // rewrites a sector and must obey the same window as a download.
+        let geometry =
+            super::flashloader::geometry_from_words(&[capacity, page_size, sector_size, 0]);
+        let end = super::flash::checked_flash_end(manifest, &geometry)?;
+        let capacity = (end - u64::from(manifest.flash_base)) as u32;
+        if page_size < 4 || capacity == 0 {
             return Err(invalid("invalid page/sector geometry"));
         }
         if manifest.flash_base.checked_add(capacity).is_none() {
@@ -593,6 +593,20 @@ mod tests {
         cfg[0x26..0x28].copy_from_slice(&4u16.to_le_bytes());
         (bytes, manifest)
     }
+    #[test]
+    fn breakpoint_runtime_respects_complete_sectors_and_preflight() {
+        let (bytes, mut manifest) = descriptor();
+        manifest.window_size = Some(4097);
+        manifest.expected_geometry = Some((16 << 20, 256, 4096));
+        let config = FlashRuntimeConfig::from_export(&bytes, &manifest).unwrap();
+        assert_eq!(config.capacity, 4096);
+        manifest.window_size = Some(4095);
+        assert!(FlashRuntimeConfig::from_export(&bytes, &manifest).is_err());
+        manifest.window_size = Some(8192);
+        manifest.expected_geometry = Some((8 << 20, 256, 4096));
+        assert!(FlashRuntimeConfig::from_export(&bytes, &manifest).is_err());
+    }
+
     #[test]
     fn binds_complete_configuration_to_profile_and_rom_entries() {
         let (bytes, manifest) = descriptor();

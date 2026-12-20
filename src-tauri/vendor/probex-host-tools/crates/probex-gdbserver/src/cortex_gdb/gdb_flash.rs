@@ -238,6 +238,9 @@ impl Transaction {
             .ok_or("Expected vFlashWrite address and data")?;
         let address = super::hex(std::str::from_utf8(&packet[..colon]).map_err(super::show)?)?;
         let bytes = rsp::unescape(&packet[colon + 1..]).map_err(super::show)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
         let region = Range::new(address, bytes.len() as u32)?;
         profile.check_span(region, false)?;
         if self.image_bytes + u64::from(region.size) > profile.work_limit() {
@@ -260,6 +263,30 @@ impl Transaction {
         }
         self.image.push(Segment { region, bytes });
         self.image_bytes += u64::from(region.size);
+        Ok(())
+    }
+
+    // Flash writes may span adjacent declarations, but never a hole between
+    // them. Keep the existing write-only mode for clients that omit erase.
+    pub(super) fn validate_coverage(&mut self) -> Result<(), String> {
+        if self.erase.is_empty() {
+            return Ok(());
+        }
+        self.erase.sort_unstable_by_key(|r| r.start);
+        let mut ranges = self.erase.iter();
+        let mut covered = 0;
+        for segment in &self.image {
+            let mut cursor = u64::from(segment.region.start).max(covered);
+            while cursor < segment.region.end() {
+                let Some(range) = ranges.next().filter(|r| u64::from(r.start) <= cursor) else {
+                    return Err(format!(
+                        "GDB write outside declared erase ranges at {cursor:#010x}"
+                    ));
+                };
+                cursor = cursor.max(range.end());
+            }
+            covered = cursor;
+        }
         Ok(())
     }
 

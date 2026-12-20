@@ -356,7 +356,8 @@ impl Remote<'_> {
         } else if let Some(data) = packet.strip_prefix(b"vFlashWrite:") {
             self.staged.write(profile, data)?;
         } else {
-            let transaction = std::mem::take(&mut self.staged);
+            let mut transaction = std::mem::take(&mut self.staged);
+            transaction.validate_coverage()?;
             if transaction.is_empty() {
                 return Err("GDB has no pending Flash operation".into());
             }

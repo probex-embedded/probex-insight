@@ -577,7 +577,7 @@ impl Session {
                 }
             }
         }
-        if probex_targets::xpi::has_secondary(&self.board) {
+        if probex_targets::xpi::has_multiple_windows(&self.board) {
             for bank in probex_targets::xpi::banks(&self.board).unwrap_or_default() {
                 if let Some((_, length, _)) = regions
                     .iter_mut()
@@ -692,7 +692,21 @@ impl Session {
                 "Built-in flash programming is disabled".into(),
             ));
         }
-        let regions = probex_targets::xpi::has_secondary(&self.board).then(|| self.script_banks());
+        let regions = if self.boards.riscv_code_flash(&self.board).is_none() {
+            let mut banks = self.script_banks();
+            if banks.is_empty() {
+                if let Ok(declared) = probex_targets::xpi::banks(&self.board) {
+                    banks.extend(
+                        declared
+                            .iter()
+                            .map(|bank| (bank.config.flash_base, bank.length, 4096)),
+                    );
+                }
+            }
+            (!banks.is_empty()).then_some(banks)
+        } else {
+            None
+        };
         let runs = self
             .flash
             .take()
@@ -702,17 +716,22 @@ impl Session {
             .map_err(|e| crate::flash::CommitError::Daemon("E03".into(), e))?;
         let result = (|| {
             if let Some(profile) = self.boards.riscv_code_flash(&self.board) {
+                let mut view = None;
                 let mut canonical = runs
                     .into_iter()
                     .map(|(base, image)| {
                         profile
                             .flash_address(u64::from(base), image.len())
+                            .filter(|&addr| {
+                                let offset = i64::from(addr) - i64::from(base);
+                                *view.get_or_insert(offset) == offset
+                            })
                             .map(|addr| (addr, image))
                             .ok_or_else(|| {
                                 crate::flash::CommitError::Daemon(
                                     "E03".into(),
                                     format!(
-                                        "{base:#010x} is outside {} Code Flash",
+                                        "{base:#010x} is outside the selected {} Code Flash view",
                                         profile.name()
                                     ),
                                 )
@@ -735,47 +754,7 @@ impl Session {
                 }
                 return Ok(format!("{bytes} bytes programmed"));
             }
-            if probex_targets::xpi::has_secondary(&self.board) {
-                return self.program_xpi(&runs);
-            }
-            if self.script_flash_profiles.is_empty() {
-                for bank in probex_targets::xpi::banks(&self.board)
-                    .map_err(|e| crate::flash::CommitError::Daemon("E03".into(), e))?
-                {
-                    let manifest = bank
-                        .config
-                        .manifest(&self.board)
-                        .map_err(|e| crate::flash::CommitError::Daemon("E03".into(), e))?;
-                    self.script_flash_profiles
-                        .insert(bank.config.flash_base, manifest);
-                }
-            }
-            if self.script_flash_profiles.is_empty() {
-                return Err(crate::flash::CommitError::Daemon(
-                    "E03".into(),
-                    "Board declares no XPI Flash bank".into(),
-                ));
-            }
-            let mut bytes = 0;
-            for (base, image) in runs {
-                let mut offset = 0;
-                while offset < image.len() {
-                    let addr = base + offset as u32;
-                    let next = self
-                        .script_flash_profiles
-                        .range((std::ops::Bound::Excluded(addr), std::ops::Bound::Unbounded))
-                        .next()
-                        .map(|(b, _)| *b);
-                    let len = next
-                        .map(|b| (b - addr) as usize)
-                        .unwrap_or(image.len() - offset)
-                        .min(image.len() - offset);
-                    self.program_flash_run(addr, &image[offset..offset + len])?;
-                    bytes += len;
-                    offset += len;
-                }
-            }
-            Ok(format!("{bytes} bytes programmed"))
+            self.program_xpi(&runs)
         })();
         let cleanup = self.hook("HandleAfterFlashProg", &[]);
         match result {
@@ -799,102 +778,62 @@ impl Session {
         let fail = |message| crate::flash::CommitError::Daemon("E03".into(), message);
         let mut banks = xpi::banks(&self.board).map_err(fail)?;
         let regions = self.script_banks();
-        let mut profiles = std::collections::BTreeMap::new();
-        for bank in &mut banks {
-            let base = bank.config.flash_base;
-            if let Some((_, length, _)) = regions.iter().find(|(start, _, _)| *start == base) {
-                bank.length = *length;
+        for (&base, manifest) in &self.script_flash_profiles {
+            if !banks.iter().any(|bank| bank.config.flash_base == base) {
+                let &(_, length, _) = regions
+                    .iter()
+                    .find(|(start, _, _)| *start == base)
+                    .ok_or_else(|| {
+                        fail(format!(
+                            "No declared window for script Flash at {base:#010x}"
+                        ))
+                    })?;
+                banks.push(xpi::script_bank(base, length, manifest).map_err(fail)?);
             }
-            let manifest = match self.script_flash_profiles.get(&base) {
-                Some(profile) => profile.clone(),
-                None => bank.config.manifest(&self.board).map_err(fail)?,
-            };
-            profiles.insert(base, manifest);
+        }
+        for bank in &mut banks {
+            if let Some((_, length, _)) = regions
+                .iter()
+                .find(|(start, _, _)| *start == bank.config.flash_base)
+            {
+                bank.length = bank.length.min(*length);
+            }
+        }
+        if !regions.is_empty() {
+            banks.retain(|bank| {
+                regions
+                    .iter()
+                    .any(|&(start, _, _)| start == bank.config.flash_base)
+            });
         }
         let runs = xpi::plan(&banks, images).map_err(fail)?;
-        xpi::preflight(
+        let manifests = self.script_flash_profiles.clone();
+        let board = self.board.clone();
+        let prepared = xpi::preflight(
             &runs,
             self.id,
-            |bank| Ok(profiles[&bank.config.flash_base].clone()),
+            |bank| match manifests.get(&bank.config.flash_base) {
+                Some(profile) => Ok(profile.clone()),
+                None => bank.config.manifest(&board),
+            },
             |request| self.ask(request).map_err(|e| e.to_string()),
         )
         .map_err(fail)?;
         let mut bytes = 0;
-        for run in runs {
-            let manifest = profiles[&run.bank.config.flash_base].clone();
-            match self.ask(&IpcRequest::ConfigureFlash {
-                session: self.id,
-                manifest,
-            }) {
-                Ok(IpcResponse::Ok) => (),
-                other => return Err(fail(format!("select flash bank: {other:?}"))),
+        for group in prepared {
+            for run in group.runs {
+                match self.ask(&IpcRequest::ConfigureFlash {
+                    session: self.id,
+                    manifest: group.manifest.clone(),
+                }) {
+                    Ok(IpcResponse::Ok) => (),
+                    other => return Err(fail(format!("select flash bank: {other:?}"))),
+                }
+                self.request_flash(run.address, run.bytes)?;
+                bytes += run.bytes.len();
             }
-            self.request_flash(run.address, run.bytes)?;
-            bytes += run.bytes.len();
         }
         Ok(format!("{bytes} bytes programmed"))
-    }
-
-    fn program_flash_run(
-        &mut self,
-        base: u32,
-        image: &[u8],
-    ) -> Result<String, crate::flash::CommitError> {
-        let banks = self.script_banks();
-        if banks.is_empty() {
-            probex_targets::xpi::bank_for_range(&self.board, u64::from(base), image.len())
-                .map_err(|e| crate::flash::CommitError::Daemon("E03".into(), e))?;
-        }
-        if !banks.is_empty()
-            && !banks.iter().any(|(start, size, _)| {
-                base >= *start && base as u64 + image.len() as u64 <= *start as u64 + *size as u64
-            })
-        {
-            return Err(crate::flash::CommitError::Daemon(
-                "E03".into(),
-                "write exceeds declared flash bank".into(),
-            ));
-        }
-        if !self.script_flash_profiles.is_empty()
-            && self
-                .script_flash_profiles
-                .range(..=base)
-                .next_back()
-                .is_none()
-        {
-            return Err(crate::flash::CommitError::Daemon(
-                "E03".into(),
-                "no flash bank for this address".into(),
-            ));
-        }
-        if let Some((&bank, manifest)) = self.script_flash_profiles.range(..=base).next_back() {
-            let manifest = manifest.clone();
-            if let Some((&next, _)) = self
-                .script_flash_profiles
-                .range((std::ops::Bound::Excluded(bank), std::ops::Bound::Unbounded))
-                .next()
-            {
-                if base as u64 + image.len() as u64 > next as u64 {
-                    return Err(crate::flash::CommitError::Daemon(
-                        "E03".into(),
-                        "flash transaction crosses bank boundary; split the load".into(),
-                    ));
-                }
-            }
-            match self.ask(&IpcRequest::ConfigureFlash {
-                session: self.id,
-                manifest,
-            }) {
-                Ok(IpcResponse::Ok) => {}
-                other => {
-                    return Err(crate::flash::CommitError::Daemon(
-                        "E03".into(),
-                        format!("select flash bank: {other:?}"),
-                    ))
-                }
-            }
-        }
-        self.request_flash(base, image)
     }
 
     fn request_flash(
@@ -914,28 +853,18 @@ impl Session {
 
         match self.ask_with_bulk(&request, image) {
             Ok(IpcResponse::FlashResult { verify_report, .. }) => {
-                if probex_targets::xpi::has_secondary(&self.board)
-                    && verify_report
-                        .as_ref()
-                        .is_none_or(|report| report.total_bytes != image.len())
-                {
-                    return Err(crate::flash::CommitError::Daemon(
-                        "E03".into(),
-                        "XPI verification report missing or incomplete".into(),
-                    ));
-                }
-                if self.boards.riscv_code_flash(&self.board).is_some() && verify_report.is_none() {
-                    return Err(crate::flash::CommitError::Daemon(
-                        "E03".into(),
-                        "Code Flash verification report missing".into(),
-                    ));
-                }
-                if let Some(report) = verify_report {
-                    if !report.mismatches.is_empty() {
-                        return Err(crate::flash::CommitError::Unverified {
-                            count: report.mismatches.len(),
-                        });
-                    }
+                let report = verify_report
+                    .filter(|r| r.total_bytes == image.len())
+                    .ok_or_else(|| {
+                        crate::flash::CommitError::Daemon(
+                            "E03".into(),
+                            "Flash verification report missing or incomplete".into(),
+                        )
+                    })?;
+                if !report.mismatches.is_empty() {
+                    return Err(crate::flash::CommitError::Unverified {
+                        count: report.mismatches.len(),
+                    });
                 }
                 Ok(format!("{} bytes programmed at {base:#010x}", image.len()))
             }

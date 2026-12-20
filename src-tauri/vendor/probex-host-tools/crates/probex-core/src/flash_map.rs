@@ -122,9 +122,46 @@ pub fn plan(windows: &[[u32; 3]], spans: &[[u32; 2]]) -> Result<Vec<Piece>, Stri
     Ok(pieces)
 }
 
+/// Check probed NOR geometry before using it for sector rounding, grouping
+/// erase calls or filling a programming buffer (including single-run loads).
+pub fn check_nor_geometry(
+    total: u64,
+    page: u32,
+    sector: u32,
+    workspace: u32,
+) -> Result<(), String> {
+    if total == 0
+        || !page.is_power_of_two()
+        || !sector.is_power_of_two()
+        || page > sector
+        || page > workspace
+        || total % u64::from(sector) != 0
+    {
+        return Err(format!("Invalid NOR geometry: capacity={total}, page={page}, sector={sector}, workspace={workspace}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_unusable_nor_geometry_before_erasing() {
+        for (total, page, sector) in [
+            (0, 256, 4096),
+            (4097, 256, 4096),
+            (4096, 0, 4096),
+            (4096, 256, 0),
+            (4096, 3, 4096),
+            (6144, 256, 3072),
+            (4096, 512, 256),
+            (8192, 8192, 8192),
+        ] {
+            assert!(check_nor_geometry(total, page, sector, 4096).is_err());
+        }
+        assert!(check_nor_geometry(65536, 256, 65536, 4096).is_ok());
+    }
+
     fn window(start: u64, end: u64) -> Region {
         Region {
             window: start..end,

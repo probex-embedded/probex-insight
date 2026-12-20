@@ -74,6 +74,8 @@ struct EntrySpec {
 
 #[derive(Debug, Deserialize)]
 struct XpiNor {
+    window_size: Option<u32>,
+    expected_geometry: Option<(u64, u32, u32)>,
     flash_base: String,
     controller_base: String,
     configuration_header: String,
@@ -100,6 +102,10 @@ pub struct Manifest {
     pub image_sha256: String,
     pub image_file: String,
     pub flash_base: u32,
+    /// The selected board window and optional (capacity, page, sector)
+    /// captured before programming any part of a multi-run image.
+    pub(in crate::session) window_size: Option<u32>,
+    pub(in crate::session) expected_geometry: Option<(u64, u32, u32)>,
     pub xpi_base: u32,
     pub config_header: u32,
     pub option0: u32,
@@ -166,7 +172,9 @@ impl Manifest {
         let stack_size = parse_u32(&stack.size, "stack size")?;
         let workspace_end = workspace_address.checked_add(workspace_size);
         let stack_end = stack_address.checked_add(stack_size);
-        if workspace_size == 0
+        // GetInfo writes four words. VerifyChecksum stores a word at +64.
+        if workspace_size < 68
+            || workspace_address % 4 != 0
             || stack_size == 0
             || workspace_address < load_address
             || workspace_end.is_none_or(|end| end > stack_address)
@@ -195,6 +203,8 @@ impl Manifest {
             max_size: parse_u32(&file.remote_firmware.image.max_size, "max_size")?,
             image_sha256: file.remote_firmware.image.sha256.clone(),
             image_file: file.remote_firmware.image.file.clone(),
+            window_size: xpi.window_size,
+            expected_geometry: xpi.expected_geometry,
             flash_base: parse_u32(&xpi.flash_base, "flash_base")?,
             xpi_base: parse_u32(&xpi.controller_base, "controller_base")?,
             config_header: parse_u32(&xpi.configuration_header, "configuration_header")?,
@@ -279,6 +289,8 @@ impl Manifest {
             max_size: 0x1000,
             image_sha256: image_sha256.into(),
             image_file: image_file.into(),
+            window_size: None,
+            expected_geometry: None,
             flash_base: super::WchCodeFlash::BASE,
             xpi_base: 0,
             config_header: 0,
@@ -492,6 +504,19 @@ mod tests {
         assert_eq!(manifest.flash_base, 0x8000_0000);
         assert_eq!(manifest.xpi_base, 0xf00e_0000);
         assert_eq!(manifest.load_address, 0);
+    }
+
+    #[test]
+    fn checksum_word_must_fit_in_the_declared_workspace() {
+        let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+        let size = |bytes: &str| {
+            let mut value = manifest.clone();
+            value["remote_firmware"]["memory_bindings"]["workspace"]["ranges"][0]["size"] =
+                bytes.into();
+            Manifest::from_json(&value.to_string())
+        };
+        assert!(size("0x43").is_err());
+        assert!(size("0x44").is_ok());
     }
 
     #[test]

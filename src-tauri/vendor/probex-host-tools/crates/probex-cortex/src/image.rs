@@ -16,10 +16,9 @@ pub struct Segment {
 }
 
 pub(super) fn validate(segments: &[Segment]) -> Result<(), String> {
-    if segments
-        .iter()
-        .any(|s| s.bytes.len() != s.region.size as usize)
-    {
+    if segments.iter().any(|s| {
+        s.bytes.len() != s.region.size as usize || s.region.size == 0 || s.region.end() > 1 << 32
+    }) {
         return Err("Flash image segment has an invalid byte count".into());
     }
     if segments

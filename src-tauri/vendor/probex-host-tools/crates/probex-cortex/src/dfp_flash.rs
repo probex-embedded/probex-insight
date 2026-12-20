@@ -61,6 +61,7 @@ pub fn plan(
         .copied()
         .chain(image.iter().map(|piece| piece.region))
     {
+        Range::new(piece.start, piece.size)?;
         let mut covered = 0;
         for &(region, block) in &blocks {
             let begin = u64::from(piece.start.max(region.start));
@@ -355,6 +356,9 @@ fn run_selected_loader(
         return Err("DFP-selected FLM work area is outside the configured RAM".into());
     }
     let layout = Layout::new(loader, ram, settings.stack_bytes)?;
+    if loader.flash.overlaps(layout.ram) {
+        return Err("DFP-selected FLM work RAM overlaps Flash".into());
+    }
     for sector in sectors {
         if !loader.flash.contains(sector.region)
             || (mode == 1 && loader.sector(sector.region.start)? != sector.region)

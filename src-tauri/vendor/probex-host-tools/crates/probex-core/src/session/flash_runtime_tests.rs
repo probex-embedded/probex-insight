@@ -397,6 +397,16 @@ fn changing_xpi_profile_cannot_orphan_even_disabled_flash_points() {
         },
     );
     let mut changed: serde_json::Value = serde_json::from_str(text).unwrap();
+    for (field, value) in [
+        ("window_size", serde_json::json!(4096)),
+        ("expected_geometry", serde_json::json!([1048576, 256, 4096])),
+    ] {
+        let mut narrowed = changed.clone();
+        narrowed["xpi_nor"][field] = value;
+        let other =
+            super::super::flashloader::Loader::with_bundled_image(&narrowed.to_string()).unwrap();
+        assert!(session.set_flash_loader(other).is_err());
+    }
     changed["xpi_nor"]["controller_base"] = "0xf3040000".into();
     let other =
         super::super::flashloader::Loader::with_bundled_image(&changed.to_string()).unwrap();
