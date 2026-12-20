@@ -173,7 +173,8 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const caps = deviceCapabilities(selectedChipId, probexSession, activeCoreIndex);
   const engineProfile = targetProfile(selectedChipId).cortexEngine;
   const halted = useDebugStore(s => s.status === 'halted');
-  const managedDownload = !!selectedChip && (!!caps.loader || !!targetProfile(selectedChipId).memory);
+  const debugOnly = engineProfile && (!engineProfile.flashAvailable || (caps.attached && activeCoreIndex !== engineProfile.ap));
+  const managedDownload = !!selectedChip && !debugOnly && (!!engineProfile || !!caps.loader || !!targetProfile(selectedChipId).memory);
   const downloadMethod = engineProfile ? (engineProfile.builtin ? 'FLM' : 'DFP') : selectedChip?.arch === 'ARM_CORTEX_M' ? 'Flash' : caps.loader ? 'XPI' : 'RAM';
   const downloadRequirement = engineProfile
     ? (engineProfile.builtin ? tr('请连接 USB，停止采样并选择 AP') : tr('DFP 下载需要桌面端 USB 连接，请停止采样并选择 AP')) + engineProfile.ap
@@ -397,7 +398,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                     >
                       {coreSlots.map((slot) => (
                         <option key={slot.index} value={slot.apOrHart}>
-                          {slot.label}
+                          {slot.label.replace('Debug only', tr('仅调试'))}
                         </option>
                       ))}
                     </Select>
@@ -419,13 +420,15 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
           </div>
           {selectedChip && (
             <div className="text-[11px] font-mono text-oz-muted break-words">
-              {selectedChip.family} · Flash {engineProfile?.autoBanks
+              {selectedChip.family} · {debugOnly ? <>{tr('仅调试')} · AP{activeCoreIndex}
+                {engineProfile.flashAvailable && <> · {tr('烧录请切换至 AP')}{engineProfile.ap}</>}</> :
+                <>Flash {engineProfile?.autoBanks
                 ? engineProfile.autoBanks.map(bank =>
                   `${bank.name} · ${(bank.size ?? 0) / 1024} KiB @ 0x${bank.start.toString(16).padStart(8, '0')}`
                 ).join(' + ')
                 : <>{selectedChip.flashSizeKB ? `${selectedChip.flashSizeKB} KB` : tr("外置")} · 0x{selectedChip.flashBase.toString(16).padStart(8, '0')}</>}
               {selectedChip.connectUnderResetRecommended && ' ' + tr("· 建议在高级设置中使用复位下连接")}
-              {engineProfile?.flashBank && ' · ' + engineProfile.flashBank.name}
+              {engineProfile?.flashBank && ' · ' + engineProfile.flashBank.name}</>}
               {engineProfile && ' · ' + tr(engineProfile.supportLevel === 'model' ? '模型验证 · 待实板' : '仅目录 · 待实板')}
             </div>
           )}

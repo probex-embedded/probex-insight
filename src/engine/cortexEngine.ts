@@ -3,7 +3,14 @@ import type { TauriInternalsLike } from './probeTypes';
 import { webCortex, cancelWebCortex, type WebCortexExchange } from './webCortex';
 import type { FlashProgress } from './flashProgrammer';
 
+export interface CortexBoard {
+  name: string;
+  part: string;
+  aliases: string;
+}
+
 export interface CortexCatalogBank {
+  boards?: CortexBoard[];
   name: string;
   start: number;
   size: number | null;
@@ -16,6 +23,9 @@ export interface CortexCatalogBank {
 }
 
 export interface CortexCatalogDevice {
+  debugCores?: Array<Pick<CortexCatalogDevice, 'core' | 'processor' | 'ap' | 'hasScript'> & {coreProfile?: CortexCatalogDevice['coreProfile']}>;
+  /** Set only on a board selection, with banks restricted to that board. */
+  board?: CortexBoard;
   vendor: string;
   family: string;
   name: string;
@@ -265,29 +275,10 @@ function toFlashProgress(progress: CortexProgramProgress, bytesTotal: number): F
   };
 }
 
-/**
- * The caller must hold the programming lease and release its old transport.
- * DFP scripts may pause inside the engine waiting for a user choice; poll those
- * queries and programming progress while the engine command is pending.
- */
-export async function programWithCortexEngine(
-  request: CortexProgramRequest,
-  options: CortexProgramOptions = {},
-) {
+export function pollCortexQueries(resolveQuery = askUserForQuery) {
   let stopped = false;
   let answering = false;
   let handledQueryId: number | undefined;
-  const totalBytes = request.segments.reduce((sum, segment) => sum + segment.data.length, 0);
-
-  if (options.webExchange) {
-    if (request.packId !== undefined) throw Error('Imported DFP programming requires Desktop USB');
-    await webCortex({
-      request, exchange: options.webExchange,
-      query: options.resolveQuery ?? askUserForQuery,
-      progress: value => options.onProgress?.(toFlashProgress(value, totalBytes)),
-    });
-    return;
-  }
   const queryTimer = globalThis.setInterval(() => {
     if (stopped || answering) return;
     void pendingCortexQuery()
@@ -298,9 +289,7 @@ export async function programWithCortexEngine(
         try {
           let value: number | null = null;
           try {
-            value = options.resolveQuery
-              ? await options.resolveQuery(query)
-              : await askUserForQuery(query);
+            value = await resolveQuery(query);
           } catch {
             value = null;
           }
@@ -314,6 +303,35 @@ export async function programWithCortexEngine(
       });
   }, 150);
 
+  return () => {
+    stopped = true;
+    globalThis.clearInterval(queryTimer);
+  };
+}
+
+/**
+ * The caller must hold the programming lease and release its old transport.
+ * DFP scripts may pause inside the engine waiting for a user choice; poll those
+ * queries and programming progress while the engine command is pending.
+ */
+export async function programWithCortexEngine(
+  request: CortexProgramRequest,
+  options: CortexProgramOptions = {},
+) {
+  let stopped = false;
+
+  const totalBytes = request.segments.reduce((sum, segment) => sum + segment.data.length, 0);
+
+  if (options.webExchange) {
+    if (request.packId !== undefined) throw Error('Imported DFP programming requires Desktop USB');
+    await webCortex({
+      request, exchange: options.webExchange,
+      query: options.resolveQuery ?? askUserForQuery,
+      progress: value => options.onProgress?.(toFlashProgress(value, totalBytes)),
+    });
+    return;
+  }
+  const stopQueries = pollCortexQueries(options.resolveQuery);
   let lastProgress = '';
   const progressTimer = globalThis.setInterval(() => {
     if (stopped) return;
@@ -332,7 +350,7 @@ export async function programWithCortexEngine(
     return await invoke<void>('cortex_program', { request });
   } finally {
     stopped = true;
-    globalThis.clearInterval(queryTimer);
+    stopQueries();
     globalThis.clearInterval(progressTimer);
   }
 }

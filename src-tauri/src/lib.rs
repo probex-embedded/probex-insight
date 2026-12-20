@@ -2,6 +2,7 @@
 mod cortex_bridge;
 mod cortex_core;
 mod cortex_engine;
+mod cortex_lifecycle;
 mod cortex_program;
 mod cortex_security;
 mod debug_engine;
@@ -396,6 +397,7 @@ pub fn run() {
             cortex_engine::cortex_query_answer,
             cortex_engine::cortex_security_snapshot,
             cortex_engine::cortex_debug_arm,
+            cortex_engine::cortex_lifecycle,
             cortex_engine::cortex_pick_support_directory,
             cortex_engine::cortex_pick_image_file,
             probex_usb::probex_cancel_monitor,

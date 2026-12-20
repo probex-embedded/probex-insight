@@ -173,6 +173,8 @@ export interface EngineState {
 }
 
 export interface ProbeXClientCallbacks {
+  onCortexQuery?: (query: import('./cortexEngine').CortexPendingQuery) => Promise<number | null>;
+  onCortexQueryEnd?: () => void;
   targetChipId?: () => string;
   onWireLog: (ev: ProbeXWireLogEvent) => void;
   onSessionUpdate: (session: ProbeXDiscoveredSession | null) => void;

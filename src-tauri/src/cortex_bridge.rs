@@ -293,9 +293,13 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
                 reply.len()
             )));
         }
+        let dpidr = u32::from_le_bytes(reply[4..8].try_into().expect("four bytes"));
+        if reply[0] == 1 && (dpidr & 1 == 0 || dpidr == u32::MAX) {
+            return Err(protocol("Invalid SWD DPIDR"));
+        }
         Ok(ArmSwdProbeResult {
             ack: reply[0],
-            dpidr: u32::from_le_bytes(reply[4..8].try_into().expect("four bytes")),
+            dpidr,
         })
     }
 
@@ -482,7 +486,11 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
 
     fn arm_nreset(&mut self, op: ArmNresetOp) -> Result<bool, ProberError> {
         let reply = self.arm(OP_NRESET, &[op as u8], FRAME_TIMEOUT_MS)?;
-        Ok(reply.first().copied().unwrap_or(0) != 0)
+        match (op, reply.as_slice()) {
+            (ArmNresetOp::Assert | ArmNresetOp::Query, [1]) => Ok(true),
+            (ArmNresetOp::Release | ArmNresetOp::Query, [0]) => Ok(false),
+            _ => Err(protocol("Unexpected nRESET state")),
+        }
     }
 
     fn arm_mem_read(
@@ -637,10 +645,14 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
     }
 
     fn release_transport(&mut self) -> Result<(), ProberError> {
-        self.exchange
+        let reply = self
+            .exchange
             .exchange(TUNNEL_CONTROL, OP_RELEASE, &[], FRAME_TIMEOUT_MS)
-            .map(|_| ())
-            .map_err(protocol)
+            .map_err(protocol)?;
+        if reply.status != 0 {
+            return Err(protocol(format!("Debug release failed ({})", reply.status)));
+        }
+        Ok(())
     }
 }
 
@@ -760,6 +772,30 @@ mod tests {
             self.seen.push((tunnel, opcode, body.to_vec()));
             Ok(self.replies.remove(0))
         }
+    }
+
+    #[test]
+    fn reject_invalid_probe_reset_and_release_receipts() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![
+                ok(vec![1, 0, 0, 0, 0, 0, 0, 0]),
+                ok(vec![1, 0, 0, 0, 255, 255, 255, 255]),
+                ok(vec![]),
+                ok(vec![1]),
+                ok(vec![0]),
+                ExchangeReply {
+                    status: 1,
+                    body: vec![],
+                },
+            ],
+        });
+        assert!(bridge.arm_swd_probe(1_000_000).is_err());
+        assert!(bridge.arm_swd_probe(1_000_000).is_err());
+        assert!(bridge.arm_nreset(ArmNresetOp::Query).is_err());
+        assert!(bridge.arm_nreset(ArmNresetOp::Release).is_err());
+        assert!(bridge.arm_nreset(ArmNresetOp::Assert).is_err());
+        assert!(bridge.release_transport().is_err());
     }
 
     #[test]

@@ -145,7 +145,66 @@ async function check({js, reload}) {
     reviewed.push(id);
   }
   console.log('PASS reviewed DFP batches and shared algorithms');
-  return [h7p,dual,automatic,bank,tz,nonSecure,...g5,...reviewed];
+  const boardIds = [];
+  async function boardList() {
+    await wait('board selector', () => js(`const b=document.querySelector('[data-target-model]');
+      if (!b || b.disabled) return false; b.click();return true;`));
+    await wait('384 boards', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
+      .find(b=>/^(开发板|Board).*384/.test(b.innerText)); b?.click();return !!b;`));
+    await wait('board vendors', () => js('return document.querySelectorAll("[data-target-col=vendor] button").length===4'));
+  }
+  async function board(name, core, expected) {
+    await boardList();
+    await js(`const el=document.querySelector('[data-target-search]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,arguments[0]);
+      el.dispatchEvent(new Event('input',{bubbles:true}));`,name);
+    const selector = '[data-target-board="'+name+'"]'+(core ? '[data-board-core="'+core+'"]' : '');
+    await wait(name, () => js('const b=document.querySelector(arguments[0]);b?.click();return !!b',selector));
+    await wait(expected, () => js('return document.querySelector("[data-board-details]")?.innerText.includes(arguments[0])',expected));
+    await js('document.querySelector(arguments[0]).dispatchEvent(new MouseEvent("dblclick",{bubbles:true}))',selector);
+  }
+  for (const [name, core, expected, suffix] of [
+    ['STM32H747I-DISCO','CM4','AP3',/:CM4:3:disabled:board-/],
+    ['STM32H747I-DISCO','CM7','AP0',/:CM7:0:disabled:board-/],
+    ['GD32450Z-EVAL','','3 MiB',/GD32F450ZK.*:flash-8000000:Main%20Flash$/],
+    ['MIMXRT1060-EVKB','','8 MiB',/:MIMXRT106x_QSPI_4KB_SEC$/],
+    ['MIMXRT1060-EVKC','','16 MiB',/:MIMXRT106x_16MB_QSPI_4KB_SEC$/],
+  ]) {
+    await board(name, core, expected);
+    const id = await selected(name);
+    assert(id.includes(':board-'+name+':'));
+    assert.match(id,suffix);
+    boardIds.push(id);
+  }
+  await reload();
+  await delay(650);
+  assert.equal(await selected('MIMXRT1060-EVKC'),boardIds.at(-1));
+  await boardList();
+  await wait('restored EVKC', () => js(`return !!document.querySelector('[data-target-board="MIMXRT1060-EVKC"][aria-pressed=true]')
+    && document.querySelector('[data-board-details]')?.innerText.includes('16 MiB')`));
+  await js('document.querySelector("[data-target-dialog] header button").click()');
+  await board('LPCXpresso55S69','','AP0');
+  await security('disabled');
+  await wait('choose LPC55S69 CPU0', () => click('LPC55S69JBD100'));
+  const lpc = await selected('LPCXpresso55S69');
+  const saved = await js(`return JSON.parse(localStorage.getItem('probex-cortex-pack-targets'))
+    .find(d=>d.id===arguments[0])`,lpc);
+  assert.equal(saved.device.processor,'cm33_core0');
+  assert.equal(saved.flashBank.name,'LPC55XX_640.FLM');
+  assert.deepEqual(saved.cores.map(c=>c[0]),[0,1]);
+  assert.match(saved.cores[1][1],/cm33_core1.*Debug only/);
+  boardIds.push(lpc);
+  console.log('PASS LPCXpresso55S69 CPU0 Flash and CPU1 debug-only profile');
+  await board('GD32W515P-EVAL','','SiP Flash');
+  await security('secure');
+  await wait('choose board security', () => click('GD32W515PIQ6'));
+  await wait('board secure view', async () => (await available())[0] === 'SiP Flash (TrustZone Secure)');
+  await click('SiP Flash (TrustZone Secure)');
+  const secureBoard = await selected('GD32W515P-EVAL');
+  assert.match(secureBoard,/:secure:board-GD32W515P-EVAL:.*:flash-c000000:/);
+  boardIds.push(secureBoard);
+  console.log('PASS board variants, AP, TrustZone, revision-specific NOR and reload');
+  return [...boardIds,h7p,dual,automatic,bank,tz,nonSecure,...g5,...reviewed];
 }
 
 async function replay({js}) {
@@ -162,6 +221,8 @@ async function replayInDir(js, dir) {
   assert(binary, 'Build the WebUI first');
   execFileSync('cargo', ['test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--lib',
     'bundled_flash_uses_exact_core_and_ap'], {env: {...process.env, PROBEX_CORTEX_REPLAY_DIR:dir}});
+  execFileSync('cargo', ['test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--lib',
+    'scripted_lpc_lifecycle'], {env: {...process.env, PROBEX_CORTEX_REPLAY_DIR:dir}});
   const native = await readFile(join(dir,'catalog.json'),'utf8');
   const run = async (request,frames) => js(`
     const [source,request,frames]=arguments;
@@ -171,11 +232,18 @@ async function replayInDir(js, dir) {
       try {
         return await new Promise((resolve,reject)=>{
           let i=0, verified=false;
+          const queue=Array.isArray(request)?request.slice():[request];
+          const values=[];
+          const next=()=>w.postMessage({kind:'start',module,request:queue.shift()});
           w.onerror=e=>reject(Error(e.message));
           w.onmessage=({data})=>{
             if(data.kind==='catalog')return resolve(JSON.stringify(data.devices));
             if(data.kind==='progress'){verified ||= data.value.stage==='Verify';return;}
-            if(data.kind==='done')return resolve({count:i,verified,error:data.error});
+            if(data.kind==='done'){
+              values.push(data.value);
+              if(!data.error && queue.length)return next();
+              return resolve({count:i,verified,error:data.error,values});
+            }
             if(data.kind!=='exchange')return reject(Error(data.kind));
             const {tunnel,opcode,body,timeout}=data.frame;
             const ref=frames[i++];
@@ -185,7 +253,7 @@ async function replayInDir(js, dir) {
             }
             w.postMessage({kind:'reply',value:Uint8Array.of(ref[4],...ref[5])});
           };
-          w.postMessage({kind:'start',module,request});
+          next();
         });
       }finally{w.terminate()}
     })().catch(e=>({error:String(e)}));`, '/assets/'+binary, request, frames);
@@ -193,6 +261,12 @@ async function replayInDir(js, dir) {
   assert.equal(typeof web,'string',web?.error);
   assert(web===native,'Native and Wasm catalogs differ');
   console.log('PASS identical native and browser catalog metadata');
+  const trace=JSON.parse(await readFile(join(dir,'lifecycle.json'),'utf8'));
+  const lifecycle=await run(trace.commands,trace.frames);
+  assert(!lifecycle.error,lifecycle.error);
+  assert.equal(lifecycle.count,trace.frames.length);
+  assert.deepEqual(lifecycle.values,[0x2ba01477,0x100,0,0,0,0x2ba01477,0,0x2ba01477,0]);
+  console.log('PASS native and browser LPC55S69 CPU0 reset, CPU1 attach, reconnect and release',lifecycle.count);
   for (const part of ['GD32F303RC','STM32F407VG']) {
     const {request,frames} = JSON.parse(await readFile(join(dir,part+'.json'),'utf8'));
     request.sessionId=0;

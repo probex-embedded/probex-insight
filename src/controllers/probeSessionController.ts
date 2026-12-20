@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
-import { cortexGdbRamRanges, cortexTargetAp, supportsSwo, targetProfile } from '../engine/targetProfile';
+import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, targetProfile } from '../engine/targetProfile';
 import { memoryProfile } from '../engine/targetRegions';
 import { ramPolicy } from '../engine/targetMemory';
 import { dispatchPopoutRpc } from '../services/windowSync';
@@ -390,6 +390,8 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): 
           }));
         }
       },
+      onCortexQuery: query => new Promise(resolve => useSessionStore.getState().setCortexQuery({ query, resolve })),
+      onCortexQueryEnd: () => useSessionStore.getState().answerCortexQueryDialog(null),
       onSamplingError: (msg) => useUiStore.getState().setErrorBanner(msg),
       onPeriodicBatch: batch => {
         if (client === telemetryBus.probexClient && client.getSession()?.streaming) handlePeriodicProbeBatch(batch);
@@ -565,6 +567,8 @@ export function connectUnderReset(kind: ProbeXDebugTransportKind, clockHz: numbe
   void client
     .connectUnderReset(kind, clockHz)
     .then(async (res) => {
+      if (client !== telemetryBus.probexClient) return;
+      useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
       await restoreHardwareDebugResources(client);
       useSessionStore.getState().setProbe((prev) => ({ ...prev, errorMessage: undefined }));
       useDebugStore.getState().setStatus('halted');
@@ -803,6 +807,11 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   if (engine) {
     const core = client.getActiveCoreIndex();
     const usbSession = client.getDesktopSessionId();
+    if (downloadPlan.kind === 'flash' && !engine.flashAvailable) {
+      ui.setConfirmDownload(null);
+      ui.setErrorBanner('No Flash algorithm for this debug core');
+      return;
+    }
     if (core !== engine.ap) {
       ui.setErrorBanner(`请先切换到所选 Cortex-M 目标的内核 AP${engine.ap}`);
       return;
@@ -987,6 +996,8 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       checkTarget(true);
       await client.releaseTransport();
       checkTarget(false);
+      // Only a verified halt on the reattached target can restore debug state.
+      useDebugStore.getState().setStatus('uncertain');
     });
   }
   if (
@@ -1171,8 +1182,11 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
         await client.selectTargetCore(index);
       } catch (error) {
         if (client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch) {
-          if (client.getSession()?.reconnectRequired) dbg.setStatus('uncertain');
-          else {
+          dbg.setStatus('uncertain');
+          if (!client.getSession()?.reconnectRequired && client.getSession()?.activeTransport) {
+            // A rollback reattaches the previous AP, which can be running.
+            await client.halt(false);
+            if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
             dbg.setStatus('halted');
             await restoreHardwareDebugResources(client);
             await syncHardwareSnapshotOnHalt(client);
@@ -1182,12 +1196,10 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
       }
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
       session.setActiveCoreIndex(client.getActiveCoreIndex());
+      dbg.setStatus('uncertain');
       state = await client.halt(false).then(
         () => ({ halted: true }),
-        async () => {
-          try { return { halted: (await client.pollTargetHalted()).halted }; }
-          catch { return { halted: false }; }
-        },
+        async () => ({ halted: (await client.pollTargetHalted()).halted }),
       );
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
       if (state.halted) await restoreHardwareDebugResources(client);
@@ -1307,7 +1319,7 @@ export function toggleGdbServer(port: number, allowFlash = false): void {
         memory,
         ap,
         armRam: arch === 'ARM_CORTEX_M' ? cortexGdbRamRanges(profile, ap) : undefined,
-        dwtV2: profile.cortexEngine?.architecture.replaceAll('-', '').startsWith('armv8') ?? false,
+        dwtV2: cortexDebugProfile(state.selectedChipId, ap)?.architecture.replaceAll('-', '').startsWith('armv8') ?? false,
         clockHz: activeTransport?.clockHz ?? 1_000_000,
       })
         .then((st) => {

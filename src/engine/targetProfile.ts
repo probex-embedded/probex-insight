@@ -27,6 +27,7 @@ export type CortexMProfile = {
 export type CortexEngineProfile = {
   packId: string;
   builtin: boolean;
+  flashAvailable: boolean;
   autoBanks?: ReturnType<typeof automaticBanks>;
   flashBank?: { name: string; start: number; size: number | null; jtagBypassIrBits?: number };
   deviceName: string;
@@ -162,6 +163,7 @@ export function targetProfile(chip = ''): TargetProfile {
       cortexEngine: {
         packId,
         builtin: packId === BUILTIN_CORTEX,
+        flashAvailable: device.hasDfpFlash || device.banks.some(bank => bank.size && bank.size > 0),
         flashBank: imported.flashBank,
         autoBanks: imported.autoFlash ? automaticBanks(device, imported.securityState) : undefined,
         deviceName: device.name,
@@ -190,6 +192,15 @@ export function targetProfile(chip = ''): TargetProfile {
   const id = chip.toLowerCase();
   if (Object.hasOwn(profiles, id)) return profiles[id]!;
   return /^hpm(?:67|64)[a-z0-9]{2}$/.test(id) ? familyMemory : generic;
+}
+
+/** Processor-specific debug features must follow the active MEM-AP.
+ * Flash ownership and RAM write ranges remain bound to the original selection. */
+export function cortexDebugProfile(chip: string, ap: number) {
+  const target = importedCortexTarget(chip)?.device;
+  if (!target) return;
+  if (target.ap === ap) return target.coreProfile;
+  return target.debugCores?.find(core => core.ap === ap)?.coreProfile;
 }
 
 /** Resolve the CoreSight AP for the active core slot or imported device. */

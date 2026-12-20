@@ -100,6 +100,14 @@ impl DebugEngine {
         self.gdb.strong_count() != 0
     }
 
+    // A queued script must never inherit a newer TCP client's lease.
+    pub(crate) fn owns_debug(&self, owner: Option<&std::sync::Weak<()>>) -> bool {
+        match owner {
+            Some(lease) => self.gdb_active() && self.gdb.ptr_eq(lease),
+            None => !self.gdb_active(),
+        }
+    }
+
     pub fn claim_gdb(&mut self) -> Result<std::sync::Arc<()>, String> {
         if self.programming || self.temporary || self.gdb_active() {
             return Err("Debug session busy".into());
@@ -329,6 +337,9 @@ mod tests {
     fn programming_and_gdb_are_exclusive_even_on_socket_drop() {
         let mut e = DebugEngine::default();
         let tcp = e.claim_gdb().unwrap();
+        let old = std::sync::Arc::downgrade(&tcp);
+        assert!(e.owns_debug(Some(&old)));
+        assert!(!e.owns_debug(None));
         assert!(e.program(true).is_err());
         assert!(e.claim_gdb().is_err());
         drop(tcp);
@@ -336,7 +347,9 @@ mod tests {
         assert!(e.claim_gdb().is_err());
         assert!(e.program(true).is_err());
         e.program(false).unwrap();
-        assert!(e.claim_gdb().is_ok());
+        assert!(e.owns_debug(None));
+        let _next = e.claim_gdb().unwrap();
+        assert!(!e.owns_debug(Some(&old)));
     }
 
     #[test]

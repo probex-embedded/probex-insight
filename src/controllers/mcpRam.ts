@@ -95,7 +95,7 @@ export async function restoreRam(
       client.hasRvTriggers() ||
       dbg.breakpoints.some((b) => b.enabled) ||
       dbg.watchpoints.some((w) => w.enabled) ||
-      !deviceCapabilities(target, client.getSession(), hart).canDownload
+      !deviceCapabilities(target, client.getSession(), hart).canLoadRam
     )
       throw Error('RAM restore needs an unchanged idle halt with no active points');
   };

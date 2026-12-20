@@ -201,6 +201,9 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
     bankDevice.coreProfile.trustZone === 'optional' ? security || undefined : 'disabled') : [];
   return (
     <div className="space-y-2">
+      {builtin && focused?.board && <div className="text-xs font-mono text-oz-secondary">
+        {focused.board.name} · {focused.board.part} · {focused.processor ?? focused.core} · AP{focused.ap}
+      </div>}
       <div className="flex flex-wrap items-center gap-2">
         {desktop && <>
         <Button variant="secondary" disabled={busy} onClick={() => void importPack()}>
@@ -386,6 +389,7 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
                     {device.coreProfile.trustZone === 'unknown' && <Badge tone="neutral">TZ?</Badge>}
                     {device.coreProfile.cpuidPart === null && <Badge tone="neutral">ID?</Badge>}
                     {device.hasScript && <Badge tone="neutral">script</Badge>}
+                    {!device.hasDfpFlash && !device.banks.length && <Badge tone="neutral">{en ? 'Debug only' : '仅调试'}</Badge>}
                     {device.hasDfpFlash && <Badge tone="neutral">DFP</Badge>}
                     {device.banks.length > 0 && <Badge tone="neutral">FLM</Badge>}
                     <Badge tone={device.supportLevel === 'verified' ? 'success' : 'neutral'}>

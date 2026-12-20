@@ -40,23 +40,16 @@ export function buildImportedCores(
   selected: CortexCatalogDevice,
   siblings: CortexCatalogDevice[],
 ): [number, string][] {
-  const group = siblings.filter(
-    (device) => device.vendor === selected.vendor && device.name === selected.name,
-  );
-  if (!group.some((device) => device.ap === selected.ap && device.core === selected.core)) {
-    group.push(selected);
+  const group = siblings.filter(device => device.vendor === selected.vendor && device.name === selected.name &&
+    device.packId === selected.packId);
+  const labels = new Map<number, string>();
+  for (const device of [selected, ...(selected.debugCores ?? []), ...group]) {
+    if (labels.has(device.ap)) continue;
+    const name = device.processor ? `${device.processor} (${device.core})` : device.core;
+    const mode = device.ap === selected.ap ? '' : ' · Debug only';
+    labels.set(device.ap, `${name} · ${selected.name} (AP${device.ap})${mode}`);
   }
-  const byAp = new Map<number, CortexCatalogDevice>();
-  for (const device of [selected, ...group]) {
-    if (!byAp.has(device.ap)) byAp.set(device.ap, device);
-  }
-  const label = (device: CortexCatalogDevice) =>
-    `${device.processor ? `${device.processor} (${device.core})` : device.core} · ${device.name} (AP${device.ap})`;
-  return [selected, ...group]
-    .filter((device, index, list) =>
-      byAp.get(device.ap) === device && list.findIndex((item) => item.ap === device.ap) === index,
-    )
-    .map((device): [number, string] => [device.ap, label(device)]);
+  return [...labels];
 }
 
 const STORAGE_KEY = 'probex-cortex-pack-targets';
@@ -138,6 +131,14 @@ export function registerImportedCortexTarget(
 ) {
   load();
   let base = targetId(packId, device, securityState);
+  if (device.board) {
+    const { name, part } = device.board;
+    if (packId !== BUILTIN_CORTEX || !device.banks.length ||
+        device.banks.some(bank => !bank.boards?.some(b => b.name === name && b.part === part))) {
+      throw Error('Flash algorithm does not match this board');
+    }
+    base += ':board-' + encodeURIComponent(name) + ':' + encodeURIComponent(part);
+  }
   let flashBank: CortexCatalogBank | undefined;
   if (paths.autoFlash) {
     if (paths.flashBank || !automaticBanks(device, securityState).length)

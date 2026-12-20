@@ -4,6 +4,7 @@
 use crate::cortex_bridge::{
     exchange_channel, ChannelExchange, CortexWireBridge, ExchangeReply, FrameRequest,
 };
+use crate::cortex_lifecycle::{arm_pc, arm_reset_halt, Command, Lifecycle};
 #[cfg(test)]
 use crate::cortex_program::validate_security_state;
 use crate::cortex_program::{
@@ -32,7 +33,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -126,6 +127,161 @@ pub async fn cortex_security_snapshot(
     done_rx
         .await
         .map_err(|_| "Cortex security snapshot stopped without a result".to_string())?
+}
+
+pub(crate) struct ScriptJob {
+    pub command: Command,
+    pub pack: Option<PathBuf>,
+    pub owner: Option<Weak<()>>,
+    pub reply: tokio::sync::oneshot::Sender<Result<u32, String>>,
+}
+
+// Only the interpreter thread changes the owner, between commands. The
+// transport verifies the weak lease on every frame, including cleanup.
+struct ScriptExchange(AppHandle, u32, Arc<Mutex<Option<Weak<()>>>>);
+impl crate::cortex_bridge::ArmExchange for ScriptExchange {
+    fn exchange(
+        &mut self,
+        tunnel: u8,
+        opcode: u8,
+        body: &[u8],
+        timeout_ms: u64,
+    ) -> Result<ExchangeReply, String> {
+        let usb = self.0.state::<ProbeXUsbState>();
+        let owner = self
+            .2
+            .lock()
+            .map_err(|_| "Script owner unavailable")?
+            .clone();
+        let (status, body) = tauri::async_runtime::block_on(usb.cortex_owned_exchange(
+            self.1,
+            owner.as_ref(),
+            tunnel,
+            opcode,
+            body,
+            timeout_ms,
+        ))?;
+        Ok(ExchangeReply { status, body })
+    }
+}
+
+// Arm owns a non-Send script context. Keep it on one thread until the USB
+// handle drops, and only hold cortex_operation during individual commands.
+pub(crate) fn script_worker(app: AppHandle, session: u32) -> Result<Sender<ScriptJob>, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<ScriptJob>();
+    std::thread::Builder::new()
+        .name("cortex-script".into())
+        .spawn(move || {
+            let mut state = None;
+            let current = Arc::new(Mutex::new(None));
+            for ScriptJob {
+                command,
+                pack,
+                owner,
+                reply,
+            } in rx
+            {
+                // GDB has no interactive query dialog. Unanswered requests
+                // must fail immediately without choosing a default.
+                let interactive = owner.is_none();
+                *current.lock().unwrap() = owner;
+                let result = Lifecycle::execute(
+                    &mut state,
+                    command,
+                    pack.as_deref(),
+                    || ScriptExchange(app.clone(), session, current.clone()),
+                    |q| {
+                        if interactive {
+                            report_progress(&app, Progress::Query(q))
+                        }
+                    },
+                );
+                if reply.send(result).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(tx)
+}
+
+#[tauri::command]
+pub async fn cortex_lifecycle(
+    app: AppHandle,
+    session_id: u32,
+    request: Command,
+) -> Result<u32, String> {
+    let usb = app.state::<ProbeXUsbState>();
+    let _operation = usb.cortex_operation.lock().await;
+    let pack = match &request {
+        Command::Attach { target } => target
+            .pack_id
+            .as_deref()
+            .map(|id| installed_pack_path(&app, id))
+            .transpose()?,
+        _ => None,
+    };
+    let reset = matches!(request, Command::ResetHalt);
+    let ap = match &request {
+        Command::Attach { target } => Some(u32::from(target.ap)),
+        _ => None,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    usb.send_script(
+        &app,
+        session_id,
+        ScriptJob {
+            command: request,
+            pack,
+            owner: None,
+            reply: tx,
+        },
+    )
+    .await?;
+    let result = rx.await.map_err(|_| "Cortex script worker terminated")?;
+    if ap.is_some() && result.is_err() {
+        usb.discard_script(session_id).await;
+    }
+    if reset || ap.is_some() {
+        use crate::debug_engine::Target;
+        let target = if reset && result.is_ok() {
+            Target::Halted
+        } else {
+            Target::Uncertain
+        };
+        usb.cortex_debug_update_state(
+            session_id,
+            false,
+            Some(target),
+            ap.filter(|_| result.is_ok()),
+            true,
+        )
+        .await?;
+    }
+    result
+}
+
+pub(crate) async fn generic_gdb_reset(
+    app: AppHandle,
+    session: u32,
+    owner: Weak<()>,
+    clock: u32,
+    ap: u8,
+) -> Result<u32, String> {
+    tokio::task::spawn_blocking(move || {
+        let exchange = ScriptExchange(app, session, Arc::new(Mutex::new(Some(owner))));
+        // Only MEM-AP and register operations. Never renegotiate the live link.
+        let mut arm = probex_cortex::programmer::Arm::from_wire(
+            Box::new(CortexWireBridge::new(exchange)),
+            clock,
+            ArmLink::Swd,
+            ap,
+            None,
+        );
+        arm_reset_halt(&mut arm, std::time::Duration::from_secs(3))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn pump_debug(
@@ -339,13 +495,6 @@ fn arm_breakpoints_clear(
     result
 }
 
-fn arm_pc(arm: &mut probex_cortex::programmer::Arm<'_>) -> Result<u32, String> {
-    arm.regs(&[probex_core::ArmCoreRegOp::Read(15)])?
-        .first()
-        .map(|pc| pc & !1)
-        .ok_or_else(|| "Missing Cortex-M PC".into())
-}
-
 fn step_over_software(
     arm: &mut probex_cortex::programmer::Arm<'_>,
     session: u32,
@@ -395,57 +544,6 @@ fn step_over_software(
         return step.map(Some);
     }
     Ok(None)
-}
-
-/// Reset the Cortex-M core via SYSRESETREQ, require S_RESET_ST evidence and
-/// halt at the reset vector. The DEMCR bit is restored on both paths.
-fn arm_reset_halt(
-    arm: &mut probex_cortex::programmer::Arm<'_>,
-    timeout: std::time::Duration,
-) -> Result<u32, String> {
-    let demcr = arm.word(0xe000_edfc)?;
-    let reset = (|| -> Result<(), String> {
-        arm.write_word(0xe000_edfc, demcr | 1)?; // VC_CORERESET
-        arm.write_word(0xe000_ed30, 0x1f)?; // clear DFSR
-        let _ = arm.word(0xe000_edf0); // read clears sticky S_RESET_ST
-        let reset_write = arm.write_word(0xe000_ed0c, 0x05fa_0004); // AIRCR SYSRESETREQ
-        let deadline = std::time::Instant::now() + timeout;
-        let mut saw_reset = false;
-        let mut reset_error = None;
-        loop {
-            match arm.word(0xe000_edf0) {
-                Ok(dhcsr) => {
-                    if dhcsr & (1 << 25) != 0 {
-                        saw_reset = true;
-                        break;
-                    }
-                }
-                Err(error) => reset_error = Some(error),
-            }
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        if !saw_reset {
-            let detail = reset_write
-                .err()
-                .or(reset_error)
-                .unwrap_or_else(|| "DHCSR.S_RESET_ST did not assert".into());
-            return Err(format!("Cortex reset did not complete: {detail}"));
-        }
-        Ok(())
-    })();
-    let restore = arm.write_word(0xe000_edfc, demcr);
-    match (reset, restore) {
-        (Err(primary), Err(cleanup)) => {
-            return Err(format!("{primary}; DEMCR restore failed: {cleanup}"))
-        }
-        (Err(error), _) | (_, Err(error)) => return Err(error),
-        _ => {}
-    }
-    arm.halt()?;
-    arm_pc(arm)
 }
 
 /// Execute one Cortex-M debug operation through the Rust host-tools engine.

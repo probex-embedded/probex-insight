@@ -276,6 +276,8 @@ r +$OK#9a",
 }
 
 struct ArmReplayTarget {
+    events: Mutex<Vec<&'static str>>,
+    fail_go: AtomicBool,
     regs: Mutex<[u32; 17]>,
     running: AtomicBool,
     memory: Mutex<std::collections::HashMap<u32, u8>>,
@@ -291,6 +293,8 @@ impl Default for ArmReplayTarget {
         regs[15] = 0x0800_0100;
         regs[16] = 0x0100_0000;
         Self {
+            events: Default::default(),
+            fail_go: AtomicBool::new(false),
             regs: Mutex::new(regs),
             running: AtomicBool::new(false),
             memory: Mutex::new(std::collections::HashMap::new()),
@@ -301,6 +305,20 @@ impl Default for ArmReplayTarget {
 }
 
 impl Target for ArmReplayTarget {
+    async fn arm_event(&self, event: ScriptCommand) -> Result<(), String> {
+        self.events.lock().unwrap().push(match event {
+            ScriptCommand::BeforeGo => {
+                if self.fail_go.load(Ordering::SeqCst) {
+                    return Err("BeforeGo failed".into());
+                }
+                "go"
+            }
+            ScriptCommand::AfterHalt => "halt",
+            ScriptCommand::ResetHalt => "reset",
+            _ => panic!("GDB must not reattach or disconnect the workbench"),
+        });
+        Ok(())
+    }
     async fn current(&self) -> bool {
         true
     }
@@ -325,6 +343,7 @@ impl Target for ArmReplayTarget {
     }
     fn arm_config(&self) -> Option<ArmGdb> {
         Some(ArmGdb {
+            epoch: 1,
             dwt_v2: false,
             ap: 3,
             clock_hz: 1_000_000,
@@ -859,6 +878,7 @@ async fn live_arm_gnu_gdb() {
         "set architecture arm",
         "set remotetimeout 3",
         &format!("target remote {addr}"),
+        "monitor reset halt",
         "info threads",
         r#"thread apply all printf "REG %x %x\n", $pc, $sp"#,
         "thread 1",
@@ -890,6 +910,7 @@ async fn live_arm_gnu_gdb() {
             .await
             .unwrap();
     let out = out.unwrap();
+    assert!(target.events.lock().unwrap().contains(&"reset"));
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -909,4 +930,30 @@ async fn live_arm_gnu_gdb() {
     }
     assert_eq!(log.matches("received: \"OK\"").count(), 4);
     assert_eq!(arm_read_u32(&target, 0xe000_edfc).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn arm_monitor_reset_and_control_follow_script_hooks() {
+    let target = ArmReplayTarget::default();
+    let mut ctx = GdbSessionContext::default();
+    let reset = "qRcmd,72657365742068616c74";
+    assert_eq!(
+        handle_gdb_command(reset, reset.as_bytes(), &target, &mut ctx).await,
+        "OK"
+    );
+    ctx.trace_owned = true;
+    assert_eq!(
+        handle_gdb_command(reset, reset.as_bytes(), &target, &mut ctx).await,
+        "E0E"
+    );
+    ctx.trace_owned = false;
+    target.fail_go.store(true, Ordering::SeqCst);
+    assert_eq!(
+        handle_gdb_command("c", b"c", &target, &mut ctx).await,
+        "E01"
+    );
+    assert!(!target.running.load(Ordering::SeqCst));
+    target.fail_go.store(false, Ordering::SeqCst);
+    assert!(target.control(3).await.unwrap());
+    assert_eq!(*target.events.lock().unwrap(), ["reset", "go", "halt"]);
 }

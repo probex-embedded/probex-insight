@@ -1054,6 +1054,9 @@ impl<'a> Arm<'a> {
         self.hook(script, "InitEMU", globals, report)?;
         self.hook(script, "ConfigTargetSettings", globals, report)?;
         let dpidr = if custom_setup {
+            // DebugPortSetup may drive the link directly, without connect().
+            // Even a failed setup must release the physical transport.
+            self.swj_used = true;
             self.dfp_ports.setup = true;
             let setup = self.hook(script, "DfpDebugPortSetup", globals, report);
             self.dfp_ports.setup = false;
@@ -1432,6 +1435,10 @@ impl<'a> Arm<'a> {
     }
 
     fn reset(&mut self, op: ArmNresetOp) -> Result<bool, String> {
+        if op == ArmNresetOp::Assert {
+            // The pin may be low even if the receipt is lost.
+            self.reset_asserted = true;
+        }
         let asserted = self.wire.arm_nreset(op).map_err(error)?;
         self.reset_asserted = asserted;
         Ok(asserted)
@@ -1743,6 +1750,18 @@ impl<'a> Arm<'a> {
 
     /// Map the selected security state onto the AP's transaction view.
     /// The original CSW is restored when the session disconnects or on failure.
+    /// Validate the requested debug domain on entry and after a reset.
+    /// Reset can invalidate CSW without changing the selected AP. Preserve
+    /// the original CSW for disconnect but never trust a cached selection.
+    pub fn configure_debug_view(
+        &mut self,
+        state: Option<CortexSecurityState>,
+    ) -> Result<(), String> {
+        self.check_debug_authentication(state)?;
+        self.ap_view_applied = None;
+        self.apply_security_view(state)
+    }
+
     fn apply_security_view(&mut self, state: Option<CortexSecurityState>) -> Result<(), String> {
         let Some(view) = state.and_then(CortexSecurityState::security_view) else {
             return Ok(());
@@ -1751,11 +1770,11 @@ impl<'a> Arm<'a> {
         if self.ap_view_applied == Some((port, view)) && self.ap_view_saved.is_some() {
             return Ok(());
         }
-        let original = if let Some((saved_port, csw)) = self.ap_view_saved {
+        let (original, current) = if let Some((saved_port, csw)) = self.ap_view_saved {
             if saved_port != port {
                 return Err("Cannot switch AP ports while a security view is active".into());
             }
-            csw
+            (csw, self.ap_register(port, AP_CSW, ADIV6_AP_CSW, None)?)
         } else {
             let idr = self
                 .ap_register(port, AP_IDR, ADIV6_AP_IDR, None)
@@ -1771,13 +1790,13 @@ impl<'a> Arm<'a> {
                 })?;
             self.ap_view_saved = Some((port, csw));
             self.ap_view_control = Some(control);
-            csw
+            (csw, csw)
         };
         let control = self
             .ap_view_control
             .ok_or("AP security view mapping is unavailable")?;
-        let desired = control.select(original, view);
-        if desired != original {
+        let desired = control.select(current, view);
+        if desired != current {
             if let Err(error) = self.ap_register(port, AP_CSW, ADIV6_AP_CSW, Some(desired)) {
                 let restore = self.ap_register(port, AP_CSW, ADIV6_AP_CSW, Some(original));
                 self.ap_view_saved = None;

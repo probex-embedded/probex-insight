@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 export const workspaceEnglish = {
+  '仅调试': 'Debug only',
+  '烧录请切换至 AP': 'To program, switch to AP',
   '可用功能': 'Available features',
   '复位': 'Reset',
   '单步': 'Step',

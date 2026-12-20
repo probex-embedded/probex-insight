@@ -2,7 +2,7 @@
 import type { NativeRule } from '../nativeBreakpoint';
 import { memoryProfile } from '../targetRegions';
 import { ramPolicy, sbaAddress } from '../targetMemory';
-import { cortexTargetAp, targetProfile } from '../targetProfile';
+import { cortexDebugProfile, cortexTargetAp, targetProfile } from '../targetProfile';
 import {
   buildArmCoreRegBatchPayload,
   buildTaskWalk,
@@ -198,9 +198,14 @@ export abstract class RiscvDebug extends SessionState {
     if (!active) throw new Error('请先 Attach 一个调试通道（SWD / JTAG / cJTAG / WCH）。');
     if (active.arch === 'ARM_CORTEX_M') {
       const engine = this.desktopCortexDebug<{ pc: number }>('halt');
-      if (engine) return { pc: (await engine).pc };
+      if (engine) {
+        const { pc } = await engine;
+        if (this.scriptTarget) await this.scriptControl('afterHalt');
+        return { pc };
+      }
       const receipt = await this.webArmCommand(2);
       if (!(receipt.dhcsr & (1 << 17))) throw Error('Cortex-M halt failed');
+      if (this.scriptTarget) await this.scriptControl('afterHalt');
       return { pc: receipt.pc };
     }
     return this.rvHaltCommand(ProbeXRiscvOp.HALT, undefined, readPc);
@@ -257,10 +262,15 @@ export abstract class RiscvDebug extends SessionState {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
+      if (this.scriptTarget) {
+        await this.scriptControl('beforeGo');
+        if (!current()) return;
+      }
       const engine = this.desktopCortexDebug<{ halted: boolean }>('resume');
-      if (engine) { await engine; return; }
+      if (engine) { await this.observeArmStop(await engine); return; }
       const status = await this.webArmCommand(3);
       if ((status.dhcsr & (1 << 17)) && !(status.dfsr & 0x1f)) throw Error('Cortex-M resume failed');
+      await this.observeArmStop({ halted: !!(status.dhcsr & (1 << 17)) });
       return;
     }
     await this.stepPastRvBreakpoint(undefined, current);
@@ -272,10 +282,16 @@ export abstract class RiscvDebug extends SessionState {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
+      if (this.scriptTarget) await this.scriptControl('beforeGo');
       const engine = this.desktopCortexDebug<{ pc: number }>('step');
-      if (engine) return { pc: (await engine).pc };
+      if (engine) {
+        const { pc } = await engine;
+        if (this.scriptTarget) await this.scriptControl('afterHalt');
+        return { pc };
+      }
       const receipt = await this.webArmCommand(4);
       if (!(receipt.dhcsr & (1 << 17))) throw Error('Cortex-M target did not stop');
+      if (this.scriptTarget) await this.scriptControl('afterHalt');
       return { pc: receipt.pc };
     }
     const generation = this.haltGeneration;
@@ -301,6 +317,7 @@ export abstract class RiscvDebug extends SessionState {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
+      if (this.scriptTarget) return { pc: await this.scriptControl('resetHalt') };
       const engine = this.desktopCortexDebug<{ pc: number }>('reset_halt');
       if (engine) return { pc: (await engine).pc };
       // NATIVE_DEBUG action 4 is STEP. Use SYSRESETREQ with vector catch.
@@ -591,11 +608,11 @@ export abstract class RiscvDebug extends SessionState {
       const engine = this.desktopCortexDebug<{ halted: boolean; pc: number; dfsr: number }>('status');
       if (engine) {
         const status = await engine;
-        return { halted: status.halted, pc: status.pc, dfsr: status.dfsr };
+        return this.observeArmStop({ halted: status.halted, pc: status.pc, dfsr: status.dfsr });
       }
       const receipt = await this.webArmCommand(1);
       const halted = (receipt.dhcsr & (1 << 17)) !== 0; // DHCSR.S_HALT
-      return { halted, pc: receipt.pc, dfsr: receipt.dfsr };
+      return this.observeArmStop({ halted, pc: receipt.pc, dfsr: receipt.dfsr });
     }
 
     if (this.features.wait) {
@@ -1086,7 +1103,7 @@ export abstract class RiscvDebug extends SessionState {
         }
       };
       const trustZone = ['optional', 'yes'].includes(
-        targetProfile(this.targetId).cortexEngine?.trustZone ?? '',
+        cortexDebugProfile(this.targetId, this.armAp())?.trustZone ?? '',
       );
       const [sfsr, sfar, dscsr] = trustZone
         ? await Promise.all([
@@ -1254,7 +1271,7 @@ export abstract class RiscvDebug extends SessionState {
       if ((addr & (size - 1)) !== 0) {
         throw new Error('Cortex-M DWT 观察点地址必须按访问宽度对齐');
       }
-      const engine = targetProfile(this.targetId).cortexEngine;
+      const engine = cortexDebugProfile(this.targetId, this.armAp());
       const watchpointSlots = engine?.dataWatchpoints === 'none' ? 0 : engine?.dataWatchpoints === 'limited' ? 2 : 4;
       if (slot >= watchpointSlots) {
         throw new Error(

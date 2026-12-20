@@ -412,7 +412,7 @@ impl ArmExchange for MockFirmware {
                 }
                 state.write_memory(address, &body[12..12 + len]);
             }
-            0x05 => out.push(1),
+            0x05 => out.push(u8::from(body[0] == 1)),
             0x06 => put32(&mut out, 0x2ba0_1477),
             0x09 => {
                 let count = body[5] as usize;
@@ -453,7 +453,10 @@ impl ArmExchange for MockFirmware {
                             let observed = match (ap, offset, read) {
                                 (0, 0xfc, _) => state.ap_idr,
                                 (0, 0xf8, true) => 0xe00f_e003,
-                                (0, 0, true) => state.csw,
+                                (0 | 1, 0, true) => {
+                                    state.select = u32::from(ap) << 24;
+                                    state.csw
+                                }
                                 (0, 0, false) => {
                                     state.csw = value;
                                     state.csw_writes.push(value);
@@ -1239,4 +1242,172 @@ fn mock_hil_cross_bank_preflights_every_loader_and_preserves_both_sectors() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scripted_lpc_lifecycle_reconnects_and_rejects_closed_cpu1() {
+    use crate::cortex_lifecycle::Lifecycle;
+    use serde_json::json;
+    let state = Arc::new(Mutex::new(MockState::default()));
+    state.lock().unwrap().cpuid = 0x410f_d211;
+    state.lock().unwrap().regs[15] = 0x101;
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut session = None;
+    let commands = std::cell::RefCell::new(Vec::new());
+    let mut run = |request: serde_json::Value| {
+        commands.borrow_mut().push(request.clone());
+        Lifecycle::execute(
+            &mut session,
+            serde_json::from_value(request).unwrap(),
+            None,
+            || RecordingProbe {
+                inner: MockFirmware {
+                    state: state.clone(),
+                },
+                frames: frames.clone(),
+            },
+            |_| panic!("unexpected DFP question"),
+        )
+    };
+    let attach = |ap: u8| {
+        json!({"action":"attach","target":{
+            "deviceName":"LPC55S69JBD100","vendor":"NXP","core":"Cortex-M33",
+            "processor":format!("cm33_core{ap}"),"ap":ap,"clockHz":1000000,"link":"swd"
+        }})
+    };
+    let disconnect = json!({"action":"disconnect"});
+    let reset = json!({"action":"resetHalt"});
+    assert_eq!(run(attach(0)).unwrap(), 0x2ba01477);
+    assert_eq!(run(reset.clone()).unwrap(), 0x100);
+    run(json!({"action":"beforeGo"})).unwrap();
+    run(json!({"action":"afterHalt"})).unwrap();
+    run(disconnect.clone()).unwrap();
+    assert_eq!(run(attach(1)).unwrap(), 0x2ba01477);
+    assert_eq!(state.lock().unwrap().select >> 24, 1);
+    run(disconnect.clone()).unwrap();
+    assert_eq!(run(attach(0)).unwrap(), 0x2ba01477);
+    run(disconnect.clone()).unwrap();
+    if let Some(dir) = std::env::var_os("PROBEX_CORTEX_REPLAY_DIR") {
+        std::fs::write(
+            PathBuf::from(dir).join("lifecycle.json"),
+            serde_json::to_vec(
+                &json!({"commands":commands.clone(),"frames":*frames.lock().unwrap()}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    assert!(run(reset).unwrap_err().contains("detached"));
+    let before = frames.lock().unwrap().len();
+    let mut wrong = attach(1);
+    wrong["target"]["ap"] = json!(0);
+    assert!(run(wrong).unwrap_err().contains("Unknown"));
+    assert_eq!(frames.lock().unwrap().len(), before);
+    state.lock().unwrap().csw = 0;
+    let error = run(attach(1)).unwrap_err();
+    assert!(error.contains("CPU1"), "{error}");
+    assert_eq!(frames.lock().unwrap().last().unwrap()[1], 0x23);
+    state.lock().unwrap().csw = 0x40;
+    state.lock().unwrap().cpuid = CPUID_M4;
+    assert!(run(attach(1)).unwrap_err().contains("core mismatch"));
+    assert_eq!(frames.lock().unwrap().last().unwrap()[1], 0x23);
+    state.lock().unwrap().cpuid = 0x410f_d211;
+    run(attach(0)).unwrap();
+    run(disconnect).unwrap();
+    assert_eq!(state.lock().unwrap().program_calls, 0);
+    assert!(
+        Profile::bundled_flash("LPC55S69JBD100", "NXP", "Cortex-M33", Some("cm33_core1"), 1)
+            .is_err()
+    );
+}
+
+#[test]
+fn debug_only_pack_preserves_script_globals_and_overrides_reset() {
+    use crate::cortex_lifecycle::Lifecycle;
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("probex-script-only-{}", std::process::id()));
+    let pdsc = r#"<package><vendor>Example</vendor><name>Debug</name>
+    <devices><family Dfamily="MOCK" Dvendor="Example:1"><device Dname="DEBUG">
+    <processor Dcore="Cortex-M4" Dclock="1000000"/>
+    <sequences>
+      <sequence name="DebugCoreStart"><block>WriteAP(0, __connection);</block></sequence>
+      <sequence name="ResetSystem"><block>WriteAP(0, ReadAP(0) + 1);</block></sequence>
+      <sequence name="DebugCoreStop"><block>WriteAP(0, ReadAP(0) + 10);</block></sequence>
+    </sequences>
+    </device></family></devices></package>"#;
+    let pack = install_pack_into(
+        &dir,
+        "debug.pack".into(),
+        pack_fixture::pack_with_pdsc(pdsc),
+    )
+    .unwrap();
+    let path = dir.join(format!("{}.pack", pack.id));
+    let catalog = Catalog::open(&path).unwrap();
+    let core = &catalog.devices[0];
+    assert!(core.banks.is_empty() && core.script.is_some());
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let mut session = None;
+    let mut run = |request| {
+        Lifecycle::execute(
+            &mut session,
+            serde_json::from_value(request).unwrap(),
+            Some(&path),
+            || MockFirmware {
+                state: state.clone(),
+            },
+            |_| panic!("unexpected question"),
+        )
+    };
+    for _ in 0..2 {
+        run(json!({"action":"attach","target":{"deviceName":core.name,"vendor":core.vendor,"core":core.core,
+            "processor":core.processor,"ap":core.ap,"clockHz":1000000,"link":"swd","packId":pack.id}})).unwrap();
+        assert_eq!(state.lock().unwrap().csw, 1);
+        for expected in [2, 3] {
+            run(json!({"action":"resetHalt"})).unwrap();
+            let state = state.lock().unwrap();
+            assert_eq!(state.csw, expected);
+            assert!(state.halted && !state.reset_st);
+        }
+        run(json!({"action":"disconnect"})).unwrap();
+        // The converted stop sequence only runs if SetupTarget's
+        // dfp_connected global survived both reset operations.
+        assert_eq!(state.lock().unwrap().csw, 13);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn scripted_debug_revalidates_security_view_after_reset() {
+    use crate::cortex_lifecycle::Lifecycle;
+    use serde_json::json;
+    let state = Arc::new(Mutex::new(MockState::default()));
+    state.lock().unwrap().cpuid = 0x410f_d211;
+    let mut session = None;
+    let mut run = |request| {
+        Lifecycle::execute(
+            &mut session,
+            serde_json::from_value(request).unwrap(),
+            None,
+            || MockFirmware {
+                state: state.clone(),
+            },
+            |_| panic!("unexpected DFP question"),
+        )
+    };
+    let attach = json!({"action":"attach","target":{
+        "deviceName":"LPC55S69JBD100","vendor":"NXP","core":"Cortex-M33",
+        "processor":"cm33_core0","ap":0,"clockHz":1000000,"link":"swd","securityState":"non-secure"
+    }});
+    assert!(run(attach.clone()).is_err());
+    state.lock().unwrap().dauthstatus = 3;
+    run(attach).unwrap();
+    let original = state.lock().unwrap().csw;
+    assert_ne!(original & (1 << 30), 0);
+    state.lock().unwrap().csw = original & !(1 << 30);
+    run(json!({"action":"resetHalt"})).unwrap();
+    assert_eq!(state.lock().unwrap().csw, original);
+    state.lock().unwrap().dauthstatus = 0;
+    assert!(run(json!({"action":"beforeGo"})).is_err());
+    run(json!({"action":"disconnect"})).unwrap();
+    assert_eq!(state.lock().unwrap().csw, original);
 }

@@ -6,6 +6,8 @@
 mod cortex_bridge;
 #[path = "../../src-tauri/src/cortex_core.rs"]
 mod cortex_core;
+#[path = "../../src-tauri/src/cortex_lifecycle.rs"]
+mod cortex_lifecycle;
 #[path = "../../src-tauri/src/cortex_program.rs"]
 mod cortex_program;
 
@@ -104,6 +106,31 @@ pub extern "C" fn plan_flash() {
     emit(&result);
 }
 
+fn ask(q: probex_cortex::programmer::DfpQuery) {
+    let mut value = match q.kind {
+        QueryKind::Choices(options) => json!({"kind":"choices","choices":options}),
+        QueryKind::Value(default) => {
+            json!({"kind":"value","choices":[],"defaultValue":default})
+        }
+    };
+    value["message"] = json!(q.message);
+    let data = serde_json::to_vec(&value).unwrap();
+    // SAFETY: the host reads the question before suspending.
+    let answer = unsafe {
+        query(
+            data.as_ptr(),
+            data.len(),
+            q.deadline
+                .saturating_duration_since(probex_core::clock::Instant::now())
+                .as_secs_f64()
+                * 1000.0,
+        )
+    };
+    if (0.0..=9007199254740991.0).contains(&answer) && answer.fract() == 0.0 {
+        let _ = q.answer.send(answer as u64);
+    }
+}
+
 fn run() -> Result<(), String> {
     let bytes = INPUT.take();
     let request: cortex_program::CortexProgramRequest =
@@ -118,48 +145,23 @@ fn run() -> Result<(), String> {
         request,
         None,
         WebUsb,
-        |p| {
-            match p {
-                Progress::Stage(name, current, total) => {
-                    stage = name;
-                    emit(
-                        &json!({"kind":"stage","stage":stage,"current":current,"total":total,"bytesDone":transferred}),
-                    );
-                }
-                Progress::TransferredBytes(bytes) => {
-                    transferred += bytes;
-                    emit(
-                        &json!({"kind":"bytes","stage":stage,"current":0,"total":1,"bytesDone":transferred}),
-                    );
-                }
-                Progress::Message(message) => emit(
-                    &json!({"kind":"message","stage":stage,"current":0,"total":1,"bytesDone":transferred,"message":message}),
-                ),
-                Progress::Query(q) => {
-                    let mut value = match q.kind {
-                        QueryKind::Choices(options) => json!({"kind":"choices","choices":options}),
-                        QueryKind::Value(default) => {
-                            json!({"kind":"value","choices":[],"defaultValue":default})
-                        }
-                    };
-                    value["message"] = json!(q.message);
-                    let data = serde_json::to_vec(&value).unwrap();
-                    // SAFETY: the host reads the question before suspending.
-                    let answer = unsafe {
-                        query(
-                            data.as_ptr(),
-                            data.len(),
-                            q.deadline
-                                .saturating_duration_since(probex_core::clock::Instant::now())
-                                .as_secs_f64()
-                                * 1000.0,
-                        )
-                    };
-                    if (0.0..=9007199254740991.0).contains(&answer) && answer.fract() == 0.0 {
-                        let _ = q.answer.send(answer as u64);
-                    }
-                }
+        |p| match p {
+            Progress::Stage(name, current, total) => {
+                stage = name;
+                emit(
+                    &json!({"kind":"stage","stage":stage,"current":current,"total":total,"bytesDone":transferred}),
+                );
             }
+            Progress::TransferredBytes(bytes) => {
+                transferred += bytes;
+                emit(
+                    &json!({"kind":"bytes","stage":stage,"current":0,"total":1,"bytesDone":transferred}),
+                );
+            }
+            Progress::Message(message) => emit(
+                &json!({"kind":"message","stage":stage,"current":0,"total":1,"bytesDone":transferred,"message":message}),
+            ),
+            Progress::Query(q) => ask(q),
         },
         || unsafe { cancelled() != 0 },
     )
@@ -168,4 +170,20 @@ fn run() -> Result<(), String> {
 #[no_mangle]
 pub extern "C" fn program() {
     emit(&json!({"complete":true,"error":run().err()}));
+}
+
+thread_local! {
+    static DEBUG: RefCell<Option<cortex_lifecycle::Lifecycle>> = const { RefCell::new(None) };
+}
+
+#[no_mangle]
+pub extern "C" fn lifecycle() {
+    let result = serde_json::from_slice(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(|command| {
+            DEBUG.with_borrow_mut(|state| {
+                cortex_lifecycle::Lifecycle::execute(state, command, None, || WebUsb, ask)
+            })
+        });
+    emit(&json!({"complete":true,"value":result.as_ref().ok(),"error":result.as_ref().err()}));
 }

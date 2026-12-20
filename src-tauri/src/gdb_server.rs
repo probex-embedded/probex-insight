@@ -6,6 +6,7 @@ mod hpm_vflash;
 mod rsp;
 #[path = "gdb_server/vflash.rs"]
 mod vflash;
+use crate::cortex_lifecycle::Command as ScriptCommand;
 use crate::probex_usb::ProbeXUsbState;
 use crate::rv32;
 use serde::Serialize;
@@ -129,13 +130,15 @@ fn bytes_to_hex(data: &[u8]) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArmGdb {
     dwt_v2: bool,
-    ap: u8,
-    clock_hz: u32,
+    pub(crate) epoch: u64,
+    pub(crate) ap: u8,
+    pub(crate) clock_hz: u32,
 }
 
 // A TCP connection cannot follow a reopened probe.
 struct GdbUsb<'a> {
     usb: &'a ProbeXUsbState,
+    owner: Option<(&'a AppHandle, &'a Arc<()>)>,
     memory: Option<&'a str>,
     arm_ram: &'a [(u32, u64)],
     session: u32,
@@ -252,9 +255,20 @@ trait Target {
         }
     }
 
+    async fn arm_event(&self, event: ScriptCommand) -> Result<(), String> {
+        if matches!(event, ScriptCommand::ResetHalt) {
+            return Err("Reset unavailable".into());
+        }
+        Ok(())
+    }
+
     async fn control(&self, action: u8) -> Result<bool, String> {
         if self.arm_config().is_some() {
-            return arm_control(self, action).await;
+            let halted = arm_control(self, action).await?;
+            if halted {
+                self.arm_event(ScriptCommand::AfterHalt).await?;
+            }
+            return Ok(halted);
         }
         // 0x3a is a trigger transaction, not a hart control command.
         let (op, body): (u8, &[u8]) = match action {
@@ -442,6 +456,7 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
             }
         }
         2 => {
+            usb.arm_event(ScriptCommand::BeforeGo).await?;
             arm_write_u32(usb, DFSR, 0x1f).await?;
             arm_write_u32(usb, DHCSR, 0xa05f_0001).await?;
             let halted = arm_read_u32(usb, DHCSR).await? & (1 << 17) != 0;
@@ -454,6 +469,7 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
             if arm_read_u32(usb, DHCSR).await? & (1 << 17) == 0 {
                 return Err("Halt Cortex-M before stepping".into());
             }
+            usb.arm_event(ScriptCommand::BeforeGo).await?;
             arm_write_u32(usb, DFSR, 0x1f).await?;
             arm_write_u32(usb, DHCSR, 0xa05f_0005).await?;
             let deadline = std::time::Instant::now() + Duration::from_millis(250);
@@ -514,6 +530,21 @@ impl Target for GdbUsb<'_> {
     }
     fn arm_config(&self) -> Option<ArmGdb> {
         self.arm
+    }
+    async fn arm_event(&self, event: ScriptCommand) -> Result<(), String> {
+        // Recovery already holds cortex_operation and only restores points.
+        let Some((app, lease)) = self.owner else {
+            return Ok(());
+        };
+        self.usb
+            .gdb_script(
+                app,
+                self.session,
+                lease,
+                self.arm.ok_or("Missing ARM config")?,
+                event,
+            )
+            .await
     }
     async fn publish(&self, points: Vec<Point>) {
         self.usb.publish_points(self.session, points).await;
@@ -774,6 +805,7 @@ impl ArmRecovery {
             memory: None,
             arm_ram: &[],
             recovering: true,
+            owner: None,
         };
         let mut ctx = GdbSessionContext {
             trace_owned: self.trace_owned,
@@ -992,6 +1024,32 @@ async fn handle_gdb_command(
     let Some(threads) = usb.threads().await else {
         return "E01".into();
     };
+    if let Some(encoded) = cmd.strip_prefix("qRcmd,") {
+        if usb.arm_config().is_none() {
+            return String::new();
+        }
+        let Some(command) = rsp::hex(encoded.as_bytes()) else {
+            return "E01".into();
+        };
+        if !matches!(command.as_slice(), b"reset halt" | b"reset") {
+            return String::new();
+        }
+        // A reset can discard comparator state or overwrite a RAM BKPT.
+        // Never apply a pre-reset recovery record to the new image.
+        if ctx.awaiting_stop
+            || ctx.trace_owned
+            || !ctx.arm_points.is_empty()
+            || !threads.can_run(ctx.selected_thread)
+        {
+            return "E0E".into();
+        }
+        if usb.arm_event(ScriptCommand::ResetHalt).await.is_err() {
+            return "E01".into();
+        }
+        ctx.selected_thread = 0;
+        ctx.resume_thread = 0;
+        return "OK".into();
+    }
     if cmd == "qfThreadInfo" {
         ctx.thread_aware = true;
     }
@@ -1323,7 +1381,10 @@ async fn serve_gdb_client(
     let server = app.state::<GdbServerState>();
     let state = app.state::<ProbeXUsbState>();
     let Ok((session, lease)) = state
-        .claim_gdb(expected_session, arm.map(|config| config.ap))
+        .claim_gdb(
+            expected_session,
+            arm.map(|config| (config.ap, config.epoch)),
+        )
         .await
     else {
         return;
@@ -1336,6 +1397,7 @@ async fn serve_gdb_client(
         arm_ram,
         arm,
         recovering: false,
+        owner: Some((&app, &lease)),
     };
     let _ = stream.set_nodelay(true);
     let clean = serve_session(stream, &usb, &server).await;
@@ -1539,6 +1601,10 @@ pub async fn probex_gdb_server_start(
             return Err("GDB requires a nonzero SWD clock".into());
         }
         Some(ArmGdb {
+            epoch: app
+                .state::<ProbeXUsbState>()
+                .script_epoch(expected_session)
+                .await?,
             dwt_v2: dwt_v2.unwrap_or(false),
             ap: ap.unwrap_or(0),
             clock_hz,

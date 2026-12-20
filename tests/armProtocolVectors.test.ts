@@ -575,3 +575,108 @@ test('built-in JTAG attach uses the selected Flash bank TAP configuration', asyn
   reply(sent[0]!, Uint8Array.of(0x77, 0x14, 0xa0, 0x2b));
   assert.equal((await attaching).kind, Link.ArmJtag);
 });
+
+test('Desktop and WebUSB use the same Cortex script transitions and roll back a closed secondary AP', async t => {
+  const { deviceCapabilities } = await import('../src/engine/deviceCapabilities');
+  const { buildImportedCores } = await import('../src/engine/cortexPackRegistry');
+  const device = {
+    vendor: 'NXP', family: 'LPC55', name: 'LPC55S69JBD100', core: 'Cortex-M33', processor: 'cm33_core0', ap: 0,
+    coreProfile: {
+      name: 'Cortex-M33', architecture: 'armv8-m', trustZone: 'optional', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xd21,
+    },
+    jtagDebug: false, banks: [{ name: 'LPC55XX_640.FLM', start: 0, size: 622592, default: true }],
+    hasScript: true, hasDfpFlash: false,
+    debugCores: [{ core: 'Cortex-M33', processor: 'cm33_core1', ap: 1, hasScript: true }],
+  } satisfies import('../src/engine/cortexEngine').CortexCatalogDevice;
+  const target = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', {}, buildImportedCores(device, []));
+  const override = (where: object, name: string, value: unknown) => {
+    const original = Object.getOwnPropertyDescriptor(where, name);
+    Object.defineProperty(where, name, { configurable: true, value });
+    t.after(() => {
+      if (original) Object.defineProperty(where, name, original);
+      else Reflect.deleteProperty(where, name);
+    });
+  };
+  const log: string[] = [];
+  let denied = true;
+  type Request = import('../src/engine/webCortex').ScriptRequest;
+  function execute(request: Request) {
+    if (request.action === 'attach') {
+      log.push(request.target.processor!);
+      assert.equal(request.target.securityState, request.target.ap === 0 ? 'disabled' : undefined);
+      assert.equal(request.target.processor, 'cm33_core' + request.target.ap);
+      if (denied && request.target.ap) throw Error('CPU1 closed');
+      return 0x2ba01477;
+    }
+    log.push(request.action);
+    return request.action === 'resetHalt' ? 256 : 0;
+  }
+  override(globalThis, '__TAURI_INTERNALS__', {
+    invoke(command: string, args: { request: Request; action: string }) {
+      if (command === 'cortex_lifecycle') return execute(args.request);
+      assert.equal(command, 'cortex_debug_arm');
+      return Promise.resolve({ pc: 256, halted: true });
+    },
+  });
+  override(globalThis, 'fetch', async () => new Response(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)));
+  if (!Reflect.has(WebAssembly, 'Suspending')) override(WebAssembly, 'Suspending', class {});
+  if (!Reflect.has(WebAssembly, 'promising')) override(WebAssembly, 'promising', () => {});
+  override(globalThis, 'Worker', class {
+    onmessage!: (event: {data: unknown}) => void;
+    postMessage({request}: {request: Request}) {
+      try { this.onmessage({data: {kind: 'done', value: execute(request)}}); }
+      catch (error) { this.onmessage({data: {kind: 'done', error: String(error)}}); }
+    }
+    terminate() {}
+  });
+  for (const link of ['webusb', 'tauri-usb'] as const) {
+    denied = true;
+    log.length = 0;
+    const transport: IProbeXFrameTransport = link === 'webusb' ? {
+      label: 'Mock', linkKind: link, isOpen: () => true, async open() {}, async close() {},
+      async sendFrame() { assert.fail('Unexpected generic attach or release'); },
+    } : new ProbeXTauriUsbTransport();
+    Object.defineProperty(transport, 'usbSessionId', {value: 42});
+    const client = new ProbeXSessionClient(transport, {
+      targetChipId: () => target.id, onSessionUpdate() {}, onWireLog() {}, onPeriodicBatch() {},
+      onMetricsDelta() {}, onDisconnected() {},
+    });
+    Object.assign(client, {
+      session: { link, activeTransport: null, streaming: false, transports: [
+        { kind: Link.ArmSwd, available: true, supportedFrequenciesHz: [1_000_000] },
+      ] },
+      webArmCommand: async (action: number) => ({ pc: 256, dhcsr: action === 3 ? 0 : 1 << 17 }),
+    });
+    const pending = client.attachTransport(Link.ArmSwd, 1_000_000);
+    await Promise.all([
+      pending,
+      assert.rejects(client.attachTransport(Link.ArmSwd, 1_000_000), /script in progress/),
+      assert.rejects(client.releaseTransport(), /script in progress/),
+    ]);
+    assert.equal(deviceCapabilities(target.id, client.getSession(), 0).canDownload, true);
+    await client.halt();
+    await client.pollTargetHalted();
+    await client.resume();
+    assert.equal(log.at(-1), link === 'tauri-usb' ? 'afterHalt' : 'beforeGo');
+    await client.halt();
+    await client.step();
+    assert.equal((await client.resetHalt()).pc, 256);
+    await assert.rejects(client.selectTargetCore(1), /CPU1 closed/);
+    assert.equal(client.getActiveCoreIndex(), 0);
+    denied = false;
+    await client.selectTargetCore(1);
+    assert.equal(client.getActiveCoreIndex(), 1);
+    const caps = deviceCapabilities(target.id, client.getSession(), 1);
+    assert.equal(caps.runControl, true);
+    assert.equal(caps.loader, undefined);
+    assert.equal(caps.canLoadRam, false);
+    assert.equal(caps.canDownload, false);
+    await client.releaseTransport();
+    await client.attachTransport(Link.ArmSwd, 1_000_000);
+    await client.releaseTransport();
+    assert.deepEqual(log, ['cm33_core0', 'afterHalt', 'beforeGo', 'afterHalt', 'beforeGo', 'afterHalt',
+      'resetHalt', 'disconnect', 'cm33_core1', 'cm33_core0', 'disconnect', 'cm33_core1', 'disconnect',
+      'cm33_core0', 'disconnect']);
+  }
+});

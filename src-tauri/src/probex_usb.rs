@@ -91,6 +91,8 @@ fn trigger_order_survives_client_and_hart_handoffs() {
 }
 
 struct ActiveUsbHandle {
+    script: Option<std::sync::mpsc::Sender<crate::cortex_engine::ScriptJob>>,
+    script_epoch: u64,
     cpu1: Option<secondary_core::Parked>,
     workbench: session::Session,
     snapshot: Option<NativeSnapshot>,
@@ -278,10 +280,17 @@ impl ProbeXUsbState {
         }
     }
 
+    pub(crate) async fn script_epoch(&self, session: u32) -> Result<u64, String> {
+        let _operation = self.cortex_operation.lock().await;
+        let guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        Ok(guard.as_ref().ok_or("USB closed")?.script_epoch)
+    }
+
     pub async fn claim_gdb(
         &self,
         expected: u32,
-        ap: Option<u8>,
+        arm: Option<(u8, u64)>,
     ) -> Result<(u32, std::sync::Arc<()>), String> {
         let _operation = self.cortex_operation.lock().await;
         let mut guard = self.active.lock().await;
@@ -296,7 +305,9 @@ impl ProbeXUsbState {
         if session != expected {
             return Err("GDB target changed".into());
         }
-        if ap.is_some_and(|ap| u32::from(ap) != handle.engine.selected_hart()) {
+        if arm.is_some_and(|(ap, epoch)| {
+            u32::from(ap) != handle.engine.selected_hart() || epoch != handle.script_epoch
+        }) {
             return Err("CoreSight AP changed, restart GDB".into());
         }
         let lease = handle.engine.claim_gdb()?;
@@ -659,9 +670,133 @@ impl ProbeXUsbState {
 
     /// Exchange one raw frame for the Cortex-M debug service while the normal
     /// workbench owns the session (no programming or GDB lease).
+    pub(crate) async fn send_script(
+        &self,
+        app: &tauri::AppHandle,
+        session: u32,
+        job: crate::cortex_engine::ScriptJob,
+    ) -> Result<(), String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if handle.engine.programming
+            || handle.engine.gdb_active()
+            || handle.engine.temporary
+            || handle.trace.is_some()
+        {
+            return Err("Debug session busy".into());
+        }
+        use crate::cortex_lifecycle::Command;
+        if matches!(job.command, Command::Attach { .. }) {
+            if handle.script.is_some() {
+                return Err("Cortex script already attached".into());
+            }
+            handle.script = Some(crate::cortex_engine::script_worker(app.clone(), session)?);
+            handle.script_epoch = handle.script_epoch.wrapping_add(1);
+        }
+        let disconnect = matches!(job.command, Command::Disconnect);
+        let sent = handle
+            .script
+            .as_ref()
+            .ok_or("Cortex script detached")?
+            .send(job);
+        if disconnect {
+            handle.script = None;
+            handle.script_epoch = handle.script_epoch.wrapping_add(1);
+        }
+        sent.map_err(|_| "Cortex script worker stopped".into())
+    }
+
+    pub(crate) async fn discard_script(&self, session: u32) {
+        let mut guard = self.active.lock().await;
+        if self.order().is_ok_and(|o| o.verify(session).is_ok()) {
+            if let Some(handle) = guard.as_mut() {
+                handle.script = None;
+            }
+        }
+    }
+
+    pub(crate) async fn gdb_script(
+        &self,
+        app: &tauri::AppHandle,
+        session: u32,
+        lease: &std::sync::Arc<()>,
+        arm: crate::gdb_server::ArmGdb,
+        command: crate::cortex_lifecycle::Command,
+    ) -> Result<(), String> {
+        use crate::cortex_lifecycle::Command;
+        let _operation = self.cortex_operation.lock().await;
+        let owner = std::sync::Arc::downgrade(lease);
+        let script = {
+            let guard = self.active.lock().await;
+            self.order()?.verify(session)?;
+            let h = guard.as_ref().ok_or("USB closed")?;
+            if !h.engine.owns_debug(Some(&owner))
+                || h.script_epoch != arm.epoch
+                || h.engine.selected_hart() != u32::from(arm.ap)
+            {
+                return Err("GDB script session changed".into());
+            }
+            h.script.clone()
+        };
+        let reset = matches!(command, Command::ResetHalt);
+        if reset && !crate::cortex_engine::arm_points(session).is_empty() {
+            return Err("Remove workbench debug points before GDB reset".into());
+        }
+        let result = if let Some(tx) = script {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(crate::cortex_engine::ScriptJob {
+                command,
+                pack: None,
+                owner: Some(owner),
+                reply,
+            })
+            .map_err(|_| "Cortex script worker stopped")?;
+            rx.await.map_err(|_| "Cortex script worker terminated")?
+        } else if reset {
+            crate::cortex_engine::generic_gdb_reset(
+                app.clone(),
+                session,
+                owner,
+                arm.clock_hz,
+                arm.ap,
+            )
+            .await
+        } else {
+            return Ok(());
+        };
+        if reset || result.is_err() {
+            let mut guard = self.active.lock().await;
+            self.order()?.verify(session)?;
+            let h = guard.as_mut().ok_or("USB closed")?;
+            h.snapshot = None;
+            h.engine.invalidate();
+            if result.is_ok() {
+                h.engine.target = crate::debug_engine::Target::Halted;
+            }
+            if let Some(tx) = &h.external {
+                tx.send_replace((h.engine.revision, h.engine.target, true));
+            }
+        }
+        result.map(|_| ())
+    }
+
     pub async fn cortex_debug_exchange(
         &self,
         session: u32,
+        tunnel_id: u8,
+        opcode: u8,
+        body: &[u8],
+        timeout_ms: u64,
+    ) -> Result<(u8, Vec<u8>), String> {
+        self.cortex_owned_exchange(session, None, tunnel_id, opcode, body, timeout_ms)
+            .await
+    }
+
+    pub(crate) async fn cortex_owned_exchange(
+        &self,
+        session: u32,
+        owner: Option<&std::sync::Weak<()>>,
         tunnel_id: u8,
         opcode: u8,
         body: &[u8],
@@ -671,7 +806,7 @@ impl ProbeXUsbState {
         self.order()?.verify(session)?;
         let handle = guard.as_mut().ok_or("USB closed")?;
         if handle.engine.programming
-            || handle.engine.gdb_active()
+            || !handle.engine.owns_debug(owner)
             || handle.engine.temporary
             || handle.trace.is_some()
         {
@@ -1025,6 +1160,8 @@ pub async fn probex_v2_open(
         tx
     });
     *guard = Some(ActiveUsbHandle {
+        script: None,
+        script_epoch: 0,
         cpu1: None,
         workbench: Default::default(),
         snapshot: None,

@@ -2888,6 +2888,12 @@ test('Cortex-M RAM stays halted and DFP Flash releases debug before acquiring th
     assert.equal(cleanups, 0);
     const flash = { ...elf, programHeaders: [{ ...elf.programHeaders[0]!, paddr: 0x0800_0000 }] };
     useFirmwareStore.setState({ elf: flash });
+    await programCurrentElf(true, true);
+    assert.match(useUiStore.getState().errorBanner ?? '', /No Flash algorithm/);
+    assert.equal(useUiStore.getState().confirmDownload, null);
+    assert.equal(cleanups, 0);
+    // Only a pack with a Flash method should reach confirmation and the lease.
+    registerImportedCortexTarget(target.packId, { ...target.device, hasDfpFlash: true });
     await programCurrentElf(true, true, false, true);
     assert.match(useUiStore.getState().errorBanner ?? '', /Only RAM/);
     assert.equal(writeCalls, 3);
@@ -2927,7 +2933,7 @@ test('Cortex-M RAM stays halted and DFP Flash releases debug before acquiring th
     });
     useFirmwareStore.setState({ elf: { ...flash, symbols: [{ ...main, value: 0x0800_0041 }] } });
     await programCurrentElf(true, true);
-    assert.deepEqual(calls, []);
+    assert.equal(calls.length, 0);
     const result = await programCurrentElf(true, true, true);
     assert.deepEqual(calls, ['release', 'acquire', 'cortex_program', 'unlock', 'reattach', 'reset', 'restore', 'main']);
     assert.ok(result?.verified);
@@ -2937,11 +2943,36 @@ test('Cortex-M RAM stays halted and DFP Flash releases debug before acquiring th
     const external = useUiStore.getState().confirmDownload?.external;
     assert.equal(external?.name, 'update.bin');
     assert.equal(external?.segments[0]?.address, 0x0800_0010);
-    assert.deepEqual(calls, []);
+    assert.equal(calls.length, 0);
     const bin = await programCurrentElf(true, true, true);
     assert.equal(bin?.totalBytes, 3);
     assert.deepEqual(calls, ['release', 'acquire', 'cortex_program', 'unlock', 'reattach', 'reset', 'restore']);
     assert.equal(writeCalls, 3);
+    for (const fail of ['reset', 'reattach', 'cortex_program']) {
+      calls.length = 0;
+      attached = true;
+      useDebugStore.getState().setStatus('halted');
+      const record = (action: string) => {
+        calls.push(action);
+        if (action === fail) throw Error('failed ' + action);
+      };
+      Object.defineProperty(globalThis, '__TAURI_INTERNALS__', {
+        configurable: true, value: { invoke: async (command: string) => record(command) },
+      });
+      Object.assign(telemetryBus.probexClient, {
+        attachTransport: async () => { record('reattach'); attached = true; },
+        resetHalt: async () => { record('reset'); return { pc }; },
+      });
+      await programCurrentElf(true, true);
+      await programCurrentElf(true, true, true);
+      const expected = ['release', 'acquire', 'cortex_program', 'unlock'];
+      if (fail !== 'cortex_program') expected.push('reattach');
+      if (fail === 'reset') expected.push('reset');
+      assert.deepEqual(calls, expected);
+      assert.equal(useDebugStore.getState().status, 'uncertain');
+      assert.equal(useSessionStore.getState().isFlashing, false);
+      assert.match(useUiStore.getState().errorBanner ?? '', new RegExp('failed ' + fail));
+    }
   } finally {
     if (host) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', host);
     else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
@@ -3137,7 +3168,8 @@ test('built-in BIN and HEX use the same confirmation, bank and reattach flow on 
     onmessage!: (event: { data: unknown }) => void;
     postMessage(message: import('../src/engine/webCortex').WorkerCommand) {
       if (message.kind === 'start') {
-        requests.push(message.request!);
+        assert.ok(message.request && !('action' in message.request));
+        requests.push(message.request);
         this.onmessage({ data: { kind: 'exchange', frame: { tunnel: 3, opcode: 1, body: new Uint8Array(), timeout: 500 } } });
       } else if (message.kind === 'reply') {
         this.onmessage({ data: { kind: 'done', error: message.value instanceof Uint8Array && message.value[0] === 0 ? null : 'exchange failed' } });
