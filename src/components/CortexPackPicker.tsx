@@ -27,7 +27,7 @@ import {
 import { Badge, Button, Input } from '../ui';
 import { useI18n } from '../i18n';
 
-export function CortexPackPicker({ onSelect, initialQuery = '' }: { onSelect: (targetId: string) => void; initialQuery?: string }) {
+export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }: { onSelect: (targetId: string) => void; initialQuery?: string; initialDevice?: CortexCatalogDevice }) {
   const { locale } = useI18n();
   const en = locale === 'en-US';
   const [packs, setPacks] = useState<CortexPackRecord[]>([]);
@@ -36,6 +36,7 @@ export function CortexPackPicker({ onSelect, initialQuery = '' }: { onSelect: (t
   const desktop = hasNativeCortex();
   const [visible, setVisible] = useState(80);
   const [bankDevice, setBankDevice] = useState<CortexCatalogDevice>();
+  const [focused, setFocused] = useState(initialDevice);
   const [query, setQuery] = useState(initialQuery);
   const [devices, setDevices] = useState<CortexCatalogDevice[]>([]);
   const [busy, setBusy] = useState(false);
@@ -77,10 +78,10 @@ export function CortexPackPicker({ onSelect, initialQuery = '' }: { onSelect: (t
     const sequence = ++requestSequence.current;
     setBusy(true);
     setError(null);
-    setBankDevice(undefined);
+    setBankDevice(builtin && focused && focused.coreProfile.trustZone !== 'optional' ? focused : undefined);
     setVisible(80);
     setDevices([]);
-    void (builtin ? bundledCortexTargets().then(rows => filterCortexTargets(rows, query))
+    void (builtin ? bundledCortexTargets().then(rows => focused ? [focused] : filterCortexTargets(rows, query))
       : packId === '*' ? searchAllCortexCatalog(query, 500) : searchCortexCatalog(query, 500, packId))
       .then((next) => {
         if (requestSequence.current === sequence) setDevices(next);
@@ -94,7 +95,7 @@ export function CortexPackPicker({ onSelect, initialQuery = '' }: { onSelect: (t
       .finally(() => {
         if (requestSequence.current === sequence) setBusy(false);
       });
-  }, [packId, query]);
+  }, [packId, query, focused]);
 
   const choose = async (device: CortexCatalogDevice, bank?: CortexCatalogBank, autoFlash = false) => {
     const targetPackId = builtin ? BUILTIN_CORTEX : device.packId;
@@ -255,7 +256,7 @@ export function CortexPackPicker({ onSelect, initialQuery = '' }: { onSelect: (t
             className="w-full pl-8 h-8"
             placeholder={en ? 'Search Cortex-M devices…' : '搜索 Cortex-M 芯片…'}
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => { setFocused(undefined); setQuery(event.target.value); }}
             disabled={!packId}
           />
         </div>

@@ -5,6 +5,7 @@ import test from 'node:test';
 import type { CortexCatalogDevice, CortexProgramRequest } from '../src/engine/cortexEngine';
 import { automaticBanks, BUILTIN_CORTEX, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { planFlash } from '../src/engine/flashMap';
+import { pickerCatalog, pickerGroups } from '../src/engine/targetPickerCatalog';
 import { targetProfile } from '../src/engine/targetProfile';
 
 test('the shipped Wasm catalog round-trips every target and rejects invalid writes before WebUSB', () => {
@@ -26,6 +27,19 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   wasm.catalog();
   const catalog = result as CortexCatalogDevice[];
   assert.equal(catalog.length, 6814);
+  const rows = pickerCatalog(catalog);
+  assert.equal(new Set(rows.map(r => r.target.id)).size, rows.length);
+  const chips = pickerGroups(rows, '', 'chip');
+  assert.equal(chips.vendors.size, 21);
+  assert.deepEqual(chips.counts, {chip: 6884, board: 12});
+  assert.equal(chips.vendors.get('HPMicro')?.length, 69);
+  const cm4 = pickerGroups(rows, ' STM32H747XIHx  cm4 ', 'board');
+  assert.equal(cm4.category, 'chip');
+  assert.equal(cm4.counts.chip, 1);
+  assert.equal(cm4.vendors.get('STMicroelectronics')?.[0]?.builtin?.ap, 3);
+  assert.equal(pickerGroups(rows, 'NXP MKE14Z128VLH7', 'chip').counts.chip, 1);
+  assert.equal(pickerGroups(rows, 'HPM5100EVK', 'chip').category, 'board');
+  assert.equal(pickerGroups(rows, '', 'board').vendors.size, 1);
   const ids = new Set<string>();
   for (const device of catalog) {
     const flashBank = device.banks.find(b => b.size && b.securityStates?.length);

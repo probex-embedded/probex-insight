@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Cpu, Search, SlidersHorizontal, X } from 'lucide-react';
-import { chipFamilies, searchTargets, supportedTarget, targetChoices, vendors } from '../engine/platform';
+import { supportedTarget } from '../engine/platform';
+import { bundledCortexTargets, type CortexCatalogDevice } from '../engine/cortexEngine';
+import { BUILTIN_CORTEX, buildImportedCores, importedCortexTarget, registerImportedCortexTarget } from '../engine/cortexPackRegistry';
+import { pickerCatalog, pickerGroups, pickerKey, type PickerTarget } from '../engine/targetPickerCatalog';
 import type { CatalogTarget } from '../engine/chipDatabase';
 import { targetProfile, type XpiBankConfig } from '../engine/targetProfile';
 import { defaultXpiWindows, xpiWindowLabel, type HpmXpiFlashOptions, type HpmXpiOverrides } from '../engine/hpmXpiLoader';
@@ -49,11 +52,22 @@ export function TargetSelectorDialog({
 
   const [preferredCategory, setCategory] = useState<Category>(() => current?.category ?? 'chip');
   const [query, setQuery] = useState('');
-  const [vendor, setVendor] = useState<string>(() => current?.vendor ?? vendors[0] ?? 'HPMicro');
-  const [family, setFamily] = useState<string>(
-    () => current?.family ?? chipFamilies(current?.vendor ?? vendors[0] ?? 'HPMicro')[0] ?? '',
-  );
-  const [selectedId, setSelectedId] = useState<string>(() => current?.id ?? '');
+  const imported = importedCortexTarget(value);
+  const [vendor, setVendor] = useState(current?.vendor ?? 'HPMicro');
+  const [family, setFamily] = useState(current?.family ?? '');
+  const [selectedId, setSelectedId] = useState(() =>
+    imported?.packId === BUILTIN_CORTEX ? pickerKey(imported.device) : current?.id ?? '');
+  const [devices, setDevices] = useState<CortexCatalogDevice[]>();
+  const [catalogError, setCatalogError] = useState('');
+  useEffect(() => {
+    let active = true;
+    void bundledCortexTargets().then(rows => {
+      if (active) setDevices(rows);
+    }, error => {
+      if (active) setCatalogError(String(error));
+    });
+    return () => { active = false; };
+  }, []);
   const [edit, setEdit] = useState<{
     target: string;
     controller: Controller;
@@ -61,40 +75,37 @@ export function TargetSelectorDialog({
     drafts: Partial<Record<Controller, XpiFlashDraft>>;
   }>();
   const [flashError, setFlashError] = useState<string | null>(null);
-  const [showPacks, setShowPacks] = useState(() => value.startsWith('pack:'));
-
+  const [showPacks, setShowPacks] = useState(() => !!imported && imported.packId !== BUILTIN_CORTEX);
+  const [configure, setConfigure] = useState<CortexCatalogDevice>();
   const q = query.trim();
-  const { category, matches, chip, board } = useMemo(() => searchTargets(q, preferredCategory), [q, preferredCategory]);
-
-  // Filtered vendors that have at least one matching target in the active category.
-  const visibleVendors = useMemo(
-    () => vendors.filter((v) => targetChoices(v, category).some((t) => matches.has(t.id))),
-    [category, matches],
-  );
-  const activeVendor = visibleVendors.includes(vendor) ? vendor : (visibleVendors[0] ?? '');
-
-  // Filtered chip families for the active vendor.
-  const visibleFamilies = useMemo(() => {
-    if (!activeVendor || category !== 'chip') return [];
-    return chipFamilies(activeVendor).filter((f) =>
-      targetChoices(activeVendor, 'chip', f).some((t) => matches.has(t.id)),
-    );
-  }, [activeVendor, category, matches]);
-  const activeFamily = visibleFamilies.includes(family) ? family : (visibleFamilies[0] ?? '');
-
-  // Filtered models / boards for the final column.
-  const visibleChips = useMemo(() => {
-    if (!activeVendor || !activeFamily || category !== 'chip') return [];
-    return targetChoices(activeVendor, 'chip', activeFamily).filter((t) => matches.has(t.id));
-  }, [activeVendor, activeFamily, category, matches]);
-
-  const visibleBoards = useMemo(() => {
-    if (!activeVendor || category !== 'board') return [];
-    return targetChoices(activeVendor, 'board').filter((t) => matches.has(t.id));
-  }, [activeVendor, category, matches]);
+  const catalog = useMemo(() => pickerCatalog(devices ?? []), [devices]);
+  const { category, counts, vendors } = useMemo(
+    () => pickerGroups(catalog, q, preferredCategory), [catalog, q, preferredCategory]);
+  const visibleVendors = [...vendors.keys()].sort((a,b) => Number(b === 'HPMicro') - Number(a === 'HPMicro') || a.localeCompare(b));
+  const activeVendor = vendors.has(vendor) ? vendor : (visibleVendors[0] ?? '');
+  const families = useMemo(() => {
+    const groups = new Map<string, PickerTarget[]>();
+    for (const item of vendors.get(activeVendor) ?? []) {
+      const key = category === 'chip' ? item.family : '';
+      const list = groups.get(key);
+      if (list) list.push(item);
+      else groups.set(key, [item]);
+    }
+    for (const list of groups.values()) list.sort((a,b) => a.name.localeCompare(b.name));
+    return groups;
+  }, [activeVendor, vendors, category]);
+  const visibleFamilies = [...families.keys()].sort((a,b) => a.localeCompare(b));
+  const activeFamily = families.has(family) ? family : visibleFamilies[0] ?? '';
+  const visibleChips = families.get(activeFamily) ?? [];
+  const visibleBoards = families.get('') ?? [];
 
   const finalList = category === 'chip' ? visibleChips : visibleBoards;
   const activeTarget = finalList.find((t) => t.id === selectedId) ?? finalList[0] ?? null;
+
+  useEffect(() => {
+    const selected = document.querySelectorAll('[data-target-col] button[aria-pressed="true"]');
+    for (const button of selected) button.scrollIntoView({ block: 'nearest' });
+  }, [activeVendor, activeFamily, activeTarget?.id, devices]);
 
   const banks = activeTarget?.vendor === 'HPMicro' ? targetProfile(activeTarget.id).xpiBanks : undefined;
   const primary = banks?.find(b => b.name === 'xpi0');
@@ -120,8 +131,29 @@ export function TargetSelectorDialog({
     setFlashError(null);
   };
 
-  const confirm = (target: CatalogTarget | null = activeTarget) => {
+  const confirm = (target: PickerTarget | null = activeTarget) => {
     if (!target) return;
+    const device = target.builtin;
+    if (device) {
+      if (imported?.packId === BUILTIN_CORTEX && pickerKey(imported.device) === target.id &&
+          device.coreProfile.trustZone !== 'optional' && device.banks.length === 1 && device.banks[0]?.autoSelect !== false) {
+        onSelect(imported.id);
+        onDismiss();
+        return;
+      }
+      if (device.coreProfile.trustZone === 'optional' || device.banks.length !== 1 || device.banks[0]?.autoSelect === false) {
+        setConfigure(device);
+        setShowPacks(true);
+        return;
+      }
+      try {
+        const registered = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', {},
+          buildImportedCores(device, devices ?? []));
+        onSelect(registered.id);
+        onDismiss();
+      } catch (error) { setCatalogError(String(error)); }
+      return;
+    }
     if (configurable && target.id === targetId) {
       if (!enabled.xpi0 && !enabled.xpi1) return;
       const options: HpmXpiOverrides = {
@@ -155,7 +187,7 @@ export function TargetSelectorDialog({
             <button
               type="button"
               className="text-xs text-oz-accent-text hover:underline"
-              onClick={() => setShowPacks(false)}
+              onClick={() => { setShowPacks(false); setConfigure(undefined); }}
             >
               ← {en ? 'Back to target list' : '返回目标列表'}
             </button>
@@ -163,7 +195,7 @@ export function TargetSelectorDialog({
               {en ? 'Built-in Flash algorithms · Hardware verification pending' : '内置 Flash 算法 · 待实板验证'}
             </span>
           </div>
-          <CortexPackPicker initialQuery={query}
+          <CortexPackPicker initialQuery={configure?.name ?? query} initialDevice={configure}
             onSelect={(id) => {
               onSelect(id);
               onDismiss();
@@ -192,8 +224,8 @@ export function TargetSelectorDialog({
               setFlashError(null);
             }}
             options={[
-              { id: 'chip', label: q ? `${tr('芯片')} (${chip.size})` : tr('芯片'), disabled: !!q && !chip.size },
-              { id: 'board', label: q ? `${tr('开发板')} (${board.size})` : tr('开发板'), disabled: !!q && !board.size },
+              { id: 'chip', label: `${tr('芯片')} (${counts.chip})`, disabled: !!q && !counts.chip },
+              { id: 'board', label: `${tr('开发板')} (${counts.board})`, disabled: !!q && !counts.board },
             ]}
           />
           <Button variant="secondary" className="h-8 shrink-0" onClick={() => setShowPacks(true)}>
@@ -222,6 +254,8 @@ export function TargetSelectorDialog({
           </div>
         </div>
 
+        {catalogError ? <div role="alert" className="text-xs text-oz-danger-text">{catalogError}</div>
+          : !devices && <div role="status" className="text-xs text-oz-muted">{en ? 'Loading Cortex-M devices…' : '正在加载 Cortex-M 器件…'}</div>}
         {/* Cascading Columns: Vendor -> Family -> Device (Chip) OR Vendor -> Board List (Board) */}
         <div
           className={`grid border border-oz-border rounded bg-oz-canvas overflow-hidden h-[230px] ${
@@ -235,12 +269,12 @@ export function TargetSelectorDialog({
             </div>
             <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
               {visibleVendors.map((v) => {
-                const count = targetChoices(v, category).filter((t) => matches.has(t.id)).length;
+                const count = vendors.get(v)!.length;
                 const active = v === activeVendor;
                 return (
                   <button
-                    key={v}
-                    type="button"
+                    key={v} aria-pressed={active}
+                    type="button" title={v}
                     onClick={() => setVendor(v)}
                     className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded text-left transition-colors ${
                       active
@@ -268,13 +302,11 @@ export function TargetSelectorDialog({
                 </div>
                 <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
                   {visibleFamilies.map((f) => {
-                    const count = targetChoices(activeVendor, 'chip', f).filter((t) =>
-                      matches.has(t.id),
-                    ).length;
+                    const count = families.get(f)!.length;
                     const active = f === activeFamily;
                     return (
                       <button
-                        key={f}
+                        key={f} aria-pressed={active}
                         type="button"
                         onClick={() => setFamily(f)}
                         className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded text-left transition-colors ${
@@ -304,7 +336,7 @@ export function TargetSelectorDialog({
                     const active = activeTarget?.id === chip.id;
                     return (
                       <button
-                        key={chip.id}
+                        key={chip.id} aria-pressed={active} data-builtin-device={chip.builtin?.name}
                         type="button"
                         onClick={() => setSelectedId(chip.id)}
                         onDoubleClick={() => confirm(chip)}
@@ -339,7 +371,7 @@ export function TargetSelectorDialog({
                   const active = activeTarget?.id === board.id;
                   return (
                     <button
-                      key={board.id}
+                      key={board.id} aria-pressed={active}
                       type="button"
                       onClick={() => setSelectedId(board.id)}
                       onDoubleClick={() => confirm(board)}

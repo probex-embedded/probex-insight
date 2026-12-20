@@ -28,6 +28,29 @@ async function check({js, reload}) {
     return js('return localStorage.getItem("probex.manualTarget.v1")');
   }
   await wait('workbench',()=>js('return !!document.querySelector("[data-target-model]")'));
+  // Both workbenches must expose the bundled catalog in the primary
+  // selector without opening the advanced DFP dialog.
+  async function primary(query) {
+    await wait('open primary picker', () => js(`const b=document.querySelector('[data-target-model]');
+      if (!b || b.disabled) return false; b.click();return true`));
+    await wait('chip tab', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
+      .find(b=>/^(芯片|Chip).*6884/.test(b.innerText)); b?.click(); return !!b;`));
+    await wait('21 vendors',()=>js(`return document.querySelectorAll('[data-target-col=vendor] button').length===21`));
+    await js(`const el=document.querySelector('[data-target-search]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,arguments[0]);
+      el.dispatchEvent(new Event('input',{bubbles:true}));`, query);
+    await wait(query,()=>js(`const buttons=document.querySelectorAll('[data-builtin-device]');
+      if(buttons.length!==1 || buttons[0].dataset.builtinDevice!==arguments[0]) return false;
+      buttons[0].dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));return true;`,query.split(' ')[0]));
+  }
+  await primary('STM32H747XIHx CM4');
+  const fromMain = await selected('STM32H747XIHx');
+  assert.match(fromMain,/^pack:builtin:.*:CM4:3:disabled:/);
+  await primary('MKE14Z128VLH7');
+  await wait('primary automatic Flash routing',async()=>await click('Auto by address') || await click('按地址自动选择'));
+  const fromNxp = await selected('MKE14Z128VLH7');
+  assert.match(fromNxp,/:flash-auto$/);
+  console.log('PASS primary selector 21 vendors, 6884 chip entries, CM4 AP3 and NXP automatic Flash');
   await open();
   await search('STM32H7P4IGK6');
   await wait('H7P4 1 MiB', () => click('STM32H7P4IGK6'));
@@ -38,6 +61,7 @@ async function check({js, reload}) {
   await search('STM32H747XIHx CM4');
   await wait('H747 CM4',()=>click('STM32H747XIHx'));
   const dual = await selected('STM32H747XIHx');
+  assert.equal(dual,fromMain);
   assert.match(dual,/^pack:builtin:.*:CM4:3:disabled:/);
   await reload();
   await delay(650);
@@ -48,6 +72,7 @@ async function check({js, reload}) {
   await wait('MKE14Z128',()=>click('MKE14Z128VLH7'));
   await wait('automatic Flash routing',async()=>await click('Auto by address') || await click('按地址自动选择'));
   const automatic = await selected('MKE14Z128VLH7');
+  assert.equal(automatic,fromNxp);
   assert.match(automatic,/:flash-auto$/);
   await reload();
   await delay(650);
