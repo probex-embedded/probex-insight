@@ -1,0 +1,8 @@
+[
+  {
+    "name": "watchdog-configuration",
+    "vendor": "STMicroelectronics",
+    "calls": ["init", "initProgram"],
+    "writes": {"0x40003000": "0x5555", "0x40003004": "0x6", "0x40003008": "0xfff"}
+  }
+]

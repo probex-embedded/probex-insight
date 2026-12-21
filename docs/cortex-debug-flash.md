@@ -2,6 +2,39 @@
 
 本轮读取 6,814 条内置目标记录，逐 Bank 解析 7,707 条烧录绑定。按加载到 RAM 的算法代码字节计算 SHA-256，得到 358 个不同的代码摘要。同一份代码可配不同的地址、容量、扇区和工作区。准入以目标和所选 Bank 为单位。完整结果见 [逐 Bank 清单](cortex-debug-flash.tsv)。
 
+## 批量算法分析
+
+[全量审核结果](flm-audit/README.md)包含分类统计、厂商覆盖率和优先复核清单。审核范围为内置目录中能被 `Catalog::loader` 解析的所有 Bank，另含实际选用的调试替代算法。仅有 DFP 链接、没有可解析算法的目标不进入分母。
+
+### 运行与复现
+
+在仓库根目录使用 Python 3.10+、Unicorn 2.1.4、Rust 项目构建环境，以及 PATH 中的 `arm-none-eabi-objdump`。生成当前快照时使用 Arm GNU Toolchain 13.2.Rel1。不同版本的反汇编器或模拟器可能改变观测结果。
+
+```sh
+python3 -m pip install unicorn==2.1.4
+python3 -B scripts/audit_flm.py
+python3 -B scripts/audit_flm.py --check
+python3 -B scripts/test_flm_audit.py
+```
+
+首次运行会调用 Rust 的离线导出测试，在临时目录写入算法和实际 RAM 布局，退出后清理。可用 `--out <目录>` 指定输出位置。`--check` 在临时目录重新生成数据，再逐文件比较。测试会核对原有的 [Bank 基线](cortex-debug-flash.tsv) 和运行时审批清单。目录发生变化时，先按文末步骤复核并更新基线。
+
+### 如何读清单
+
+- [algorithms.tsv](flm-audit/algorithms.tsv) 按运行时指纹汇总。代码相同但入口、静态基址偏移或页长不同的记录分开。四个分类列给出各自的 Bank 数，`profiles` 指向候选描述编号。
+- [banks.tsv](flm-audit/banks.tsv) 保留目录记录和 Bank 索引。`download` 和 `debug` 分别标明两条路径对应的描述编号，`approved` 关联现有清单，`path` 表示可用的调试路径。索引只在同一版快照内有效。
+- [candidates.json](flm-audit/candidates.json) 按指纹、内核、地址、工作区和扇区表等实际仿真参数去重。`static` 以代码摘要为键，`profiles` 包含入口、RAM、读写地址、模拟返回值和分类依据。`candidate` 给出可复核的算法字段。控制器保留为空，贡献者仍须确认控制器、设备签名、工作区和异常恢复策略。工具不会改写运行时清单。
+
+分类先匹配现有 `DebugTarget` 审批。原算法通过时记为 `direct`，使用专用替代时将原算法归入 `replace`。未获批的算法若缺少 UnInit 或命中[替代审核规则](../scripts/flm_audit_rules.json)，也归入 `replace`。当前规则要求同厂商、同一次 Init 调用中同时观察到三个指定地址和值，表示该路径有配置看门狗的风险。若能证明路径对特定设备不可达，可以重新审核。其余有外部存储、独立处理器、特殊地址窗口、安全视图或固定工作区等障碍的归入 `unsupported`。剩余项目归入 `guard`，包括待核对的身份、控制器、内核、脚本和现场保护。成功返回不能自动获得准入，多个障碍可以同时存在。
+
+### 仿真证据的边界
+
+静态扫描按 Thumb 线性反汇编，记录 PC 相对加载可能引用的外设地址和特殊指令。数据池可能被误解为指令，常量也可能只是数值。静态线索不能单独证明运行时访问。
+
+Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返回陷阱和页缓冲区。采样擦除及编程两种 Init 和 UnInit、首扇区擦除、首页编程及存在的范围检查入口。每个入口独立启动，避免 Init 轮询挡住其他入口。Init 成功时再在同一实例调用匹配的 UnInit。每次调用上限 4,096 条指令，最多补映射 32 个清零数据页。轨迹截断会标记 `truncated`。M0+ 和 M23 使用 M0 近似，M55 和 M85 使用 M33 近似。
+
+这是路径采样。外设没有真实时序、写一清零、只读或自动上锁等语义。独立调用可能缺少初始化状态，固件可能停在身份检查、轮询或 ROM 调用处。非零残留、异常和超时均需复核。只采样首地址无法证明整片 Flash、所有 Bank、其他安全域或异常恢复正确。已审批算法另用文末的专用控制器仿真测试，真机结论仍需 HIL。
+
 ## 支持范围
 
 | 路径 | 目标数 | 范围 |
@@ -10,11 +43,13 @@
 | 内置 FLM | 73 | STM32F100（17）、F101（20）、F102（6）、F103（20）、F105（6）、F107（4）。其中 36 个目标按 1 KiB 擦除，37 个按 2 KiB 擦除 |
 | 内置 FLM | 121 | GD32F101、F103、F105、F107 分别为 29、35、19、17 条，F130、F150、F170、F190 分别为 9、4、5、3 条。其中 36 条横跨两个硬件 Bank |
 | 内置 FLM | 15 | GD32E230、GD32E231，单安全域 Cortex-M23，1 KiB 擦除 |
+| 调试专用 FLM | 33 | STM32F401，M4，128 至 512 KiB |
+| 调试专用 FLM | 26 | STM32F746，M7，512 或 1024 KiB |
 | 停核直写 | 4 | nRF52832_xxAA、nRF52832_xxAB、nRF52833_xxAA、nRF52840_xxAA |
 
 选择内置芯片或开发板对应的 Main Flash。这些 FLM 使用从 `0x08000000` 开始的物理代码窗口，拒绝地址零的启动别名。更新前已缓存的设备如缺少调试算法字段，需要从新目录重新选择。WebUSB 使用支持 WebAssembly JSPI 的浏览器。默认 Hardware 走 FPB，Auto 优先 FPB，显式 Software 才强制写入。无法确认调试现场时会停止操作。
 
-共计 397 条目录记录，其中 393 条走 FLM。目录可能同时收录基本型号与封装后缀。通过目录审核的记录仍需每次进行现场预检。
+共计 456 条目录记录，其中 452 条走 FLM。目录可能同时收录基本型号与封装后缀。通过目录审核的记录仍需每次进行现场预检。
 
 ## 通用执行模型
 
@@ -25,7 +60,7 @@
 3. **每次操作单独预检。** [事务执行器](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_patch.rs) 调用通用烧录规划器生成实际扇区集合。内核模块保存寄存器和工作 RAM，控制器模块检查保护和时钟。任一步失败都不能自动切换为普通下载或重新擦除。
 4. **失败后按证据恢复。** 核对停核、复位、异常和芯片身份后才能恢复原现场。控制器仅处理已知的可逆变化。无法确认写入结果时保留日志并禁止自动继续。
 
-目前 393 条 FLM 绑定复用 8 份调试算法，另有 4 条 NVMC 记录使用停核直写。两条路径共用地址规划和日志格式。普通下载算法的数量、调试算法的数量和设备记录数分别统计。
+目前 452 条 FLM 绑定复用 10 份调试算法，另有 4 条 NVMC 记录使用停核直写。两条路径共用地址规划和日志格式。普通下载算法的数量、调试算法的数量和设备记录数分别统计。
 
 ## 贡献者接入指南
 
@@ -55,6 +90,25 @@
 运行时审核摘要由 `fingerprint` 计算。先写入加载后的代码字节，再依次写入 Init、UnInit、EraseSector、ProgramPage、ProbeXCheckRange 的入口偏移、静态基址偏移和编程页长。数值均为小端 u32，缺失入口用 `0xffffffff` 表示，最后计算 SHA-256。TSV 的 `code_sha256` 仅用于统计普通下载代码。运行时独立检查控制器兼容性和布局，不能用 TSV 摘要代替审核。
 
 目前这组 FLM 适配器只适用于 AP0、单安全域、物理基址 `0x08000000` 和兼容的控制器寄存器布局。不同基址、TrustZone 双域、外部存储或其他控制器需要补相应能力和测试。普通下载成功不能证明能恢复调试现场。
+
+## 调试专用控制器与扩展内核
+
+设备描述通过算法绑定到 `driver: page` 或 `driver: sector`。页式和扇区式驱动分别实现快照、范围检查和超时恢复，描述文件不能提供寄存器写入脚本。[现场保护层](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_context.rs) 独立处理停核、工作 RAM、向量表、栈和寄存器。新控制器必须明确给出超时后还能安全执行的动作。扇区保护位和擦除超时命令按已验证的 FLM 扇区表从物理起点编号，跨区间不重新计数。
+
+恢复前重新检查整份内核快照，包括 VTOR、FPB、DEMCR、缓存与浮点状态。只有工作 RAM 写回并逐字节读回一致后才恢复寄存器。每批写入前确认停核且未复位，最后一批恢复 PC。若检测到目标已重新启动，不再为旧操作请求停核。链路丢失或目标状态变化仍可能导致现场只恢复了一部分，此时需保留日志并人工检查。
+
+- M4、M7 和 M33 检查 CPACR、浮点活动状态和缓存。浮点可访问时保存并读回校验 S0–S31 和 FPSCR。拒绝惰性浮点压栈、活动异常、工作区与栈指针或向量表重叠等情况。
+- M33 仅接受单安全域证据，检查 MSPLIM、PSPLIM，拒绝安全扩展或状态不明确的目标。目前只有模拟探针覆盖，尚未放行量产设备。[GD32E50x 手册第 270 页](https://www.gd32mcu.com/data/documents/userManual/GD32E50x_User_Manual_Rev2.2.pdf#page=270) 和 [DFP 1.3.2](https://gd32mcu.com/data/documents/pack/GigaDevice.GD32E50x_DFP.1.3.2.pack) 未提供足以准入的实测身份匹配值。
+- [STM32F401](https://github.com/STMicroelectronics/cmsis-device-f4/blob/master/Include/stm32f401xc.h) 和 [STM32F746](https://github.com/STMicroelectronics/cmsis-device-f7/blob/master/Include/stm32f746xx.h) 共用[单 Bank 算法源码](../src-tauri/vendor/probex-host-tools/desktop/tools/stm32-sector-debug/flash.c)。扇区分别为 16/64/128 和 32/128/256 KiB，按实际容量截断。编程单次 1 KiB，逐字节写入。拒绝 DMA 或窗口看门狗时钟开启、HSI 未就绪、硬件看门狗模式、Flash 加速器开启或目标受保护的情况。算法不改变时钟、等待周期、选项字节或看门狗。
+- [STM32F1](https://github.com/STMicroelectronics/cmsis-device-f1/blob/master/Include/stm32f103xb.h) 也要求 HSI 已就绪、OBR 的 IWDG_SW 置位。STM32F0 和 STM32F1 的页式驱动通过 `checkWindowWatchdog` 检查 APB1 窗口看门狗时钟，开启时拒绝执行。软件模式无法证明应用没有启动独立看门狗。不能排除运行途中复位时，应优先用硬件断点。
+- 扇区算法返回超时后，仅在确认同一目标仍停核、控制器已空闲、命令与环境完全符合预期时清理完成位并重新上锁。超时依然返回失败。忙、状态异常或响应丢失时禁止猜测控制器状态。复位或异常进入后禁止回写原寄存器现场。保留未确认的扇区日志供恢复。
+
+从仓库根目录重建并仿真。修改二进制后需要重新审核算法指纹。Unicorn 验证控制器模型和访存范围，模拟探针覆盖主机恢复逻辑，两者均未验证真机时序。
+
+```sh
+python3 -B src-tauri/vendor/probex-host-tools/desktop/tools/build_stm32_sector_debug.py
+python3 -B scripts/check-sector-flm.py
+```
 
 ## STM32F0 调试专用算法
 
@@ -118,13 +172,14 @@ TSV 中每行代表一个 Bank。地址、容量和编程页长分别见 `start`
 | debug-flm | 194 | 内置 ProbeX STM32F1 和 GD32F1 算法。校验代码摘要、全部扇区几何、范围检查方式和退出入口 |
 | gd-identity | 26 | 低容量 GD32F101 和 GD32F1x0 无法可靠区分 UID 地址 |
 | debug-f0 | 184 | TSV 的页长与摘要对应普通下载算法。断点专用算法单独固定代码摘要，并逐扇区与目录对照 |
+| debug-sector | 59 | STM32F401 和 F746 单 Bank，必须通过时钟、加速器、保护及扩展现场检查 |
 | debug-e23 | 15 | 单安全域 M23，核对内置算法摘要、物理容量、扇区和工作区 |
 | direct-nvmc | 4 | 已适配停核写入，无需调用目录中的 FLM |
 | capacity-or-xl | 22 | 16 KiB 型号的工作区条件或 XL 双 Bank 控制器尚未验证 |
 | processor-selection | 1,533 | 非 AP0 或具有明确处理器选择，需核对实际执行核、工作区和共享 Flash |
 | external-or-board | 344 | 外部或板级存储，需要证明时钟、引脚和 XIP 映射能恢复 |
 | fixed-work-area | 69 | 预设固定布局，需确认保留区、复位和辅助核操作 |
-| extended-context | 3,266 | 除单独审核的 M23 外，通用筛查覆盖 M0、M0+、M3。其他内核需单独检查缓存、浮点、TrustZone 和隐藏状态等实际能力 |
+| extended-context | 3,207 | 尚未通过设备级审核的扩展内核，需要验证缓存、浮点、安全域、控制器和工作区 |
 | script-or-setup | 1,007 | 需审核脚本或初始化步骤，确认不依赖复位及不可逆配置 |
 | unreviewed-side-effects | 1,043 | 尚需逐算法确认控制器、时钟、看门狗及失败路径的副作用 |
 
