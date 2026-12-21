@@ -13,6 +13,9 @@ pub enum Core {
     M0,
     M3,
     M23,
+    M4,
+    M7,
+    M33,
 }
 impl Core {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -21,6 +24,9 @@ impl Core {
             Self::M0 => "Cortex-M0",
             Self::M3 => "Cortex-M3",
             Self::M23 => "Cortex-M23",
+            Self::M4 => "Cortex-M4",
+            Self::M7 => "Cortex-M7",
+            Self::M33 => "Cortex-M33",
         }
     }
     pub fn matches(self, cpuid: u32) -> bool {
@@ -29,6 +35,9 @@ impl Core {
                 Self::M0 => 0x410cc200,
                 Self::M3 => 0x410fc230,
                 Self::M23 => 0x410cd200,
+                Self::M4 => 0x410fc240,
+                Self::M7 => 0x410fc270,
+                Self::M33 => 0x410fd210,
             }
     }
 }
@@ -56,9 +65,11 @@ pub enum Recovery {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Controller {
+pub struct PageRules {
     name: String,
     pub clock_required: u32,
+    #[serde(default)]
+    pub check_window_watchdog: bool,
     pub options_required: u32,
     pub options_forbidden: u32,
     pub protection: Protection,
@@ -79,6 +90,10 @@ pub enum Substitute {
     F0Small,
     #[serde(rename = "f0-2048")]
     F0Large,
+    #[serde(rename = "f4")]
+    F4,
+    #[serde(rename = "f7")]
+    F7,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -93,6 +108,11 @@ pub struct Algorithm {
     pub workspace: Option<[u32; 3]>,
     #[serde(default)]
     pub exact_ram: bool,
+    #[serde(default = "default_ram", deserialize_with = "hex")]
+    pub ram_base: u32,
+}
+fn default_ram() -> u32 {
+    0x20000000
 }
 impl Algorithm {
     // Family algorithms may extend past the selected physical bank.
@@ -103,6 +123,7 @@ impl Algorithm {
 #[derive(Deserialize, Copy, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum Density {
+    Upper,
     Flash,
     BlankUpper,
     Pair,
@@ -191,11 +212,29 @@ impl Policy<'_> {
             .iter()
             .any(|v| v.kib.iter().any(|&(flash, _)| u32::from(flash) == kib))
     }
+    pub fn capacity(&self, density: u32) -> u32 {
+        if self.identity.density == Density::Upper {
+            density >> 16
+        } else {
+            density & 65535
+        }
+    }
     pub fn signature(&self) -> [u32; 2] {
         [self.identity.code_address, self.identity.density_address]
     }
     pub fn uid_base(&self) -> u32 {
         self.identity.uid_address
+    }
+    pub fn valid_probe(&self, values: &[u32]) -> bool {
+        let v8 = self.algorithm.core == Core::M33;
+        values.len() >= 8
+            && self.algorithm.core.matches(values[0])
+            && values[2] & 0xb0000 == 0
+            && !matches!(self.controller, Controller::Sector(c) if !v8 && values[5] & c.variant.accelerator_mask() != 0)
+            && (!v8 || (values[3] == 0x200 && values[1] & (1 << 20) == 0))
+            && self
+                .controller
+                .idle(values[if v8 { 5 } else { 3 }], values[4])
     }
     pub fn probe_addresses(&self) -> [u32; 11] {
         let [code, size] = self.signature();
@@ -204,9 +243,17 @@ impl Policy<'_> {
             0xe000ed00,
             0xe000edf0,
             0xe000ed14,
-            0x4002200c,
-            0x40022010,
-            0x40022000,
+            if self.algorithm.core == Core::M33 {
+                0xe000ed44
+            } else {
+                self.controller.base() + 12
+            },
+            self.controller.base() + 16,
+            if self.algorithm.core == Core::M33 {
+                self.controller.base() + 12
+            } else {
+                self.controller.base()
+            },
             code,
             size,
             uid,
@@ -234,9 +281,9 @@ impl Policy<'_> {
             && !(self.device.require_revision && matches!(revision, 0 | 0xffff))
             && self.device.variants.iter().any(|v| {
                 v.kib.iter().any(|&(f, r)| {
-                    f == density as u16
+                    u32::from(f) == self.capacity(density)
                         && match self.identity.density {
-                            Density::Flash => true,
+                            Density::Flash | Density::Upper => true,
                             Density::BlankUpper => matches!(ram, 0 | 0xffff),
                             Density::Pair => r == ram,
                         }
@@ -248,7 +295,114 @@ fn unique<T>(mut choices: impl Iterator<Item = T>) -> Option<T> {
     let first = choices.next()?;
     choices.next().is_none().then_some(first)
 }
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SectorVariant {
+    F4,
+    F7,
+}
+impl SectorVariant {
+    pub fn accelerator_mask(self) -> u32 {
+        match self {
+            Self::F4 => 0x1f00,
+            Self::F7 => 0xb00,
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SectorRules {
+    name: String,
+    pub variant: SectorVariant,
+}
+#[derive(Deserialize)]
+#[serde(tag = "driver", rename_all = "camelCase")]
+pub enum Controller {
+    Page(PageRules),
+    Sector(SectorRules),
+}
 impl Controller {
+    fn name(&self) -> &str {
+        match self {
+            Self::Page(c) => &c.name,
+            Self::Sector(c) => &c.name,
+        }
+    }
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Page(c) => c.validate(),
+            Self::Sector(_) => Ok(()),
+        }
+    }
+    pub fn base(&self) -> u32 {
+        match self {
+            Self::Page(_) => 0x40022000,
+            Self::Sector(_) => 0x40023c00,
+        }
+    }
+    pub fn idle(&self, sr: u32, cr: u32) -> bool {
+        sr == 0
+            && cr
+                == match self {
+                    Self::Page(_) => 128,
+                    Self::Sector(_) => 1 << 31,
+                }
+    }
+    pub fn requires_range_check(&self) -> bool {
+        match self {
+            Self::Page(p) => p.protection == Protection::RangeCheck,
+            Self::Sector(_) => true,
+        }
+    }
+    fn accepts_identity(&self, i: &Identity) -> bool {
+        let pair = (i.density_address, i.uid_address);
+        match self {
+            Self::Page(_) => {
+                i.density != Density::Upper
+                    && matches!(pair, (0x1ffff7cc | 0x1ffff7e0, 0x1ffff7ac | 0x1ffff7e8))
+            }
+            Self::Sector(c) => {
+                i.density == Density::Upper
+                    && i.code_address == 0xe0042000
+                    && pair
+                        == match c.variant {
+                            SectorVariant::F4 => (0x1fff7a20, 0x1fff7a10),
+                            SectorVariant::F7 => (0x1ff0f440, 0x1ff0f420),
+                        }
+            }
+        }
+    }
+    fn compatible(&self, a: &Algorithm) -> bool {
+        match self {
+            Self::Page(c) => {
+                a.bank_aligned(c.second_bank)
+                    && a.ram_base == default_ram()
+                    && match a.substitute {
+                        Some(Substitute::F0Small | Substitute::F0Large) => {
+                            a.core == Core::M0
+                                && c.protection == Protection::Implemented
+                                && c.recovery == Recovery::Stop
+                        }
+                        Some(_) => false,
+                        None => true,
+                    }
+            }
+            Self::Sector(c) => match c.variant {
+                SectorVariant::F4 => {
+                    matches!(a.substitute, Some(Substitute::F4))
+                        && a.core == Core::M4
+                        && a.ram_base == default_ram()
+                }
+                SectorVariant::F7 => {
+                    matches!(a.substitute, Some(Substitute::F7))
+                        && a.core == Core::M7
+                        && a.ram_base == 0x20010000
+                }
+            },
+        }
+    }
+}
+impl PageRules {
     // One protection bit per 4 KiB. Bit 31 also covers the remaining tail.
     pub fn protection_mask(&self, size: u32) -> u32 {
         let groups = size.div_ceil(4096).min(32);
@@ -265,16 +419,17 @@ impl Controller {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.options_forbidden & 3 != 3
-            || self.options_required & self.options_forbidden != 0
-            || self.clock_required & !3 != 0
-            || self.options_required & !0x100 != 0
-            || self.options_forbidden & !7 != 0
-            || (self.recovery == Recovery::WordProgram
-                && (self.protection != Protection::Implemented
-                    || self.options_required != 0x100
-                    || self.options_forbidden != 7))
-        {
+        let hsi_and_watchdog = self.clock_required == 3 && self.check_window_watchdog;
+        let options = (self.options_required, self.options_forbidden);
+        // Only combine register masks and cleanup actions reviewed together.
+        let valid = match (self.protection, self.recovery) {
+            (Protection::RangeCheck, Recovery::Stop) => hsi_and_watchdog && options == (4, 3),
+            (Protection::Implemented, Recovery::Stop) => hsi_and_watchdog && options == (0x100, 7),
+            (Protection::Implemented, Recovery::WordProgram) => options == (0x100, 7),
+            (Protection::All, Recovery::Stop) => matches!(options, (0, 3 | 7)),
+            _ => false,
+        };
+        if !valid || !matches!(self.clock_required, 0 | 3) {
             return Err(format!("Invalid controller protection {}", self.name));
         }
         Ok(())
@@ -285,8 +440,14 @@ impl Identity {
         // Only reviewed read-only signature locations are legal in this adapter.
         if self.vendor.is_empty()
             || !matches!(self.code_address, 0xe0042000 | 0x40015800)
-            || !matches!(self.density_address, 0x1ffff7cc | 0x1ffff7e0)
-            || !matches!(self.uid_address, 0x1ffff7ac | 0x1ffff7e8)
+            || !matches!(
+                self.density_address,
+                0x1ffff7cc | 0x1ffff7e0 | 0x1fff7a20 | 0x1ff0f440
+            )
+            || !matches!(
+                self.uid_address,
+                0x1ffff7ac | 0x1ffff7e8 | 0x1fff7a10 | 0x1ff0f420
+            )
         {
             return Err(format!("Invalid signature map {}", self.name));
         }
@@ -303,7 +464,7 @@ impl Algorithm {
     fn validate(&self, controllers: &[Controller]) -> Result<(), String> {
         let c = controllers
             .iter()
-            .find(|c| c.name == self.controller)
+            .find(|c| c.name() == self.controller)
             .ok_or_else(|| format!("Unknown controller {}", self.controller))?;
         if self.loader_prefix.as_ref().is_some_and(String::is_empty)
             || (self.substitute.is_some()
@@ -322,7 +483,7 @@ impl Algorithm {
                 .regions
                 .windows(2)
                 .any(|w| w[0].0 >= w[1].0 || w[1].0 % w[0].1 != 0 || w[1].0 % w[1].1 != 0)
-            || !self.bank_aligned(c.second_bank)
+            || !c.compatible(self)
             || self.workspace.is_some_and(|[offset, size, stack]| {
                 offset % 8 != 0
                     || size == 0
@@ -349,7 +510,7 @@ impl Registry {
             controller: self
                 .controllers
                 .iter()
-                .find(|c| c.name == algorithm.controller)?,
+                .find(|c| c.name() == algorithm.controller)?,
         })
     }
     pub fn identify(&self, code: u32, density: u32) -> Option<u16> {
@@ -403,7 +564,7 @@ impl Registry {
             }
             Ok(())
         }
-        names(self.controllers.iter().map(|c| c.name.as_str()))?;
+        names(self.controllers.iter().map(Controller::name))?;
         names(self.identities.iter().map(|i| i.name.as_str()))?;
         names(self.algorithms.iter().map(|a| a.name.as_str()))?;
         names(self.nvmc.iter().map(|n| n.name.as_str()))?;
@@ -430,7 +591,10 @@ impl Registry {
                     d.identity, d.algorithm
                 )
             })?;
-            if d.part == 0
+            // The legacy STM32F1 source requires its FLM's own range check.
+            if (d.source == Source::Stm32F1 && !p.controller.requires_range_check())
+                || !p.controller.accepts_identity(p.identity)
+                || d.part == 0
                 || !tags.insert(d.part)
                 || d.mask & 0xfff != 0xfff
                 || d.code & !d.mask != 0

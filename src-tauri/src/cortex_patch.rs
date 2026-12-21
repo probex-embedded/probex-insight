@@ -166,6 +166,9 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[path = "flm_audit.rs"]
+mod flm_audit;
+#[cfg(test)]
 mod tests {
     use super::*;
     use probex_cortex::programmer;
@@ -224,8 +227,8 @@ mod tests {
                 assert!(!target.accepts_loader(&changed));
             }
         }
-        assert_eq!(counts.len(), 8);
-        assert_eq!(counts.values().sum::<usize>(), 393);
+        assert_eq!(counts.len(), 10);
+        assert_eq!(counts.values().sum::<usize>(), 452);
     }
     #[test]
     fn audit_debug_loaders() {
@@ -389,6 +392,8 @@ mod tests {
                     } else {
                         "capacity-or-xl"
                     }
+                } else if DebugTarget::resolve(&catalog, d, b).is_some() {
+                    "debug-sector"
                 } else if matches!(
                     d.name.as_str(),
                     "nRF52832_xxAA" | "nRF52832_xxAB" | "nRF52833_xxAA" | "nRF52840_xxAA"

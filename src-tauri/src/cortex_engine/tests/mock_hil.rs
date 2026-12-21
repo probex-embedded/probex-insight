@@ -64,6 +64,9 @@ struct MockState {
     reset_on_init: bool,
     protect_on_init: bool,
     exception_on_init: bool,
+    lose_ram_write: Option<u32>,
+    reset_after_fp_write: bool,
+    sector_timeout: Option<u32>,
     fail_program: bool,
     fail_bank1: bool,
     ignore_reset: bool,
@@ -99,6 +102,9 @@ impl Default for MockState {
             reset_on_init: false,
             protect_on_init: false,
             exception_on_init: false,
+            lose_ram_write: None,
+            reset_after_fp_write: false,
+            sector_timeout: None,
             fail_program: false,
             fail_bank1: false,
             ignore_reset: false,
@@ -136,6 +142,9 @@ impl MockState {
             reset_on_init: false,
             protect_on_init: false,
             exception_on_init: false,
+            lose_ram_write: None,
+            reset_after_fp_write: false,
+            sector_timeout: None,
             fail_program: false,
             fail_bank1: false,
             ignore_reset: false,
@@ -210,6 +219,10 @@ impl MockState {
     }
 
     fn write_memory(&mut self, address: u32, data: &[u8]) {
+        if self.lose_ram_write == Some(address) {
+            self.lose_ram_write = None;
+            return;
+        }
         if address == DFSR && data.len() == 4 {
             self.dfsr &= !le32(data, 0);
             return;
@@ -307,7 +320,13 @@ impl MockState {
             self.dfsr = 2;
         } else if entry == self.loader.program {
             self.program_calls += 1;
-            if self.fail_program || (self.fail_bank1 && self.regs[0] >= FLASH_START + 0x80000) {
+            if let Some(status) = self.sector_timeout {
+                result = 2;
+                self.write_ram(0x40023c10, &1u32.to_le_bytes());
+                self.write_ram(0x40023c0c, &status.to_le_bytes());
+            } else if self.fail_program
+                || (self.fail_bank1 && self.regs[0] >= FLASH_START + 0x80000)
+            {
                 result = 4;
                 if self.cpuid == 0x410cd200 {
                     result = 2;
@@ -357,6 +376,9 @@ impl MockState {
     }
 
     fn set_core_register(&mut self, selector: u8, value: u32) {
+        if self.reset_after_fp_write && selector == 0x21 {
+            self.reset_st = true;
+        }
         if selector == 20 {
             self.primask = value;
         } else if (selector as usize) < self.regs.len() {
@@ -1783,7 +1805,14 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
         for (a, b) in [
             (debug_id, code),
             (0x40021000, 3),
-            (0x4002201c, 0x100),
+            (
+                0x4002201c,
+                if name.starts_with("STM32F1") {
+                    4
+                } else {
+                    0x100
+                },
+            ),
             (density, kib | ram_kib << 16),
             (uid, 123),
             (0x40022010, 128),
@@ -1914,19 +1943,40 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
                 .unwrap()
                 .write_ram(0xe0002000, &0u32.to_le_bytes());
         }
+        if name.starts_with("STM32") {
+            state
+                .lock()
+                .unwrap()
+                .write_ram(0x4002101c, &(1u32 << 11).to_le_bytes());
+            assert!(execute(&mut arm, request(false))
+                .unwrap_err()
+                .contains("Window watchdog"));
+            state
+                .lock()
+                .unwrap()
+                .write_ram(0x4002101c, &0u32.to_le_bytes());
+        }
         for (a, v) in [
             (uid, 124u32),
             (0x4002201c, 2),
             (0xe000ed04, 1),
             (0xe000edfc, 1 << 24),
             (0x40021014, 1),
-            (if f0 { 0x40021000 } else { 0xe000ed08 }, 0x20000000),
+            (
+                if f0 || name.starts_with("STM32F1") {
+                    0x40021000
+                } else {
+                    0xe000ed08
+                },
+                0x20000000,
+            ),
         ] {
             state.lock().unwrap().write_ram(a, &v.to_le_bytes());
             assert!(execute(&mut arm, request(false)).is_err());
             state.lock().unwrap().write_ram(
                 a,
                 &(match a {
+                    0x4002201c if name.starts_with("STM32F1") => 4u32,
                     0x4002201c => 0x100u32,
                     0x40021000 => 3,
                     _ if a == uid => 123,
@@ -2023,6 +2073,12 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
 
 // Use the same wire-level FLM model when driven through the RSP owner.
 pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
+    Box::new(MockFirmware {
+        state: Arc::new(Mutex::new(flash_patch_state(fail, name))),
+    })
+}
+
+fn flash_patch_state(fail: bool, name: &str) -> MockState {
     let f0 = name.starts_with("STM32F0");
     let m23 = name.starts_with("GD32E23");
     let gd = name.starts_with("GD");
@@ -2034,7 +2090,10 @@ pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
         .unwrap()
         .uid_base();
     let dual = pages > 256;
-    let code = if m23 {
+    let sector = matches!(id, 0x423 | 0x449);
+    let code = if sector {
+        0x10000000 | id
+    } else if m23 {
         0x19090410
     } else if dual {
         0x13090430
@@ -2043,7 +2102,9 @@ pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
     } else {
         id
     };
-    let density = if dual {
+    let density = if sector {
+        (pages * crate::cortex_flash::sector(id) / 1024) << 16
+    } else if dual {
         0x600400
     } else if gd {
         0x80040
@@ -2057,7 +2118,11 @@ pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
         } else {
             "STMicroelectronics"
         },
-        if m23 {
+        if id == 0x423 {
+            "Cortex-M4"
+        } else if id == 0x449 {
+            "Cortex-M7"
+        } else if m23 {
             "Cortex-M23"
         } else if f0 {
             "Cortex-M0"
@@ -2083,7 +2148,11 @@ pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
     }
     m.debug_enabled = true;
     m.halted = true;
-    m.cpuid = if m23 {
+    m.cpuid = if id == 0x423 {
+        CPUID_M4
+    } else if id == 0x449 {
+        0x410fc271
+    } else if m23 {
         0x410cd200
     } else if f0 {
         0x410cc200
@@ -2097,7 +2166,14 @@ pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
     for (a, b) in [
         (debug_id, code),
         (0x40021000, 3),
-        (0x4002201c, 0x100),
+        (
+            0x4002201c,
+            if name.starts_with("STM32F1") {
+                4
+            } else {
+                0x100
+            },
+        ),
         (size, density),
         (uid, 123),
         (0x40022010, 128),
@@ -2105,8 +2181,286 @@ pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
     ] {
         m.write_ram(a, &b.to_le_bytes());
     }
+    if sector {
+        sector_environment(&mut m);
+    }
     m.fail_dfsr = fail && !dual;
-    Box::new(MockFirmware {
-        state: Arc::new(Mutex::new(m)),
-    })
+    m
+}
+
+#[test]
+fn sector_guard_and_timeout_recovery_require_idle_hardware() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{binding, execute, Request},
+    };
+    for name in ["STM32F401CC", "STM32F746ZG"] {
+        let (id, pages) = binding(name).unwrap();
+        let size = crate::cortex_flash::sector(id);
+        for (addr, value) in [
+            (0x40023800, 0u32),
+            (0x40023830, 1 << 21),
+            (0x40023840, 1 << 11),
+            (0x40023c00, 0x200),
+            (0x40023c14, 0xffaa01),
+            (0x40023c14, 0xfeaa31),
+            (0, 0),
+            (0, 1 << 16),
+            (0, 16),
+        ] {
+            let mut m = flash_patch_state(false, name);
+            if addr == 0 {
+                m.sector_timeout = Some(value);
+            } else {
+                m.write_ram(addr, &value.to_le_bytes());
+            }
+            let req = Request {
+                preflight: false,
+                device: name.into(),
+                restore: false,
+                journal: Journal {
+                    identity: [id, pages * size / 1024, 123, 0, 0],
+                    addresses: vec![FLASH_START + 4],
+                    original: [(FLASH_START, m.flash[..size as usize].to_vec())].into(),
+                },
+            };
+            let state = Arc::new(Mutex::new(m));
+            let err = execute(&mut debug_arm(&state), req).unwrap_err();
+            let m = state.lock().unwrap();
+            if addr != 0 {
+                assert_eq!(m.erase_calls + m.program_calls, 0);
+            } else {
+                assert!(err.contains("returned 0x2"), "{err}");
+                assert_eq!(m.program_calls, 1);
+                assert_eq!(
+                    m.read_ram(0x40023c10, 4),
+                    if value == 0 { 1u32 << 31 } else { 1 }.to_le_bytes()
+                );
+                assert_eq!(m.regs[15], FLASH_START + 4);
+            }
+        }
+    }
+}
+
+fn sector_environment(m: &mut MockState) {
+    for (addr, value) in [
+        (0x40023800, 3u32),
+        (0x40023c10, 1 << 31),
+        (0x40023c14, 0x00ffaa31),
+        (0xe000ed88, 0xf00000),
+        (0xe000ef34, 0xc0000000),
+    ] {
+        m.write_ram(addr, &value.to_le_bytes());
+    }
+    m.regs[0x21] = 0x20000000;
+    m.regs[0x5f] = 0x12345678;
+    m.primask = 0x04000001;
+}
+
+fn debug_arm(state: &Arc<Mutex<MockState>>) -> probex_cortex::programmer::Arm<'static> {
+    probex_cortex::programmer::Arm::from_wire(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: state.clone(),
+        })),
+        1_000_000,
+        ArmLink::Swd,
+        0,
+        None,
+    )
+}
+
+#[test]
+fn extended_debug_context_rejects_unsafe_state_and_restores_failed_calls() {
+    use probex_cortex::debug_mcu::Core;
+    let loader = probex_cortex::flm::Loader::parse(include_bytes!(
+        "../../../vendor/probex-host-tools/desktop/assets/stm32-sector-debug/ProbeX-STM32F4.FLM"
+    ))
+    .unwrap();
+    for (core, cpu) in [
+        (Core::M4, CPUID_M4),
+        (Core::M7, 0x410fc271),
+        (Core::M33, 0x410fd211),
+    ] {
+        let mut m = MockState::new(&loader);
+        m.cpuid = cpu;
+        m.halted = true;
+        m.debug_enabled = true;
+        m.regs[13] = 0x20002000;
+        m.regs[17] = m.regs[13];
+        m.regs[16] = 0x01000000;
+        m.regs[15] = FLASH_START;
+        m.write_ram(0xe000ed44, &0x200u32.to_le_bytes());
+        sector_environment(&mut m);
+        let ram = probex_cortex::Range::new(0x20000400, 1024).unwrap();
+        let before = m.regs;
+        let state = Arc::new(Mutex::new(m));
+        let mut arm = debug_arm(&state);
+        let check = |arm: &mut probex_cortex::programmer::Arm<'_>| {
+            arm.with_debug_context(core, ram, true, |_| Ok(()), |_| Ok(()), |_, _| panic!())
+        };
+        check(&mut arm).unwrap();
+        for (addr, bad, good) in [
+            (0xe000ed14, 1u32 << 16, 0u32),
+            (0xe000ed14, 1 << 17, 0),
+            (0xe000ef34, 1, 0xc0000000),
+            (0xe000ed88, 0, 0xf00000),
+            (0xe000ed28, 1, 0),
+            (0xe000ed08, ram.start - 32, 0),
+        ] {
+            state.lock().unwrap().write_ram(addr, &bad.to_le_bytes());
+            assert!(check(&mut arm).is_err(), "{cpu:x} {addr:x}");
+            state.lock().unwrap().write_ram(addr, &good.to_le_bytes());
+        }
+        if core == Core::M33 {
+            for pfr in [0, 0x210u32, 0x230] {
+                state
+                    .lock()
+                    .unwrap()
+                    .write_ram(0xe000ed44, &pfr.to_le_bytes());
+                assert!(check(&mut arm).is_err());
+            }
+            state
+                .lock()
+                .unwrap()
+                .write_ram(0xe000ed44, &0x200u32.to_le_bytes());
+            state.lock().unwrap().regs[30] = ram.start + 8;
+            assert!(check(&mut arm).is_err());
+            state.lock().unwrap().regs[30] = 0;
+        }
+        for fail in [false, true] {
+            let result = arm.with_debug_context(
+                core,
+                ram,
+                false,
+                |_| Ok(()),
+                |_| Ok(()),
+                |_, _| {
+                    let mut m = state.lock().unwrap();
+                    m.regs[0] = 42;
+                    m.regs[0x21] = 0;
+                    m.regs[0x5f] = 0;
+                    m.primask = 1;
+                    m.write_ram(ram.start, &[42; 16]);
+                    if fail {
+                        Err("injected error".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(result.err().as_deref(), fail.then_some("injected error"));
+            let m = state.lock().unwrap();
+            assert_eq!(m.regs, before);
+            assert_eq!(m.primask, 0x04000001);
+            assert_eq!(m.read_ram(ram.start, 16), [0; 16]);
+        }
+        let result = arm.with_debug_context(
+            core,
+            ram,
+            false,
+            |_| Ok(()),
+            |_| Ok(()),
+            |_, reset| {
+                state.lock().unwrap().regs[0] = 99;
+                reset.set(true);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(state.lock().unwrap().regs[0], 99);
+    }
+}
+
+#[test]
+fn recovery_never_installs_old_pc_after_unverified_ram_reset_or_vector_change() {
+    use probex_cortex::debug_mcu::Core;
+    let ram = probex_cortex::Range::new(0x20000400, 1024).unwrap();
+    for fault in ["ram", "reset", "vtor", "boot"] {
+        let state = Arc::new(Mutex::new(flash_patch_state(false, "STM32F401CC")));
+        let mut arm = debug_arm(&state);
+        let error = arm
+            .with_debug_context(
+                Core::M4,
+                ram,
+                false,
+                |_| Ok(()),
+                |_| Ok(()),
+                |_, _| {
+                    let mut m = state.lock().unwrap();
+                    m.regs[15] = ram.start;
+                    m.write_ram(ram.start, &[0x55; 4]);
+                    match fault {
+                        "ram" => m.lose_ram_write = Some(ram.start),
+                        "reset" => m.reset_after_fp_write = true,
+                        "vtor" => m.write_ram(0xe000ed08, &ram.start.to_le_bytes()),
+                        "boot" => {
+                            m.reset_st = true;
+                            m.halted = false;
+                        }
+                        _ => unreachable!(),
+                    }
+                    Err("injected failure".into())
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("injected failure"), "{error}");
+        let m = state.lock().unwrap();
+        assert_eq!(m.regs[15], ram.start, "{fault}");
+        assert_eq!(m.halted, fault != "boot");
+        if fault == "reset" {
+            assert_eq!(m.read_ram(ram.start, 4), [0; 4]);
+        } else {
+            assert_eq!(m.read_ram(ram.start, 4), [0x55; 4]);
+        }
+    }
+}
+
+#[test]
+fn physical_sector_protection_does_not_restart_at_a_region_boundary() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{binding, execute, Request},
+    };
+    for name in ["STM32F401CC", "STM32F746ZG"] {
+        let (id, pages) = binding(name).unwrap();
+        let small = crate::cortex_flash::sector(id);
+        for (offset, index) in [(4 * small, 4), (8 * small, 5)] {
+            let start = FLASH_START + offset;
+            let unit = crate::cortex_flash::sector_at(id, start);
+            let mut m = flash_patch_state(false, name);
+            m.flash[offset as usize..offset as usize + 2].fill(1);
+            let journal = Journal {
+                identity: [id, pages * small / 1024, 123, 0, 0],
+                addresses: vec![start],
+                original: [(
+                    start,
+                    m.flash[offset as usize..(offset + unit) as usize].to_vec(),
+                )]
+                .into(),
+            };
+            let state = Arc::new(Mutex::new(m));
+            for protected in [index, 0] {
+                let options = 0x00ffaa31u32 & !(1 << (16 + protected));
+                state
+                    .lock()
+                    .unwrap()
+                    .write_ram(0x40023c14, &options.to_le_bytes());
+                let result = execute(
+                    &mut debug_arm(&state),
+                    Request {
+                        device: name.into(),
+                        journal: journal.clone(),
+                        restore: false,
+                        preflight: true,
+                    },
+                );
+                if protected == index {
+                    assert!(result.unwrap_err().contains("protected"));
+                } else {
+                    result.unwrap();
+                }
+                assert_eq!(state.lock().unwrap().erase_calls, 0);
+            }
+        }
+    }
 }

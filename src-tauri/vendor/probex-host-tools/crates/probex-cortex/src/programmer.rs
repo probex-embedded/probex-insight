@@ -26,7 +26,7 @@ use super::{
 #[path = "debug_target.rs"]
 mod debug_target;
 #[cfg(feature = "bundled-catalog")]
-pub use debug_target::DebugTarget;
+pub use debug_target::{fingerprint as debug_fingerprint, DebugTarget};
 #[path = "batch.rs"]
 pub mod batch;
 #[cfg(feature = "bundled-catalog")]
@@ -218,7 +218,9 @@ impl ArmLink {
     }
 }
 
-struct Layout {
+/// Resolved RAM footprint and call addresses, also used for offline FLM analysis.
+#[derive(serde::Serialize)]
+pub struct Layout {
     ram: Range,
     code: u32,
     buffer: u32,
@@ -226,7 +228,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(loader: &Loader, ram: Range, stack_bytes: u32) -> Result<Self, String> {
+    pub fn new(loader: &Loader, ram: Range, stack_bytes: u32) -> Result<Self, String> {
         loader.validate()?;
         Range::new(ram.start, ram.size)?;
         if let Some(pinned) = loader.pinned {
@@ -1922,6 +1924,12 @@ impl<'a> Arm<'a> {
             Reg::Write(16, 0x0100_0000),
             Reg::Write(15, code + entry),
         ])?;
+        #[cfg(feature = "bundled-catalog")]
+        if let Some(flag) = reset {
+            if !self.patch_halt(flag)? {
+                return Err("Lost halt before debug FLM resume".into());
+            }
+        }
         let resumed = self
             .wire
             .arm_core_resume(self.clock, self.ap)

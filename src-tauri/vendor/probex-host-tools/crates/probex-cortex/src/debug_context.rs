@@ -10,15 +10,124 @@ pub(super) struct Snapshot {
     ccr: u32,
     vtor: u32,
     demcr: u32,
+    extended: Option<Extended>,
+}
+
+#[derive(PartialEq)]
+struct Extended {
+    cpacr: u32,
+    fpccr: Option<u32>,
+    limits: Option<[u32; 2]>,
+}
+
+impl Extended {
+    fn read(arm: &mut Arm<'_>, core: Core) -> Result<Option<Self>, String> {
+        if !matches!(core, Core::M4 | Core::M7 | Core::M33) {
+            return Ok(None);
+        }
+        let limits = if core == Core::M33 {
+            if arm.word(0xe000ed44)? != 0x200 {
+                return Err("Cannot prove a single-domain Armv8-M target".into());
+            }
+            let limits: [u32; 2] = arm
+                .regs(&[Reg::Read(30), Reg::Read(31)])?
+                .try_into()
+                .map_err(|_| "Missing stack limits")?;
+            if limits.iter().any(|v| v & 7 != 0) {
+                return Err("Invalid Armv8-M stack limits".into());
+            }
+            Some(limits)
+        } else {
+            None
+        };
+        let cpacr = arm.word(0xe000ed88)?;
+        let fpccr = match (cpacr >> 20) & 15 {
+            0 => None,
+            5 | 15 => {
+                let flags = arm.word(0xe000ef34)?;
+                if flags & 1 != 0 {
+                    return Err("Lazy floating-point frame is active".into());
+                }
+                Some(flags)
+            }
+            _ => return Err("Unknown floating-point access state".into()),
+        };
+        Ok(Some(Self {
+            cpacr,
+            fpccr,
+            limits,
+        }))
+    }
 }
 
 impl Core {
     pub(super) fn faulted(self, arm: &mut Arm<'_>) -> Result<bool, String> {
-        Ok(self == Self::M3 && (arm.word(0xe000ed28)? != 0 || arm.word(0xe000ed2c)? != 0))
+        Ok(!matches!(self, Self::M0 | Self::M23)
+            && (arm.word(0xe000ed28)? != 0 || arm.word(0xe000ed2c)? != 0))
     }
 }
 
+fn fp_selectors() -> impl Iterator<Item = u8> {
+    std::iter::once(0x21).chain(0x40..=0x5f)
+}
 impl Arm<'_> {
+    /// Run synchronous, pre-authorized RAM work while halted. The owner must
+    /// revalidate the physical target before upload and again before recovery.
+    /// A failed call must propagate any observed reset via the sticky latch.
+    pub fn with_debug_context(
+        &mut self,
+        core: Core,
+        ram: Range,
+        preflight: bool,
+        validate: impl Fn(&mut Self) -> Result<(), String>,
+        verify: impl FnOnce(&mut Self) -> Result<(), String>,
+        execute: impl FnOnce(&mut Self, &Cell<bool>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if ram.start & 3 != 0
+            || ram.size & 3 != 0
+            || ram.size == 0
+            || ram.size > 4096
+            || ram.end() > 0x40000000
+            || ram.start < 0x20000000
+        {
+            return Err("Invalid debug work RAM".into());
+        }
+        let reset = Cell::new(false);
+        let state = self.core_snapshot(&reset, core)?;
+        let saved = self.save_context(core, ram, &state)?;
+        validate(self)?;
+        if self.core_snapshot(&reset, core)? != state {
+            return Err("Debug context changed before upload".into());
+        }
+        if preflight {
+            return verify(self);
+        }
+        let result = execute(self, &reset);
+        let restore = (|| {
+            self.require_recovery_halt(core, &reset)?;
+            validate(self)?;
+            if self.core_snapshot(&reset, core)? != state {
+                return Err("Debug core context changed before recovery".into());
+            }
+            self.restore_context(saved, &reset)?;
+            if self.core_snapshot(&reset, core)? != state {
+                return Err("Debug core context changed during recovery".into());
+            }
+            verify(self)
+        })();
+        combine(result, restore, "Restoring debug FLM context")
+    }
+    fn float_registers(&mut self) -> Result<Vec<u32>, String> {
+        let ops: Vec<_> = fp_selectors().map(Reg::Read).collect();
+        let mut words = Vec::new();
+        for batch in ops.chunks(16) {
+            words.extend(self.regs(batch)?);
+        }
+        if words.len() != ops.len() {
+            return Err("Incomplete FP register snapshot".into());
+        }
+        Ok(words)
+    }
     fn patch_registers(&mut self) -> Result<Vec<u32>, String> {
         let ops: Vec<_> = (0..=18).chain([20]).map(Reg::Read).collect();
         let values = self.regs(&ops)?;
@@ -29,7 +138,10 @@ impl Arm<'_> {
     }
 
     // S_RESET_ST is read-to-clear. Never write an old context over a new boot.
-    pub(super) fn patch_halt(&mut self, reset: &Cell<bool>) -> Result<bool, String> {
+    pub(in crate::programmer) fn patch_halt(&mut self, reset: &Cell<bool>) -> Result<bool, String> {
+        if reset.get() {
+            return Err("Reset during debug FLM".into());
+        }
         let dhcsr = self.word(DHCSR)?;
         if dhcsr & (1 << 25) != 0 {
             reset.set(true);
@@ -48,7 +160,7 @@ impl Arm<'_> {
             || self.word(0xe000ed04)? & 0x9efff1ff != 0
             || core.faulted(self)?
             || self.word(0xe000edfc)? & (1 << 24) != 0
-            || matches!(core, Core::M3 | Core::M23)
+            || core != Core::M0
                 && self.word(0xe000ed90)? & 0xff00 != 0
                 && self.word(0xe000ed94)? & 1 != 0
         {
@@ -57,24 +169,30 @@ impl Arm<'_> {
         // FPB v1 code comparators cannot match the SRAM loader. Reject
         // remapping and unreviewed FPB revisions.
         let fp = self.word(FP_CTRL)?;
-        if fp >> 28 != 0 && !(core == Core::M23 && fp >> 28 == 1)
-            || core == Core::M3 && self.word(FP_CTRL + 4)? & 0x1fffffe0 != 0
+        if fp >> 28 != 0 && !(matches!(core, Core::M23 | Core::M7 | Core::M33) && fp >> 28 == 1)
+            || matches!(core, Core::M3 | Core::M4) && self.word(FP_CTRL + 4)? & 0x1fffffe0 != 0
         {
             return Err("FPB remap or unknown revision may interfere with debug FLM".into());
         }
-        if core != Core::M3 && fp & 1 != 0 {
+        if !matches!(core, Core::M3 | Core::M4) && fp & 1 != 0 {
             // Baseline comparators can match SRAM. Never let a loader hit one.
-            for i in 0..((fp >> 4) & 15) {
+            for i in 0..(((fp >> 4) & 15) | ((fp >> 8) & 0x70)) {
                 let cmp = self.word(FP_CTRL + 8 + i * 4)?;
-                if cmp & 1 != 0 && cmp & 0x20000000 != 0 {
+                if cmp & 1 != 0 && cmp & 0xe0000000 == 0x20000000 {
                     return Err("Active SRAM breakpoint".into());
                 }
             }
         }
+        let ccr = self.word(0xe000ed14)?;
+        // No implicit cache maintenance. A dirty line could overwrite the backup.
+        if ccr & 0xb0000 != 0 {
+            return Err("Active cache or low-overhead loop state".into());
+        }
         Ok(Snapshot {
+            extended: Extended::read(self, core)?,
             fp,
-            ccr: self.word(0xe000ed14)?,
-            vtor: if matches!(core, Core::M3 | Core::M23) {
+            ccr,
+            vtor: if core != Core::M0 {
                 self.word(0xe000ed08)?
             } else {
                 0
@@ -89,12 +207,16 @@ impl Arm<'_> {
         ram: Range,
         state: &Snapshot,
     ) -> Result<SavedContext, String> {
-        if (ram.start..ram.end() as u32).contains(&state.vtor) {
+        if core != Core::M0
+            && u64::from(state.vtor) < ram.end()
+            && u64::from(state.vtor) + 4 * (16 + 32 * (1 + u64::from(self.word(0xe000e004)? & 15)))
+                > u64::from(ram.start)
+        {
             return Err("Vector table overlaps the FLM work area".into());
         }
         let saved = self.patch_registers()?;
         let cause = self.word(DFSR)?;
-        if core == Core::M23
+        if matches!(core, Core::M23 | Core::M33 | Core::M4 | Core::M7)
             && (saved[13] != saved[17 + ((saved[19] >> 25) & 1) as usize]
                 || saved[13] == 0
                 || saved[13] & 3 != 0
@@ -103,23 +225,46 @@ impl Arm<'_> {
                     saved[14],
                     0xfeff_fffe | 0xfeff_ffff | 0xfefe_fefd | 0xfefe_fffd
                 ))
-            || core != Core::M3 && saved[19] & !0x03000001 != 0
+            || matches!(core, Core::M23 | Core::M0) && saved[19] & !0x03000001 != 0
             || saved[16] & 0x0720fdff != 0x01000000
             || saved[19] >> 24 & 1 != 0
             || !matches!(cause, 0 | 1 | 2 | 16)
-            || ram.end() > u64::from(saved[13]) && saved[13] >= ram.start
+            || [saved[13], saved[17], saved[18]]
+                .iter()
+                .any(|&sp| ram.end() > u64::from(sp) && sp >= ram.start)
         {
             return Err(
                 "Debug FLM requires privileged Thumb thread mode and a separate stack".into(),
             );
         }
 
+        let mut floating = None;
+        if let Some(extra) = &state.extended {
+            if saved[19] & !0x0701ff01 != 0 || saved[19] & (1 << 26) != 0 && extra.fpccr.is_none() {
+                return Err("Unverified FP or special-register context".into());
+            }
+            if let Some([msp, psp]) = extra.limits {
+                if ram.start < msp
+                    || saved[17] < msp
+                    || saved[19] & (1 << 25) != 0 && saved[18] < psp
+                {
+                    return Err("Debug stack violates Armv8-M stack limit".into());
+                }
+            }
+            if extra.fpccr.is_some() {
+                floating = Some(self.float_registers()?);
+            }
+        }
         let backup = self.read(ram.start, ram.size as usize)?;
 
-        if self.patch_registers()? != saved || self.word(DFSR)? != cause {
+        if self.patch_registers()? != saved
+            || self.word(DFSR)? != cause
+            || (floating.is_some() && Some(self.float_registers()?) != floating)
+        {
             return Err("Debug context changed before upload".into());
         }
         Ok(SavedContext {
+            floating,
             registers: saved,
             ram,
             backup,
@@ -130,7 +275,14 @@ impl Arm<'_> {
         core: Core,
         reset: &Cell<bool>,
     ) -> Result<(), String> {
+        // Never halt a new boot on behalf of the previous transaction.
+        if reset.get() {
+            return Err("Lost halt or reset during debug FLM".into());
+        }
         let stopped = self.word(DHCSR)?;
+        if stopped & (1 << 25) != 0 || !core.matches(self.word(0xe000ed00)?) {
+            return Err("Lost halt or reset during debug FLM".into());
+        }
         if stopped & (1 << 17) == 0 {
             let receipt = self
                 .wire
@@ -140,9 +292,8 @@ impl Arm<'_> {
                 reset.set(true);
             }
         }
-        if reset.get()
-            || stopped & (1 << 25) != 0
-            || self.word(DHCSR)? & 0x020e0001 != 0x20001
+        if !self.patch_halt(reset)?
+            || (core == Core::M33 && self.word(0xe000ed44)? != 0x200)
             || !core.matches(self.word(0xe000ed00)?)
         {
             return Err("Lost halt or reset during debug FLM".into());
@@ -159,20 +310,44 @@ impl Arm<'_> {
 
         Ok(())
     }
-    pub(super) fn restore_context(&mut self, context: SavedContext) -> Result<(), String> {
+    fn restore_context(&mut self, context: SavedContext, reset: &Cell<bool>) -> Result<(), String> {
         let SavedContext {
+            floating,
             registers: saved,
             ram,
             backup,
         } = context;
-        let ram_restore = self.write(ram.start, &backup);
-        let mut ops = vec![Reg::Write(20, saved[19])];
+        // The original PC may execute from this RAM. Never install it until
+        // the full backup is verified, even when the transport reports success.
+        if !self.patch_halt(reset)? {
+            return Err("Lost halt before RAM recovery".into());
+        }
+        self.write(ram.start, &backup)?;
+        if self.read(ram.start, backup.len())? != backup {
+            return Err("Debug FLM failed to restore RAM".into());
+        }
+        let mut ops = Vec::new();
+        if let Some(words) = &floating {
+            ops.extend(
+                fp_selectors()
+                    .zip(words)
+                    .map(|(sel, &v)| Reg::Write(sel, v)),
+            );
+        }
+        ops.push(Reg::Write(20, saved[19]));
         for i in (0..=14).chain([17, 18, 16, 15]) {
             ops.push(Reg::Write(i, saved[i as usize]));
         }
-        let registers = self.regs(&ops).map(|_| ());
-        combine(ram_restore, registers, "Restoring registers")?;
-        if self.read(ram.start, backup.len())? != backup || self.patch_registers()? != saved {
+        for batch in ops.chunks(16) {
+            if !self.patch_halt(reset)? {
+                return Err("Lost halt during register recovery".into());
+            }
+            self.regs(batch)?;
+        }
+        if !self.patch_halt(reset)?
+            || self.patch_registers()? != saved
+            || (floating.is_some() && Some(self.float_registers()?) != floating)
+        {
             return Err("Debug FLM failed to restore RAM or registers".into());
         }
         Ok(())
@@ -180,6 +355,7 @@ impl Arm<'_> {
 }
 
 pub(super) struct SavedContext {
+    floating: Option<Vec<u32>>,
     registers: Vec<u32>,
     ram: Range,
     backup: Vec<u8>,

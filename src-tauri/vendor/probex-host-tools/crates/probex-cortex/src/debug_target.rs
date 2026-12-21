@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     catalog::{Catalog, Device},
-    debug_mcu::{self as mcu, Policy, Protection, Substitute},
+    debug_mcu::{self as mcu, Policy, Substitute},
     types::{Origin, Source},
 };
 use sha2::{Digest, Sha256};
@@ -23,7 +23,7 @@ fn bank_source(bank: &Bank) -> Option<mcu::Source> {
 
 // Bind the actual RAM image and the ABI used by call_entry. Changing an
 // entry symbol must invalidate an approval even if PrgCode is identical.
-fn fingerprint(loader: &Loader) -> String {
+pub fn fingerprint(loader: &Loader) -> String {
     let mut hash = Sha256::new();
     hash.update(&loader.code);
     for field in [
@@ -48,7 +48,7 @@ fn approved(policy: &Policy<'_>, loader: &Loader) -> bool {
         && loader.uninit.is_some()
         && loader.page != 0
         && loader.code_align == 4
-        && (policy.controller.protection != Protection::RangeCheck || loader.check_range.is_some())
+        && (!policy.controller.requires_range_check() || loader.check_range.is_some())
         && fingerprint(loader) == policy.algorithm.fingerprint
 }
 
@@ -123,11 +123,17 @@ impl DebugTarget {
             return None;
         }
         let declared = bank.ram?;
-        if declared.start != 0x20000000 {
+        if declared.start != algorithm.ram_base {
             return None;
         }
         if let Some(substitute) = algorithm.substitute {
             let raw: &[u8] = match substitute {
+                Substitute::F4 => {
+                    include_bytes!("../../../desktop/assets/stm32-sector-debug/ProbeX-STM32F4.FLM")
+                }
+                Substitute::F7 => {
+                    include_bytes!("../../../desktop/assets/stm32-sector-debug/ProbeX-STM32F7.FLM")
+                }
                 Substitute::F0Small => {
                     include_bytes!("../../../desktop/assets/stm32f0-debug/ProbeX-STM32F0-1K.FLM")
                 }
@@ -179,6 +185,9 @@ impl DebugTarget {
     pub fn part(&self) -> u16 {
         self.part
     }
+    pub fn layout(&self) -> Result<Layout, String> {
+        Layout::new(&self.loader, self.ram, self.stack_bytes)
+    }
     pub fn loader(&self) -> &Loader {
         &self.loader
     }
@@ -186,7 +195,7 @@ impl DebugTarget {
         &self.bank
     }
     pub fn accepts_density(&self, value: u32) -> bool {
-        (value & 0xffff) * 1024 == self.loader.flash.size
+        mcu::policy(self.part).is_some_and(|p| p.capacity(value) * 1024 == self.loader.flash.size)
             && self.signature_ram.is_none_or(|ram| ram == value >> 16)
     }
     pub fn configure(&self, settings: &mut Settings) {

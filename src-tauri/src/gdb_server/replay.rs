@@ -1319,6 +1319,8 @@ async fn arm_context_monitor_samples_mem_ap_and_predicate_without_writes() {
 async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
     for (name, part) in [
         ("STM32F103C8", 0x410),
+        ("STM32F401CC", 0x423),
+        ("STM32F746ZG", 0x449),
         ("GD32F130C8", 0x2410),
         ("GD32E230C8", 0x3410),
         ("STM32F030C8", 0x440),
@@ -1335,7 +1337,7 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
                     profile: cortex_points::Profile {
                         device: Some(name.into()),
                         part,
-                        pages: if dual { 512 } else { 64 },
+                        pages: crate::cortex_patch::binding(name).unwrap().1,
                     },
                     software: true,
                     path: path.clone(),
@@ -1348,7 +1350,16 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
             let mut ctx = GdbSessionContext::default();
             for (cmd, expected) in [
                 ("Z0,0,2", "E0E"),
-                (if dual { "Z0,8100000,2" } else { "Z0,8010000,2" }, "E0E"),
+                (
+                    if dual || part == 0x449 {
+                        "Z0,8100000,2"
+                    } else if part == 0x423 {
+                        "Z0,8040000,2"
+                    } else {
+                        "Z0,8010000,2"
+                    },
+                    "E0E",
+                ),
                 (if dual { "Z0,807fffc,2" } else { "Z0,8000004,2" }, "OK"),
                 (if dual { "Z0,8080ffc,2" } else { "Z0,8000404,2" }, "OK"),
             ] {
@@ -1437,5 +1448,5 @@ fn rsp_accepts_exactly_the_advertised_flash_geometry() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 393);
+    assert_eq!(checked, 452);
 }

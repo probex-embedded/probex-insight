@@ -689,7 +689,7 @@ test('Armv8.1-M context matches across Web and Desktop and rejects changes betwe
   }
 });
 
-test('Cortex-M0, M3 and M23 FLM transactions share sector checks and retain an interrupted backup', async (t) => {
+test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and retain an interrupted backup', async (t) => {
   const { CortexFlashRun } = await import('../src/engine/cortexFlashPoints');
   const { webStepPlan } = await import('../src/engine/webStepPlan');
   const { registerImportedCortexTarget, BUILTIN_CORTEX } = await import('../src/engine/cortexPackRegistry');
@@ -726,6 +726,8 @@ test('Cortex-M0, M3 and M23 FLM transactions share sector checks and retain an i
         },
       });
     const targets = [
+      { name: 'STM32F401CC', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x423, code: 0x10000423, density: 256 << 16, uid: 0x1fff7a10 },
+      { name: 'STM32F746ZG', core: 'Cortex-M7', cpuid: 0x410fc271, part: 0x449, code: 0x10000449, density: 1024 << 16, uid: 0x1ff0f420 },
       { name: 'GD32E230C8', core: 'Cortex-M23', cpuid: 0x410cd200, part: 0x3410, code: 0x19090410, density: 0x80040, uid: 0x1ffff7ac },
       { name: 'STM32F103C8', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x410, code: 0x10010410, density: 0xffff0040, uid: 0x1ffff7e8 },
       { name: 'GD32F130C8', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x2410, code: 0x13030410, density: 0x80040, uid: 0x1ffff7ac },
@@ -734,7 +736,11 @@ test('Cortex-M0, M3 and M23 FLM transactions share sector checks and retain an i
     ];
     for (const { name, core, cpuid, part, code, density, uid } of targets) {
       const dual = (density & 0xffff) > 512;
-      const densityAddress = core === 'Cortex-M0' ? 0x1ffff7cc : 0x1ffff7e0;
+      const sector = core === 'Cortex-M4' || core === 'Cortex-M7';
+      const unit = core === 'Cortex-M7' ? 32768 : 16384;
+      const kib = sector ? density >>> 16 : density & 0xffff;
+      const densityAddress = sector ? (core === 'Cortex-M4' ? 0x1fff7a20 : 0x1ff0f440)
+        : core === 'Cortex-M0' ? 0x1ffff7cc : 0x1ffff7e0;
       const { id: targetId } = registerImportedCortexTarget(
         BUILTIN_CORTEX,
         {
@@ -747,8 +753,8 @@ test('Cortex-M0, M3 and M23 FLM transactions share sector checks and retain an i
             {
               name: 'Main Flash',
               start: base,
-              size: dual ? 1048576 : 65536,
-              debugPatch: { part, regions: dual ? [[0, 2048], [524288, 4096]] : [[0, 1024]] },
+              size: kib * 1024,
+              debugPatch: { part, regions: sector ? [[0, unit], [4 * unit, 4 * unit], [8 * unit, 8 * unit]] : dual ? [[0, 2048], [524288, 4096]] : [[0, 1024]] },
               securityStates: ['disabled'],
             },
           ],
@@ -758,17 +764,17 @@ test('Cortex-M0, M3 and M23 FLM transactions share sector checks and retain an i
       assert.throws(() => flashPointRange(targetId, 0, 2, {}));
       flashPointRange(targetId, base + 4, 2, {});
       const activeTransport = { arch: 'ARM_CORTEX_M' };
-      const first = dual ? base + 0x7f800 : base;
+      const first = sector ? base + 8 * unit : dual ? base + 0x7f800 : base;
       const second = base + 0x80000;
-      const page = new Uint8Array(dual ? 2048 : 1024).fill(1);
+      const page = new Uint8Array(sector ? 8 * unit : dual ? 2048 : 1024).fill(1);
       const bank1 = new Uint8Array(4096).fill(1);
       const regs = new Map([
         [0xe000ed00, cpuid],
         [0xe000edf0, 0x30001],
-        [core === 'Cortex-M3' ? 0xe0042000 : 0x40015800, code],
+        [sector || core === 'Cortex-M3' ? 0xe0042000 : 0x40015800, code],
         [densityAddress, density],
         [uid, 123],
-        [0x40022010, 128],
+        [sector ? 0x40023c10 : 0x40022010, sector ? 0x80000000 : 128],
       ]);
       const calls: string[] = [];
       let fail = false;
@@ -801,7 +807,7 @@ test('Cortex-M0, M3 and M23 FLM transactions share sector checks and retain an i
           preflight,
         }: import('../src/engine/webCortex').PatchRequest) {
           assert.equal(device, name);
-          assert.deepEqual(journal.identity, [part, dual ? 1024 : 64, 123, 0, 0]);
+          assert.deepEqual(journal.identity, [part, kib, 123, 0, 0]);
           assert.deepEqual(Object.keys(journal.original), dual ? [String(first), String(second)] : [String(first)]);
           if (preflight) {
             calls.push('check');

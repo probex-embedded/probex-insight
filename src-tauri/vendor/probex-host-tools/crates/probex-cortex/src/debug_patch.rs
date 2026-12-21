@@ -21,7 +21,7 @@ impl Arm<'_> {
         &mut self,
         reset: &Cell<bool>,
         core: Core,
-        controller: Controller,
+        controller: Controller<'_>,
     ) -> Result<Snapshot, String> {
         Ok(Snapshot {
             core: self.core_snapshot(reset, core)?,
@@ -47,14 +47,21 @@ impl Arm<'_> {
         if part != target.part() || identity[1] != loader.flash.size / 1024 || self.ap != 0 {
             return Err("Wrong debug target or capacity".into());
         }
+        let reset = Cell::new(false);
+        if !self.patch_halt(&reset)? {
+            return Err("Debug FLM requires a halted target".into());
+        }
         let cpuid = self.word(0xe000ed00)?;
         let policy = crate::debug_mcu::policy(part).ok_or("Unsupported debug device")?;
         let core = policy.algorithm.core;
         if !core.matches(cpuid) {
             return Err("Wrong debug core".into());
         }
+        if core == Core::M33 && self.word(0xe000ed44)? != 0x200 {
+            return Err("Unverified Armv8-M security domain".into());
+        }
         let [code_addr, size_addr] = policy.signature();
-        let controller = Controller::new(policy.controller, loader.flash.size);
+        let controller = Controller::new(policy.controller, loader);
         let density_at_start = self.word(size_addr)?;
         let code_at_start = self.word(code_addr)?;
         let vendor_ok = |arm: &mut Self| -> Result<bool, String> {
@@ -88,7 +95,6 @@ impl Arm<'_> {
             }
         }
         self.check_device_id(plan)?;
-        let reset = Cell::new(false);
         let state = self.patch_guard(&reset, core, controller)?;
         controller.check(&state.flash, plan, loader.flash.start)?;
         let same_chip = |arm: &mut Self| -> Result<bool, String> {
@@ -97,133 +103,141 @@ impl Arm<'_> {
             Ok(density == density_at_start
                 && arm.word(code_addr)? == code_at_start
                 && vendor_ok(arm)?
-                && (density & 0xffff) * 1024 == loader.flash.size
+                && policy.capacity(density) * 1024 == loader.flash.size
                 && uid == [arm.word(base)?, arm.word(base + 4)?, arm.word(base + 8)?])
         };
         if !same_chip(self)? {
             return Err("Debug UID changed".into());
         }
-        let saved = self.save_context(core, layout.ram, &state.core)?;
-        if self.patch_guard(&reset, core, controller)? != state {
-            return Err("Debug context changed before upload".into());
-        }
-        if preflight {
-            return Ok(());
-        }
-        let result = (|| {
-            self.upload_loader(loader, layout)?;
-            let mut code = vec![0, 0xbe, 0xfd, 0xe7];
-            code.extend(&loader.code);
-            if self.read(layout.code, code.len())? != code {
-                return Err("FLM upload mismatch".into());
-            }
-            let call = |arm: &mut Self, entry, args, timeout| -> Result<(), String> {
-                if !arm.patch_halt(&reset)?
-                    || !same_chip(arm)?
-                    || arm.patch_guard(&reset, core, controller)? != state
-                {
-                    return Err("Target changed before FLM entry".into());
+        let result = self.with_debug_context(
+            core,
+            layout.ram,
+            preflight,
+            |arm| {
+                if !same_chip(arm)? {
+                    return Err("Target changed during debug FLM recovery".into());
                 }
-                let value = arm.call_entry(loader, layout, entry, args, timeout, Some(&reset))?;
-                if arm.word(DFSR)? != 2
-                    || !arm.patch_halt(&reset)?
-                    || core.faulted(arm)?
-                    || arm.word(0xe000ed04)? & 0x1ff != 0
-                {
-                    return Err("Unexpected debug FLM stop".into());
-                }
-                if value != 0 {
-                    let error = Err(format!("Debug FLM entry +{entry:#x} returned {value:#x}"));
-                    if value == 2
-                        && (entry == loader.erase_sector || entry == loader.program_page)
-                        && same_chip(arm)?
-                    {
-                        return combine(
-                            error,
-                            controller.recover_timeout(
-                                arm,
-                                &state.flash,
-                                entry == loader.erase_sector,
-                                args[0],
-                                &reset,
-                            ),
-                            "Restoring Flash controller",
-                        );
-                    }
-                    return error;
+                arm.check_device_id(plan)
+            },
+            |arm| {
+                if !same_chip(arm)? || arm.patch_guard(&reset, core, controller)? != state {
+                    return Err("Debug FLM failed to restore peripherals".into());
                 }
                 Ok(())
-            };
-            let init =
-                |arm: &mut Self, mode| call(arm, loader.init, [loader.flash.start, 0, mode], 5000);
-            let finish = |arm: &mut Self, mode| call(arm, uninit, [mode, 0, 0], 5000);
-            if let Some(check) = loader.check_range {
-                init(self, 3)?;
-                for s in &plan.sectors {
-                    call(self, check, [s.start, s.size, 0], loader.program_ms)?;
+            },
+            |work, reset| {
+                if work.patch_guard(reset, core, controller)? != state {
+                    return Err("Debug context changed before upload".into());
                 }
-                finish(self, 3)?;
-            }
-            for part in images {
-                let s = part.region;
-                init(self, 1)?;
-                if self.read(s.start, s.size as usize)? != before[&s.start]
-                    || self.patch_guard(&reset, core, controller)? != state
-                {
-                    return Err("Sector or context changed before debug erase".into());
+                work.upload_loader(loader, layout)?;
+                let mut code = vec![0, 0xbe, 0xfd, 0xe7];
+                code.extend(&loader.code);
+                if work.read(layout.code, code.len())? != code {
+                    return Err("FLM upload mismatch".into());
                 }
-                call(self, loader.erase_sector, [s.start, 0, 0], loader.erase_ms)?;
-                finish(self, 1)?;
-                if self
-                    .read(s.start, s.size as usize)?
-                    .iter()
-                    .any(|&b| b != 255)
-                {
-                    return Err("Debug erase failed verification".into());
-                }
-                init(self, 2)?;
-                for (i, bytes) in part.bytes.chunks_exact(loader.page as usize).enumerate() {
-                    if bytes.iter().all(|&b| b == 255) {
-                        continue;
+                let call = |arm: &mut Self, entry, args, timeout| -> Result<(), String> {
+                    if !arm.patch_halt(reset)?
+                        || !same_chip(arm)?
+                        || arm.patch_guard(reset, core, controller)? != state
+                    {
+                        return Err("Target changed before FLM entry".into());
                     }
-                    self.write(layout.buffer, bytes)?;
-                    if self.read(layout.buffer, bytes.len())? != bytes {
-                        return Err("Debug FLM buffer mismatch".into());
+                    let value =
+                        arm.call_entry(loader, layout, entry, args, timeout, Some(reset))?;
+                    if arm.word(DFSR)? != 2
+                        || !arm.patch_halt(reset)?
+                        || core.faulted(arm)?
+                        || arm.word(0xe000ed04)? & 0x1ff != 0
+                    {
+                        return Err("Unexpected debug FLM stop".into());
                     }
-                    call(
-                        self,
-                        loader.program_page,
-                        [s.start + i as u32 * loader.page, loader.page, layout.buffer],
-                        loader.program_ms,
-                    )?;
+                    if value != 0 {
+                        let error = Err(format!("Debug FLM entry +{entry:#x} returned {value:#x}"));
+                        if value == 2
+                            && (entry == loader.erase_sector || entry == loader.program_page)
+                            && same_chip(arm)?
+                        {
+                            return combine(
+                                error,
+                                controller.recover_timeout(
+                                    arm,
+                                    &state.flash,
+                                    entry == loader.erase_sector,
+                                    args[0],
+                                    reset,
+                                ),
+                                "Restoring Flash controller",
+                            );
+                        }
+                        return error;
+                    }
+                    Ok(())
+                };
+                let init = |arm: &mut Self, mode| {
+                    call(arm, loader.init, [loader.flash.start, 0, mode], 5000)
+                };
+                let finish = |arm: &mut Self, mode| call(arm, uninit, [mode, 0, 0], 5000);
+                if let Some(check) = loader.check_range {
+                    init(work, 3)?;
+                    for s in &plan.sectors {
+                        call(work, check, [s.start, s.size, 0], loader.program_ms)?;
+                    }
+                    finish(work, 3)?;
                 }
-                finish(self, 2)?;
-                if self.read(s.start, s.size as usize)? != part.bytes {
-                    return Err("Debug sector verification failed".into());
+                for part in images {
+                    let s = part.region;
+                    init(work, 1)?;
+                    if work.read(s.start, s.size as usize)? != before[&s.start]
+                        || work.patch_guard(reset, core, controller)? != state
+                    {
+                        return Err("Sector or context changed before debug erase".into());
+                    }
+                    call(work, loader.erase_sector, [s.start, 0, 0], loader.erase_ms)?;
+                    finish(work, 1)?;
+                    if work
+                        .read(s.start, s.size as usize)?
+                        .iter()
+                        .any(|&b| b != 255)
+                    {
+                        return Err("Debug erase failed verification".into());
+                    }
+                    init(work, 2)?;
+                    for (i, bytes) in part.bytes.chunks_exact(loader.page as usize).enumerate() {
+                        if bytes.iter().all(|&b| b == 255) {
+                            continue;
+                        }
+                        if !work.patch_halt(reset)? {
+                            return Err("Lost halt before FLM buffer upload".into());
+                        }
+                        work.write(layout.buffer, bytes)?;
+                        if work.read(layout.buffer, bytes.len())? != bytes {
+                            return Err("Debug FLM buffer mismatch".into());
+                        }
+                        call(
+                            work,
+                            loader.program_page,
+                            [s.start + i as u32 * loader.page, loader.page, layout.buffer],
+                            loader.program_ms,
+                        )?;
+                    }
+                    finish(work, 2)?;
+                    if work.read(s.start, s.size as usize)? != part.bytes {
+                        return Err("Debug sector verification failed".into());
+                    }
                 }
+                Ok(())
+            },
+        );
+        result?;
+        if !preflight {
+            if !self.patch_halt(&reset)? || self.word(DFSR)? != 2 {
+                return Err("Unexpected stop before debug FLM cleanup".into());
             }
-            Ok(())
-        })();
-        let restore = (|| {
-            self.require_recovery_halt(core, &reset)?;
-            if !same_chip(self)? || !self.patch_halt(&reset)? {
-                return Err("Target changed during debug FLM recovery".into());
+            self.write_word(DFSR, 2)?;
+            if self.word(DFSR)? != 0 {
+                return Err("Unexpected stop after FLM".into());
             }
-            self.check_device_id(plan)?;
-            self.restore_context(saved)?;
-            if self.patch_guard(&reset, core, controller)? != state {
-                return Err("Debug FLM failed to restore peripherals".into());
-            }
-            // DFSR is write-one-to-clear. Do not report the loader trap as
-            // the next application breakpoint. The caller owns the stop.
-            if result.is_ok() {
-                self.write_word(DFSR, 2)?;
-                if self.word(DFSR)? != 0 {
-                    return Err("Unexpected stop after FLM".into());
-                }
-            }
-            Ok(())
-        })();
-        combine(result, restore, "Restoring debug FLM context")
+        }
+        Ok(())
     }
 }

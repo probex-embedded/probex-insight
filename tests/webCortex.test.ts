@@ -95,7 +95,9 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   const debugBanks = catalog.flatMap((device) =>
     device.banks.filter((b) => b.debugPatch).map((flashBank) => ({ device, flashBank })),
   );
-  assert.equal(debugBanks.length, 393);
+  assert.equal(debugBanks.length, 452);
+  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M4").length, 33);
+  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M7").length, 26);
   assert.equal(debugBanks.filter((d) => d.device.vendor === 'GigaDevice').length, 136);
   assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M23").length, 15);
   assert.equal(debugBanks.filter(({device}) => device.name.startsWith('STM32F0')).length, 184);

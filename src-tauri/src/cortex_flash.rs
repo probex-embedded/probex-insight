@@ -70,14 +70,31 @@ pub fn probe_step(
         let policy = mcu::policy(id)?;
         let kib = pages.checked_mul(policy.algorithm.regions[0].1)? / 1024;
         let ram = policy.variant_ram(device?, kib)?;
-        if n >= 1 && !policy.algorithm.core.matches(values[0])
-            || n >= 8
-                && (flm_probe([values[6], values[7]])?[0] != part
-                    || values[7] & 0xffff != kib
-                    || ram != 0 && values[7] >> 16 != ram
-                    || values[2] & 0xb0000 != 0
-                    || values[3] != 0
-                    || values[4] != 128)
+        if n >= 1 && !policy.algorithm.core.matches(values[0]) {
+            return None;
+        }
+        if policy.algorithm.core == mcu::Core::M33 {
+            if n == 2 {
+                return Some(ProbeStep {
+                    reads: policy.probe_addresses()[2..4].to_vec(),
+                    identity: None,
+                });
+            }
+            if n >= 4 && (values[3] != 0x200 || values[2] & 0xb0000 != 0) {
+                return None;
+            }
+            if n == 4 {
+                return Some(ProbeStep {
+                    reads: policy.probe_addresses()[4..8].to_vec(),
+                    identity: None,
+                });
+            }
+        }
+        if n >= 8
+            && (flm_probe([values[6], values[7]])?[0] != part
+                || policy.capacity(values[7]) != kib
+                || ram != 0 && values[7] >> 16 != ram
+                || !policy.valid_probe(values))
         {
             return None;
         }
@@ -158,15 +175,13 @@ pub fn require_m4(cpuid: u32) -> Result<(), String> {
 pub fn identity(checks: [u32; 11]) -> Result<[u32; 5], String> {
     let [cpuid, dhcsr, ccr, icache, ready, config, part, size, count, lo, hi] = checks;
     if !nvmc_profile(part, count) {
-        let [_, _, _, sr, cr, _, code, kib, a, b, c] = checks;
+        let [_, _, _, _, _, _, code, kib, a, b, c] = checks;
         let id = u32::from(mcu::identify(code, kib).ok_or("Unverified MCU revision or density")?);
-        let kib = kib & 0xffff;
-        if !mcu::policy(id as u16)
-            .is_some_and(|p| p.accepts(kib) && p.algorithm.core.matches(cpuid))
+        let policy = mcu::policy(id as u16).ok_or("Missing debug policy")?;
+        let kib = policy.capacity(kib);
+        if !policy.accepts(kib)
+            || !policy.valid_probe(&checks)
             || dhcsr & 0x027f0005 != 0x30001
-            || ccr & 0xb0000 != 0
-            || sr != 0
-            || cr != 0x80
             || [a, b, c] == [0; 3]
             || [a, b, c] == [u32::MAX; 3]
         {
@@ -340,11 +355,13 @@ mod tests {
     }
     #[test]
     fn protection_covers_every_group_and_partial_tail() {
-        let controller = mcu::policy(0x444).unwrap().controller;
+        let mcu::Controller::Page(controller) = mcu::policy(0x444).unwrap().controller else {
+            panic!()
+        };
         assert_eq!(controller.protection_mask(5 * 1024), 3);
-        assert_eq!(mcu::Controller::range_mask(0, 8192), 3);
-        assert_eq!(mcu::Controller::range_mask(30 * 4096, 16384), 0xc0000000);
-        assert_eq!(mcu::Controller::range_mask(512 * 1024, 4096), 0x80000000);
+        assert_eq!(mcu::PageRules::range_mask(0, 8192), 3);
+        assert_eq!(mcu::PageRules::range_mask(30 * 4096, 16384), 0xc0000000);
+        assert_eq!(mcu::PageRules::range_mask(512 * 1024, 4096), 0x80000000);
     }
     #[test]
     fn probe_binds_cached_regions_and_specific_variant_before_uid() {
@@ -382,6 +399,13 @@ mod tests {
             ("/algorithms/0/fingerprint", json!("bad")),
             ("/devices/0/identity", json!("unknown")),
             ("/identities/0/uidAddress", json!("0x40022010")),
+            ("/controllers/0/driver", json!("unknown")),
+            ("/controllers/1/clockRequired", json!(0)),
+            ("/controllers/0/checkWindowWatchdog", json!(false)),
+            ("/controllers/1/optionsRequired", json!(0)),
+            ("/algorithms/2/controller", json!("gd-main")),
+            ("/algorithms/0/controller", json!("gd-word")),
+            ("/algorithms/0/controller", json!("f7")),
             ("/controllers/1/recovery", json!("wordProgram")),
             ("/controllers/0/optionsForbidden", json!(0)),
             ("/nvmc/0/part", json!(1)),
@@ -398,6 +422,42 @@ mod tests {
         unknown["controllers"][0]["write"] = json!(123);
         assert!(mcu::Registry::parse(&unknown.to_string()).is_err());
     }
+    #[test]
+    fn extended_probe_rejects_accelerators_and_unknown_security_state() {
+        for (part, cpu) in [(0x423, 0x410fc241), (0x449, 0x410fc271)] {
+            let policy = mcu::policy(part).unwrap();
+            let mut sample = [cpu, 0x30001, 0, 0, 1 << 31, 0, 0, 0];
+            assert!(policy.valid_probe(&sample));
+            sample[5] = 0x200;
+            assert!(!policy.valid_probe(&sample));
+        }
+        // Exercise M33 evidence without registering an unverified device.
+        let mut policy = mcu::policy(0x410).unwrap();
+        let data: serde_json::Value = serde_json::from_str(mcu::MANIFEST).unwrap();
+        let mut algorithm: mcu::Algorithm =
+            serde_json::from_value(data["algorithms"][0].clone()).unwrap();
+        algorithm.core = mcu::Core::M33;
+        policy.algorithm = &algorithm;
+        assert_eq!(
+            policy.probe_addresses()[2..6],
+            [0xe000ed14, 0xe000ed44, 0x40022010, 0x4002200c]
+        );
+        let sample = [0x410fd211, 0x30001, 0, 0x200, 128, 0, 0, 0];
+        assert!(policy.valid_probe(&sample));
+        for (index, value) in [
+            (1, 0x130001),
+            (3, 0),
+            (3, 0x210),
+            (3, 0x230),
+            (4, 0),
+            (5, 1),
+        ] {
+            let mut bad = sample;
+            bad[index] = value;
+            assert!(!policy.valid_probe(&bad));
+        }
+    }
+
     #[test]
     fn probe_rejects_incomplete_or_unsafe_prefixes_before_vendor_reads() {
         let part = 0x3410u32;
