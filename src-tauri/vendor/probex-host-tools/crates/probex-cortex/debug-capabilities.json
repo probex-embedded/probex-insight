@@ -8,8 +8,8 @@
   ],
   "controllers": [
     {"name": "f0", "clockRequired": 3, "checkWindowWatchdog": true, "optionsRequired": 256, "optionsForbidden": 7, "protection": "implemented", "secondBank": 0, "recovery": "stop", "driver": "page"},
-    {"name": "f1", "clockRequired": 3, "checkWindowWatchdog": true, "optionsRequired": 4, "optionsForbidden": 3, "protection": "rangeCheck", "secondBank": 0, "recovery": "stop", "driver": "page"},
-    {"name": "f1-xl", "clockRequired": 3, "checkWindowWatchdog": true, "optionsRequired": 36, "optionsForbidden": 3, "protection": "rangeCheck", "secondBank": 524288, "recovery": "stop", "driver": "page"},
+    {"name": "f1", "f1Dma": true, "clockRequired": 3, "checkWindowWatchdog": true, "optionsRequired": 4, "optionsForbidden": 3, "protection": "rangeCheck", "secondBank": 0, "recovery": "stop", "driver": "page"},
+    {"name": "f1-xl", "f1Dma": true, "clockRequired": 3, "checkWindowWatchdog": true, "optionsRequired": 36, "optionsForbidden": 3, "protection": "rangeCheck", "secondBank": 524288, "recovery": "stop", "driver": "page"},
     {"name": "gd-main", "clockRequired": 0, "optionsRequired": 0, "optionsForbidden": 3, "protection": "all", "secondBank": 0, "recovery": "stop", "driver": "page"},
     {"name": "gd-banked", "clockRequired": 0, "optionsRequired": 0, "optionsForbidden": 3, "protection": "all", "secondBank": 524288, "recovery": "stop", "driver": "page"},
     {"name": "gd-value", "clockRequired": 0, "optionsRequired": 0, "optionsForbidden": 7, "protection": "all", "secondBank": 0, "recovery": "stop", "driver": "page"},

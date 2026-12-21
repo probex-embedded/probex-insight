@@ -2058,6 +2058,22 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
                 0x20000000,
             ),
         ] {
+            if a == 0x40021014 && name.starts_with("STM32F1") {
+                let write = |addr, n: u32| state.lock().unwrap().write_ram(addr, &n.to_le_bytes());
+                write(a, 3);
+                for addr in [0x40020008, 0x40020080, 0x40020408, 0x40020458] {
+                    write(addr, 1);
+                    assert!(execute(&mut arm, request(false))
+                        .unwrap_err()
+                        .contains("Active DMA"));
+                    write(addr, 0);
+                }
+                let mut probe = request(false);
+                probe.preflight = true;
+                execute(&mut arm, probe).unwrap();
+                write(a, 0);
+                continue;
+            }
             state.lock().unwrap().write_ram(a, &v.to_le_bytes());
             assert!(execute(&mut arm, request(false)).is_err());
             state.lock().unwrap().write_ram(
@@ -2521,6 +2537,31 @@ fn extended_debug_context_rejects_unsafe_state_and_restores_failed_calls() {
             arm.with_debug_context(core, ram, true, |_| Ok(()), |_| Ok(()), |_, _| panic!())
         };
         check(&mut arm).unwrap();
+        if core == Core::M4 {
+            let write = |address, value: u32| {
+                state
+                    .lock()
+                    .unwrap()
+                    .write_ram(address, &value.to_le_bytes())
+            };
+            write(0xe0002004, 0x1000);
+            write(0xe0002000, 0x260);
+            check(&mut arm).unwrap();
+            write(0xe0002008, 0x08000001);
+            check(&mut arm).unwrap();
+            write(0xe0002000, 0x261);
+            assert!(check(&mut arm).unwrap_err().contains("FPB remap"));
+            write(0xe0002008, 0x48000001);
+            check(&mut arm).unwrap();
+            write(0xe0002004, 0);
+            for address in [0xe000201c, 0xe0002020, 0xe0002024] {
+                write(address, 0x08000001);
+                assert!(check(&mut arm).unwrap_err().contains("FPB remap"));
+                write(address, 0);
+            }
+            write(0xe0002000, 0x260);
+            write(0xe0002008, 0);
+        }
         for (addr, bad, good) in [
             (0xe000ed14, 1u32 << 16, 0u32),
             (0xe000ed14, 1 << 17, 0),

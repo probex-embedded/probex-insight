@@ -9,6 +9,7 @@ const FLASH: u32 = 0x40022000;
 pub(crate) struct Controller {
     required_clock: u32,
     check_window_watchdog: bool,
+    f1_dma: bool,
     check_slib: bool,
     control_mask: u32,
     required_options: u32,
@@ -21,6 +22,7 @@ pub(crate) struct Controller {
 #[derive(PartialEq)]
 pub(crate) struct State {
     clock: u32,
+    dma_clocks: u32,
     control: u32,
     latency: u32,
     options: u32,
@@ -32,6 +34,7 @@ impl Controller {
     pub fn new(rules: &Rules, size: u32) -> Self {
         Self {
             required_clock: rules.clock_required,
+            f1_dma: rules.f1_dma,
             check_window_watchdog: rules.check_window_watchdog,
             check_slib: rules.check_slib,
             control_mask: rules.control_mask(),
@@ -47,11 +50,25 @@ impl Controller {
             return Err("Flash Bank1 busy, unlocked or error flags set".into());
         }
         let control = arm.word(FLASH + 16)?;
-        if arm.word(FLASH + 12)? != 0
-            || control & !self.control_mask != 128
-            || arm.word(RCC + 0x14)? & 3 != 0
-        {
-            return Err("Flash busy, unlocked, error flags or active DMA".into());
+        if arm.word(FLASH + 12)? != 0 || control & !self.control_mask != 128 {
+            return Err("Flash busy, unlocked or error flags set".into());
+        }
+        // An enabled AHB clock alone does not imply an active transfer.
+        // Only inspect channels on clocked controllers with a known layout.
+        let dma_clocks = arm.word(RCC + 0x14)? & 3;
+        if dma_clocks != 0 {
+            if !self.f1_dma {
+                return Err("DMA clock enabled with unknown channel layout".into());
+            }
+            for (mask, first, count) in [(1, 0x40020008, 7), (2, 0x40020408, 5)] {
+                if dma_clocks & mask != 0 {
+                    for channel in 0..count {
+                        if arm.word(first + channel * 0x14)? & 1 != 0 {
+                            return Err("Active DMA channel".into());
+                        }
+                    }
+                }
+            }
         }
         if self.check_window_watchdog && arm.word(RCC + 0x1c)? & (1 << 11) != 0 {
             return Err("Window watchdog clock enabled".into());
@@ -62,6 +79,7 @@ impl Controller {
         Ok(State {
             control,
             clock: arm.word(RCC)?,
+            dma_clocks,
             latency: arm.word(FLASH)?,
             options: arm.word(FLASH + 28)?,
             protection: arm.word(FLASH + 32)?,
@@ -93,6 +111,7 @@ impl Controller {
     pub fn can_restore(self, arm: &mut Arm<'_>, saved: &State) -> Result<bool, String> {
         let live = self.capture(arm)?;
         Ok(live.clock == saved.clock
+            && live.dma_clocks == saved.dma_clocks
             && live.latency == saved.latency
             && live.options == saved.options
             && live.control == saved.control
@@ -130,7 +149,6 @@ impl Controller {
                 || arm.word(RCC)? != s.clock
                 || arm.word(FLASH + 28)? != s.options
                 || arm.word(FLASH + 32)? != s.protection
-                || arm.word(RCC + 0x14)? & 3 != 0
             {
                 return Err("Unexpected Flash state after timeout".into());
             }
