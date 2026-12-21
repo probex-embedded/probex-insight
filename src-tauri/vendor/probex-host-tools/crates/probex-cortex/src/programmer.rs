@@ -22,10 +22,16 @@ use super::{
     Range,
 };
 
-#[path = "debug_patch.rs"]
-mod debug_patch;
+#[cfg(feature = "bundled-catalog")]
+#[path = "debug_target.rs"]
+mod debug_target;
+#[cfg(feature = "bundled-catalog")]
+pub use debug_target::DebugTarget;
 #[path = "batch.rs"]
 pub mod batch;
+#[cfg(feature = "bundled-catalog")]
+#[path = "debug_patch.rs"]
+mod debug_patch;
 #[path = "dfp_flash.rs"]
 pub mod dfp_flash;
 #[path = "dfp_runtime.rs"]
@@ -423,8 +429,6 @@ pub struct FlashPlan {
     layout: Layout,
     sectors: Vec<Range>,
     stm32f1_device_id: Option<u16>,
-    debug_flm_part: Option<u16>,
-    debug_f0: bool,
 }
 
 pub fn plan(
@@ -481,8 +485,6 @@ pub fn plan(
         layout,
         sectors: sectors.into_values().collect(),
         stm32f1_device_id: bank.stm32f1_device_id(),
-        debug_flm_part: bank.debug_flm_part(),
-        debug_f0: bank.is_bundled_stm32f0(),
     })
 }
 
@@ -1920,7 +1922,8 @@ impl<'a> Arm<'a> {
             Reg::Write(16, 0x0100_0000),
             Reg::Write(15, code + entry),
         ])?;
-        let resumed = self.wire
+        let resumed = self
+            .wire
             .arm_core_resume(self.clock, self.ap)
             .map_err(error)?;
         let until = Instant::now() + Duration::from_millis(u64::from(ms.clamp(50, 120_000)));

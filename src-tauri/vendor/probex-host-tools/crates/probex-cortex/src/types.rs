@@ -251,22 +251,6 @@ impl Bank {
         }
     }
 
-    pub fn is_bundled_stm32f0(&self) -> bool {
-        matches!(self.origin, Origin::Bundled(Source::Stm32Expanded))
-            && self.loader.starts_with("STM32F0xx_DFP/STM32F0xx_")
-    }
-
-    pub fn debug_flm_part(&self) -> Option<u16> {
-        use crate::debug_mcu::{GD_HD, GD_MD, GD_VALUE};
-        match (self.origin, self.size?) {
-            (Origin::Bundled(Source::Gd32e23x), 16384 | 32768 | 65536) => Some(crate::debug_mcu::GD_E23),
-            (Origin::Gd32MainFlash(0), 16384 | 32768 | 65536 | 131072) => Some(GD_MD),
-            (Origin::Gd32MainFlash(1), 65536 | 131072 | 262144 | 393216 | 524288 | 786432 | 1048576 | 2097152 | 3145728) => Some(GD_HD),
-            (Origin::Gd32MainFlash(4), 32768 | 65536) => Some(GD_VALUE),
-            _ => self.stm32f1_device_id(),
-        }
-    }
-
     pub fn stm32f1_device_id(&self) -> Option<u16> {
         match self.origin {
             Origin::Stm32F1(id) => Some(id),

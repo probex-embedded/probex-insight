@@ -2228,4 +2228,5 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "debug_image/freertos.rs"]
 mod freertos;

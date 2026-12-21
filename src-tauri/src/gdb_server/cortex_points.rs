@@ -50,8 +50,13 @@ async fn checks(usb: &impl Target) -> Result<[u32; 11], String> {
     let profile = &usb.cortex_options().ok_or("Missing Flash profile")?.profile;
     let mut n = 0;
     loop {
-        let step = probe_step(profile.part, profile.pages, &values[..n])
-            .ok_or("Wrong or busy Cortex Flash target")?;
+        let step = probe_step(
+            profile.part,
+            profile.pages,
+            profile.device.as_deref(),
+            &values[..n],
+        )
+        .ok_or("Wrong or busy Cortex Flash target")?;
         if step.identity.is_some() {
             return Ok(values);
         }

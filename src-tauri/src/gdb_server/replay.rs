@@ -1413,3 +1413,29 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
         }
     }
 }
+
+#[test]
+fn rsp_accepts_exactly_the_advertised_flash_geometry() {
+    use super::cortex_points::Profile;
+    let catalog = probex_cortex::catalog::Catalog::bundled_shared();
+    let mut checked = 0;
+    for device in &catalog.devices {
+        for bank in &device.banks {
+            let Some(binding) =
+                probex_cortex::programmer::DebugTarget::resolve(&catalog, device, bank)
+            else {
+                continue;
+            };
+            let mut profile = Profile {
+                device: Some(device.name.clone()),
+                part: binding.part().into(),
+                pages: bank.size.unwrap() / binding.loader().regions[0].1,
+            };
+            assert!(profile.valid(), "{}", device.name);
+            profile.pages += 1;
+            assert!(!profile.valid(), "{}", device.name);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 393);
+}

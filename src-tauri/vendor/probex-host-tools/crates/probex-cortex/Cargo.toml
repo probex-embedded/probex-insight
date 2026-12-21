@@ -10,9 +10,10 @@ publish.workspace = true
 [features]
 default = []
 catalog = ["dep:zip", "dep:roxmltree"]
-bundled-catalog = ["catalog"]
+bundled-catalog = ["catalog", "dep:sha2"]
 
 [dependencies]
+sha2 = { version = "0.10", optional = true }
 probex-core = { path = "../probex-core" }
 probex-proto = { path = "../probex-proto" }
 probex-script = { path = "../probex-script" }

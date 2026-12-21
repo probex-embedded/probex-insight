@@ -4,38 +4,37 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-// The small debug WASM module deliberately has no catalog dependency.
-#[allow(dead_code)]
-#[path = "../vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs"]
-pub mod mcu;
-pub const STM_BASE: u32 = 0x0800_0000;
-fn flm_checks(id: u16) -> [u32; 11] {
-    let [code, size] = mcu::signature(id);
-    let uid = mcu::uid_base(id);
-    [
-        0xe000ed00,
-        0xe000edf0,
-        0xe000ed14,
-        0x4002200c,
-        0x40022010,
-        0x40022000,
-        code,
-        size,
-        uid,
-        uid + 4,
-        uid + 8,
-    ]
-}
+pub(crate) use crate::debug_mcu as mcu;
+pub use mcu::FLASH_BASE as STM_BASE;
 pub fn flm_probe([code, density]: [u32; 2]) -> Option<[u32; 2]> {
     let id = mcu::identify(code, density)?;
     flm_sector(id.into())?;
-    Some([id.into(), mcu::uid_base(id)])
+    Some([id.into(), mcu::policy(id)?.uid_base()])
 }
 #[derive(Deserialize)]
 pub struct ProbeInput {
     pub part: u32,
     pub pages: u32,
     pub values: Vec<u32>,
+    pub device: Option<String>,
+    pub regions: Option<Vec<(u32, u32)>>,
+}
+impl ProbeInput {
+    pub fn step(&self) -> Option<ProbeStep> {
+        // Check cached descriptors before the frontend uses them to read a sector.
+        match (&self.device, &self.regions) {
+            (Some(_), Some(regions)) => {
+                let algorithm = mcu::policy(u16::try_from(self.part).ok()?)?.algorithm;
+                let size = self.pages.checked_mul(algorithm.regions[0].1)?;
+                if regions != algorithm.regions_for(size) {
+                    return None;
+                }
+            }
+            (None, None) => {}
+            _ => return None,
+        }
+        probe_step(self.part, self.pages, self.device.as_deref(), &self.values)
+    }
 }
 
 #[derive(Serialize)]
@@ -44,22 +43,23 @@ pub struct ProbeStep {
     pub identity: Option<[u32; 5]>,
 }
 
-pub fn nvmc_profile(part: u32, pages: u32) -> bool {
-    matches!(
-        (part, pages),
-        (0x52840, 256) | (0x52833, 128) | (0x52832, 64 | 128)
-    )
-}
+pub use mcu::nvmc_profile;
 
 // Authorise each batch from the previous observations. Never touch vendor
 // registers before confirming the core and halt, or UID before capacity.
-pub fn probe_step(part: u32, pages: u32, values: &[u32]) -> Option<ProbeStep> {
+pub fn probe_step(
+    part: u32,
+    pages: u32,
+    device: Option<&str>,
+    values: &[u32],
+) -> Option<ProbeStep> {
     let n = values.len();
     if n >= 2 && values[1] & 0x027f0005 != 0x30001 {
         return None;
     }
     let (addresses, uid_index) = if nvmc_profile(part, pages) {
-        if n >= 1 && require_m4(values[0]).is_err()
+        if device.is_some()
+            || n >= 1 && require_m4(values[0]).is_err()
             || n >= 9 && (values[6] != part || values[7] != PAGE || values[8] != pages)
         {
             return None;
@@ -68,19 +68,20 @@ pub fn probe_step(part: u32, pages: u32, values: &[u32]) -> Option<ProbeStep> {
     } else {
         let id = u16::try_from(part).ok()?;
         let policy = mcu::policy(id)?;
-        let kib = pages.checked_mul(policy.regions[0].1)? / 1024;
-        if !policy.accepts(kib)
-            || n >= 1 && !policy.core.matches(values[0])
+        let kib = pages.checked_mul(policy.algorithm.regions[0].1)? / 1024;
+        let ram = policy.variant_ram(device?, kib)?;
+        if n >= 1 && !policy.algorithm.core.matches(values[0])
             || n >= 8
                 && (flm_probe([values[6], values[7]])?[0] != part
                     || values[7] & 0xffff != kib
+                    || ram != 0 && values[7] >> 16 != ram
                     || values[2] & 0xb0000 != 0
                     || values[3] != 0
                     || values[4] != 128)
         {
             return None;
         }
-        (flm_checks(id), 8)
+        (policy.probe_addresses(), 8)
     };
     let end = match n {
         0 => 1,
@@ -101,7 +102,7 @@ pub fn probe_step(part: u32, pages: u32, values: &[u32]) -> Option<ProbeStep> {
     })
 }
 pub fn flm_sector(id: u32) -> Option<u32> {
-    Some(mcu::policy(u16::try_from(id).ok()?)?.regions[0].1)
+    Some(mcu::policy(u16::try_from(id).ok()?)?.algorithm.regions[0].1)
 }
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn sector(id: u32) -> u32 {
@@ -115,9 +116,10 @@ pub fn sector_at(id: u32, address: u32) -> u32 {
     };
     let offset = address.saturating_sub(STM_BASE);
     let idx = policy
+        .algorithm
         .regions
         .partition_point(|&(start, _)| start <= offset);
-    policy.regions[idx - 1].1
+    policy.algorithm.regions[idx - 1].1
 }
 pub fn bounds(id: [u32; 5]) -> (u32, u32) {
     if flm_sector(id[0]).is_some() {
@@ -159,8 +161,8 @@ pub fn identity(checks: [u32; 11]) -> Result<[u32; 5], String> {
         let [_, _, _, sr, cr, _, code, kib, a, b, c] = checks;
         let id = u32::from(mcu::identify(code, kib).ok_or("Unverified MCU revision or density")?);
         let kib = kib & 0xffff;
-        if !mcu::policy(id as u16).is_some_and(|p| p.accepts(kib))
-            || !mcu::matches_cpu(id as u16, cpuid)
+        if !mcu::policy(id as u16)
+            .is_some_and(|p| p.accepts(kib) && p.algorithm.core.matches(cpuid))
             || dhcsr & 0x027f0005 != 0x30001
             || ccr & 0xb0000 != 0
             || sr != 0
@@ -262,14 +264,149 @@ impl Journal {
 mod tests {
     use super::*;
     #[test]
+    fn manifest_can_extend_a_reviewed_family_without_rust_changes() {
+        let mut data: serde_json::Value = serde_json::from_str(mcu::MANIFEST).unwrap();
+        let select = |registry: &mcu::Registry| {
+            registry.select(mcu::Source::Gd32E23, "GigaDevice", "TEST239xx", 16)
+        };
+        assert_eq!(select(&mcu::Registry::parse(mcu::MANIFEST).unwrap()), None);
+        let device = data["devices"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|d| d["part"] == "0x3410")
+            .unwrap();
+        device["variants"][0]["prefixes"]
+            .as_array_mut()
+            .unwrap()
+            .push("TEST239".into());
+        let registry = mcu::Registry::parse(&data.to_string()).unwrap();
+        assert_eq!(select(&registry), Some((0x3410, Some(4))));
+        assert!(registry
+            .select(mcu::Source::Gd32Main, "GigaDevice", "TEST239xx", 16)
+            .is_none());
+        assert!(registry
+            .select(mcu::Source::Gd32E23, "GigaDevice", "TEST239xx", 128)
+            .is_none());
+        assert_eq!(registry.identify(0x19090410, 0x40010), Some(0x3410));
+    }
+    #[test]
+    fn ambiguous_live_signature_is_never_resolved_by_declaration_order() {
+        let mut data: serde_json::Value = serde_json::from_str(mcu::MANIFEST).unwrap();
+        let mut other = data["devices"][0].clone();
+        other["part"] = "0x7777".into();
+        other["variants"] = serde_json::json!([{"prefixes":["TEST"],"kib":[[16,0]]}]);
+        assert_eq!(mcu::identify(0x444, 16), Some(0x444));
+        data["devices"].as_array_mut().unwrap().push(other);
+        assert_eq!(
+            mcu::Registry::parse(&data.to_string())
+                .unwrap()
+                .identify(0x444, 16),
+            None
+        );
+    }
+    #[test]
+    fn uniform_sectors_can_span_controller_banks_and_reuse_code() {
+        let mut data: serde_json::Value = serde_json::from_str(mcu::MANIFEST).unwrap();
+        let algorithms = data["algorithms"].as_array_mut().unwrap();
+        let mut uniform = algorithms
+            .iter()
+            .find(|a| a["name"] == "gd-high")
+            .unwrap()
+            .clone();
+        uniform["regions"] = serde_json::json!([[0, 2048]]);
+        uniform["name"] = "uniform".into();
+        algorithms.push(uniform);
+        let device = data["devices"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|d| d["part"] == "0x1430")
+            .unwrap();
+        device["algorithm"] = "uniform".into();
+        let registry = mcu::Registry::parse(&data.to_string()).unwrap();
+        assert_eq!(
+            registry.select(mcu::Source::Gd32Main, "GigaDevice", "GD32F103ZG", 1024),
+            Some((0x1430, Some(96)))
+        );
+        let controller = data["controllers"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["name"] == "gd-banked")
+            .unwrap();
+        controller["secondBank"] = serde_json::json!(524289);
+        assert!(mcu::Registry::parse(&data.to_string()).is_err());
+    }
+    #[test]
+    fn protection_covers_every_group_and_partial_tail() {
+        let controller = mcu::policy(0x444).unwrap().controller;
+        assert_eq!(controller.protection_mask(5 * 1024), 3);
+        assert_eq!(mcu::Controller::range_mask(0, 8192), 3);
+        assert_eq!(mcu::Controller::range_mask(30 * 4096, 16384), 0xc0000000);
+        assert_eq!(mcu::Controller::range_mask(512 * 1024, 4096), 0x80000000);
+    }
+    #[test]
+    fn probe_binds_cached_regions_and_specific_variant_before_uid() {
+        let mut request = ProbeInput {
+            part: 0x1410,
+            pages: 64,
+            device: Some("GD32F103C8".into()),
+            regions: Some(vec![(0, 1024)]),
+            values: vec![0x410fc230, 0x30001, 0, 0, 128, 0, 0x13030410, 0x140040],
+        };
+        assert!(request.step().is_some());
+        request.device = Some("GD32F101C8".into());
+        assert!(request.step().is_none());
+        request.values[7] = 0xa0040;
+        assert!(request.step().is_some());
+        request.values.clear();
+        request.regions = Some(vec![(0, 1024), (32768, 2048)]);
+        assert!(request.step().is_none());
+        request.regions = None;
+        request.device = None;
+        assert!(request.step().is_none());
+    }
+    #[test]
+    fn reject_invalid_capability_manifests() {
+        use serde_json::json;
+        let baseline: serde_json::Value = serde_json::from_str(mcu::MANIFEST).unwrap();
+        for (path, value) in [
+            ("/version", json!(2)),
+            ("/devices/1/part", baseline["devices"][0]["part"].clone()),
+            ("/devices/0/variants/0/prefixes", json!(["TEST", "TEST123"])),
+            ("/devices/0/algorithm", json!("unknown")),
+            ("/algorithms/0/controller", json!("unknown")),
+            ("/algorithms/0/workspace", json!([256, 128, 512])),
+            ("/algorithms/0/regions", json!([[0, 1024], [1536, 2048]])),
+            ("/algorithms/0/fingerprint", json!("bad")),
+            ("/devices/0/identity", json!("unknown")),
+            ("/identities/0/uidAddress", json!("0x40022010")),
+            ("/controllers/1/recovery", json!("wordProgram")),
+            ("/controllers/0/optionsForbidden", json!(0)),
+            ("/nvmc/0/part", json!(1)),
+        ] {
+            let mut data = baseline.clone();
+            *data.pointer_mut(path).unwrap() = value;
+            assert!(mcu::Registry::parse(&data.to_string()).is_err(), "{path}");
+        }
+        let mut odd = baseline.clone();
+        odd["algorithms"][0]["regions"] = json!([[0, 4096], [8192, 1024]]);
+        odd["devices"][0]["variants"][0]["kib"] = json!([[17, 0]]);
+        assert!(mcu::Registry::parse(&odd.to_string()).is_err());
+        let mut unknown = baseline;
+        unknown["controllers"][0]["write"] = json!(123);
+        assert!(mcu::Registry::parse(&unknown.to_string()).is_err());
+    }
+    #[test]
     fn probe_rejects_incomplete_or_unsafe_prefixes_before_vendor_reads() {
-        let part = u32::from(mcu::GD_E23);
+        let part = 0x3410u32;
         let mut data = [
             0x410cd200, 0x30001, 0, 0, 128, 0, 0x19090410, 0x80040, 1, 2, 3,
         ];
         for n in 0..=11 {
             assert_eq!(
-                probe_step(part, 64, &data[..n]).is_some(),
+                probe_step(part, 64, Some("GD32E230C8"), &data[..n]).is_some(),
                 matches!(n, 0 | 1 | 2 | 8 | 11)
             );
         }
@@ -284,10 +421,10 @@ mod tests {
             (7, 1 << 16),
         ] {
             data[i] ^= bits;
-            assert!(probe_step(part, 64, &data[..8]).is_none());
+            assert!(probe_step(part, 64, Some("GD32E230C8"), &data[..8]).is_none());
             data[i] ^= bits;
         }
-        assert!(probe_step(part + 65536, 64, &[]).is_none());
+        assert!(probe_step(part + 65536, 64, Some("GD32E230C8"), &[]).is_none());
     }
     #[test]
     fn both_backends_check_selected_capacity_before_uid() {
@@ -295,14 +432,13 @@ mod tests {
         let flm = [
             0x410cd200, 0x30001, 0, 0, 128, 0, 0x19090410, 0x80040, 1, 2, 3,
         ];
-        for (part, pages, uid, values) in
-            [(0x52832, 128, 9, nrf), (u32::from(mcu::GD_E23), 64, 8, flm)]
-        {
-            assert!(probe_step(part, pages / 2, &values[..uid]).is_none());
-            assert!(probe_step(part, pages / 2, &values).is_none());
+        for (part, pages, uid, values) in [(0x52832, 128, 9, nrf), (0x3410u32, 64, 8, flm)] {
+            let device = (part == 0x3410).then_some("GD32E230C8");
+            assert!(probe_step(part, pages / 2, device, &values[..uid]).is_none());
+            assert!(probe_step(part, pages / 2, device, &values).is_none());
             let mut n = 0;
             loop {
-                let step = probe_step(part, pages, &values[..n]).unwrap();
+                let step = probe_step(part, pages, device, &values[..n]).unwrap();
                 if let Some(id) = step.identity {
                     assert_eq!(id, identity(values).unwrap());
                     break;

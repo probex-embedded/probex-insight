@@ -1768,8 +1768,12 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
         let regs = m.regs;
         let ram = vec![0xa5; 4096];
         m.write_ram(0x20000000, &ram);
-        let uid = crate::cortex_flash::mcu::uid_base(id as u16);
-        let [debug_id, density] = crate::cortex_flash::mcu::signature(id as u16);
+        let uid = crate::cortex_flash::mcu::policy(id as u16)
+            .unwrap()
+            .uid_base();
+        let [debug_id, density] = crate::cortex_flash::mcu::policy(id as u16)
+            .unwrap()
+            .signature();
         let kib = pages * n / 1024;
         if name.starts_with("GD32F107") {
             for (a, v) in [(0xe00fffd0, 7u32), (0xe00fffe4, 0x10), (0xe00fffe8, 0xd)] {
@@ -2023,8 +2027,12 @@ pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
     let m23 = name.starts_with("GD32E23");
     let gd = name.starts_with("GD");
     let (id, pages) = crate::cortex_patch::binding(name).unwrap();
-    let [debug_id, size] = crate::cortex_flash::mcu::signature(id as u16);
-    let uid = crate::cortex_flash::mcu::uid_base(id as u16);
+    let [debug_id, size] = crate::cortex_flash::mcu::policy(id as u16)
+        .unwrap()
+        .signature();
+    let uid = crate::cortex_flash::mcu::policy(id as u16)
+        .unwrap()
+        .uid_base();
     let dual = pages > 256;
     let code = if m23 {
         0x19090410

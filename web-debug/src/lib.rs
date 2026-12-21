@@ -189,6 +189,10 @@ pub extern "C" fn thumb_step() -> usize {
 
 #[path = "../../src-tauri/src/cortex_flash.rs"]
 mod cortex_flash;
+// Keep the step planner independent of the DFP parser and bundled catalog.
+#[allow(dead_code)]
+#[path = "../../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs"]
+pub(crate) mod debug_mcu;
 #[derive(serde::Deserialize)]
 struct FlashInput {
     journal: cortex_flash::Journal,
@@ -202,12 +206,7 @@ pub extern "C" fn cortex_probe() -> usize {
         let Ok(input) = serde_json::from_slice::<cortex_flash::ProbeInput>(&s.input) else {
             return 0;
         };
-        s.output = serde_json::to_vec(&cortex_flash::probe_step(
-            input.part,
-            input.pages,
-            &input.values,
-        ))
-        .unwrap_or_default();
+        s.output = serde_json::to_vec(&input.step()).unwrap_or_default();
         s.output.len()
     })
 }

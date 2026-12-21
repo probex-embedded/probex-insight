@@ -868,3 +868,37 @@ test('Cortex-M0, M3 and M23 FLM transactions share sector checks and retain an i
     }
   }
 });
+
+test('WASM checks the selected capability before requesting the UID', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array(readFileSync('public/probex-debug.wasm'))));
+  const { webStepPlan } = await import('../src/engine/webStepPlan');
+  const probe = (part: number, cpu: number, code: number, density: number) =>
+    webStepPlan<{ reads: number[] }>('cortex_probe', {
+      part, pages: 64, regions: [[0, 1024]],
+      device: part === 0x1410 ? 'GD32F103C8' : part === 0x2410 ? 'GD32F130C8' : 'GD32E230C8',
+      values: [cpu, 0x30001, 0, 0, 128, 0, code, density],
+    });
+  // The same code can select different hardware and UID locations by RAM density.
+  assert.deepEqual((await probe(0x1410, 0x410fc230, 0x13030410, 0x140040))?.reads,
+    [0x1ffff7e8, 0x1ffff7ec, 0x1ffff7f0]);
+  assert.deepEqual((await probe(0x2410, 0x410fc230, 0x13030410, 0x80040))?.reads,
+    [0x1ffff7ac, 0x1ffff7b0, 0x1ffff7b4]);
+  assert.equal(await probe(0x1410, 0x410fc230, 0x13030410, 0x80040), null);
+  assert.equal(await probe(0x3410, 0x410cd200, 0x19090410, 0x60040), null);
+  assert.equal(await probe(0x3410, 0x410cd200, 0x19080410, 0x80040), null);
+  assert.equal(await probe(0x3410, 0x410fc230, 0x19090410, 0x80040), null);
+});
+
+test('WASM refuses stale sector tables and a sibling with the same ID and Flash size', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array(readFileSync('public/probex-debug.wasm'))));
+  const { webStepPlan } = await import('../src/engine/webStepPlan');
+  const request = {
+    device: 'GD32F103C8', part: 0x1410, pages: 64, regions: [[0, 1024]],
+    values: [0x410fc230, 0x30001, 0, 0, 128, 0, 0x13030410, 0x140040],
+  };
+  assert.ok(await webStepPlan('cortex_probe', request));
+  assert.equal(await webStepPlan('cortex_probe', { ...request, device: 'GD32F101C8' }), null);
+  assert.equal(await webStepPlan('cortex_probe', {
+    ...request, values: [], regions: [[0, 1024], [32768, 2048]],
+  }), null);
+});

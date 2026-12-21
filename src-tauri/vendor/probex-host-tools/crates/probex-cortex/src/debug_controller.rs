@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Flash controller policy. No core register or journal handling here.
 use super::*;
-use crate::debug_mcu::ControllerKind::{self, *};
+use crate::debug_mcu::{Controller as Rules, Recovery};
 const RCC: u32 = 0x40021000;
 const FLASH: u32 = 0x40022000;
 
 #[derive(Clone, Copy)]
 pub(super) struct Controller {
-    pub kind: ControllerKind,
-    pub size: u32,
+    required_clock: u32,
+    required_options: u32,
+    forbidden_options: u32,
+    protection_mask: u32,
+    second_bank: bool,
+    restore_address: bool,
 }
 
 #[derive(PartialEq)]
@@ -21,15 +25,19 @@ pub(super) struct State {
 }
 
 impl Controller {
-    pub fn needs_check(self) -> bool {
-        matches!(self.kind, StF0 | StF1)
+    pub fn new(rules: &Rules, size: u32) -> Self {
+        Self {
+            required_clock: rules.clock_required,
+            required_options: rules.options_required,
+            forbidden_options: rules.options_forbidden,
+            protection_mask: rules.protection_mask(size),
+            second_bank: rules.second_bank != 0 && size > rules.second_bank,
+            restore_address: rules.recovery == Recovery::WordProgram,
+        }
     }
     pub fn capture(self, arm: &mut Arm<'_>) -> Result<State, String> {
-        if self.kind == GdDual
-            && self.size > 0x80000
-            && (arm.word(FLASH + 0x4c)? != 0 || arm.word(FLASH + 0x50)? != 128)
-        {
-            return Err("GD32 Bank1 busy, unlocked or error flags set".into());
+        if self.second_bank && (arm.word(FLASH + 0x4c)? != 0 || arm.word(FLASH + 0x50)? != 128) {
+            return Err("Flash Bank1 busy, unlocked or error flags set".into());
         }
         if arm.word(FLASH + 12)? != 0
             || arm.word(FLASH + 16)? != 128
@@ -42,7 +50,7 @@ impl Controller {
             latency: arm.word(FLASH)?,
             options: arm.word(FLASH + 28)?,
             protection: arm.word(FLASH + 32)?,
-            address: if self.kind == GdE23 {
+            address: if self.restore_address {
                 Some(arm.word(FLASH + 20)?)
             } else {
                 None
@@ -50,24 +58,16 @@ impl Controller {
         })
     }
     pub fn check(self, s: &State, plan: &FlashPlan, base: u32) -> Result<(), String> {
-        let small = (self.kind == StF0) || self.kind == GdE23;
-        if (self.kind == StF0) && s.clock & 3 != 3 || small && s.options & 0x100 == 0 {
+        if s.clock & self.required_clock != self.required_clock
+            || s.options & self.required_options != self.required_options
+        {
             return Err("Unsafe Flash clock or watchdog mode".into());
         }
-        let groups = (self.size >> 12).min(32);
-        let mask = if small {
-            u32::MAX.checked_shr(32 - groups).unwrap_or(0)
-        } else if !self.needs_check() {
-            u32::MAX
-        } else {
-            0
-        };
-        if s.options & (if small || self.kind == GdValue { 7 } else { 3 }) != 0
-            || !s.protection & mask != 0
-            || plan
-                .sectors
-                .iter()
-                .any(|sector| !s.protection & (1 << ((sector.start - base) >> 12).min(31)) != 0)
+        if s.options & self.forbidden_options != 0
+            || !s.protection & self.protection_mask != 0
+            || plan.sectors.iter().any(|sector| {
+                !s.protection & Rules::range_mask(sector.start - base, sector.size) != 0
+            })
         {
             return Err("Debug sector is protected".into());
         }

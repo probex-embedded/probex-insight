@@ -16,18 +16,43 @@
 
 共计 397 条目录记录，其中 393 条走 FLM。目录可能同时收录基本型号与封装后缀。通过目录审核的记录仍需每次进行现场预检。
 
+## 通用执行模型
+
+普通下载继续使用 `FlashPlan`。断点使用独立的 `DebugTarget`，由内置目录解析生成。WebUI、Desktop 和 GDB 只能提交设备选择和断点日志，不能指定要执行的代码、入口地址或工作区。
+
+1. **设备与算法分开审核。** 设备提供身份、内核、物理 Bank 和 RAM。算法审核覆盖实际装入 RAM 的代码和调用约定。相同算法可以覆盖多个容量和封装，设备之间保留各自的边界与身份检查。
+2. **目录展示与执行共用准入。** `DebugTarget::resolve` 检查设备策略、完整擦除布局、算法和实际 RAM 布局。普通下载和调试使用不同算法时，两者必须覆盖相同的物理扇区。执行时重新解析并将算法范围收窄到选中的 Bank。
+3. **每次操作单独预检。** [事务执行器](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_patch.rs) 调用通用烧录规划器生成实际扇区集合。内核模块保存寄存器和工作 RAM，控制器模块检查保护和时钟。任一步失败都不能自动切换为普通下载或重新擦除。
+4. **失败后按证据恢复。** 核对停核、复位、异常和芯片身份后才能恢复原现场。控制器仅处理已知的可逆变化。无法确认写入结果时保留日志并禁止自动继续。
+
+目前 393 条 FLM 绑定复用 8 份调试算法，另有 4 条 NVMC 记录使用停核直写。两条路径共用地址规划和日志格式。普通下载算法的数量、调试算法的数量和设备记录数分别统计。
+
 ## 贡献者接入指南
 
-先判断新目标在哪一层出现了差异。已有内核、控制器和算法的同系列新型号，通常只需要补目录匹配和测试。不要在 WebUI、Desktop、RSP 命令或断点事务中增加型号判断。
+[共享能力清单](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/debug-capabilities.json) 随程序构建。原生端与两个 WASM 模块使用同一个 [Rust 解析器](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs)。前端从清单读取 NVMC 名称和容量，FLM 能力由目录解析后提供。导入 DFP 或发送 RPC 都不能添加调试能力。
 
 | 变化 | 接入位置 | 需要验证 |
 | --- | --- | --- |
-| 新型号或封装 | [目录绑定](../src-tauri/src/cortex_patch.rs) 的 `eligible` 和内置 Bank 来源 | 型号、AP、实际 RAM、Flash 容量及算法来源一致。家族算法的最大范围必须收窄到实际 Bank |
-| 新硬件身份或擦除布局 | [设备策略](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs) 的 `policy` 和只读签名规则 | 唯一识别后才读 UID。擦除表从偏移零开始，按偏移升序排列，每一段与 FLM 一致 |
-| 新控制器 | [控制器适配](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_controller.rs) | 只读预检、保护位、时钟、忙状态、成功后的状态等价性，以及能确证的错误清理 |
-| 新内核能力 | [现场保护](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_patch.rs) | 只访问已实现寄存器，验证栈、向量表和安全域。复位或异常后禁止写回旧现场 |
+| 同系列新型号或封装 | `devices[].variants` | 核对内置来源、厂商、型号前缀、Flash 与 SRAM 容量。相同来源、厂商和容量下的前缀不能重叠 |
+| 新硬件身份 | `identities` 和 `devices` | 只读签名地址、修订号、芯片代码和掩码、容量格式、可选设计者字段。保持日志中的 `part` 稳定且唯一 |
+| 新算法或算法升级 | `algorithms` | 复核代码副作用、控制器及调用约定，验证入口偏移、扇区、页长和工作区。不要仅更新摘要来消除失败 |
+| 同一控制器布局的策略差异 | `controllers` | 核对时钟、选项位、保护范围、第二个 Bank 的起始偏移及超时恢复模式。使用 `rangeCheck` 时算法必须提供范围检查入口 |
+| 新寄存器布局或恢复动作 | [控制器适配](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_controller.rs) | 先实现只读预检、忙状态检查、成功后的状态等价性和错误恢复。配置不能添加任意寄存器写入 |
+| 新内核能力 | [现场保护](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_context.rs) | 只访问已实现寄存器，验证栈、向量表和安全域。复位或异常后禁止写回旧现场 |
 
-[共享规划器](../src-tauri/src/cortex_flash.rs) 负责分批读取、地址校验和整扇区日志。目录向前端返回 `part` 和 `regions`，其中每项为相对偏移和擦除字节数。目录、GDB 和执行器通过同一绑定函数核对物理 Bank、实际容量和每个擦除区间。相邻区间的分界必须对两侧的擦除单位都对齐。执行器对最终使用的算法再次核对布局。GDB 协议和持久化日志无需携带算法或寄存器地址。旧缓存缺少几何信息时需重选设备。
+例如，若新封装沿用 `GD32E230` 前缀、相同内置来源和已有容量组合，加入普通目录后即可复用现有绑定。若新型号只有 16 KiB Flash 和 4 KiB SRAM，应在相应设备的 `variants` 中单独增加一组，避免误放行同一算法支持的其他容量。以下前缀仅为示例。
+
+```json
+{"prefixes": ["EXAMPLE239"], "kib": [[16, 4]]}
+```
+
+`kib` 的第二项为签名中的 SRAM 容量，零表示签名不提供该字段。`regions` 使用字节偏移和擦除字节数，`workspace` 依次给出相对 RAM 的偏移、长度和栈大小，单位均为字节。同一份经审核的代码可以用于不同的布局。为每种布局定义独立的算法名称，保留实际代码指纹。控制器的 `secondBank` 是第二个 Bank 相对于 Flash 起点的字节偏移，零表示单 Bank。它必须落在扇区边界上。若两侧擦除粒度相同，无需在 `regions` 重复声明。
+
+清单格式或引用无效时停用该清单。运行时若硬件签名同时匹配多个身份，停止探测，不按声明顺序选取。新增内置来源、只读寄存器地址、替代算法二进制或控制器动作仍须在 Rust 中审核接入。
+
+[共享规划器](../src-tauri/src/cortex_flash.rs) 负责分批读取、地址校验和整扇区日志。WebUI 和 Desktop 在首次读取前核对缓存的完整扇区表。GDB 从内置目录重新绑定设备。三端在读取 UID 前按选中型号核对签名中的 SRAM 容量。目录向前端返回 `part` 和 `regions`，其中每项为相对偏移和擦除字节数。目录、GDB 和执行器通过同一绑定函数核对物理 Bank、实际容量和每个擦除区间。相邻区间的分界必须对两侧的擦除单位都对齐。执行器对最终使用的算法再次核对布局。GDB 协议和持久化日志无需携带算法或寄存器地址。旧缓存缺少几何信息时需重选设备。
+
+运行时审核摘要由 `fingerprint` 计算。先写入加载后的代码字节，再依次写入 Init、UnInit、EraseSector、ProgramPage、ProbeXCheckRange 的入口偏移、静态基址偏移和编程页长。数值均为小端 u32，缺失入口用 `0xffffffff` 表示，最后计算 SHA-256。TSV 的 `code_sha256` 仅用于统计普通下载代码。运行时独立检查控制器兼容性和布局，不能用 TSV 摘要代替审核。
 
 目前这组 FLM 适配器只适用于 AP0、单安全域、物理基址 `0x08000000` 和兼容的控制器寄存器布局。不同基址、TrustZone 双域、外部存储或其他控制器需要补相应能力和测试。普通下载成功不能证明能恢复调试现场。
 

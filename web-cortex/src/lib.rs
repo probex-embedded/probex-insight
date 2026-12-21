@@ -9,6 +9,7 @@ mod cortex_core;
 #[allow(dead_code)]
 #[path = "../../src-tauri/src/cortex_flash.rs"]
 mod cortex_flash;
+pub(crate) use probex_cortex::debug_mcu;
 #[path = "../../src-tauri/src/cortex_lifecycle.rs"]
 mod cortex_lifecycle;
 #[path = "../../src-tauri/src/cortex_patch.rs"]

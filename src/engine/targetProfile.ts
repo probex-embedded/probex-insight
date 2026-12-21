@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import capabilities from '../../src-tauri/vendor/probex-host-tools/crates/probex-cortex/debug-capabilities.json';
 import catalog from '../../src-tauri/src/hpm-catalog.json';
 import { findChipById, LEGACY_CHIP_ALIASES } from './chipDatabase';
 import { automaticBanks, BUILTIN_CORTEX, importedCortexTarget } from './cortexPackRegistry';
@@ -251,12 +252,9 @@ export function supportsSwo(chip: string, connectedArch?: string) {
 }
 
 // Selected internal code bank only. The native runner resolves the FLM again.
-const nrfCodeFlash = new Map([
-  ['nRF52840_xxAA', { part: 0x52840, pages: 256 }],
-  ['nRF52833_xxAA', { part: 0x52833, pages: 128 }],
-  ['nRF52832_xxAA', { part: 0x52832, pages: 128 }],
-  ['nRF52832_xxAB', { part: 0x52832, pages: 64 }],
-]);
+const nrfCodeFlash = new Map(
+  capabilities.nvmc.map(({ name, part, pages }) => [name, { part, pages }] as const),
+);
 type CortexPointProfile = {
   part: number;
   pages: number;
@@ -274,7 +272,7 @@ function validRegions(regions: [number, number][], size: number) {
     if (!Array.isArray(entry) || entry.length !== 2) return false;
     const [offset, next] = entry;
     if (!Number.isInteger(offset) || offset <= previous || offset >= size || offset % unit ||
-        !Number.isInteger(next) || next < 2 || next > size || (next & (next - 1)) || offset % next)
+        !Number.isInteger(next) || next < 1024 || next > size || (next & (next - 1)) || offset % next)
       return false;
     previous = offset;
     unit = next;
@@ -314,14 +312,14 @@ export function cortexPointProfile(chip: string): CortexPointProfile | undefined
   const patch = bank.debugPatch;
   if (device.processor || (bank.physicalStart ?? bank.start) !== bank.start) return;
   if (patch) {
-    if (bank.start !== 0x08000000 || !bank.size || !Number.isSafeInteger(bank.size) ||
+    if (bank.start !== 0x08000000 || !bank.size || !Number.isSafeInteger(bank.size) || bank.size > 0xffff * 1024 ||
         !Number.isInteger(patch.part) || patch.part <= 0 || patch.part > 0xffff ||
         !validRegions(patch.regions, bank.size)) return;
     const pages = bank.size / patch.regions[0]![1];
     if (Number.isInteger(pages)) return { device: device.name, part: patch.part, pages, regions: patch.regions };
     return;
   }
-  if (device.vendor !== 'Nordic Semiconductor' || device.hasScript || bank.start !== 0) return;
+  if (device.vendor !== capabilities.nvmcVendor || device.hasScript || bank.start !== 0) return;
   const profile = nrfCodeFlash.get(target.device.name);
   if (profile && target.flashBank.size === profile.pages * 4096) return profile;
 }

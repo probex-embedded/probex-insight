@@ -4,7 +4,7 @@
 use crate::cortex_flash::{self as flash, probe_step, Journal, Pages, STM_BASE};
 use probex_cortex::{
     profile::Profile,
-    programmer::{self, Arm, ArmLink, FlashMethod},
+    programmer::{Arm, ArmLink, DebugTarget},
     Range, Segment,
 };
 #[derive(serde::Deserialize)]
@@ -15,105 +15,22 @@ pub struct Request {
     pub restore: bool,
     pub preflight: bool,
 }
-pub fn eligible(name: &str, vendor: &str, bank: &probex_cortex::types::Bank) -> Option<u16> {
-    use flash::mcu::{GD_HD, GD_MD, GD_VALUE};
-    if vendor == "STMicroelectronics" && bank.is_bundled_stm32f0() {
-        let size = bank.size? / 1024;
-        let id = match (name.get(..9)?, size) {
-            ("STM32F030", 16 | 32) | ("STM32F031" | "STM32F038", _) => 0x444,
-            ("STM32F042" | "STM32F048", _) | ("STM32F070", 32) => 0x445,
-            ("STM32F030", 64) | ("STM32F051" | "STM32F058", _) => 0x440,
-            ("STM32F070", 128) | ("STM32F071" | "STM32F072" | "STM32F078", _) => 0x448,
-            ("STM32F030", 256) | ("STM32F091" | "STM32F098", _) => 0x442,
-            _ => return None,
-        };
-        return flash::mcu::identify(id, size);
-    }
-    if vendor == "STMicroelectronics" {
-        return bank.stm32f1_device_id();
-    }
-    if vendor != "GigaDevice" {
-        return None;
-    }
-    let size = bank.size?;
-    flash::mcu::gd_ram(name, size / 1024)?;
-    match (name.get(..8)?, bank.debug_flm_part()?) {
-        ("GD32E230" | "GD32E231", flash::mcu::GD_E23)
-            if bank.name == "ProbeX-GD32E23x.FLM"
-                && bank.ram.is_some_and(|ram| {
-                    ram.start == 0x20000000
-                        && Some(ram.size / 1024) == flash::mcu::gd_ram(name, size / 1024)
-                }) =>
-        {
-            Some(flash::mcu::GD_E23)
-        }
-        ("GD32F101" | "GD32F103", GD_MD) => Some(GD_MD),
-        ("GD32F101" | "GD32F103", GD_HD) if size > 524288 => Some(flash::mcu::GD_XD),
-        ("GD32F101" | "GD32F103", GD_HD) => Some(GD_HD),
-        ("GD32F105" | "GD32F107", GD_HD) => Some(flash::mcu::GD_CL),
-        ("GD32F130" | "GD32F150" | "GD32F170" | "GD32F190", GD_VALUE) => Some(GD_VALUE),
-        _ => None,
-    }
-}
 #[derive(serde::Serialize)]
 pub struct DebugBinding {
     part: u16,
     regions: Vec<(u32, u32)>,
 }
 
-impl DebugBinding {
-    // Sector calculation rounds physical addresses down to a multiple of
-    // the erase unit. Both sides of every transition must be aligned.
-    fn matches_loader(&self, loader: &probex_cortex::flm::Loader, size: u32) -> bool {
-        loader.flash.start == STM_BASE
-            && loader.flash.size >= size
-            && self.regions.first().is_some_and(|r| r.0 == 0)
-            && self.regions.iter().enumerate().all(|(i, &(offset, unit))| {
-                let end = self.regions.get(i + 1).map_or(size, |r| r.0);
-                offset < end
-                    && unit >= 2
-                    && unit.is_power_of_two()
-                    && (STM_BASE + offset).is_multiple_of(unit)
-                    && (STM_BASE + end).is_multiple_of(unit)
-            })
-            && loader
-                .regions
-                .iter()
-                .copied()
-                .take_while(|&(offset, _)| offset < size)
-                .eq(self.regions.iter().copied())
-    }
-}
-
-// Catalog, RSP and the exclusive executor admit the same physical bank.
 pub fn descriptor(
     catalog: &probex_cortex::catalog::Catalog,
     device: &probex_cortex::catalog::Device,
     bank: &probex_cortex::types::Bank,
 ) -> Option<DebugBinding> {
-    let part = eligible(&device.name, &device.vendor, bank)?;
-    let policy = flash::mcu::policy(part)?;
-    let size = bank.size?;
-    if device.ap != 0
-        || device.processor.is_some()
-        || device.core != policy.core.name()
-        || bank.start != STM_BASE
-        || device.physical_start(bank.start) != bank.start
-        || !size.is_multiple_of(1024)
-        || !policy.accepts(size / 1024)
-    {
-        return None;
-    }
-    let regions = policy
-        .regions
-        .iter()
-        .copied()
-        .take_while(|&(offset, _)| offset < size)
-        .collect();
-    let binding = DebugBinding { part, regions };
-    binding
-        .matches_loader(&catalog.loader(bank).ok()?, size)
-        .then_some(binding)
+    let target = DebugTarget::resolve(catalog, device, bank)?;
+    Some(DebugBinding {
+        part: target.part(),
+        regions: target.loader().regions.clone(),
+    })
 }
 fn profile(name: &str) -> Result<Profile, String> {
     let catalog = probex_cortex::catalog::Catalog::bundled_shared();
@@ -127,64 +44,31 @@ fn profile(name: &str) -> Result<Profile, String> {
     }
     Profile::bundled_flash(name, &d.vendor, &d.core, None, 0)
 }
-fn resolve(p: &Profile) -> Result<(DebugBinding, u32), String> {
+fn resolve(p: &Profile) -> Result<DebugTarget, String> {
     let bank = p.default_bank(Some(STM_BASE), ArmLink::Swd)?;
     let catalog = probex_cortex::catalog::Catalog::bundled_shared();
-    let binding = descriptor(&catalog, p.device(), bank).ok_or("Unreviewed debug loader")?;
-    Ok((binding, bank.size.ok_or("Missing debug capacity")?))
+    DebugTarget::resolve(&catalog, p.device(), bank)
+        .ok_or_else(|| "Unreviewed debug loader or work area".into())
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn binding(name: &str) -> Result<(u32, u32), String> {
-    let (binding, size) = resolve(&profile(name)?)?;
-    Ok((binding.part.into(), size / binding.regions[0].1))
+    let target = resolve(&profile(name)?)?;
+    let loader = target.loader();
+    Ok((
+        target.part().into(),
+        loader.flash.size / loader.regions[0].1,
+    ))
 }
-// Keep ordinary downloads on their original DFP algorithms. The debug
-// loader is bound exclusively to a reviewed built-in part and bank.
+#[cfg(test)]
 pub(crate) fn debug_loader(
     p: &Profile,
-    settings: &mut programmer::Settings,
+    settings: &mut probex_cortex::programmer::Settings,
     id: u32,
 ) -> Result<(probex_cortex::flm::Loader, probex_cortex::types::Bank), String> {
-    if flash::mcu::f0(id as u16) {
-        let bank = p.default_bank(Some(STM_BASE), ArmLink::Swd)?.clone();
-        let raw: &[u8] = match flash::sector(id) {
-            1024 => include_bytes!(
-                "../vendor/probex-host-tools/desktop/assets/stm32f0-debug/ProbeX-STM32F0-1K.FLM"
-            ),
-            2048 => include_bytes!(
-                "../vendor/probex-host-tools/desktop/assets/stm32f0-debug/ProbeX-STM32F0-2K.FLM"
-            ),
-            _ => return Err("Unsupported STM32F0 sector".into()),
-        };
-        let mut loader = probex_cortex::flm::Loader::parse(raw)?;
-        let size = bank.size.ok_or("Missing STM32F0 capacity")?;
-        // Keep the zero alias vector table untouched when SRAM is remapped.
-        let ram = Range::new(0x20000100, 0x700)?;
-        if !bank.is_bundled_stm32f0()
-            || size > loader.flash.size
-            || !bank.ram.is_some_and(|area| area.contains(ram))
-        {
-            return Err("Invalid STM32F0 debug binding".into());
-        }
-        loader.flash.size = size;
-        settings.ram = Some(ram);
-        settings.stack_bytes = 512;
-        return Ok((loader, bank));
-    }
-    let bank_name = p.default_bank(Some(STM_BASE), ArmLink::Swd)?.name.as_str();
-    let FlashMethod::Flm(mut loader, bank) =
-        p.flm_method(settings, Some(STM_BASE), Some(bank_name))?
-    else {
-        return Err("Missing FLM".into());
-    };
-    // One FLM can describe a family maximum. Bind to the physical bank.
-    let size = bank.size.ok_or("Missing physical bank size")?;
-    if bank.start != loader.flash.start || size > loader.flash.size {
-        return Err("Debug bank outside FLM".into());
-    }
-    loader.flash.size = size;
-    loader.regions.retain(|&(offset, _)| offset < size);
-    Ok((loader, bank))
+    let target = resolve(p)?;
+    assert_eq!(id, u32::from(target.part()));
+    target.configure(settings);
+    Ok((target.loader().clone(), target.bank().clone()))
 }
 pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
     let Request {
@@ -194,32 +78,22 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
         preflight,
     } = request;
     let p = profile(&device)?;
-    let (binding, size) = resolve(&p)?;
-    let id = u32::from(binding.part);
-    let unit = binding.regions[0].1;
-    let count = size / unit;
-    if journal.identity[0] != id || journal.identity[1] != count * unit / 1024 {
+    let target = resolve(&p)?;
+    let loader = target.loader();
+    let id = u32::from(target.part());
+    let count = loader.flash.size / loader.regions[0].1;
+    if journal.identity[0] != id || journal.identity[1] != loader.flash.size / 1024 {
         return Err("Wrong debug bank".into());
     }
-    let mut settings = p.settings("debug".into(), 1_000_000, ArmLink::Swd, None, None)?;
-    let (loader, bank) = debug_loader(&p, &mut settings, id)?;
-    if eligible(&device, &p.device().vendor, &bank) != Some(id as u16)
-        || !binding.matches_loader(&loader, size)
-        || loader.flash.size != size
-    {
-        return Err("Debug loader binding changed".into());
-    }
+    let settings = p.settings("debug".into(), 1_000_000, ArmLink::Swd, None, None)?;
     let sample = |arm: &mut Arm<'_>| -> Result<[u32; 11], String> {
         let mut values = [0; 11];
         let mut n = 0;
         while n < values.len() {
-            if n == 8
-                && p.device().vendor == "GigaDevice"
-                && flash::mcu::gd_ram(&device, journal.identity[1]) != Some(values[7] >> 16)
-            {
+            if n == 8 && !target.accepts_density(values[7]) {
                 return Err("Wrong debug MCU family or SRAM size".into());
             }
-            for a in probe_step(id, count, &values[..n])
+            for a in probe_step(id, count, Some(&device), &values[..n])
                 .ok_or("Wrong debug MCU family or halt state")?
                 .reads
             {
@@ -235,7 +109,7 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
     }
     let mut live = Pages::new();
     for &base in journal.original.keys() {
-        let limit = STM_BASE + unit * count;
+        let limit = STM_BASE + loader.flash.size;
         let unit = flash::sector_at(id, base);
         if !(STM_BASE..limit).contains(&base)
             || base % unit != 0
@@ -265,8 +139,14 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
         })
         .collect();
     if !images.is_empty() {
-        let work = programmer::plan(&loader, &bank, &images, &[], &settings)?;
-        arm.debug_patch_sectors(&loader, &work, &images, &live, &journal.identity, preflight)?;
+        arm.debug_patch_sectors(
+            &target,
+            &settings,
+            &images,
+            &live,
+            &journal.identity,
+            preflight,
+        )?;
         if preflight {
             return Ok(());
         }
@@ -288,22 +168,64 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use probex_cortex::programmer;
     use sha2::{Digest, Sha256};
     #[test]
     fn reject_geometry_drift_in_second_bank_and_partial_last_sectors() {
         let p = profile("GD32F103ZG").unwrap();
-        let (mut binding, size) = resolve(&p).unwrap();
-        let mut settings = p
-            .settings("debug".into(), 1_000_000, ArmLink::Swd, None, None)
-            .unwrap();
-        let (mut loader, _) = debug_loader(&p, &mut settings, binding.part.into()).unwrap();
-        assert!(binding.matches_loader(&loader, size));
-        assert!(!binding.matches_loader(&loader, size - 2048));
+        let target = resolve(&p).unwrap();
+        let mut loader = target.loader().clone();
+        assert!(target.accepts_loader(&loader));
+        loader.flash.size -= 2048;
+        assert!(!target.accepts_loader(&loader));
+        loader.flash.size += 2048;
         loader.regions[1].1 = 2048;
-        assert!(!binding.matches_loader(&loader, size));
-        binding.regions[1] = (0x80800, 4096);
-        loader.regions.clone_from(&binding.regions);
-        assert!(!binding.matches_loader(&loader, size));
+        assert!(!target.accepts_loader(&loader));
+        loader.regions[1] = (0x80800, 4096);
+        assert!(!target.accepts_loader(&loader));
+    }
+    #[test]
+    fn algorithm_review_is_shared_but_code_and_entry_changes_are_rejected() {
+        let small = resolve(&profile("GD32E230F4").unwrap()).unwrap();
+        let large = resolve(&profile("GD32E231C8").unwrap()).unwrap();
+        assert!(small.accepts_loader(large.loader()));
+        assert!(!large.accepts_loader(small.loader()));
+        assert_eq!(small.loader().flash.size, 16384);
+        assert_eq!(large.loader().flash.size, 65536);
+        let mut other = large.loader().clone();
+        other.code[0] ^= 1;
+        assert!(!small.accepts_loader(&other));
+        other.code[0] ^= 1;
+        other.program_page = other.erase_sector;
+        assert!(!small.accepts_loader(&other));
+        other.program_page = large.loader().program_page;
+        other.external_flash = true;
+        assert!(!small.accepts_loader(&other));
+    }
+    #[test]
+    fn reviewed_executables_are_shared_across_the_catalog() {
+        let catalog = probex_cortex::catalog::Catalog::bundled_shared();
+        let mut counts = std::collections::BTreeMap::new();
+        for device in &catalog.devices {
+            for bank in &device.banks {
+                let Some(target) = DebugTarget::resolve(&catalog, device, bank) else {
+                    continue;
+                };
+                let loader = target.loader();
+                assert_eq!(loader.flash.size, bank.size.unwrap());
+                assert!(target.accepts_loader(loader));
+                let digest = Sha256::digest(&loader.code);
+                *counts.entry(digest).or_insert(0usize) += 1;
+                let mut changed = loader.clone();
+                changed.static_offset ^= 4;
+                assert!(!target.accepts_loader(&changed));
+                changed.static_offset = loader.static_offset;
+                changed.page *= 2;
+                assert!(!target.accepts_loader(&changed));
+            }
+        }
+        assert_eq!(counts.len(), 8);
+        assert_eq!(counts.values().sum::<usize>(), 393);
     }
     #[test]
     fn audit_debug_loaders() {
@@ -371,7 +293,7 @@ mod tests {
                         "a1eeaf477b2aba428dae09b456144f6eb122d64d4dd9094a520d7c5cf4dfe0f5"
                     );
                     let (id, count) = binding(&d.name).unwrap();
-                    assert_eq!(id, u32::from(flash::mcu::GD_E23));
+                    assert_eq!(id, 0x3410);
                     let profile = profile(&d.name).unwrap();
                     let mut settings = profile
                         .settings("debug".into(), 1_000_000, ArmLink::Swd, None, None)
@@ -409,15 +331,15 @@ mod tests {
                         }
                         assert_eq!(start, b.start + unit * count);
                         let (group, expected) = match part as u16 {
-                            flash::mcu::GD_MD => (
+                            0x1410 => (
                                 0,
                                 "95cd0715649ec4834cd544700624d7fc8d07d83bffe04c1a0e3e670506c9b29c",
                             ),
-                            flash::mcu::GD_HD | flash::mcu::GD_CL | flash::mcu::GD_XD => (
+                            0x1414 | 0x1418 | 0x1430 => (
                                 1,
                                 "60378dd2cb5cb760c939f0d8d1aba23b672e96a77539923cb4eb101dff63aa09",
                             ),
-                            flash::mcu::GD_VALUE => (
+                            0x2410 => (
                                 2,
                                 "33750b4b7c6437a4731dd7ccc92ab0d34828fc089e3e6384db07cf9032ebe051",
                             ),

@@ -4,155 +4,77 @@
 use super::*;
 use std::cell::Cell;
 
-const FP_CTRL: u32 = 0xe0002000;
+#[path = "debug_context.rs"]
+mod context;
 #[path = "debug_controller.rs"]
 mod controller;
+use crate::debug_mcu::Core;
 use controller::Controller;
 
 #[derive(PartialEq)]
 struct Snapshot {
-    fp: u32,
-    ccr: u32,
-    vtor: u32,
-    demcr: u32,
+    core: context::Snapshot,
     flash: controller::State,
 }
-
-use crate::debug_mcu::Core;
-impl Core {
-    fn faulted(self, arm: &mut Arm<'_>) -> Result<bool, String> {
-        Ok(self == Self::M3 && (arm.word(0xe000ed28)? != 0 || arm.word(0xe000ed2c)? != 0))
-    }
-}
-
 impl Arm<'_> {
-    fn patch_registers(&mut self) -> Result<Vec<u32>, String> {
-        let ops: Vec<_> = (0..=18).chain([20]).map(Reg::Read).collect();
-        let values = self.regs(&ops)?;
-        if values.len() != ops.len() {
-            return Err("Incomplete register snapshot".into());
-        }
-        Ok(values)
-    }
-
-    // S_RESET_ST is read-to-clear. Never write an old context over a new boot.
-    fn patch_halt(&mut self, reset: &Cell<bool>) -> Result<bool, String> {
-        let dhcsr = self.word(DHCSR)?;
-        if dhcsr & (1 << 25) != 0 {
-            reset.set(true);
-            return Err("Reset during debug FLM".into());
-        }
-        Ok(dhcsr & 0x037f000d == 0x30001)
-    }
-
     fn patch_guard(
         &mut self,
         reset: &Cell<bool>,
         core: Core,
         controller: Controller,
     ) -> Result<Snapshot, String> {
-        if !self.patch_halt(reset)?
-            || !core.matches(self.word(0xe000ed00)?)
-            || self.word(0xe000ed04)? & 0x9efff1ff != 0
-            || core.faulted(self)?
-            || self.word(0xe000edfc)? & (1 << 24) != 0
-            || matches!(core, Core::M3 | Core::M23)
-                && self.word(0xe000ed90)? & 0xff00 != 0
-                && self.word(0xe000ed94)? & 1 != 0
-        {
-            return Err("Unsafe halt, trace, MPU, exception or Flash state for debug FLM".into());
-        }
-        // FPB v1 code comparators cannot match the SRAM loader. Reject
-        // remapping and unreviewed FPB revisions.
-        let fp = self.word(FP_CTRL)?;
-        if fp >> 28 != 0 && !(core == Core::M23 && fp >> 28 == 1)
-            || core == Core::M3 && self.word(FP_CTRL + 4)? & 0x1fffffe0 != 0
-        {
-            return Err("FPB remap or unknown revision may interfere with debug FLM".into());
-        }
-        if core != Core::M3 && fp & 1 != 0 {
-            // Baseline comparators can match SRAM. Never let a loader hit one.
-            for i in 0..((fp >> 4) & 15) {
-                let cmp = self.word(FP_CTRL + 8 + i * 4)?;
-                if cmp & 1 != 0 && cmp & 0x20000000 != 0 {
-                    return Err("Active SRAM breakpoint".into());
-                }
-            }
-        }
         Ok(Snapshot {
-            fp,
-            ccr: self.word(0xe000ed14)?,
-            vtor: if matches!(core, Core::M3 | Core::M23) {
-                self.word(0xe000ed08)?
-            } else {
-                0
-            },
-            demcr: self.word(0xe000edfc)?,
+            core: self.core_snapshot(reset, core)?,
             flash: controller.capture(self)?,
         })
     }
-
     /// `images` contains complete replacement sectors, in planner order.
     /// A failed call never starts another FLM entry, including UnInit.
     pub fn debug_patch_sectors(
         &mut self,
-        loader: &Loader,
-        plan: &FlashPlan,
+        target: &DebugTarget,
+        settings: &Settings,
         images: &[Segment],
         before: &BTreeMap<u32, Vec<u8>>,
         identity: &[u32; 5],
         preflight: bool,
     ) -> Result<(), String> {
-        use crate::debug_mcu::{designer_checks, identify, loader_part, uid_base};
+        use crate::debug_mcu::identify;
         let part = u16::try_from(identity[0]).map_err(|_| "Invalid debug identity")?;
         let uid = &identity[2..];
-        let f0 = crate::debug_mcu::f0(part);
+        let loader = target.loader();
+        let plan = &target.work(settings, images)?;
+        if part != target.part() || identity[1] != loader.flash.size / 1024 || self.ap != 0 {
+            return Err("Wrong debug target or capacity".into());
+        }
         let cpuid = self.word(0xe000ed00)?;
         let policy = crate::debug_mcu::policy(part).ok_or("Unsupported debug device")?;
-        let core = policy.core;
-        if !crate::debug_mcu::matches_cpu(part, cpuid)
-            || (if f0 {
-                !plan.debug_f0
-            } else {
-                plan.debug_flm_part != Some(loader_part(part))
-            })
-        {
-            return Err("Unreviewed core or loader".into());
+        let core = policy.algorithm.core;
+        if !core.matches(cpuid) {
+            return Err("Wrong debug core".into());
         }
-        let [code_addr, size_addr] = crate::debug_mcu::signature(part);
-        let controller = Controller {
-            kind: policy.controller,
-            size: loader.flash.size,
-        };
+        let [code_addr, size_addr] = policy.signature();
+        let controller = Controller::new(policy.controller, loader.flash.size);
         let density_at_start = self.word(size_addr)?;
         let code_at_start = self.word(code_addr)?;
         let vendor_ok = |arm: &mut Self| -> Result<bool, String> {
-            for &(addr, mask, expected) in designer_checks(part) {
+            for (addr, mask, expected) in policy.designer_checks() {
                 if arm.word(addr)? & mask != expected {
                     return Ok(false);
                 }
             }
             Ok(true)
         };
-        if !vendor_ok(self)? || identify(code_at_start, density_at_start) != Some(part) {
+        if !vendor_ok(self)?
+            || !target.accepts_density(density_at_start)
+            || identify(code_at_start, density_at_start) != Some(part)
+        {
             return Err("Unverified chip designer or identity".into());
         }
         let layout = &plan.layout;
-        if self.ap != 0
-            || (controller.needs_check() && loader.check_range.is_none())
-            || loader.external_flash
-            || loader.fixed.is_some()
-            || loader.pinned.is_some()
-            || loader.erased != 255
-            || layout.ram.start != if f0 { 0x20000100 } else { 0x20000000 }
-            || layout.ram.size > 4096
-            || images.is_empty()
-            || images.len() != plan.sectors.len()
-            || loader.page == 0
-        {
-            return Err("Unsupported debug loader or work area".into());
+        if images.is_empty() || images.len() != plan.sectors.len() {
+            return Err("Expected complete debug sectors".into());
         }
-
         let uninit = loader.uninit.ok_or("FLM lacks UnInit")?;
         for (part, sector) in images.iter().zip(&plan.sectors) {
             if part.region != *sector
@@ -171,7 +93,7 @@ impl Arm<'_> {
         controller.check(&state.flash, plan, loader.flash.start)?;
         let same_chip = |arm: &mut Self| -> Result<bool, String> {
             let density = arm.word(size_addr)?;
-            let base = uid_base(part);
+            let base = policy.uid_base();
             Ok(density == density_at_start
                 && arm.word(code_addr)? == code_at_start
                 && vendor_ok(arm)?
@@ -181,36 +103,8 @@ impl Arm<'_> {
         if !same_chip(self)? {
             return Err("Debug UID changed".into());
         }
-        if (layout.ram.start..layout.ram.end() as u32).contains(&state.vtor) {
-            return Err("Vector table overlaps the FLM work area".into());
-        }
-        let saved = self.patch_registers()?;
-        let cause = self.word(DFSR)?;
-        if core == Core::M23
-            && (saved[13] != saved[17 + ((saved[19] >> 25) & 1) as usize]
-                || saved[13] == 0
-                || saved[13] & 3 != 0
-                || saved[14] >= 0xff000000
-                || matches!(
-                    saved[14],
-                    0xfeff_fffe | 0xfeff_ffff | 0xfefe_fefd | 0xfefe_fffd
-                ))
-            || core != Core::M3 && saved[19] & !0x03000001 != 0
-            || saved[16] & 0x0720fdff != 0x01000000
-            || saved[19] >> 24 & 1 != 0
-            || !matches!(cause, 0 | 1 | 2 | 16)
-            || layout.ram.end() > u64::from(saved[13]) && saved[13] >= layout.ram.start
-        {
-            return Err(
-                "Debug FLM requires privileged Thumb thread mode and a separate stack".into(),
-            );
-        }
-        let ram = layout.ram;
-        let backup = self.read(ram.start, ram.size as usize)?;
-        if self.patch_registers()? != saved
-            || self.word(DFSR)? != cause
-            || self.patch_guard(&reset, core, controller)? != state
-        {
+        let saved = self.save_context(core, layout.ram, &state.core)?;
+        if self.patch_guard(&reset, core, controller)? != state {
             return Err("Debug context changed before upload".into());
         }
         if preflight {
@@ -311,46 +205,14 @@ impl Arm<'_> {
             Ok(())
         })();
         let restore = (|| {
-            let stopped = self.word(DHCSR)?;
-            if stopped & (1 << 17) == 0 {
-                let receipt = self
-                    .wire
-                    .arm_core_halt(self.clock, self.ap)
-                    .map_err(error)?;
-                if receipt.reset_sticky {
-                    reset.set(true);
-                }
-            }
-            if reset.get()
-                || stopped & (1 << 25) != 0
-                || !same_chip(self)?
-                || self.word(DHCSR)? & 0x020e0001 != 0x20001
-                || !core.matches(self.word(0xe000ed00)?)
-            {
-                return Err("Lost halt or reset during debug FLM".into());
-            }
-            // Register writes cannot undo exception entry or an active
-            // exception in the NVIC. Never synthesize a return to thread mode.
-            if self.word(0xe000ed04)? & 0x1ff != 0
-                || self.patch_registers()?[16] & 0x1ff != 0
-                || core.faulted(self)?
-                || !self.patch_halt(&reset)?
-            {
-                return Err("Unsafe exception state during FLM recovery".into());
+            self.require_recovery_halt(core, &reset)?;
+            if !same_chip(self)? || !self.patch_halt(&reset)? {
+                return Err("Target changed during debug FLM recovery".into());
             }
             self.check_device_id(plan)?;
-            let ram_restore = self.write(ram.start, &backup);
-            let mut ops = vec![Reg::Write(20, saved[19])];
-            for i in (0..=14).chain([17, 18, 16, 15]) {
-                ops.push(Reg::Write(i, saved[i as usize]));
-            }
-            let registers = self.regs(&ops).map(|_| ());
-            combine(ram_restore, registers, "Restoring registers")?;
-            if self.read(ram.start, backup.len())? != backup
-                || self.patch_registers()? != saved
-                || self.patch_guard(&reset, core, controller)? != state
-            {
-                return Err("Debug FLM failed to restore RAM, registers or peripherals".into());
+            self.restore_context(saved)?;
+            if self.patch_guard(&reset, core, controller)? != state {
+                return Err("Debug FLM failed to restore peripherals".into());
             }
             // DFSR is write-one-to-clear. Do not report the loader trap as
             // the next application breakpoint. The caller owns the stop.

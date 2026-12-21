@@ -4,6 +4,7 @@ mod cortex_bridge;
 mod cortex_core;
 mod cortex_engine;
 mod cortex_flash;
+pub(crate) use probex_cortex::debug_mcu;
 mod cortex_lifecycle;
 mod cortex_patch;
 mod cortex_program;
@@ -52,7 +53,7 @@ fn plan_thumb_step(input: thumb_step::Stop) -> Option<thumb_step::Step> {
 
 #[tauri::command]
 fn cortex_probe(input: cortex_flash::ProbeInput) -> Option<cortex_flash::ProbeStep> {
-    cortex_flash::probe_step(input.part, input.pages, &input.values)
+    input.step()
 }
 
 #[tauri::command]
