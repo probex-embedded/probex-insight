@@ -2115,11 +2115,12 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     let [debug_id, size] = policy.signature();
     let uid = policy.uid_base();
     let dual = pages > 256;
+    let xl = id == 0x430;
     let sector = matches!(
         policy.controller,
         crate::cortex_flash::mcu::Controller::Sector(_)
     );
-    let code = if sector {
+    let code = if sector || xl {
         0x10000000 | id
     } else if m23 {
         0x19090410
@@ -2130,7 +2131,9 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     } else {
         id
     };
-    let density = if sector {
+    let density = if xl {
+        pages * 2
+    } else if sector {
         (pages * crate::cortex_flash::sector(id) / 1024) << 16
     } else if dual {
         0x600400
@@ -2158,7 +2161,8 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     let mut m = MockState::new(&l);
     m.loader.erase_size = crate::cortex_flash::sector(id);
     if dual {
-        m.flash = vec![1; 1024 * 1024];
+        m.loader.debug_part = Some(id);
+        m.flash = vec![1; (pages * m.loader.erase_size) as usize];
         m.write_ram(0x40022050, &128u32.to_le_bytes());
         m.fail_bank1 = fail;
     } else {
@@ -2186,7 +2190,9 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
         (0x40021000, 3),
         (
             0x4002201c,
-            if name.starts_with("STM32F1") {
+            if xl {
+                0x24
+            } else if name.starts_with("STM32F1") {
                 4
             } else {
                 0x100
@@ -2672,4 +2678,50 @@ fn bank_swap_during_register_restore_stops_before_pc_write() {
     assert_eq!(&m.flash[4..6], &[0, 190]);
     assert_ne!(m.regs[15], FLASH_START + 4);
     assert!(m.halted);
+}
+
+#[test]
+fn stm32_xl_checks_both_banks_before_patching_and_restores_equal_pages() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{execute, Request},
+    };
+    let name = "STM32F103ZG";
+    let split = FLASH_START + 0x80000;
+    let state = Arc::new(Mutex::new(flash_patch_state(false, name)));
+    let run = |restore| {
+        execute(
+            &mut debug_arm(&state),
+            Request {
+                device: name.into(),
+                journal: Journal {
+                    identity: [0x430, 1024, 123, 0, 0],
+                    addresses: vec![split - 2, split],
+                    original: [(split - 2048, vec![1; 2048]), (split, vec![1; 2048])].into(),
+                },
+                restore,
+                preflight: false,
+            },
+        )
+    };
+    let write = |addr, value: u32| state.lock().unwrap().write_ram(addr, &value.to_le_bytes());
+    for (addr, bad, good) in [
+        (0x40022050, 0, 128),
+        (0x4002204c, 1, 0),
+        (0x4002201c, 4, 0x24),
+        (0x40022020, 0x7fffffff, u32::MAX),
+        (0xe0042000, 0x13090430, 0x10000430),
+    ] {
+        write(addr, bad);
+        assert!(run(false).is_err(), "{addr:#x}");
+        assert_eq!(state.lock().unwrap().erase_calls, 0);
+        write(addr, good);
+    }
+    run(false).unwrap();
+    assert_eq!(
+        &state.lock().unwrap().flash[0x7fffe..0x80002],
+        &[0, 190, 0, 190]
+    );
+    run(true).unwrap();
+    assert!(state.lock().unwrap().flash.iter().all(|b| *b == 1));
 }

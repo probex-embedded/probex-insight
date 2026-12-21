@@ -1,4 +1,4 @@
-Flash programming algorithms | batches 05-08
+Flash programming algorithms | batches 05-09
 
 The original Flash loaders are distributed unmodified. Their respective
 licenses and notices follow. ProbeX Insight's source license does not
@@ -1275,3 +1275,311 @@ limitations under the License.
 
 
 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+Batch 09 - ArteryTek AT32 internal Flash algorithms
+Copyright Artery Technology. Unmodified FLM files from the following packs.
+Repository license: https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/LICENSE
+Only the internal program Flash loader is included. The catalog normalizes
+trailing path whitespace and selects AT32F437_448.FLM for AT32F437ZDT7.
+
+09	AT32A403A	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32A403A_DFP.2.1.1.pack	340f98fae2c03c080735b26165ad5696f7698886a154ab0ff8f495ea411869c0	12	1b5d58248d0ae7653c9561c5143f5244655a15e1d489a2720a1835379c8f7ba3
+09	AT32A423	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32A423_DFP.2.0.7.pack	515695c9fb038a34373ad151241b2c4bc7f5eb8099049e5bfb3ac8a38d5568a2	22	66bef56c7b876089588b2c821d25e0c36ba59f8007268abd603d2ecf70607ea3
+09	AT32F011	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F011_DFP.2.0.3.pack	3ad17794eb2337a6ade532c37d863de8d8c290cadfc1eb03d55bbde4a0fe47a5	4	181d8afd4fe30fed53329d79bce00b01291b028b3946dafd531ab2ded1dfd961
+09	AT32F402_405	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F402_405_DFP.2.1.7.pack	4b86f52bd0213790bb01f9947cfd7e4f52e1eae9eab564d929f7509787f16d83	21	842fdac45ff8584512cfaeb292b55046455cfa5d6a98336ecaa41ff71f436015
+09	AT32F403A_407	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F403A_407_DFP.2.2.5.pack	d09305a42d6eb0d1c4a89f8a5c92fc8258293be05223d65f08868fe064d4606b	20	fb052901ee952f2a273ea6f1ad9c4bed54b13bf6e38770c78b01259fc1b3eefb
+09	AT32F403E_407E	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F403E_407E_DFP.2.0.3.pack	ea52fc7e4971f14bdbed04a9465fd05f22e9af842e45513c1838a138f1254c5d	12	236f6ae55e37b04dd239994e1c785e4ddf9e5dfff2a7550422ba4373a89adf20
+09	AT32F403	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F403_DFP.2.1.6.pack	fde98d86369dce937ea938dcfe201711aa008ed9e410bc51135103ec05a4df31	15	fc36d3d365ef6ba1eb90e2ed6554bea6dd6617b8f9d542409ca06e6c946a5aeb
+09	AT32F406_408	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F406_408_DFP.2.0.3.pack	d45662dc779d7a6a7f475f255c2630a177dbd426f5b45818057fb143837f5858	12	ee2405fb4ead49544f2d52a9f6b42edaf4ac3396abc7ef766d5a37a93343201f
+09	AT32F413	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F413_DFP.2.2.0.pack	4a91bee28ae1715a6a4e23b4a63425ee34de4f11f49fcd5edb680c202e74ad07	11	947ee5976287f59714357bb353c54280312121e346a855320bb0da7b57184c6b
+09	AT32F415	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F415_DFP.2.2.0.pack	c219477cf50f76b4f6f282319b2c735632b7b035d626e3daab5679c008d29e30	14	408bc280887bfa8a0627aad8bcd0a522f3e0eb3656b6ec7d32edfa97b9ee328e
+09	AT32F421	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F421_DFP.2.2.1.pack	7a875ba3765d1f7b1dce6c3b342237868c702fb80fab6741b5cd778ef6ffcafe	24	c5b6998c48b526765b6bae7ddd02be6e85db392764d82f17b0a1ccb06c4e9bbe
+09	AT32F422_426	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F422_426_DFP.2.0.3.pack	bade22e3a83668ed4a2c4738d318456861d32b9f4cf4f702a4a2e273bd74cde0	28	04e70836cb1b76c048c9a37ba0dc0f1ee8ec8be1631c3bc033ce4bfa8d118df2
+09	AT32F423	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F423_DFP.2.1.5.pack	da9a54f58e21c73a93a2486c71e247047cc3cb1d63418c53b2ca588d51ac8965	22	b4f43751aea18b5a9f9bedf970053c4f9049a03c7db2b992bd46bfaadddb6eba
+09	AT32F425	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F425_DFP.2.1.7.pack	145ad986e81e0f19a39e77edc0dd57a10ff35c85ce10b63aee05b375a81236bd	16	53c327d731b31fadf38a9526a4d8ce9bacdc921296f56a7a19d35b22fd225518
+09	AT32F435_437	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F435_437_DFP.2.2.9.pack	49164f7bfbca01c4c222c6535a442747d03e294f20905069e501e2a2a4dc1465	62	413b314d91a5c5404102216aaf57cbd796a5c4d044eddde25c190e16c8a93fd0
+09	AT32F45x	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F45x_DFP.2.0.3.pack	5e66e29c2241e44cb510b4a780bff7a1c408e233e2024c1c95222c9e1c675248	26	6b54fcd73029492b6410852704c14ad09e5b0ca196a3c13b1b041ab0625c0644
+09	AT32F490	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F490_DFP.2.0.7.pack	7c69981f2422594004f35b73f18d9eca991436f4ed935c3e8e33f423d048442c	1	eea2687f20124f874dbb0f6444305397978aafe71d21f9fff71c368f5c7b5643
+09	AT32F6221	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32F6221_DFP.2.0.2.pack	6e9a3a529a425d7ab0fb5458c90845d46c669f06dc8bad2ebaa5ecb3af2d6126	14	2430d5477fa478ba5366bbb31baad67fad055ae13ecb0310427b0eb295c583d4
+09	AT32L021	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32L021_DFP.2.0.9.pack	974cec833cf2aa31cdc652ea2cf65921183699823fc161d33c3c017223921425	21	9ec91b1fa843d40ffab817bfa7d607ec7b8a080fc1a9aea04543541be35f13df
+09	AT32M412_416	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32M412_416_DFP.2.0.7.pack	9a77f8f3aa6c29604af9045263186e58cb8a9833c9bf6917681592bd42f93559	20	9869b2abc3f516e84b0fe825b342efb639e58edaaf400734554b40abb7ead4b7
+09	AT32WB415	https://raw.githubusercontent.com/ArteryTek/Open-CMSIS-Pack/b7fafe9d2b195d2e56656a102638d1c2d483ed41/ArteryTek.AT32WB415_DFP.2.1.5.pack	ab0625fe59b64e5b563f7d98a476e826d7c445c1b2154838b75ca028214b0748	1	4b88a9730fede5f4cb9e05f30f4d75442a71c0f0060d50b66fb5d82438ecac35
+
+AT32A403A	Flash/AT32A403A_1024.FLM	95919cc3769f399226a72a17f8aa29658422d51cd08991440fda21a53e01c280	AT32A403A	algorithms/Inventory/dfp/95919cc3769f399226a72a17f8aa29658422d51cd08991440fda21a53e01c280.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32A403A	Flash/AT32A403A_256.FLM	dbbda819dd17c3ce24bdfcf979dea503a6891fac79a57163ba7fac5ee61d7e92	AT32A403A	algorithms/Inventory/dfp/dbbda819dd17c3ce24bdfcf979dea503a6891fac79a57163ba7fac5ee61d7e92.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32A403A	Flash/AT32A403A_512.FLM	3bfc71e16f689a3de388784fc6e56f35cc4bc736d261aad837db6672a1578c40	AT32A403A	algorithms/Inventory/dfp/3bfc71e16f689a3de388784fc6e56f35cc4bc736d261aad837db6672a1578c40.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32A423	Flash/AT32A423_128.FLM	5cd203a0901151c530cb72730dbea27e02290f52fc79a10b4963df605c17e501	AT32A423	algorithms/Inventory/dfp/5cd203a0901151c530cb72730dbea27e02290f52fc79a10b4963df605c17e501.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32A423	Flash/AT32A423_256.FLM	fc17b792c75cdb946619cde5d093eaab5b6fd19041630bdfa189623a656532bd	AT32A423	algorithms/Inventory/dfp/fc17b792c75cdb946619cde5d093eaab5b6fd19041630bdfa189623a656532bd.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32A423	Flash/AT32A423_64.FLM	59880bca5b0d3e044e00ee0a3bb90637ed1cbecb85ae58c3ab9c610cc71e7aab	AT32A423	algorithms/Inventory/dfp/59880bca5b0d3e044e00ee0a3bb90637ed1cbecb85ae58c3ab9c610cc71e7aab.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F011	Flash/AT32F011_64.FLM	d0089ce3b83ef03522a2c646a84a6f6cd98bea4bcfc7058def8f7f011bd46fe7	AT32F011	algorithms/Inventory/dfp/d0089ce3b83ef03522a2c646a84a6f6cd98bea4bcfc7058def8f7f011bd46fe7.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F402_405	Flash/AT32F402_128.FLM	9af9abcf60238a5888280fbbf095119d40a4fd26d4d7d93fa1c1d902d242feff	AT32F402_405	algorithms/Inventory/dfp/9af9abcf60238a5888280fbbf095119d40a4fd26d4d7d93fa1c1d902d242feff.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F402_405	Flash/AT32F402_256.FLM	6279272d729bde687cbbbb7c7405b5fb376c0aa67f5ce7633447448caa4dcc3a	AT32F402_405	algorithms/Inventory/dfp/6279272d729bde687cbbbb7c7405b5fb376c0aa67f5ce7633447448caa4dcc3a.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F402_405	Flash/AT32F405_128.FLM	b925ed6a27ecf1d65fefaa4c1a9cead533f56bc3c6ad4a5c76c71ccd89247fb5	AT32F402_405	algorithms/Inventory/dfp/b925ed6a27ecf1d65fefaa4c1a9cead533f56bc3c6ad4a5c76c71ccd89247fb5.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F402_405	Flash/AT32F405_256.FLM	54902b6657083e35a5984769b49da99eed999f8b09cadf66aec5b035575a0257	AT32F402_405	algorithms/Inventory/dfp/54902b6657083e35a5984769b49da99eed999f8b09cadf66aec5b035575a0257.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403A_407	Flash/AT32F403A_1024.FLM	568847707c6f2881a67f8bbedf0ef08cfb65354b57a3b9cd8d224674b341e6c7	AT32F403A_407	algorithms/Inventory/dfp/568847707c6f2881a67f8bbedf0ef08cfb65354b57a3b9cd8d224674b341e6c7.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403A_407	Flash/AT32F403A_256.FLM	eb426bdb295b9c24867d504586dc034de2ad5a48cfbd72f5d5d57c3754c530d5	AT32F403A_407	algorithms/Inventory/dfp/eb426bdb295b9c24867d504586dc034de2ad5a48cfbd72f5d5d57c3754c530d5.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403A_407	Flash/AT32F403A_512.FLM	95bc48f4d275be86c7bdbd1be0c06b92a6c203094ce5c815e29faff361861393	AT32F403A_407	algorithms/Inventory/dfp/95bc48f4d275be86c7bdbd1be0c06b92a6c203094ce5c815e29faff361861393.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403A_407	Flash/AT32F407_1024.FLM	bbc6459b3beceb5fa0d7dbe3c2312f2e96a6cac29c0006889edb2ec663048f2c	AT32F403A_407	algorithms/Inventory/dfp/bbc6459b3beceb5fa0d7dbe3c2312f2e96a6cac29c0006889edb2ec663048f2c.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403A_407	Flash/AT32F407_256.FLM	69ef564526bffddf680c540269388233793dae60f3571b3bd14c49492990ec03	AT32F403A_407	algorithms/Inventory/dfp/69ef564526bffddf680c540269388233793dae60f3571b3bd14c49492990ec03.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403A_407	Flash/AT32F407_512.FLM	463898449a0a676c398e50b797aa16aebfe7db171ec4bdecb09552b0ff53eb83	AT32F403A_407	algorithms/Inventory/dfp/463898449a0a676c398e50b797aa16aebfe7db171ec4bdecb09552b0ff53eb83.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403E_407E	Flash/AT32F403E_448.FLM	35f2ad4acbca94976c71ae8d59f4ca38998a95460cdc046973bcb9bb19612787	AT32F403E_407E	algorithms/Inventory/dfp/35f2ad4acbca94976c71ae8d59f4ca38998a95460cdc046973bcb9bb19612787.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403E_407E	Flash/AT32F403E_960.FLM	8e68d31b7501ba1afdbf23a2d75ca22faff22617fe8f362b68be038b832c7717	AT32F403E_407E	algorithms/Inventory/dfp/8e68d31b7501ba1afdbf23a2d75ca22faff22617fe8f362b68be038b832c7717.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403E_407E	Flash/AT32F407E_448.FLM	248d0b2a3dd3bc3809eada7ed6a66fae4fc348507f9ffcec33c29ea619d9198a	AT32F403E_407E	algorithms/Inventory/dfp/248d0b2a3dd3bc3809eada7ed6a66fae4fc348507f9ffcec33c29ea619d9198a.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403E_407E	Flash/AT32F407E_960.FLM	57ce6e155a3fb92356378f4fe2ad37d817e4c34ff377ff9e2242e7525f1c1e80	AT32F403E_407E	algorithms/Inventory/dfp/57ce6e155a3fb92356378f4fe2ad37d817e4c34ff377ff9e2242e7525f1c1e80.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403	Flash/AT32F403_1024.FLM	085813e800482e7d3d1f6d95630fe3972beb518aea3c4398708815c01fced937	AT32F403	algorithms/Inventory/dfp/085813e800482e7d3d1f6d95630fe3972beb518aea3c4398708815c01fced937.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403	Flash/AT32F403_256.FLM	ac082407f9bc1854ccec20545a6bc627102cde422e9a8a8cd9a2922a5802b8e6	AT32F403	algorithms/Inventory/dfp/ac082407f9bc1854ccec20545a6bc627102cde422e9a8a8cd9a2922a5802b8e6.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F403	Flash/AT32F403_512.FLM	6bf51f48178373e43ee15f04260784f7009c62620666c696a84b7ade66df5db9	AT32F403	algorithms/Inventory/dfp/6bf51f48178373e43ee15f04260784f7009c62620666c696a84b7ade66df5db9.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F406_408	Flash/AT32F406_256.FLM	5346c111dad3a454597a1e8bc051fd0fe0aaa3408bc5502ba68f9d2fac9bd8b5	AT32F406_408	algorithms/Inventory/dfp/5346c111dad3a454597a1e8bc051fd0fe0aaa3408bc5502ba68f9d2fac9bd8b5.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F406_408	Flash/AT32F406_512.FLM	bc1918c0a26136d9b5be0ecc16906bcf226371a6cabea57523ed283aae5ce8b0	AT32F406_408	algorithms/Inventory/dfp/bc1918c0a26136d9b5be0ecc16906bcf226371a6cabea57523ed283aae5ce8b0.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F406_408	Flash/AT32F408_256.FLM	ab96404ad594ae16a13f85d01c2cadf450d11deaeb5e0738ba3e3a28ea12a7e4	AT32F406_408	algorithms/Inventory/dfp/ab96404ad594ae16a13f85d01c2cadf450d11deaeb5e0738ba3e3a28ea12a7e4.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F406_408	Flash/AT32F408_512.FLM	c031911c8d1c52ab73dd728331cd030c52352b3171c49768be0f6f312772c971	AT32F406_408	algorithms/Inventory/dfp/c031911c8d1c52ab73dd728331cd030c52352b3171c49768be0f6f312772c971.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F413	Flash/AT32F413_128.FLM	d4fb11524a98568c99577d0b9125f4bf818ad3d1507b8e0906b0d8b93459e1d3	AT32F413	algorithms/Inventory/dfp/d4fb11524a98568c99577d0b9125f4bf818ad3d1507b8e0906b0d8b93459e1d3.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F413	Flash/AT32F413_256.FLM	a5cd62179b55b8c0de52a69887399cf0c938a90fb5fc38ea3d3b499bcc6971a3	AT32F413	algorithms/Inventory/dfp/a5cd62179b55b8c0de52a69887399cf0c938a90fb5fc38ea3d3b499bcc6971a3.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F413	Flash/AT32F413_64.FLM	195182efbb17cf96b3230a5506d2e347a27e6dc0c39db918f0d902afd1e0d1e7	AT32F413	algorithms/Inventory/dfp/195182efbb17cf96b3230a5506d2e347a27e6dc0c39db918f0d902afd1e0d1e7.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F415	Flash/AT32F415_128.FLM	c2b29cacf45a4c1df13d2f1b90adb4759f1b2945d639ee0fcb793d2d4f820c9f	AT32F415	algorithms/Inventory/dfp/c2b29cacf45a4c1df13d2f1b90adb4759f1b2945d639ee0fcb793d2d4f820c9f.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F415	Flash/AT32F415_256.FLM	21aeca620f3ed5465e67a9c3459fbf46c7058b57b9c5250a298c764b53cb72a1	AT32F415	algorithms/Inventory/dfp/21aeca620f3ed5465e67a9c3459fbf46c7058b57b9c5250a298c764b53cb72a1.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F415	Flash/AT32F415_64.FLM	ad7b6ca1d4911543fbca643baa1d158611cbea71b9462809ee9262a024bf202d	AT32F415	algorithms/Inventory/dfp/ad7b6ca1d4911543fbca643baa1d158611cbea71b9462809ee9262a024bf202d.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F421	Flash/AT32F4212_64.FLM	32fa563d82daa877cf466c6471bf88697a44e422703d601f43f210301a970645	AT32F421	algorithms/Inventory/dfp/32fa563d82daa877cf466c6471bf88697a44e422703d601f43f210301a970645.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F421	Flash/AT32F421_16.FLM	0dd8d504116f945aa2eaa3b982637bdb6564df91222377c2021a8865460d995c	AT32F421	algorithms/Inventory/dfp/0dd8d504116f945aa2eaa3b982637bdb6564df91222377c2021a8865460d995c.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F421	Flash/AT32F421_32.FLM	30b3689676b8bf953204bf4bb69235106629308c7a5681e5349754b3e6fc7223	AT32F421	algorithms/Inventory/dfp/30b3689676b8bf953204bf4bb69235106629308c7a5681e5349754b3e6fc7223.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F421	Flash/AT32F421_64.FLM	4813270eb71fffdac9cce4d7b271463c235009f0d1d5c5ad74a37bda97a3fdec	AT32F421	algorithms/Inventory/dfp/4813270eb71fffdac9cce4d7b271463c235009f0d1d5c5ad74a37bda97a3fdec.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F422_426	Flash/AT32F422_128.FLM	4dfe26705581976b8a826651bd11cb4c154b5d13c86d45898c98baee66d633f1	AT32F422_426	algorithms/Inventory/dfp/4dfe26705581976b8a826651bd11cb4c154b5d13c86d45898c98baee66d633f1.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F422_426	Flash/AT32F422_64.FLM	21ec108a812ab7133c54d6a9c94d668bbd7f5eaa146a9c8c33ba342618473190	AT32F422_426	algorithms/Inventory/dfp/21ec108a812ab7133c54d6a9c94d668bbd7f5eaa146a9c8c33ba342618473190.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F422_426	Flash/AT32F426_128.FLM	927d1a20bd11c57bc8d90aa52899b1e368d0f62ffc81bd1d1761df60a2a60957	AT32F422_426	algorithms/Inventory/dfp/927d1a20bd11c57bc8d90aa52899b1e368d0f62ffc81bd1d1761df60a2a60957.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F422_426	Flash/AT32F426_64.FLM	c9c1bc61c5eb73790e235a4feacc2a608a33273f96c71071e185d5346ef509a6	AT32F422_426	algorithms/Inventory/dfp/c9c1bc61c5eb73790e235a4feacc2a608a33273f96c71071e185d5346ef509a6.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F423	Flash/AT32F423_128.FLM	a975a6901f0e1520414cb9afe239025807dcbb28be12e278ee4f7738a1c43aee	AT32F423	algorithms/Inventory/dfp/a975a6901f0e1520414cb9afe239025807dcbb28be12e278ee4f7738a1c43aee.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F423	Flash/AT32F423_256.FLM	57dca8385e69534ccf3c0e46439344a003a337d155d34a2d6670760add493306	AT32F423	algorithms/Inventory/dfp/57dca8385e69534ccf3c0e46439344a003a337d155d34a2d6670760add493306.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F423	Flash/AT32F423_64.FLM	b12bc1155e651cb25f2e135c9808a7c481e2ec5e3c303e25d6e04f945894a179	AT32F423	algorithms/Inventory/dfp/b12bc1155e651cb25f2e135c9808a7c481e2ec5e3c303e25d6e04f945894a179.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F425	Flash/AT32F425_32.FLM	f1082cf75787c07b2e6fb4374d324e68098d215835da30917efda8db75d520ef	AT32F425	algorithms/Inventory/dfp/f1082cf75787c07b2e6fb4374d324e68098d215835da30917efda8db75d520ef.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F425	Flash/AT32F425_64.FLM	e5ceaabd481ae41ce776be53f2c9ffbb0da8983bf50fabf2588228b4bd563185	AT32F425	algorithms/Inventory/dfp/e5ceaabd481ae41ce776be53f2c9ffbb0da8983bf50fabf2588228b4bd563185.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F435_1024.FLM	511de58f2fb5eebc10a2827531c5bf4b7cf6e58f2c0508ca32d590b8a7234343	AT32F435_437	algorithms/Inventory/dfp/511de58f2fb5eebc10a2827531c5bf4b7cf6e58f2c0508ca32d590b8a7234343.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F435_1984.FLM	ba6c1f303e8ab4399cdfb5c7d23c2deb6ffdd663cfeab51decd7bda5d0546ac4	AT32F435_437	algorithms/Inventory/dfp/ba6c1f303e8ab4399cdfb5c7d23c2deb6ffdd663cfeab51decd7bda5d0546ac4.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F435_256.FLM	0b385b8afaf7d75f8fa001f94be50c77582c150185405b96aa2f33dd222c2d94	AT32F435_437	algorithms/Inventory/dfp/0b385b8afaf7d75f8fa001f94be50c77582c150185405b96aa2f33dd222c2d94.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F435_4032.FLM	d8adf41a74a1c14151f9a6679aa74ea8252e84b7b7254af73dbd602545651d6d	AT32F435_437	algorithms/Inventory/dfp/d8adf41a74a1c14151f9a6679aa74ea8252e84b7b7254af73dbd602545651d6d.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F435_448.FLM	2952062f66a4cc211e638a2bf2325b08ad423ca906e64259715672996b3243b4	AT32F435_437	algorithms/Inventory/dfp/2952062f66a4cc211e638a2bf2325b08ad423ca906e64259715672996b3243b4.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F435_960.FLM	56ce703757f1eec7668be6a7460d459093ddf2ef0f46a61898b88cbbb5a3c06d	AT32F435_437	algorithms/Inventory/dfp/56ce703757f1eec7668be6a7460d459093ddf2ef0f46a61898b88cbbb5a3c06d.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F437_1024.FLM	7981e5cc9b84ebce642b9961f0e9503b4bf442bdb02ec827831d2dd5ad56201f	AT32F435_437	algorithms/Inventory/dfp/7981e5cc9b84ebce642b9961f0e9503b4bf442bdb02ec827831d2dd5ad56201f.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F437_1984.FLM	3959246932afbd6e4779fc75f3bd4658e8c3854e94762b0d9e69565cff474829	AT32F435_437	algorithms/Inventory/dfp/3959246932afbd6e4779fc75f3bd4658e8c3854e94762b0d9e69565cff474829.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F437_256.FLM	bf663c1005852dfd1f5938c12c9a7d75e54e2eac72beef06c1f8c48f13e9f7ae	AT32F435_437	algorithms/Inventory/dfp/bf663c1005852dfd1f5938c12c9a7d75e54e2eac72beef06c1f8c48f13e9f7ae.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F437_4032.FLM	586993fddc6f11ccc5aa775ac16a02837d513803026fa117ae2caa151887fb4b	AT32F435_437	algorithms/Inventory/dfp/586993fddc6f11ccc5aa775ac16a02837d513803026fa117ae2caa151887fb4b.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F437_448.FLM	a82d7fbabcc0a2484c64ecf935dd78b05b352e6015e914164266b542bf7f5467	AT32F435_437	algorithms/Inventory/dfp/a82d7fbabcc0a2484c64ecf935dd78b05b352e6015e914164266b542bf7f5467.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F435_437	Flash/AT32F437_960.FLM	32213a8d351e1238a5b2447ac792786db92d7800575956566d727cc4769d2315	AT32F435_437	algorithms/Inventory/dfp/32213a8d351e1238a5b2447ac792786db92d7800575956566d727cc4769d2315.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F45x	Flash/AT32F455_256.FLM	06ad12a31c09b4fc60a41653d8c048a9f71e7982dbbe3c5fceed5251ad8a00dc	AT32F45x	algorithms/Inventory/dfp/06ad12a31c09b4fc60a41653d8c048a9f71e7982dbbe3c5fceed5251ad8a00dc.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F45x	Flash/AT32F455_512.FLM	c56ba1c2bbe9f1fc11f411110e797a1c57d312d6c8670e74c0f81d08df9790a0	AT32F45x	algorithms/Inventory/dfp/c56ba1c2bbe9f1fc11f411110e797a1c57d312d6c8670e74c0f81d08df9790a0.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F45x	Flash/AT32F456_256.FLM	b49b87834e14044a00284ca19e0901a5a4790dbb0e75be51a6e8d3a05d3a16c5	AT32F45x	algorithms/Inventory/dfp/b49b87834e14044a00284ca19e0901a5a4790dbb0e75be51a6e8d3a05d3a16c5.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F45x	Flash/AT32F456_512.FLM	034ea6d7a079cf2ee9495c229f073a9a4520a6933e84189735741f0db496db16	AT32F45x	algorithms/Inventory/dfp/034ea6d7a079cf2ee9495c229f073a9a4520a6933e84189735741f0db496db16.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F45x	Flash/AT32F457_256.FLM	c5ee98f8442e8ae4b3ab508e912208998fd03bc6d9c7b76bcd508badad9358aa	AT32F45x	algorithms/Inventory/dfp/c5ee98f8442e8ae4b3ab508e912208998fd03bc6d9c7b76bcd508badad9358aa.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F45x	Flash/AT32F457_512.FLM	273a5974495be0726647bb13140df9f77f583a1c8777c7847b30c13a6ff86380	AT32F45x	algorithms/Inventory/dfp/273a5974495be0726647bb13140df9f77f583a1c8777c7847b30c13a6ff86380.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F490	Flash/AT32F490_256.FLM	caa2b41b7d31cae8e56692f135ac13c35a292c088c2c46ebc2ac03868d2995a1	AT32F490	algorithms/Inventory/dfp/caa2b41b7d31cae8e56692f135ac13c35a292c088c2c46ebc2ac03868d2995a1.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F6221	Flash/AT32F6221_128.FLM	c1c5c29e396fcbf33ac25e3e9258f67e856beb8b8b7cedd345b00072a6a0e472	AT32F6221	algorithms/Inventory/dfp/c1c5c29e396fcbf33ac25e3e9258f67e856beb8b8b7cedd345b00072a6a0e472.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32F6221	Flash/AT32F6221_64.FLM	7b189dd95a74bf8f7aecabe2d543e2782f1565350b4faafee862af4f1864e3a4	AT32F6221	algorithms/Inventory/dfp/7b189dd95a74bf8f7aecabe2d543e2782f1565350b4faafee862af4f1864e3a4.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32L021	Flash/AT32L021_16.FLM	9387e992b86700399f041696b9a0afe5bd1bd3e5dd1d3bee2f327502f8589c4a	AT32L021	algorithms/Inventory/dfp/9387e992b86700399f041696b9a0afe5bd1bd3e5dd1d3bee2f327502f8589c4a.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32L021	Flash/AT32L021_32.FLM	9c9ee4a8a2dbb5b9a1eb7c8500004f87c4c26dbd4e89ca5cf03aaa12c52ad8c8	AT32L021	algorithms/Inventory/dfp/9c9ee4a8a2dbb5b9a1eb7c8500004f87c4c26dbd4e89ca5cf03aaa12c52ad8c8.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32L021	Flash/AT32L021_64.FLM	1fe3e84a96b9a67386d9fd42bb765df9cf9678f5cb1468ef7868248ecbaf8c7c	AT32L021	algorithms/Inventory/dfp/1fe3e84a96b9a67386d9fd42bb765df9cf9678f5cb1468ef7868248ecbaf8c7c.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32M412_416	Flash/AT32M412_128.FLM	cbff7bd07e7fb84f22ad302c65c421bf6368c274a1b2c1ab96b098b23ac04d1f	AT32M412_416	algorithms/Inventory/dfp/cbff7bd07e7fb84f22ad302c65c421bf6368c274a1b2c1ab96b098b23ac04d1f.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32M412_416	Flash/AT32M412_64.FLM	bebbecfb3c7d13d5d10cfd0415996639a23a63dd2ec6f2b157e25599dce6e044	AT32M412_416	algorithms/Inventory/dfp/bebbecfb3c7d13d5d10cfd0415996639a23a63dd2ec6f2b157e25599dce6e044.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32M412_416	Flash/AT32M416_128.FLM	3fa274d92319ef438c8598aac8931890d8d9fbceb8664c0b19d90c016c05613c	AT32M412_416	algorithms/Inventory/dfp/3fa274d92319ef438c8598aac8931890d8d9fbceb8664c0b19d90c016c05613c.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32M412_416	Flash/AT32M416_64.FLM	eefbc1c75b1be0673fb05b5ad16f7b1906f94ad85df8b89b222d6afb761cdb9d	AT32M412_416	algorithms/Inventory/dfp/eefbc1c75b1be0673fb05b5ad16f7b1906f94ad85df8b89b222d6afb761cdb9d.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+AT32WB415	Flash/AT32WB415_256.FLM	9f6f7844684bdb3b2d514843f3658e7afb563b26b4606b10cb49c4b442968c6f	AT32WB415	algorithms/Inventory/dfp/9f6f7844684bdb3b2d514843f3658e7afb563b26b4606b10cb49c4b442968c6f.flm	ArteryTek/Open-CMSIS-Pack LICENSE (Apache-2.0)
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.

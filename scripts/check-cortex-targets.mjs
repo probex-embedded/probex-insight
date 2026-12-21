@@ -16,7 +16,7 @@ async function check({js, reload}) {
     assert(await js(`const b=document.querySelector('[data-target-model]');if(!b||b.disabled)return false;
       b.click();return true`));
     await wait('Cortex-M selector', async () => await js('return !!document.querySelector("input[placeholder=TARGETSEL]")') || await click('Cortex-M / DFP'));
-    await wait('6,814 built-in targets', () => js('return [...document.querySelectorAll("[data-target-dialog]")].some(e=>e.textContent.includes("6814"))'));
+    await wait('7,192 built-in targets', () => js('return [...document.querySelectorAll("[data-target-dialog]")].some(e=>e.textContent.includes("7192"))'));
   }
   async function search(value) {
     await js(`const el=document.querySelector('[data-target-dialog] input[placeholder*="Cortex-M"]');
@@ -34,8 +34,8 @@ async function check({js, reload}) {
     await wait('open primary picker', () => js(`const b=document.querySelector('[data-target-model]');
       if (!b || b.disabled) return false; b.click();return true`));
     await wait('chip tab', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
-      .find(b=>/^(芯片|Chip).*6884/.test(b.innerText)); b?.click(); return !!b;`));
-    await wait('21 vendors',()=>js(`return document.querySelectorAll('[data-target-col=vendor] button').length===21`));
+      .find(b=>/^(芯片|Chip).*7262/.test(b.innerText)); b?.click(); return !!b;`));
+    await wait('22 vendors',()=>js(`return document.querySelectorAll('[data-target-col=vendor] button').length===22`));
     await js(`const el=document.querySelector('[data-target-search]');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,arguments[0]);
       el.dispatchEvent(new Event('input',{bubbles:true}));`, query);
@@ -50,7 +50,7 @@ async function check({js, reload}) {
   await wait('primary automatic Flash routing',async()=>await click('Auto by address') || await click('按地址自动选择'));
   const fromNxp = await selected('MKE14Z128VLH7');
   assert.match(fromNxp,/:flash-auto$/);
-  console.log('PASS primary selector 21 vendors, 6884 chip entries, CM4 AP3 and NXP automatic Flash');
+  console.log('PASS primary selector 22 vendors, 7262 chip entries, CM4 AP3 and NXP automatic Flash');
   await open();
   await search('STM32H7P4IGK6');
   await wait('H7P4 1 MiB', () => click('STM32H7P4IGK6'));
@@ -149,9 +149,9 @@ async function check({js, reload}) {
   async function boardList() {
     await wait('board selector', () => js(`const b=document.querySelector('[data-target-model]');
       if (!b || b.disabled) return false; b.click();return true;`));
-    await wait('384 boards', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
-      .find(b=>/^(开发板|Board).*384/.test(b.innerText)); b?.click();return !!b;`));
-    await wait('board vendors', () => js('return document.querySelectorAll("[data-target-col=vendor] button").length===4'));
+    await wait('571 boards', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
+      .find(b=>/^(开发板|Board).*571/.test(b.innerText)); b?.click();return !!b;`));
+    await wait('board vendors', () => js('return document.querySelectorAll("[data-target-col=vendor] button").length===14'));
   }
   async function board(name, core, expected) {
     await boardList();
@@ -166,13 +166,16 @@ async function check({js, reload}) {
   for (const [name, core, expected, suffix] of [
     ['STM32H747I-DISCO','CM4','AP3',/:CM4:3:disabled:board-/],
     ['STM32H747I-DISCO','CM7','AP0',/:CM7:0:disabled:board-/],
+    ['AT-START-F421','','AP0',/AT32F421C8T7.*:flash-8000000:AT32F421_64\.FLM$/],
+    ['FRDM-KL25Z','','AP0',/MKL25Z128xxx4.*:flash-0:Main%20Flash$/],
+    ['Blue Pill F103C8','','AP0',/STM32F103C8.*:flash-8000000:/],
     ['GD32450Z-EVAL','','3 MiB',/GD32F450ZK.*:flash-8000000:Main%20Flash$/],
     ['MIMXRT1060-EVKB','','8 MiB',/:MIMXRT106x_QSPI_4KB_SEC$/],
     ['MIMXRT1060-EVKC','','16 MiB',/:MIMXRT106x_16MB_QSPI_4KB_SEC$/],
   ]) {
     await board(name, core, expected);
     const id = await selected(name);
-    assert(id.includes(':board-'+name+':'));
+    assert(id.includes(':board-'+encodeURIComponent(name)+':'));
     assert.match(id,suffix);
     boardIds.push(id);
   }

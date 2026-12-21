@@ -237,8 +237,8 @@ mod tests {
                 assert!(!target.accepts_loader(&changed));
             }
         }
-        assert_eq!(counts.len(), 14);
-        assert_eq!(counts.values().sum::<usize>(), 1000);
+        assert_eq!(counts.len(), 15);
+        assert_eq!(counts.values().sum::<usize>(), 1012);
     }
     #[test]
     fn audit_debug_loaders() {
@@ -251,11 +251,13 @@ mod tests {
         for d in &catalog.devices {
             if d.name.starts_with("AT32") {
                 at32 += 1;
-                assert!(
-                    d.banks.iter().all(|b| catalog.loader(b).is_err()),
-                    "Review {}",
-                    d.name
-                );
+                assert_eq!(d.banks.len(), 1);
+                let bank = &d.banks[0];
+                let l = catalog.loader(bank).unwrap();
+                assert_eq!(bank.start, 0x08000000);
+                assert_eq!(l.flash.start, bank.start);
+                assert_eq!(Some(l.flash.size), bank.size, "{}", d.name);
+                assert!(descriptor(&catalog, d, bank).is_none());
             }
             let mut counted = false;
             for b in &d.banks {
@@ -379,7 +381,9 @@ mod tests {
                         assert_eq!(b.size, Some(count * unit));
                         assert_eq!(
                             digest,
-                            if unit == 1024 {
+                            if id == 0x430 {
+                                "74cba110d96b44e78e3791b388e0ebb415b9395cd89fb40e7572b0340dbf9047"
+                            } else if unit == 1024 {
                                 "794e6dc752fc8359aea8066f5d490224627de31c784963ff35021954adedbb6e"
                             } else {
                                 "7c9f3e75c9b67912cbad9afb90f1eb010ce75c2161b2daaee90a5ea24e1cbb37"
@@ -400,7 +404,7 @@ mod tests {
                         }
                         "debug-flm"
                     } else {
-                        "capacity-or-xl"
+                        "small-workspace"
                     }
                 } else if DebugTarget::resolve(&catalog, d, b).is_some() {
                     "debug-sector"
@@ -447,12 +451,12 @@ mod tests {
         assert_eq!(rows.iter().filter(|r| r.ends_with("debug-e23")).count(), 15);
         assert_eq!(at32, 378);
         assert_eq!(gd_groups, [22, 78, 21]);
-        assert_eq!(devices, 6814);
-        assert_eq!(unique.len(), 358);
-        assert_eq!(rows.len(), 7707);
+        assert_eq!(devices, 7192);
+        assert_eq!(unique.len(), 385);
+        assert_eq!(rows.len(), 8085);
         assert_eq!(
             rows.iter().filter(|r| r.ends_with("debug-flm")).count(),
-            194
+            206
         );
         rows.sort();
         if let Some(path) = std::env::var_os("PROBEX_PATCH_AUDIT") {

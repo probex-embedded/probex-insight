@@ -737,6 +737,7 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
       { name: 'STM32F103C8', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x410, code: 0x10010410, density: 0xffff0040, uid: 0x1ffff7e8 },
       { name: 'GD32F130C8', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x2410, code: 0x13030410, density: 0x80040, uid: 0x1ffff7ac },
       { name: 'STM32F030C8', core: 'Cortex-M0', cpuid: 0x410cc200, part: 0x440, code: 0x10010440, density: 0xffff0040, uid: 0x1ffff7ac },
+      { name: 'STM32F103ZG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x430, code: 0x10000430, density: 0xffff0400, uid: 0x1ffff7e8 },
       { name: 'GD32F103ZG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x1430, code: 0x13090430, density: 0x600400, uid: 0x1ffff7e8 },
     ];
     for (const { name, core, cpuid, part, code, density, uid } of targets) {
@@ -761,7 +762,7 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
               start: base,
               size: kib * 1024,
               debugPatch: { part, regions: split ? [[0, unit], [65536, 65536], [131072, 131072],
-                [1048576, unit], [1114112, 65536], [1179648, 131072]] : sector ? [[0, unit], [4 * unit, 4 * unit], [8 * unit, 8 * unit]] : dual ? [[0, 2048], [524288, 4096]] : [[0, 1024]] },
+                [1048576, unit], [1114112, 65536], [1179648, 131072]] : sector ? [[0, unit], [4 * unit, 4 * unit], [8 * unit, 8 * unit]] : part === 0x430 ? [[0, 2048]] : dual ? [[0, 2048], [524288, 4096]] : [[0, 1024]] },
               securityStates: ['disabled'],
             },
           ],
@@ -774,7 +775,7 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
       const first = split ? base + 0xe0000 : sector ? base + 8 * unit : dual ? base + 0x7f800 : base;
       const second = base + (split ? 0x100000 : 0x80000);
       const page = new Uint8Array(sector ? 8 * unit : dual ? 2048 : 1024).fill(1);
-      const bank1 = new Uint8Array(split ? unit : 4096).fill(1);
+      const bank1 = new Uint8Array(split ? unit : part === 0x430 ? 2048 : 4096).fill(1);
       const regs = new Map([
         [0xe000ed00, cpuid],
         [0xe000edf0, 0x30001],

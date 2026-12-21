@@ -1331,10 +1331,12 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
         ("GD32E230C8", 0x3410),
         ("STM32F030C8", 0x440),
         ("GD32F103ZG", 0x1430),
+        ("STM32F103ZG", 0x430),
     ] {
-        let dual = part == 0x1430;
+        let dual = matches!(part, 0x1430 | 0x430);
         let points = match part {
             0x419 => [0x080ffffc, 0x08100000],
+            0x430 => [0x0807fffc, 0x080807fc],
             0x1430 => [0x0807fffc, 0x08080ffc],
             _ => [0x08000004, 0x08000404],
         };
@@ -1400,7 +1402,10 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
                     let backup: serde_json::Value =
                         serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
                     for (addr, n) in if dual {
-                        [(0x0807f800u32, 2048), (0x08080000, 4096)]
+                        [
+                            (0x0807f800u32, 2048),
+                            (0x08080000, if part == 0x430 { 2048 } else { 4096 }),
+                        ]
                     } else {
                         [(0x080e0000, 131072), (0x08100000, 16384)]
                     } {
@@ -1467,5 +1472,5 @@ fn rsp_accepts_exactly_the_advertised_flash_geometry() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 1000);
+    assert_eq!(checked, 1012);
 }

@@ -3,6 +3,7 @@
   "controllers": [
     {"name": "f0", "clockRequired": 3, "checkWindowWatchdog": true, "optionsRequired": 256, "optionsForbidden": 7, "protection": "implemented", "secondBank": 0, "recovery": "stop", "driver": "page"},
     {"name": "f1", "clockRequired": 3, "checkWindowWatchdog": true, "optionsRequired": 4, "optionsForbidden": 3, "protection": "rangeCheck", "secondBank": 0, "recovery": "stop", "driver": "page"},
+    {"name": "f1-xl", "clockRequired": 3, "checkWindowWatchdog": true, "optionsRequired": 36, "optionsForbidden": 3, "protection": "rangeCheck", "secondBank": 524288, "recovery": "stop", "driver": "page"},
     {"name": "gd-main", "clockRequired": 0, "optionsRequired": 0, "optionsForbidden": 3, "protection": "all", "secondBank": 0, "recovery": "stop", "driver": "page"},
     {"name": "gd-banked", "clockRequired": 0, "optionsRequired": 0, "optionsForbidden": 3, "protection": "all", "secondBank": 524288, "recovery": "stop", "driver": "page"},
     {"name": "gd-value", "clockRequired": 0, "optionsRequired": 0, "optionsForbidden": 7, "protection": "all", "secondBank": 0, "recovery": "stop", "driver": "page"},
@@ -32,6 +33,7 @@
     {"name": "f0-2048", "loaderPrefix": "STM32F0xx_DFP/STM32F0xx_", "controller": "f0", "core": "M0", "regions": [[0, 2048]], "fingerprint": "9aaae1c00162accaa9ffcbdc383b9fe6a1aa82704ca4a47eda5fe7f25f43855f", "substitute": "f0-2048", "workspace": [256, 1792, 512]},
     {"name": "f1-1024", "controller": "f1", "core": "M3", "regions": [[0, 1024]], "fingerprint": "8dd8850ca93efde3299fbe62346726c645a1bcf92a11db94aa61e8a81d0499dc"},
     {"name": "f1-2048", "controller": "f1", "core": "M3", "regions": [[0, 2048]], "fingerprint": "f0124f2bbcacc1cbeaf5b8ee8a3849bd02d29581515eab29b20658246e6a7583"},
+    {"name": "f1-xl", "controller": "f1-xl", "core": "M3", "regions": [[0, 2048]], "fingerprint": "c2d13f06f1fdeaf5897f187e0b3e9d553fe191febe0bd540ce49addc6da0edcc"},
     {"name": "gd-medium", "controller": "gd-main", "core": "M3", "regions": [[0, 1024]], "fingerprint": "7edfffa5a3d9d1804d595248b1d6304ea6991552a1e04b091b2e1c569e9b2e43"},
     {"name": "gd-high", "controller": "gd-banked", "core": "M3", "regions": [[0, 2048], [524288, 4096]], "fingerprint": "dd47ca1bf7e5c1a5f865dc19f5f5488dc15e983e435a1743bd9dbece8d12f26c"},
     {"name": "gd-value", "controller": "gd-value", "core": "M3", "regions": [[0, 1024]], "fingerprint": "34c28954c2d7097c30562db49ea628ce962632318325638d7e5c6ef40c0e5917"},
@@ -53,6 +55,7 @@
     {"part": "0x410", "algorithm": "f1-1024", "code": "0x410", "mask": "0xfff", "variants": [{"prefixes": ["STM32F101", "STM32F102", "STM32F103"], "kib": [[64, 0], [128, 0]]}], "identity": "st-main", "source": "stm32F1"},
     {"part": "0x420", "algorithm": "f1-1024", "code": "0x420", "mask": "0xfff", "variants": [{"prefixes": ["STM32F100"], "kib": [[32, 0], [64, 0], [128, 0]]}], "identity": "st-main", "source": "stm32F1"},
     {"part": "0x414", "algorithm": "f1-2048", "code": "0x414", "mask": "0xfff", "variants": [{"prefixes": ["STM32F101", "STM32F103"], "kib": [[256, 0], [384, 0], [512, 0]]}], "identity": "st-main", "source": "stm32F1"},
+    {"part": "0x430", "algorithm": "f1-xl", "code": "0x430", "mask": "0xfff", "variants": [{"prefixes": ["STM32F101", "STM32F103"], "kib": [[768, 0], [1024, 0]]}], "identity": "st-main", "source": "stm32F1", "requireRevision": true},
     {"part": "0x418", "algorithm": "f1-2048", "code": "0x418", "mask": "0xfff", "variants": [{"prefixes": ["STM32F105", "STM32F107"], "kib": [[64, 0], [128, 0], [256, 0]]}], "identity": "st-main", "source": "stm32F1"},
     {"part": "0x428", "algorithm": "f1-2048", "code": "0x428", "mask": "0xfff", "variants": [{"prefixes": ["STM32F100"], "kib": [[256, 0], [384, 0], [512, 0]]}], "identity": "st-main", "source": "stm32F1"},
     {"part": "0x1410", "algorithm": "gd-medium", "code": "0x13030410", "mask": "0xffffffff", "variants": [{"prefixes": ["GD32F101"], "kib": [[64, 10], [128, 16]]}, {"prefixes": ["GD32F103"], "kib": [[16, 6], [32, 10], [64, 20], [128, 20]]}], "identity": "gd-main", "source": "gd32Main"},

@@ -19,6 +19,9 @@ CODE, BUFFER = RAM + 0x900, RAM + 0x400
 
 def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None):
     path = ASSETS / f"ProbeX-STM32F1-{unit // 1024}K.FLM"
+    xl = not gd and kib > 512
+    if xl:
+        path = ASSETS / "ProbeX-STM32F1-XL.FLM"
     if gd:
         path = ASSETS.parent / "gd32-main-flash" / f"ProbeX-{gd}.FLM"
     if f0:
@@ -46,7 +49,7 @@ def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None):
     if e23:
         regs[CTRL] = 0x8001
         regs[CTRL + 20] = FLASH + 1024
-    dual = gd == "GD32F10x" and kib > 512
+    dual = xl or gd == "GD32F10x" and kib > 512
     if dual:
         regs[CTRL + 0x50] = 128
         regs[CTRL + 0x4c] = 0
@@ -110,7 +113,7 @@ def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None):
         assert result == expect, (name, result, expect)
 
     target = FLASH + (512 if first_bank else kib) * 1024 - unit
-    if dual:
+    if dual and not xl:
         assert unit == (2048 if first_bank else 4096)
         # Validate the 2 KiB half-sector at the start of Bank1 is refused.
         call("EraseSector", FLASH + 0x80800, expect=1)
@@ -177,6 +180,9 @@ if __name__ == "__main__":
         check(1024, size, f0=True)
     for size in (64, 128, 256):
         check(2048, size, f0=True)
+    for size in (768,1024):
+        for first in (False, True):
+            check(2048, size, first_bank=first)
     for size in (32, 64, 128):
         check(1024, size)
     for size in (64, 128, 256, 384, 512):

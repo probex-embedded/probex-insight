@@ -83,7 +83,7 @@ See [docs/targets.md](docs/targets.md) for the supported SoC list, capability ma
 | Feature | Browser WebUSB | Desktop |
 | --- | --- | --- |
 | Connection and debugging | Requires WebUSB, a secure context and device permission. Run control, registers and memory depend on the target | Native USB discovery, session management and native step capture |
-| Cortex-M Flash | 6,814 built-in device/processor entries via WebAssembly JSPI and WebUSB, pending board validation | Same built-in algorithms and selection flow plus DFP import, pending board validation |
+| Cortex-M Flash | 7,192 built-in device/processor entries via WebAssembly JSPI and WebUSB, pending board validation | Same built-in algorithms and selection flow plus DFP import, pending board validation |
 | ELF and source | Authorize source files manually. build:web uses the shared Rust/WASM index with a TypeScript fallback | object and gimli, on-demand source lookup in authorized directories and optimized variable evaluation |
 | Call stacks | Shared WASM unwinder with basic CFI fallback | Native unwinding and task contexts |
 | Capture and integrations | HPM RTT/SystemView on supported probes, optional read-only local GDB/MCP snapshots | SystemView on supported targets, GDB server and loopback MCP. LAN is disabled |

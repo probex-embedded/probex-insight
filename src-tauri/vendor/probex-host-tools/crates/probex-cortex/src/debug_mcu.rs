@@ -560,7 +560,13 @@ impl PageRules {
         let options = (self.options_required, self.options_forbidden);
         // Only combine register masks and cleanup actions reviewed together.
         let valid = match (self.protection, self.recovery) {
-            (Protection::RangeCheck, Recovery::Stop) => hsi_and_watchdog && options == (4, 3),
+            (Protection::RangeCheck, Recovery::Stop) => {
+                hsi_and_watchdog
+                    && matches!(
+                        (self.second_bank, options),
+                        (0, (4, 3)) | (0x80000, (0x24, 3))
+                    )
+            }
             (Protection::Implemented, Recovery::Stop) => hsi_and_watchdog && options == (0x100, 7),
             (Protection::Implemented, Recovery::WordProgram) => options == (0x100, 7),
             (Protection::All, Recovery::Stop) => matches!(options, (0, 3 | 7)),

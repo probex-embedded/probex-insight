@@ -124,6 +124,31 @@ pub(crate) fn bundled_targets(catalog: &Catalog) -> Vec<CortexCatalogDevice> {
     catalog_devices_response(catalog, "", usize::MAX, None, true)
 }
 
+// Batch 09 qualifies exactly one internal main bank per device. Resolve the
+// work area just as the programmer does before advertising the entire family.
+fn usable_main_flash(catalog: &Catalog, device: &probex_cortex::catalog::Device) -> bool {
+    use probex_cortex::programmer::{default_stack, flash_ownership_matches, Layout};
+    let [bank] = device.banks.as_slice() else {
+        return false;
+    };
+    let Some(ram) = bank.ram else { return false };
+    bank.default
+        && bank.start == 0x0800_0000
+        && bank.setup.is_none()
+        && device.ram_regions.contains(&ram)
+        && flash_ownership_matches(
+            bank.ownership,
+            Some(CortexSecurityState::Disabled),
+            Some(&device.core),
+        )
+        && catalog.loader(bank).is_ok_and(|loader| {
+            loader.flash.start == bank.start
+                && Some(loader.flash.size) == bank.size
+                && device.flash_regions.contains(&loader.flash)
+                && Layout::new(&loader, ram, default_stack(&loader, Some(ram))).is_ok()
+        })
+}
+
 pub(crate) fn catalog_devices_response(
     catalog: &Catalog,
     query: &str,
@@ -132,21 +157,29 @@ pub(crate) fn catalog_devices_response(
     programmable_only: bool,
 ) -> Vec<CortexCatalogDevice> {
     let needle = query.trim().to_ascii_lowercase();
-    // Only expose board families qualified for the Insight picker. Match the
-    // exact device and loader, since EVK revisions can share an MCU and address.
+    // Use the reviewed board bindings for every vendor. Device, programming
+    // core and loader checks below still apply to each individual bank.
     let mut boards = std::collections::BTreeMap::<_, Vec<_>>::new();
     if programmable_only && pack_id.is_none() {
         for board in probex_cortex::development_boards::supported() {
-            if matches!(board.vendor, "STMicroelectronics" | "NXP" | "GigaDevice") {
-                boards.entry(board.vendor).or_default().push(board);
-            }
+            boards.entry(board.vendor).or_default().push(board);
         }
     }
     // Index independently of the Flash and search filters. Only advertise
     // additional APs when their processor identity is unambiguous.
     let mut cores =
         std::collections::BTreeMap::<_, std::collections::BTreeMap<_, Option<_>>>::new();
+    // A partial AT32 family can leave closely named boards selectable with
+    // the wrong density. Check the whole family before search and pagination.
+    let mut hidden = std::collections::BTreeSet::new();
     for d in &catalog.devices {
+        if programmable_only
+            && pack_id.is_none()
+            && d.vendor == "ArteryTek"
+            && !usable_main_flash(catalog, d)
+        {
+            hidden.insert((&d.vendor, &d.family));
+        }
         if d.core.starts_with("Cortex-M")
             && (!d.banks.is_empty() || matches!(d.script, Some(Ok(_))))
         {
@@ -162,13 +195,13 @@ pub(crate) fn catalog_devices_response(
         .devices
         .iter()
         .filter(|device| !programmable_only || !device.banks.is_empty())
+        .filter(|d| !hidden.contains(&(&d.vendor, &d.family)))
         .filter(|device| {
             needle.is_empty()
                 || device.name.to_ascii_lowercase().contains(&needle)
                 || device.family.to_ascii_lowercase().contains(&needle)
                 || device.vendor.to_ascii_lowercase().contains(&needle)
         })
-        .take(limit)
         .map(|device| CortexCatalogDevice {
             debug_cores: cores
                 .get(&(&device.vendor, &device.name))
@@ -289,6 +322,7 @@ pub(crate) fn catalog_devices_response(
             pack_id: pack_id.clone(),
         })
         .filter(|device| !programmable_only || !device.banks.is_empty())
+        .take(limit)
         .collect()
 }
 
@@ -546,6 +580,52 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn incomplete_at32_family_is_hidden_before_search() {
+        let mut catalog = Catalog::bundled();
+        catalog.devices.retain(|d| d.vendor == "ArteryTek");
+        let family = catalog
+            .devices
+            .iter()
+            .find(|d| d.name == "AT32F437ZMT7")
+            .unwrap()
+            .family
+            .clone();
+        let index = catalog
+            .devices
+            .iter()
+            .position(|d| d.family == family && d.name != "AT32F437ZMT7")
+            .unwrap();
+        let original = catalog.devices[index].banks[0].clone();
+        assert_eq!(
+            catalog_devices_response(&catalog, "AT32F437ZMT7", 1, None, true).len(),
+            1
+        );
+        for fault in 0..5 {
+            let mut bank = original.clone();
+            match fault {
+                0 => bank.ram = None,
+                1 => bank.size = Some(1),
+                2 => bank.ownership = probex_cortex::FlashOwnership::Secure,
+                3 => bank.default = false,
+                _ => {
+                    let ram = Range::new(0x2000_0000, 16).unwrap();
+                    catalog.devices[index].ram_regions = vec![ram];
+                    bank.ram = Some(ram);
+                }
+            }
+            catalog.devices[index].banks = vec![bank];
+            assert!(
+                catalog_devices_response(&catalog, "AT32F437ZMT7", 1, None, true).is_empty(),
+                "fault {fault}"
+            );
+        }
+        catalog.devices[index].banks.clear();
+        let visible = bundled_targets(&catalog);
+        assert!(visible.iter().all(|d| d.family != family));
+        assert!(visible.iter().any(|d| d.name == "AT32F421C8T7"));
+    }
+
+    #[test]
     fn boards_require_a_loadable_matching_bank() {
         let mut catalog = Catalog::bundled();
         catalog.devices.retain(|d| d.name == "MIMXRT1062DVL6B");
@@ -687,7 +767,7 @@ mod tests {
     #[test]
     fn every_bundled_target_resolves_and_plans_a_flash_write() {
         let targets = bundled_targets(&Catalog::bundled_shared());
-        assert_eq!(targets.len(), 6814);
+        assert_eq!(targets.len(), 7192);
         let mut seen = HashSet::new();
         let mut failed = Vec::new();
         for target in &targets {

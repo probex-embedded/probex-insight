@@ -2,7 +2,7 @@
 
 ## Built-in Flash algorithms
 
-The Desktop and WebUI **Cortex-M / DFP…** picker uses the same Rust catalog. The current bundle exposes **6,814 device and processor records** with **7,707 Flash bank entries**. A multicore part can have several records. Of these records, 3,887 include a setup script and 2,927 use an algorithm without a script. These targets have model coverage. Hardware qualification is pending.
+The Desktop and WebUI **Cortex-M / DFP…** picker uses the same Rust catalog. The current bundle exposes **7,192 device and processor records** with **8,085 Flash bank entries**. A multicore part can have several records. Of these records, 3,888 include a setup script and 3,304 use an algorithm without a script. These targets have model coverage. Hardware qualification is pending.
 
 - Search by vendor, family, part, core, processor or AP. Select the processor that will program the device. For optional TrustZone, specify the current security state.
 - Of the 756 records with multiple bank entries, 54 offer **Auto by address** for distinct regions on the selected AP and security view. In 145 records two or more algorithms share a start address. Choose the board-specific algorithm by name and base address when the board determines the storage device.
@@ -11,6 +11,19 @@ The Desktop and WebUI **Cortex-M / DFP…** picker uses the same Rust catalog. T
 - Desktop also supports importing an external pack. The existing STM32F103ZET6 profile remains available separately.
 
 See the [229-pack review](dfp-229-review.md) and [algorithm notices](../public/dfp-flash-NOTICE.txt) for the 1,514 entries added in batches 05–08. ADuCM410.FLM is licensed solely for use with processors manufactured by or for ADI.
+
+## Board selector
+
+The picker includes 542 distinct Cortex-M board names. Counting processor and part variants gives 559 Cortex-M choices plus 12 HPMicro choices. The following counts use bundled catalog records and selectable board variants. A Flash breakpoint still requires runtime checks.
+
+| Vendor | Flash records | Flash breakpoint records | Board choices | Board choices with Flash breakpoints |
+| --- | ---: | ---: | ---: | ---: |
+| STMicroelectronics | 3,606 | 876 | 242 | 68 |
+| NXP | 1,224 | 0 | 112 | 0 |
+| GigaDevice | 375 | 136 | 23 | 8 |
+| ArteryTek | 378 | 0 | 3 | 0 |
+
+Both clients hide an entire bundled AT32 family if any member lacks a loadable main Flash algorithm matching its base and capacity. The check precedes search and pagination. See [batch 09](cortex-m-dfp-inventory.md) and the [Flash breakpoint audit](cortex-debug-flash.md).
 
 ## Multi-region programming
 

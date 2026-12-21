@@ -12,18 +12,26 @@ import { cortexPointProfile, inCortexCode, cortexSectorSize, targetProfile } fro
 function checkBoardSelections(catalog: CortexCatalogDevice[], rows: ReturnType<typeof pickerCatalog>) {
   const boards = pickerGroups(rows, '', 'board').vendors;
   assert.deepEqual(Object.fromEntries([...boards].map(([vendor, list]) => [vendor, list.length])), {
-    HPMicro: 12, STMicroelectronics: 238, NXP: 111, GigaDevice: 23,
+    HPMicro: 12, STMicroelectronics: 242, NXP: 112, GigaDevice: 23,
+    ArteryTek: 3, Microchip: 5, NSING: 63, Nuvoton: 1, Renesas: 64, XHSC: 10,
+    "Nordic Semiconductor": 19, "Infineon (Cypress)": 13, "Texas Instruments": 1, "Silicon Labs": 3,
   });
   const all = [...boards.values()].flat().filter(b => b.builtin);
-  assert.equal(new Set(all.map(b => b.name)).size, 359);
-  assert.equal(new Set(all.map(b => [b.name,b.package].join(':'))).size, 362);
+  assert.equal(new Set(all.map(b => b.name)).size, 542);
+  assert.equal(new Set(all.map(b => [b.name,b.package].join(':'))).size, 545);
   assert.equal(pickerGroups(rows, 'EVK-MIMXRT1060', 'chip').category, 'board');
   assert.equal(pickerGroups(rows, 'GD32450Z_EVAL', 'chip').counts.board, 1);
-  assert.equal(pickerGroups(rows, 'AT32F437', 'chip').counts.chip, 0);
+  assert.equal(pickerGroups(rows, 'AT32F437', 'chip').counts.chip, 24);
   assert.equal(all.filter(b => b.name === 'NUCLEO-F401RE').length, 1);
   assert.deepEqual(all.filter(b => b.name === 'LPCXpresso55S06CP').map(b => b.package),
     ['LPC5502JHI48', 'LPC5504JHI48', 'LPC5506JHI48']);
   assert.deepEqual(all.filter(b => b.name === 'STM32H747I-DISCO').map(b => b.builtin!.ap), [3, 0]);
+  const expectedPatch = new Map([
+    ['Blue Pill F103C8', true], ['WeAct Black Pill F411CE', true],
+    ['GD32103B-EVAL', true], ['GD32E230C-EVAL', true],
+    ['FRDM-KL25Z', false], ['AT-START-F437', false],
+    ['AT-START-F403A', false], ['AT-START-F421', false],
+  ]);
   const boardIds = new Set<string>();
   for (const row of all) {
     const device = row.builtin!;
@@ -35,12 +43,17 @@ function checkBoardSelections(catalog: CortexCatalogDevice[], rows: ReturnType<t
       const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, state, { flashBank: bank });
       assert.ok(!boardIds.has(id));
       boardIds.add(id);
+      if (expectedPatch.has(row.name)) {
+        assert.equal(Boolean(cortexPointProfile(id)), expectedPatch.get(row.name), row.name);
+        expectedPatch.delete(row.name);
+      }
       assert.equal(supportedTarget(id)?.category, 'board');
       assert.equal(targetProfile(id).cortexEngine?.deviceName, device.name);
       assert.equal(targetProfile(id).cortexEngine?.flashBank?.name, bank.name);
     }
   }
-  assert.equal(boardIds.size, 388);
+  assert.equal(expectedPatch.size, 0);
+  assert.equal(boardIds.size, 607);
   // KE15Z exposes Data Flash by chip, but its board only qualifies Program Flash.
   const ke15 = all.find(b => b.name === 'FRDM-KE15Z')!.builtin!;
   assert.equal(automaticBanks(catalog.find(d => d.name === ke15.name)!, 'disabled').length, 2);
@@ -82,7 +95,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   };
   wasm.catalog();
   const catalog = result as CortexCatalogDevice[];
-  assert.equal(catalog.length, 6814);
+  assert.equal(catalog.length, 7192);
   const nrf = catalog.filter(d=>d.name.startsWith('nRF528')).flatMap(d=>{
     const {id}=registerImportedCortexTarget(BUILTIN_CORTEX,d,'disabled');
     const profile=cortexPointProfile(id);
@@ -95,9 +108,22 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   const debugBanks = catalog.flatMap((device) =>
     device.banks.filter((b) => b.debugPatch).map((flashBank) => ({ device, flashBank })),
   );
-  assert.equal(debugBanks.length, 1000);
+  assert.equal(debugBanks.length, 1012);
   // Every admission and deferral must agree with the native catalog snapshot.
   const byName = new Map(catalog.map(d => [d.name, d]));
+  assert.equal(byName.get('MKL25Z128xxx4')?.hasScript, true);
+  const at32 = catalog.filter(d => d.vendor === 'ArteryTek');
+  assert.equal(at32.length, 378);
+  assert.equal(new Set(at32.map(d => d.family)).size, 30);
+  for (const d of at32) {
+    assert.equal(d.banks.length, 1);
+    assert.ok(d.ramRegions && d.ramRegions.length);
+    assert.equal(new Set(d.ramRegions.map(r => JSON.stringify(r))).size, d.ramRegions.length);
+    assert.equal(d.banks[0]!.debugPatch, undefined);
+  }
+  const corrected = byName.get('AT32F437ZDT7')!.banks[0]!;
+  assert.equal(corrected.name, 'AT32F437_448.FLM');
+  assert.equal(corrected.size, 448 * 1024);
   const decisions = readFileSync('docs/stm32-sector-admission.tsv', 'utf8').trimEnd().split('\n').slice(1);
   assert.equal(decisions.length, 602);
   for (const line of decisions) {
@@ -179,8 +205,8 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   const rows = pickerCatalog(catalog);
   assert.equal(new Set(rows.map(r => r.target.id)).size, rows.length);
   const chips = pickerGroups(rows, '', 'chip');
-  assert.equal(chips.vendors.size, 21);
-  assert.deepEqual(chips.counts, {chip: 6884, board: 384});
+  assert.equal(chips.vendors.size, 22);
+  assert.deepEqual(chips.counts, {chip: 7262, board: 571});
   assert.equal(chips.vendors.get('HPMicro')?.length, 69);
   const cm4 = pickerGroups(rows, ' STM32H747XIHx  cm4 ', 'chip');
   assert.equal(cm4.category, 'chip');
