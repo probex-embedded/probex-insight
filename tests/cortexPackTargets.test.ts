@@ -53,6 +53,7 @@ test('a selected DFP device participates in target lookup and engine routing', (
   assert.equal(resolveProbeLink(id, [swd], pref)?.kind, Link.ArmSwd);
   assert.equal(refreshCortexTransport(id, [{ ...d, jtagDebug: true, jtagBypassIrBits: 5 }]), true);
   assert.equal(targetProfile(id).cortexEngine?.jtagBypassIrBits, 5);
+  assert.equal(resolveProbeLink(id, [jtag])?.kind, Link.ArmJtag);
   const updated = { ...d, jtagDebug: true, jtagBypassIrBits: 5,
     ramRegions: [{ start: 0x20000000, size: 65536 }] };
   assert.equal(refreshCortexTransport(id, [updated]), true);

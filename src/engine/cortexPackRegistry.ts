@@ -170,8 +170,8 @@ export function importedCortexTarget(id: string | undefined) {
 }
 
 // Older persisted selections collapsed missing JTAG metadata to false.
-// Refresh the corresponding memory map too, without replacing the selected
-// board, Flash bank, manual cores or imported pack settings.
+// Refresh transport and memory metadata, preserving the selected board,
+// Flash bank, AP, manual cores and imported pack settings.
 export function refreshCortexTransport(id: string, rows: CortexCatalogDevice[]) {
   const target = importedCortexTarget(id);
   if (target?.packId !== BUILTIN_CORTEX) return false;
