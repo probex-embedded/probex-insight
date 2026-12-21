@@ -9,6 +9,7 @@ const FLASH: u32 = 0x40022000;
 pub(crate) struct Controller {
     required_clock: u32,
     check_window_watchdog: bool,
+    check_slib: bool,
     required_options: u32,
     forbidden_options: u32,
     protection_mask: u32,
@@ -30,6 +31,7 @@ impl Controller {
         Self {
             required_clock: rules.clock_required,
             check_window_watchdog: rules.check_window_watchdog,
+            check_slib: rules.check_slib,
             required_options: rules.options_required,
             forbidden_options: rules.options_forbidden,
             protection_mask: rules.protection_mask(size),
@@ -49,6 +51,9 @@ impl Controller {
         }
         if self.check_window_watchdog && arm.word(RCC + 0x1c)? & (1 << 11) != 0 {
             return Err("Window watchdog clock enabled".into());
+        }
+        if self.check_slib && (arm.word(FLASH + 0x74)? & 13 != 0 || arm.word(FLASH)? & 0x30 != 0) {
+            return Err("Flash security library, extension or prefetch enabled".into());
         }
         Ok(State {
             clock: arm.word(RCC)?,
@@ -77,6 +82,16 @@ impl Controller {
             return Err("Debug sector is protected".into());
         }
         Ok(())
+    }
+    // A change to write protection alone does not change the execution
+    // mapping. The final full snapshot still reports that change to the user.
+    pub fn can_restore(self, arm: &mut Arm<'_>, saved: &State) -> Result<bool, String> {
+        let live = self.capture(arm)?;
+        Ok(live.clock == saved.clock
+            && live.latency == saved.latency
+            && live.options == saved.options
+            && live.address == saved.address
+            && (!self.check_slib || live.protection == saved.protection))
     }
     // Only a verified return from a known entry permits peripheral cleanup.
     // Never write through a busy controller or guess the effect of a lost call.

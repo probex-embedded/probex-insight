@@ -14,14 +14,14 @@ See the [229-pack review](dfp-229-review.md) and [algorithm notices](../public/d
 
 ## Board selector
 
-The picker includes 542 distinct Cortex-M board names. Counting processor and part variants gives 559 Cortex-M choices plus 12 HPMicro choices. The following counts use bundled catalog records and selectable board variants. A Flash breakpoint still requires runtime checks.
+The picker includes 543 distinct Cortex-M board names. Counting processor and part variants gives 560 Cortex-M choices plus 12 HPMicro choices. The following counts use bundled catalog records and selectable board variants. A Flash breakpoint still requires runtime checks.
 
 | Vendor | Flash records | Flash breakpoint records | Board choices | Board choices with Flash breakpoints |
 | --- | ---: | ---: | ---: | ---: |
 | STMicroelectronics | 3,606 | 876 | 242 | 68 |
-| NXP | 1,224 | 0 | 112 | 0 |
+| NXP | 1,224 | 1 | 112 | 1 |
 | GigaDevice | 375 | 136 | 23 | 8 |
-| ArteryTek | 378 | 0 | 3 | 0 |
+| ArteryTek | 378 | 13 | 4 | 1 |
 
 Both clients hide an entire bundled AT32 family if any member lacks a loadable main Flash algorithm matching its base and capacity. The check precedes search and pagination. See [batch 09](cortex-m-dfp-inventory.md) and the [Flash breakpoint audit](cortex-debug-flash.md).
 

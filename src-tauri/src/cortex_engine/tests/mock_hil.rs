@@ -41,10 +41,12 @@ struct LoaderShape {
     debug_part: Option<u32>,
     erase_timeout: Option<(u32, u32)>,
     mapping_fault: Option<(u32, u32)>,
+    drop_restore: bool,
 }
 
 struct MockState {
     flash: Vec<u8>,
+    flash_base: u32,
     ram: HashMap<u32, u8>,
     regs: [u32; 128],
     primask: u32,
@@ -83,6 +85,7 @@ impl Default for MockState {
     fn default() -> Self {
         Self {
             flash: vec![0xff; FLASH_SIZE],
+            flash_base: FLASH_START,
             ram: HashMap::new(),
             regs: [0; 128],
             primask: 0,
@@ -123,6 +126,7 @@ impl MockState {
     fn new(loader: &probex_cortex::flm::Loader) -> Self {
         Self {
             flash: vec![0xff; FLASH_SIZE],
+            flash_base: FLASH_START,
             ram: HashMap::new(),
             regs: [0; 128],
             primask: 0,
@@ -163,6 +167,7 @@ impl MockState {
                 debug_part: None,
                 erase_timeout: None,
                 mapping_fault: None,
+                drop_restore: false,
             },
             init_calls: 0,
             erase_calls: 0,
@@ -211,7 +216,7 @@ impl MockState {
         if address == 0xe000_efb8 && length == 4 {
             return self.dauthstatus.to_le_bytes().to_vec();
         }
-        if let Some(offset) = address.checked_sub(FLASH_START) {
+        if let Some(offset) = address.checked_sub(self.flash_base) {
             if offset as usize + length <= self.flash.len() {
                 let bytes = self.flash[offset as usize..offset as usize + length].to_vec();
                 if self.change_flash_on_read == Some(address) {
@@ -261,10 +266,10 @@ impl MockState {
             self.write_ram(0xe000_2000, &next);
             return;
         }
-        if address >= FLASH_START
-            && address.wrapping_add(data.len() as u32) <= FLASH_START + self.flash.len() as u32
+        if address >= self.flash_base
+            && address.wrapping_add(data.len() as u32) <= self.flash_base + self.flash.len() as u32
         {
-            let offset = (address - FLASH_START) as usize;
+            let offset = (address - self.flash_base) as usize;
             self.flash[offset..offset + data.len()].copy_from_slice(data);
             return;
         }
@@ -311,7 +316,7 @@ impl MockState {
             let address = self.regs[0];
             let page = if let Some(part) = self.loader.debug_part {
                 crate::cortex_flash::sector_at(part, address)
-            } else if self.flash.len() > FLASH_SIZE && address >= FLASH_START + 0x80000 {
+            } else if self.flash.len() > FLASH_SIZE && address >= self.flash_base + 0x80000 {
                 4096
             } else {
                 self.loader.erase_size.max(1)
@@ -324,10 +329,10 @@ impl MockState {
                 if let Some((addr, value)) = self.loader.mapping_fault {
                     self.write_ram(addr, &value.to_le_bytes());
                 }
-            } else if start >= FLASH_START
-                && (start - FLASH_START) as usize + page as usize <= self.flash.len()
+            } else if start >= self.flash_base
+                && (start - self.flash_base) as usize + page as usize <= self.flash.len()
             {
-                let offset = (start - FLASH_START) as usize;
+                let offset = (start - self.flash_base) as usize;
                 self.flash[offset..offset + page as usize].fill(0xff);
             } else {
                 result = 1;
@@ -340,7 +345,7 @@ impl MockState {
                 self.write_ram(0x40023c10, &1u32.to_le_bytes());
                 self.write_ram(0x40023c0c, &status.to_le_bytes());
             } else if self.fail_program
-                || (self.fail_bank1 && self.regs[0] >= FLASH_START + 0x80000)
+                || (self.fail_bank1 && self.regs[0] >= self.flash_base + 0x80000)
             {
                 result = 4;
                 if self.cpuid == 0x410cd200 {
@@ -353,10 +358,10 @@ impl MockState {
             let length = self.regs[1] as usize;
             let buffer = self.regs[2];
             let data = self.read_ram(buffer, length);
-            if address >= FLASH_START
-                && (address - FLASH_START) as usize + length <= self.flash.len()
+            if address >= self.flash_base
+                && (address - self.flash_base) as usize + length <= self.flash.len()
             {
-                let offset = (address - FLASH_START) as usize;
+                let offset = (address - self.flash_base) as usize;
                 self.flash[offset..offset + length].copy_from_slice(&data);
             } else {
                 result = 1;
@@ -391,6 +396,10 @@ impl MockState {
     }
 
     fn set_core_register(&mut self, selector: u8, value: u32) {
+        if self.loader.drop_restore && selector == 7 && self.program_calls > 0 {
+            self.regs[7] = value ^ 1;
+            return;
+        }
         if selector == 0x21 && self.loader.erase_timeout.is_none() {
             if let Some((addr, value)) = self.loader.mapping_fault {
                 self.write_ram(addr, &value.to_le_bytes());
@@ -2144,7 +2153,11 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     };
     let p = Profile::bundled_flash(
         name,
-        if gd {
+        if id == 0x2515 {
+            "NXP"
+        } else if name.starts_with("AT32") {
+            "ArteryTek"
+        } else if gd {
             "GigaDevice"
         } else {
             "STMicroelectronics"
@@ -2216,6 +2229,28 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
         }
         if policy.algorithm.core.name() == "Cortex-M3" {
             m.primask = 1;
+        }
+    }
+    if name.starts_with("AT32") {
+        m.write_ram(debug_id, &(0x70030000 | (id - 0x7000)).to_le_bytes());
+        m.write_ram(size, &(l.flash.size / 1024).to_le_bytes());
+        m.write_ram(0x4002201c, &4u32.to_le_bytes());
+    }
+    if id == 0x2515 {
+        m.flash_base = 0;
+        m.flash[2048..4096].fill(1);
+        m.regs[15] = 2052;
+        m.cpuid = 0x410cc601;
+        for (address, value) in [
+            (debug_id, 0x25150008u32),
+            (size, 0x07000000),
+            (0x4004803c, 1),
+            (0x4007e000, 1 << 24),
+            (0xf000300c, 0xa000),
+            (0x40020000, 0x20080),
+            (0x40020010, u32::MAX),
+        ] {
+            m.write_ram(address, &value.to_le_bytes());
         }
     }
     m.fail_dfsr = fail && !dual;
@@ -2724,4 +2759,137 @@ fn stm32_xl_checks_both_banks_before_patching_and_restores_equal_pages() {
     );
     run(true).unwrap();
     assert!(state.lock().unwrap().flash.iter().all(|b| *b == 1));
+}
+
+#[test]
+fn guarded_page_drivers_fail_before_erasing_or_changing_the_application() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{execute, Request},
+    };
+    for (name, kib, base, guards) in [
+        (
+            "MKL25Z128xxx4",
+            128,
+            0x800,
+            vec![
+                (0x40048024, 0x26150008u32),
+                (0x4004804c, 0x05000000),
+                (0x4004803c, 0),
+                (0x40048040, 256),
+                (0x40048034, 1 << 18),
+                (0x40048100, 12),
+                (0xf000300c, 0),
+                (0x4007e000, 4 << 24),
+                (0x40020000, 0x20000),
+                (0x40020010, 0),
+                (0xe000ed08, 0x20000000),
+            ],
+        ),
+        (
+            "AT32F415C8T7",
+            64,
+            FLASH_START,
+            vec![
+                (0xe0042000, 0x70030108),
+                (0x40022074, 8),
+                (0x40022074, 1),
+                (0x40022000, 0x30),
+                (0x4002201c, 0),
+                (0x40022020, 0),
+                (0x40021000, 0),
+                (0x4002101c, 1 << 11),
+            ],
+        ),
+        ("AT32F415CCT7", 256, FLASH_START, vec![(0x1ffff7e0, 128)]),
+    ] {
+        let (id, _) = crate::cortex_patch::binding(name).unwrap();
+        let unit = crate::cortex_flash::sector(id);
+        let state = Arc::new(Mutex::new(flash_patch_state(false, name)));
+        let original = state.lock().unwrap().regs;
+        let run = |restore| {
+            execute(
+                &mut debug_arm(&state),
+                Request {
+                    device: name.into(),
+                    restore,
+                    preflight: false,
+                    journal: Journal {
+                        identity: [id, kib, 123, 0, 0],
+                        addresses: vec![base + 4],
+                        original: [(base, vec![1; unit as usize])].into(),
+                    },
+                },
+            )
+        };
+        for (addr, value) in guards {
+            let old = state.lock().unwrap().read_ram(addr, 4);
+            state.lock().unwrap().write_ram(addr, &value.to_le_bytes());
+            assert!(run(false).is_err(), "{name}: {addr:#x}");
+            let mut m = state.lock().unwrap();
+            assert_eq!(m.erase_calls, 0);
+            assert_eq!(m.regs, original);
+            m.write_ram(addr, &old);
+        }
+        run(false).unwrap();
+        run(true).unwrap();
+        let m = state.lock().unwrap();
+        assert_eq!(m.regs, original);
+        assert_eq!(m.erase_calls, 2);
+        let offset = (base - m.flash_base) as usize;
+        assert!(m.flash[offset..offset + unit as usize]
+            .iter()
+            .all(|&b| b == 1));
+    }
+}
+
+#[test]
+fn page_recovery_never_installs_pc_with_a_dirty_controller_or_lost_register() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{execute, Request},
+    };
+    for (name, base, kib, addr, value) in [
+        ("AT32F415C8T7", FLASH_START, 64, 0x4002200c, 1),
+        ("AT32F415C8T7", FLASH_START, 64, 0x40022010, 2),
+        ("AT32F415C8T7", FLASH_START, 64, 0x40022074, 8),
+        ("MKL25Z128xxx4", 2048, 128, 0x40020000, 0x20000),
+        ("MKL25Z128xxx4", 2048, 128, 0x40020004, 0x09000800),
+        ("MKL25Z128xxx4", 2048, 128, 0, 0),
+    ] {
+        let mut m = flash_patch_state(false, name);
+        let pc = m.regs[15];
+        if addr == 0 {
+            m.loader.drop_restore = true;
+        } else {
+            m.loader.erase_timeout = Some((base, 0));
+            m.loader.mapping_fault = Some((addr, value));
+        }
+        let state = Arc::new(Mutex::new(m));
+        let (id, _) = crate::cortex_patch::binding(name).unwrap();
+        let err = execute(
+            &mut debug_arm(&state),
+            Request {
+                preflight: false,
+                restore: false,
+                device: name.into(),
+                journal: Journal {
+                    identity: [id, kib, 123, 0, 0],
+                    addresses: vec![base + 4],
+                    original: [(base, vec![1; 1024])].into(),
+                },
+            },
+        )
+        .unwrap_err();
+        let m = state.lock().unwrap();
+        assert_eq!(m.erase_calls, 1, "{err}");
+        if addr == 0 {
+            assert!(err.contains("Register mismatch before PC"), "{err}");
+        } else {
+            assert_eq!(m.program_calls, 0);
+            assert_eq!(m.read_ram(addr, 4), value.to_le_bytes());
+        }
+        assert!(m.halted);
+        assert_ne!(m.regs[15], pc, "{name} {addr:#x} {err}");
+    }
 }

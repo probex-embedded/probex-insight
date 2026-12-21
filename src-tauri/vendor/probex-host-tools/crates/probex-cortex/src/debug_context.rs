@@ -62,7 +62,7 @@ impl Extended {
 
 impl Core {
     pub(super) fn faulted(self, arm: &mut Arm<'_>) -> Result<bool, String> {
-        Ok(!matches!(self, Self::M0 | Self::M23)
+        Ok(!matches!(self, Self::M0 | Self::M0Plus | Self::M23)
             && (arm.word(0xe000ed28)? != 0 || arm.word(0xe000ed2c)? != 0))
     }
 }
@@ -209,23 +209,31 @@ impl Arm<'_> {
     ) -> Result<SavedContext, String> {
         if core != Core::M0
             && u64::from(state.vtor) < ram.end()
-            && u64::from(state.vtor) + 4 * (16 + 32 * (1 + u64::from(self.word(0xe000e004)? & 15)))
+            && u64::from(state.vtor)
+                + 4 * (16
+                    + 32 * (if core == Core::M0Plus {
+                        1
+                    } else {
+                        1 + u64::from(self.word(0xe000e004)? & 15)
+                    }))
                 > u64::from(ram.start)
         {
             return Err("Vector table overlaps the FLM work area".into());
         }
         let saved = self.patch_registers()?;
         let cause = self.word(DFSR)?;
-        if matches!(core, Core::M23 | Core::M33 | Core::M4 | Core::M7)
-            && (saved[13] != saved[17 + ((saved[19] >> 25) & 1) as usize]
-                || saved[13] == 0
-                || saved[13] & 3 != 0
-                || saved[14] >= 0xff000000
-                || matches!(
-                    saved[14],
-                    0xfeff_fffe | 0xfeff_ffff | 0xfefe_fefd | 0xfefe_fffd
-                ))
-            || matches!(core, Core::M23 | Core::M0) && saved[19] & !0x03000001 != 0
+        if matches!(
+            core,
+            Core::M0Plus | Core::M23 | Core::M33 | Core::M4 | Core::M7
+        ) && (saved[13] != saved[17 + ((saved[19] >> 25) & 1) as usize]
+            || saved[13] == 0
+            || saved[13] & 3 != 0
+            || saved[14] >= 0xff000000
+            || matches!(
+                saved[14],
+                0xfeff_fffe | 0xfeff_ffff | 0xfefe_fefd | 0xfefe_fffd
+            ))
+            || matches!(core, Core::M23 | Core::M0 | Core::M0Plus) && saved[19] & !0x03000001 != 0
             || saved[16] & 0x0720fdff != 0x01000000
             || saved[19] >> 24 & 1 != 0
             || !matches!(cause, 0 | 1 | 2 | 16)
@@ -350,6 +358,15 @@ impl Arm<'_> {
                 return Err("Lost halt during register recovery".into());
             }
             self.regs(batch)?;
+        }
+        // A transport can acknowledge a write without the core accepting it.
+        // Leave PC on the loader if any register other than PC failed readback.
+        let live = self.patch_registers()?;
+        if live[..15] != saved[..15]
+            || live[16..] != saved[16..]
+            || (floating.is_some() && Some(self.float_registers()?) != floating)
+        {
+            return Err("Register mismatch before PC recovery".into());
         }
         validate(self)?;
         if !self.patch_halt(reset)? {

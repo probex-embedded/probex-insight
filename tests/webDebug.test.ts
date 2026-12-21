@@ -689,7 +689,7 @@ test('Armv8.1-M context matches across Web and Desktop and rejects changes betwe
   }
 });
 
-test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and retain an interrupted backup', async (t) => {
+test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks and retain an interrupted backup', async (t) => {
   const { CortexFlashRun } = await import('../src/engine/cortexFlashPoints');
   const { webStepPlan } = await import('../src/engine/webStepPlan');
   const { registerImportedCortexTarget, BUILTIN_CORTEX } = await import('../src/engine/cortexPackRegistry');
@@ -713,7 +713,6 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
     'fetch',
     async () => new Response(new Uint8Array(readFileSync('public/probex-debug.wasm'))),
   );
-  const base = 0x08000000;
   for (const link of ['webusb', 'tauri-usb']) {
     if (link === 'tauri-usb')
       mock('__TAURI_INTERNALS__', {
@@ -726,6 +725,8 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
         },
       });
     const targets = [
+      { name: 'MKL25Z128xxx4', core: 'Cortex-M0+', cpuid: 0x410cc601, part: 0x2515, code: 0x25150008, density: 0x07000000, uid: 0x40048058 },
+      { name: 'AT32F415C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x7109, code: 0x70030109, density: 64, uid: 0x1ffff7e8 },
       { name: 'STM32F205RG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x411, code: 0x10000411, density: 1024 << 16, uid: 0x1fff7a10 },
       { name: 'STM32F407VG', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x413, code: 0x10000413, density: 1024 << 16, uid: 0x1fff7a10 },
       { name: 'STM32F722ZE', core: 'Cortex-M7', cpuid: 0x410fc271, part: 0x452, code: 0x10000452, density: 512 << 16, uid: 0x1ff07a10 },
@@ -741,18 +742,21 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
       { name: 'GD32F103ZG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x1430, code: 0x13090430, density: 0x600400, uid: 0x1ffff7e8 },
     ];
     for (const { name, core, cpuid, part, code, density, uid } of targets) {
+      const kl = part === 0x2515;
+      const at = part === 0x7109;
+      const base = kl ? 0 : 0x08000000;
       const split = part === 0x419;
       const dual = split || (density & 0xffff) > 512;
-      const sector = (density & 0xffff) === 0;
+      const sector = !kl && (density & 0xffff) === 0;
       const unit = part === 0x449 || part === 0x451 ? 32768 : 16384;
-      const kib = sector ? density >>> 16 : density & 0xffff;
-      const densityAddress = sector ? (part === 0x449 || part === 0x451 ? 0x1ff0f440 : part === 0x452 ? 0x1ff07a20 : 0x1fff7a20)
+      const kib = kl ? 128 : sector ? density >>> 16 : density & 0xffff;
+      const densityAddress = kl ? 0x4004804c : sector ? (part === 0x449 || part === 0x451 ? 0x1ff0f440 : part === 0x452 ? 0x1ff07a20 : 0x1fff7a20)
         : core === 'Cortex-M0' ? 0x1ffff7cc : 0x1ffff7e0;
       const { id: targetId } = registerImportedCortexTarget(
         BUILTIN_CORTEX,
         {
           name,
-          vendor: name.startsWith('GD') ? 'GigaDevice' : 'STMicroelectronics',
+          vendor: kl ? 'NXP' : at ? 'ArteryTek' : name.startsWith('GD') ? 'GigaDevice' : 'STMicroelectronics',
           ap: 0,
           core,
           hasScript: true,
@@ -761,7 +765,7 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
               name: 'Main Flash',
               start: base,
               size: kib * 1024,
-              debugPatch: { part, regions: split ? [[0, unit], [65536, 65536], [131072, 131072],
+              debugPatch: { part, codeStart: kl ? 2048 : base, regions: split ? [[0, unit], [65536, 65536], [131072, 131072],
                 [1048576, unit], [1114112, 65536], [1179648, 131072]] : sector ? [[0, unit], [4 * unit, 4 * unit], [8 * unit, 8 * unit]] : part === 0x430 ? [[0, 2048]] : dual ? [[0, 2048], [524288, 4096]] : [[0, 1024]] },
               securityStates: ['disabled'],
             },
@@ -770,16 +774,17 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
         'disabled',
       );
       assert.throws(() => flashPointRange(targetId, 0, 2, {}));
-      flashPointRange(targetId, base + 4, 2, {});
+      flashPointRange(targetId, kl ? 2052 : base + 4, 2, {});
       const activeTransport = { arch: 'ARM_CORTEX_M' };
-      const first = split ? base + 0xe0000 : sector ? base + 8 * unit : dual ? base + 0x7f800 : base;
+      const first = kl ? 2048 : split ? base + 0xe0000 : sector ? base + 8 * unit : dual ? base + 0x7f800 : base;
       const second = base + (split ? 0x100000 : 0x80000);
       const page = new Uint8Array(sector ? 8 * unit : dual ? 2048 : 1024).fill(1);
       const bank1 = new Uint8Array(split ? unit : part === 0x430 ? 2048 : 4096).fill(1);
       const regs = new Map([
         [0xe000ed00, cpuid],
         [0xe000edf0, 0x30001],
-        [sector || core === 'Cortex-M3' ? 0xe0042000 : 0x40015800, code],
+        [0x4004803c, 1],
+        [kl ? 0x40048024 : at || sector || core === 'Cortex-M3' ? 0xe0042000 : 0x40015800, code],
         [densityAddress, density],
         [0x40023844, 1 << 14],
         [0x40023c14, part === 0x451 ? 0x2fffaa31 : 0x0fffaa31],
@@ -843,7 +848,7 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
         run.software.add(second + 4);
         run.software.add(second + bank1.length - 2);
       }
-      regs.set(densityAddress, core === 'Cortex-M0' ? 32 : 0x140040);
+      regs.set(densityAddress, at || core === 'Cortex-M0' ? 32 : 0x140040);
       await assert.rejects(run.arm(), /Wrong or busy/);
       assert.deepEqual(calls, []);
       regs.set(densityAddress, density);
@@ -903,6 +908,17 @@ test('WASM checks the selected capability before requesting the UID', async (t) 
       device: part === 0x1410 ? 'GD32F103C8' : part === 0x2410 ? 'GD32F130C8' : 'GD32E230C8',
       values: [cpu, 0x30001, 0, 0, 128, 0, code, density],
     });
+  for (const [device, part, pages, codeStart, values, size] of [
+    ['MKL25Z128xxx4', 0x2515, 128, 2048, [0x410cc601, 0x30001, 0, 1, 0, 0, 0x25150008], 0x4004804c],
+    ['AT32F415C8T7', 0x7109, 64, 0x08000000, [0x410fc241, 0x30001, 0, 0, 128, 0, 0x70030109], 0x1ffff7e0],
+  ] as const) {
+    const request = { device, part, pages, codeStart, regions: [[0, 1024]], values };
+    const step = (words: readonly number[]) => webStepPlan<{reads: number[]}>('cortex_probe', { ...request, values: words });
+    assert.equal((await step(values.slice(0, 2)))?.reads.includes(size), false);
+    assert.equal(await step([...values.slice(0, 6), 0]), null);
+    assert.deepEqual((await step(values))?.reads, [size]);
+    assert.equal(await webStepPlan('cortex_probe', { ...request, codeStart: 0 }), null);
+  }
   // The same code can select different hardware and UID locations by RAM density.
   assert.deepEqual((await probe(0x1410, 0x410fc230, 0x13030410, 0x140040))?.reads,
     [0x1ffff7e8, 0x1ffff7ec, 0x1ffff7f0]);

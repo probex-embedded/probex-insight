@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Re-resolve the bundled FLM and regenerate every byte from the journal
 //! inside the exclusive debug transport. No user-supplied loader or script.
-use crate::cortex_flash::{self as flash, probe_step, Journal, Pages, STM_BASE};
+#[cfg(test)]
+use crate::cortex_flash::STM_BASE;
+use crate::cortex_flash::{self as flash, probe_step, Journal, Pages};
 use probex_cortex::{
     profile::Profile,
     programmer::{Arm, ArmLink, DebugTarget},
@@ -18,6 +20,8 @@ pub struct Request {
 #[derive(serde::Serialize)]
 pub struct DebugBinding {
     part: u16,
+    #[serde(rename = "codeStart")]
+    code_start: u32,
     regions: Vec<(u32, u32)>,
 }
 
@@ -29,6 +33,7 @@ pub fn descriptor(
     let target = DebugTarget::resolve(catalog, device, bank)?;
     Some(DebugBinding {
         part: target.part(),
+        code_start: flash::code_start(target.part().into()),
         regions: target.loader().regions.clone(),
     })
 }
@@ -119,9 +124,9 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
     }
     let mut live = Pages::new();
     for &base in journal.original.keys() {
-        let limit = STM_BASE + loader.flash.size;
+        let limit = loader.flash.start + loader.flash.size;
         let unit = flash::sector_at(id, base);
-        if !(STM_BASE..limit).contains(&base)
+        if !(flash::code_start(id)..limit).contains(&base)
             || base % unit != 0
             || loader.sector(base)? != Range::new(base, unit)?
         {
@@ -237,8 +242,8 @@ mod tests {
                 assert!(!target.accepts_loader(&changed));
             }
         }
-        assert_eq!(counts.len(), 15);
-        assert_eq!(counts.values().sum::<usize>(), 1012);
+        assert_eq!(counts.len(), 18);
+        assert_eq!(counts.values().sum::<usize>(), 1026);
     }
     #[test]
     fn audit_debug_loaders() {
@@ -257,7 +262,12 @@ mod tests {
                 assert_eq!(bank.start, 0x08000000);
                 assert_eq!(l.flash.start, bank.start);
                 assert_eq!(Some(l.flash.size), bank.size, "{}", d.name);
-                assert!(descriptor(&catalog, d, bank).is_none());
+                assert_eq!(
+                    descriptor(&catalog, d, bank).is_some(),
+                    d.name.starts_with("AT32F415") && d.name != "AT32F415R8T7-7",
+                    "{}",
+                    d.name
+                );
             }
             let mut counted = false;
             for b in &d.banks {
@@ -407,7 +417,11 @@ mod tests {
                         "small-workspace"
                     }
                 } else if DebugTarget::resolve(&catalog, d, b).is_some() {
-                    "debug-sector"
+                    if d.vendor == "NXP" || d.vendor == "ArteryTek" {
+                        "debug-page"
+                    } else {
+                        "debug-sector"
+                    }
                 } else if matches!(
                     d.name.as_str(),
                     "nRF52832_xxAA" | "nRF52832_xxAB" | "nRF52833_xxAA" | "nRF52840_xxAA"

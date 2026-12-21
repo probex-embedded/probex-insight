@@ -149,8 +149,8 @@ async function check({js, reload}) {
   async function boardList() {
     await wait('board selector', () => js(`const b=document.querySelector('[data-target-model]');
       if (!b || b.disabled) return false; b.click();return true;`));
-    await wait('571 boards', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
-      .find(b=>/^(开发板|Board).*571/.test(b.innerText)); b?.click();return !!b;`));
+    await wait('572 boards', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
+      .find(b=>/^(开发板|Board).*572/.test(b.innerText)); b?.click();return !!b;`));
     await wait('board vendors', () => js('return document.querySelectorAll("[data-target-col=vendor] button").length===14'));
   }
   async function board(name, core, expected) {
@@ -166,6 +166,7 @@ async function check({js, reload}) {
   for (const [name, core, expected, suffix] of [
     ['STM32H747I-DISCO','CM4','AP3',/:CM4:3:disabled:board-/],
     ['STM32H747I-DISCO','CM7','AP0',/:CM7:0:disabled:board-/],
+    ['AT-START-F415','','AP0',/AT32F415RCT7-7.*:flash-8000000:AT32F415_256\.FLM$/],
     ['AT-START-F421','','AP0',/AT32F421C8T7.*:flash-8000000:AT32F421_64\.FLM$/],
     ['FRDM-KL25Z','','AP0',/MKL25Z128xxx4.*:flash-0:Main%20Flash$/],
     ['Blue Pill F103C8','','AP0',/STM32F103C8.*:flash-8000000:/],

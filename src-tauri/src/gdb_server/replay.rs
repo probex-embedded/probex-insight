@@ -1332,10 +1332,13 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
         ("STM32F030C8", 0x440),
         ("GD32F103ZG", 0x1430),
         ("STM32F103ZG", 0x430),
+        ("AT32F415C8T7", 0x7109),
+        ("MKL25Z128xxx4", 0x2515),
     ] {
         let dual = matches!(part, 0x1430 | 0x430);
         let points = match part {
             0x419 => [0x080ffffc, 0x08100000],
+            0x2515 => [0x804, 0xc04],
             0x430 => [0x0807fffc, 0x080807fc],
             0x1430 => [0x0807fffc, 0x08080ffc],
             _ => [0x08000004, 0x08000404],
@@ -1441,7 +1444,10 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
                     );
                 }
                 assert_eq!(
-                    target.read_memory(0x08000000, 2048).await.unwrap(),
+                    target
+                        .read_memory(if part == 0x2515 { 0x800 } else { 0x08000000 }, 2048)
+                        .await
+                        .unwrap(),
                     vec![1; 2048]
                 );
             }
@@ -1467,10 +1473,17 @@ fn rsp_accepts_exactly_the_advertised_flash_geometry() {
                 pages: bank.size.unwrap() / binding.loader().regions[0].1,
             };
             assert!(profile.valid(), "{}", device.name);
+            let first = bank.start.max(2048);
+            assert!(
+                profile.contains(first) && profile.contains(bank.start + bank.size.unwrap() - 2)
+            );
+            assert!(
+                !profile.contains(first - 2) && !profile.contains(bank.start + bank.size.unwrap())
+            );
             profile.pages += 1;
             assert!(!profile.valid(), "{}", device.name);
             checked += 1;
         }
     }
-    assert_eq!(checked, 1012);
+    assert_eq!(checked, 1026);
 }

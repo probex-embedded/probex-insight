@@ -15,11 +15,22 @@ enum {
 
 static uint32_t ready(void)
 {
+#ifdef AT32F415
+    /* AT32F415 RM 5.7. Require HICK, no prefetch, sLib, boot extension,
+     * read/write protection or hardware watchdog. */
+    if ((REG(0xe000ed00) & 0xff0ffff0u) != 0x410fc240 ||
+        (REG(0xe0042000) >> 16) != 0x7003 ||
+        (REG(0x40021000) & 3) != 3 || F(CR) != LOCK || F(SR) != 0 ||
+        (F(0) & 0x30) || (F(0x74) & 13))
+        return INVALID;
+    return (F(OBR) & 0x04000007) == 4 && F(WRPR) == UINT32_MAX ? 0 : PROTECTED;
+#else
     if ((REG(0xe000ed00) & 0xff0ffff0u) != 0x410cc200 ||
         (REG(0x40021000) & 3) != 3 || F(CR) != LOCK || F(SR) != 0)
         return INVALID;
     /* Reject hardware watchdog mode, option errors and both RDP levels. */
     return (F(OBR) & 0x107) == 0x100 ? 0 : PROTECTED;
+#endif
 }
 
 uint32_t Init(uint32_t address, uint32_t clock, uint32_t mode)
@@ -40,7 +51,13 @@ static uint32_t check(uint32_t address, uint32_t size)
     uint32_t status = ready();
     if (status)
         return status;
+#ifdef AT32F415
+    uint32_t total = (REG(0x1ffff7e0) & 0xffff) << 10;
+    if (total != FLASH_SIZE && !(SECTOR == 1024 && total == 65536))
+        return INVALID;
+#else
     uint32_t total = (REG(0x1ffff7cc) & 0xffff) << 10;
+#endif
     uint32_t offset = address - BASE;
     if (total > FLASH_SIZE || offset >= total || !size || size > total - offset)
         return INVALID;

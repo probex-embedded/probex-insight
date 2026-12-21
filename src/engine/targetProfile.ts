@@ -260,6 +260,8 @@ type CortexPointProfile = {
   pages: number;
   device?: string;
   regions?: [number, number][];
+  base?: number;
+  codeStart?: number;
 };
 
 // Cached catalog data can predate region descriptors. Validate the entire
@@ -280,21 +282,21 @@ function validRegions(regions: [number, number][], size: number) {
   return size % unit === 0;
 }
 
-export function cortexSectorSize(profile: CortexPointProfile, address = 0x08000000) {
+export function cortexSectorSize(profile: CortexPointProfile, address = profile.base ?? 0x08000000) {
   if (!profile.regions) return 4096;
   let size = profile.regions[0]![1];
   for (const [offset, unit] of profile.regions) {
-    if (address < 0x08000000 + offset) break;
+    if (address < (profile.base ?? 0x08000000) + offset) break;
     size = unit;
   }
   return size;
 }
 export function inCortexCode(profile: CortexPointProfile, address: number) {
-  const start = profile.device ? 0x08000000 : 0;
+  const start = profile.base ?? (profile.device ? 0x08000000 : 0);
   return (
     Number.isInteger(address) &&
     !(address & 1) &&
-    address >= start &&
+    address >= (profile.codeStart ?? start) &&
     address + 2 <= start + profile.pages * cortexSectorSize(profile)
   );
 }
@@ -312,11 +314,14 @@ export function cortexPointProfile(chip: string): CortexPointProfile | undefined
   const patch = bank.debugPatch;
   if (device.processor || (bank.physicalStart ?? bank.start) !== bank.start) return;
   if (patch) {
-    if (bank.start !== 0x08000000 || !bank.size || !Number.isSafeInteger(bank.size) || bank.size > 0xffff * 1024 ||
+    const codeStart = patch.codeStart ?? 0x08000000;
+    if (![0, 0x08000000].includes(bank.start) || !bank.size || !Number.isSafeInteger(bank.size) || bank.size > 0xffff * 1024 ||
         !Number.isInteger(patch.part) || patch.part <= 0 || patch.part > 0xffff ||
-        !validRegions(patch.regions, bank.size)) return;
+        !validRegions(patch.regions, bank.size) || !Number.isInteger(codeStart) ||
+        codeStart < bank.start || codeStart >= bank.start + bank.size ||
+        (bank.start === 0 && codeStart < 2048) || (codeStart - bank.start) % patch.regions[0]![1]) return;
     const pages = bank.size / patch.regions[0]![1];
-    if (Number.isInteger(pages)) return { device: device.name, part: patch.part, pages, regions: patch.regions };
+    if (Number.isInteger(pages)) return { device: device.name, part: patch.part, pages, regions: patch.regions, base: bank.start, codeStart };
     return;
   }
   if (device.vendor !== capabilities.nvmcVendor || device.hasScript || bank.start !== 0) return;

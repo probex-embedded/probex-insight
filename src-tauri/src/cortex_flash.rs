@@ -5,7 +5,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(crate) use crate::debug_mcu as mcu;
+#[cfg(test)]
 pub use mcu::FLASH_BASE as STM_BASE;
+fn controller(part: u32) -> Option<&'static mcu::Controller> {
+    Some(mcu::policy(part.try_into().ok()?)?.controller)
+}
+pub fn flash_base(part: u32) -> u32 {
+    controller(part).map_or(0, mcu::Controller::flash_base)
+}
+pub fn code_start(part: u32) -> u32 {
+    controller(part).map_or(0, |c| c.flash_base() + c.reserved_prefix())
+}
+
 pub fn flm_probe([code, density]: [u32; 2]) -> Option<[u32; 2]> {
     let id = mcu::identify(code, density)?;
     flm_sector(id.into())?;
@@ -18,6 +29,8 @@ pub struct ProbeInput {
     pub values: Vec<u32>,
     pub device: Option<String>,
     pub regions: Option<Vec<(u32, u32)>>,
+    #[serde(rename = "codeStart")]
+    pub code_start: Option<u32>,
 }
 impl ProbeInput {
     pub fn step(&self) -> Option<ProbeStep> {
@@ -26,7 +39,9 @@ impl ProbeInput {
             (Some(_), Some(regions)) => {
                 let algorithm = mcu::policy(u16::try_from(self.part).ok()?)?.algorithm;
                 let size = self.pages.checked_mul(algorithm.regions[0].1)?;
-                if regions != algorithm.regions_for(size) {
+                if self.code_start.unwrap_or(mcu::FLASH_BASE) != code_start(self.part)
+                    || regions != algorithm.regions_for(size)
+                {
                     return None;
                 }
             }
@@ -78,21 +93,13 @@ pub fn probe_step(
             return None;
         }
         // Chips with the same CPUID may expose density at unrelated addresses.
-        if matches!(policy.controller, mcu::Controller::Sector(_)) {
-            if n == 2 {
-                return Some(ProbeStep {
-                    reads: policy.probe_addresses()[2..7].to_vec(),
+        if n == 7 {
+            return (policy.matches_code(values[6]) && policy.ready_for_density(values)).then(
+                || ProbeStep {
+                    reads: vec![policy.signature()[1]],
                     identity: None,
-                });
-            }
-            if n == 7 {
-                return (policy.matches_code(values[6]) && policy.ready_for_density(values)).then(
-                    || ProbeStep {
-                        reads: vec![policy.signature()[1]],
-                        identity: None,
-                    },
-                );
-            }
+                },
+            );
         }
         if policy.algorithm.core == mcu::Core::M33 {
             if n == 2 {
@@ -106,10 +113,15 @@ pub fn probe_step(
             }
             if n == 4 {
                 return Some(ProbeStep {
-                    reads: policy.probe_addresses()[4..8].to_vec(),
+                    reads: policy.probe_addresses()[4..7].to_vec(),
                     identity: None,
                 });
             }
+        } else if n == 2 {
+            return Some(ProbeStep {
+                reads: policy.probe_addresses()[2..7].to_vec(),
+                identity: None,
+            });
         }
         if n >= 8
             && (flm_probe([values[6], values[7]])?[0] != part
@@ -166,7 +178,7 @@ pub fn sector_at(id: u32, address: u32) -> u32 {
     let Some(policy) = u16::try_from(id).ok().and_then(mcu::policy) else {
         return PAGE;
     };
-    let offset = address.saturating_sub(STM_BASE);
+    let offset = address.saturating_sub(policy.controller.flash_base());
     let idx = policy
         .algorithm
         .regions
@@ -174,8 +186,8 @@ pub fn sector_at(id: u32, address: u32) -> u32 {
     policy.algorithm.regions[idx - 1].1
 }
 pub fn bounds(id: [u32; 5]) -> (u32, u32) {
-    if flm_sector(id[0]).is_some() {
-        (STM_BASE, STM_BASE + id[1] * 1024)
+    if controller(id[0]).is_some() {
+        (code_start(id[0]), flash_base(id[0]) + id[1] * 1024)
     } else {
         (0, id[2] * PAGE)
     }
@@ -287,7 +299,7 @@ impl Journal {
                 ));
             }
             let image = if restore { before } else { after };
-            if start == STM_BASE {
+            if controller(self.identity[0]).is_some() {
                 // FLM consumes complete sector images, never an MMIO write list.
                 flm.push(base);
                 continue;
@@ -426,6 +438,7 @@ mod tests {
     #[test]
     fn probe_binds_cached_regions_and_specific_variant_before_uid() {
         let mut request = ProbeInput {
+            code_start: None,
             part: 0x1410,
             pages: 64,
             device: Some("GD32F103C8".into()),
@@ -475,6 +488,12 @@ mod tests {
             assert!(mcu::Registry::parse(&data.to_string()).is_err(), "{path}");
         }
         for (section, name, key, value) in [
+            ("controllers", "slib-page", "checkSlib", json!(false)),
+            ("algorithms", "kl25", "ramBase", json!("0x20000000")),
+            ("algorithms", "kl25", "core", json!("M0")),
+            ("algorithms", "kl25", "loaderPrefix", json!("target_")),
+            ("algorithms", "at415-1", "loaderPrefix", json!("df")),
+            ("algorithms", "at415-2", "workspace", json!([0, 4096, 128])),
             ("controllers", "f4", "unitKiB", json!(32)),
             ("controllers", "f72", "unitKiB", json!(32)),
             ("algorithms", "f2-sector", "core", json!("M7")),
@@ -556,7 +575,7 @@ mod tests {
         for n in 0..=11 {
             assert_eq!(
                 probe_step(part, 64, Some("GD32E230C8"), &data[..n]).is_some(),
-                matches!(n, 0 | 1 | 2 | 8 | 11)
+                matches!(n, 0 | 1 | 2 | 7 | 8 | 11)
             );
         }
         for (i, bits) in [

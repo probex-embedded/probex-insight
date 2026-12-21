@@ -10,7 +10,7 @@ export interface CortexBoard {
 }
 
 export interface CortexCatalogBank {
-  debugPatch?: { part: number; regions: [number, number][] };
+  debugPatch?: { part: number; codeStart?: number; regions: [number, number][] };
   boards?: CortexBoard[];
   name: string;
   start: number;

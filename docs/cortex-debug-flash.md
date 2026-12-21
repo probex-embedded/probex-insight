@@ -46,11 +46,12 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 | 调试专用 FLM | 85 | STM32F205、207、215、217，M3 |
 | 调试专用 FLM | 324 | STM32F401、405、407、410、411、412、415、417、427、429、437、439、446、469、479，M4 |
 | 调试专用 FLM | 198 | STM32F722、723、732、733、745、746、756、765、767、768、769、777、778、779，M7 |
+| 调试专用 FLM | 14 | AT32F415 的 13 种封装和 MKL25Z128xxx4 |
 | 停核直写 | 4 | nRF52832_xxAA、nRF52832_xxAB、nRF52833_xxAA、nRF52840_xxAA |
 
-选择内置芯片或开发板对应的 Main Flash。这些 FLM 使用从 `0x08000000` 开始的物理代码窗口，拒绝地址零的启动别名。更新前已缓存的设备如缺少调试算法字段，需要从新目录重新选择。WebUSB 使用支持 WebAssembly JSPI 的浏览器。默认 Hardware 走 FPB，Auto 优先 FPB，显式 Software 才强制写入。无法确认调试现场时会停止操作。
+选择内置芯片或开发板对应的 Main Flash。KL25Z128 的物理 Flash 从零开始，断点从 `0x800` 起开放。其他 FLM 使用从 `0x08000000` 开始的物理代码窗口，拒绝地址零的启动别名。更新前已缓存的设备如缺少调试算法字段，需要从新目录重新选择。WebUSB 使用支持 WebAssembly JSPI 的浏览器。默认 Hardware 走 FPB，Auto 优先 FPB，显式 Software 才强制写入。无法确认调试现场时会停止操作。
 
-共计 1,016 条目录记录，其中 1,012 条走 FLM。目录可能同时收录基本型号与封装后缀。通过目录审核的记录仍需每次进行现场预检。
+共计 1,030 条目录记录，其中 1,026 条走 FLM。目录可能同时收录基本型号与封装后缀。通过目录审核的记录仍需每次进行现场预检。
 
 ## 通用执行模型
 
@@ -61,7 +62,7 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 3. **每次操作单独预检。** [事务执行器](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_patch.rs) 调用通用烧录规划器生成实际扇区集合。内核模块保存寄存器和工作 RAM，控制器模块检查保护和时钟。任一步失败都不能自动切换为普通下载或重新擦除。
 4. **失败后按证据恢复。** 核对停核、复位、异常和芯片身份后才能恢复原现场。控制器仅处理已知的可逆变化。无法确认写入结果时保留日志并禁止自动继续。
 
-目前 1,012 条 FLM 绑定复用 15 份调试算法，另有 4 条 NVMC 记录使用停核直写。两条路径共用地址规划和日志格式。普通下载算法的数量、调试算法的数量和设备记录数分别统计。
+目前 1,026 条 FLM 绑定复用 18 份调试算法，另有 4 条 NVMC 记录使用停核直写。两条路径共用地址规划和日志格式。普通下载算法的数量、调试算法的数量和设备记录数分别统计。
 
 ## 贡献者接入指南
 
@@ -90,7 +91,7 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 
 运行时审核摘要由 `fingerprint` 计算。先写入加载后的代码字节，再依次写入 Init、UnInit、EraseSector、ProgramPage、ProbeXCheckRange 的入口偏移、静态基址偏移和编程页长。数值均为小端 u32，缺失入口用 `0xffffffff` 表示，最后计算 SHA-256。TSV 的 `code_sha256` 仅用于统计普通下载代码。运行时独立检查控制器兼容性和布局，不能用 TSV 摘要代替审核。
 
-目前这组 FLM 适配器只适用于 AP0、单安全域、物理基址 `0x08000000` 和兼容的控制器寄存器布局。不同基址、TrustZone 双域、外部存储或其他控制器需要补相应能力和测试。普通下载成功不能证明能恢复调试现场。
+目前这组 FLM 适配器只适用于 AP0、单安全域、已审核的物理基址和兼容的控制器寄存器布局。不同基址、TrustZone 双域、外部存储或其他控制器需要补相应能力和测试。普通下载成功不能证明能恢复调试现场。
 
 ## 调试专用控制器与扩展内核
 
@@ -175,6 +176,12 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib sector_catalog_ad
 
 STM32F101/103 的 768 KiB 和 1 MiB 型号使用同一份 XL 算法，两个 Bank 都按 2 KiB 擦除。分界地址为 `0x08080000`。根据 [ST PM0068](https://www.st.com.cn/resource/en/programming_manual/pm0068-stm32f10xxx-xldensity-flash-programming-stmicroelectronics.pdf)，只接受 BFB2 和 WDG_SW 均置位的配置。跨界写入前检查两个 Bank 的状态和写保护，排除同器件码的已知 GD32 修订号。
 
+## NXP 和 AT32 页擦写
+
+- [KL25 参考手册](https://community.nxp.com/pwmxy87654/attachments/pwmxy87654/kinetis/8734/1/KL25P80M48SF0RM.pdf) 第 12、18、27 章。FRDM-KL25Z 使用 MKL25Z128xxx4，按 1 KiB 擦除。保留向量表和 Flash 配置所在的前两个扇区。要求 RUN 模式、FTFA 时钟开启、COP 关闭、DMA 和 USB 时钟关闭、缓存和推测读取关闭。算法只发送扇区擦除与长字编程命令，完成后恢复命令缓冲。忙超时保留备份并停核。
+- [AT32F415 参考手册](https://www.arterychip.com/file/download/2002) 第 5、23 章。64 和 128 KiB 型号采用 1 KiB 扇区，256 KiB 型号采用 2 KiB 扇区。按完整 IDCODE 和容量匹配，AT-START-F415 对应 AT32F415RCT7-7。手册中未核到 AT32F415R8T7-7 的独立 ID，暂不准入。要求 HICK 稳定，预取、sLib、扩展映射和硬件看门狗关闭，整片无读写保护。
+- 恢复时先核对控制器状态和工作 RAM，再回读通用寄存器及已保存的浮点寄存器。控制器仍忙、命令缓冲区改变或寄存器回读不一致时，保持停核并保留 Flash 日志，不写回原 PC。两端和 GDB 都不会代改上述应用配置。条件不满足时使用硬件断点。验证范围为寄存器模型、Unicorn 和协议回放，尚未实板验证。
+
 ## GD32F1、GD32E23 和 AT32
 
 共检查 724 条记录。GD32F1 的 147 条中有 121 条可进入运行时预检。第二阶段审核剩余的 98 条，新增 36 条单 Bank 和 36 条双 Bank，另有 26 条保持关闭。以下数量是目录适配范围，未进行板级 HIL。
@@ -208,7 +215,7 @@ HD、XD 和 CL 复用同一份 ProbeX-GD32F10x.FLM。按所选型号和容量核
 
 - **GD32E23** 只接入目录中已审核的 [E230](https://www.keil.arm.com/devices/gigadevice-gd32e230c6/processors/) 和 [E231](https://www.keil.arm.com/devices/gigadevice-gd32e231c6/processors/) 单安全域型号。核对 [DBG ID 和修订号](https://openocd.org/doc-release/doxygen/stm32f1x_8c_source.html)、[Flash 和 SRAM 配对](https://www.gd32mcu.com/data/documents/userManual/GD32E23x_User_Manual_Rev2.6.pdf#page=36) 以及 UID。M23 的 ID_PFR1 不能单独证明安全扩展缺失。校验活动 SP 与 CONTROL 选择的 MSP 或 PSP 一致，拒绝异常返回、跨域返回和 SRAM 断点冲突。保持硬件单步，不推测安全域或写入安全栈限制。
 - 只有算法从约定的 BKPT 返回超时码、身份和停核状态仍一致、控制器已经空闲且仅出现预期变化时，才清理编程或擦除状态、恢复等待周期寄存器或地址寄存器并重新上锁。返回原错误并保留日志。若仍忙、发生复位或返回位置不明，禁止尝试控制器写入。
-- **AT32** 的 378 条记录支持主 Flash 烧录。断点仍需审核控制器状态恢复、看门狗和时钟保护。
+- **AT32** 的 378 条记录支持主 Flash 烧录。目前仅上列 F415 型号开放软件断点。
 
 ## 审核口径
 
@@ -225,8 +232,9 @@ TSV 中每行代表一个 Bank。地址、容量和编程页长分别见 `start`
 | small-workspace | 10 | 16 KiB 型号的工作区条件尚未验证 |
 | processor-selection | 1,533 | 非 AP0 或具有明确处理器选择，需核对实际执行核、工作区和共享 Flash |
 | external-or-board | 344 | 外部或板级存储，需要证明时钟、引脚和 XIP 映射能恢复 |
-| fixed-work-area | 69 | 预设固定布局，需确认保留区、复位和辅助核操作 |
-| extended-context | 3,097 | 尚未通过设备级审核的扩展内核，需要验证缓存、浮点、安全域、控制器和工作区 |
+| debug-page | 14 | 复用调试现场与恢复日志，使用专用页擦写算法 |
+| fixed-work-area | 68 | 预设固定布局，需确认保留区、复位和辅助核操作 |
+| extended-context | 3,084 | 尚未通过设备级审核的扩展内核，需要验证缓存、浮点、安全域、控制器和工作区 |
 | script-or-setup | 922 | 需审核脚本或初始化步骤，确认不依赖复位及不可逆配置 |
 | unreviewed-side-effects | 1,068 | 尚需逐算法确认控制器、时钟、看门狗及失败路径的副作用 |
 
@@ -250,5 +258,6 @@ python3 -B src-tauri/vendor/probex-host-tools/desktop/tools/build_stm32f0_debug.
 PROBEX_PATCH_AUDIT="$PWD/docs/cortex-debug-flash.tsv" cargo test --locked --manifest-path src-tauri/Cargo.toml --lib audit_debug_loaders
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib debug_flm
 npm run test:web
+python3 src-tauri/vendor/probex-host-tools/desktop/tools/build_page_debug.py --check
 python3 scripts/check-debug-flm.py
 ```

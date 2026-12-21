@@ -16,6 +16,8 @@ include!("debug_sector_assets.rs");
 fn bank_source(bank: &Bank) -> Option<mcu::Source> {
     Some(match bank.origin {
         Origin::Bundled(Source::Stm32Expanded) => mcu::Source::Stm32Expanded,
+        Origin::Bundled(Source::Inventory) => mcu::Source::Inventory,
+        Origin::Pyocd(_) => mcu::Source::Pyocd,
         Origin::Stm32F1(_) => mcu::Source::Stm32F1,
         Origin::Gd32MainFlash(_) => mcu::Source::Gd32Main,
         Origin::Bundled(Source::Gd32e23x) => mcu::Source::Gd32E23,
@@ -97,10 +99,14 @@ impl DebugTarget {
         let policy = mcu::policy(part)?;
         let algorithm = policy.algorithm;
         if bank.stm32f1_device_id().is_some_and(|id| id != part)
-            || algorithm
-                .loader_prefix
-                .as_ref()
-                .is_some_and(|prefix| !bank.loader.starts_with(prefix))
+            || algorithm.loader_prefix.as_ref().is_some_and(|prefix| {
+                if bank.is_pyocd() {
+                    // pyOCD names one source file, while packs can bind a directory.
+                    bank.loader != *prefix
+                } else {
+                    !bank.loader.starts_with(prefix)
+                }
+            })
             || (algorithm.exact_ram && bank.ram?.size != signature_ram? * 1024)
         {
             return None;
@@ -108,7 +114,7 @@ impl DebugTarget {
         if device.ap != 0
             || device.processor.is_some()
             || device.core != algorithm.core.name()
-            || flash.start != mcu::FLASH_BASE
+            || flash.start != policy.controller.flash_base()
             || device.physical_start(bank.start) != bank.start
             || !flash.size.is_multiple_of(1024)
             || !policy.accepts(flash.size / 1024)
@@ -130,6 +136,15 @@ impl DebugTarget {
         }
         if let Some(substitute) = algorithm.substitute {
             let raw: &[u8] = match substitute {
+                Substitute::At415Small => {
+                    include_bytes!("../../../desktop/assets/page-debug/ProbeX-AT32F415-1K.FLM")
+                }
+                Substitute::At415Large => {
+                    include_bytes!("../../../desktop/assets/page-debug/ProbeX-AT32F415-2K.FLM")
+                }
+                Substitute::Ftfa => {
+                    include_bytes!("../../../desktop/assets/page-debug/ProbeX-KL25-128.FLM")
+                }
                 Substitute::Sector => sector_asset(&algorithm.name)?,
                 Substitute::F0Small => {
                     include_bytes!("../../../desktop/assets/stm32f0-debug/ProbeX-STM32F0-1K.FLM")

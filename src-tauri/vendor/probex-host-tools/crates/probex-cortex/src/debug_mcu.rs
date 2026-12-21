@@ -4,6 +4,8 @@
 use serde::{Deserialize, Deserializer};
 use std::sync::LazyLock;
 
+// KL25 vector and configuration sectors.
+pub const FTFA_RESERVED: u32 = 2048;
 pub const FLASH_BASE: u32 = 0x08000000;
 pub const MANIFEST: &str = include_str!("../debug-capabilities.json");
 static CONFIG: LazyLock<Result<Registry, String>> = LazyLock::new(|| Registry::parse(MANIFEST));
@@ -11,6 +13,7 @@ static CONFIG: LazyLock<Result<Registry, String>> = LazyLock::new(|| Registry::p
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum Core {
     M0,
+    M0Plus,
     M3,
     M23,
     M4,
@@ -22,6 +25,7 @@ impl Core {
     pub fn name(self) -> &'static str {
         match self {
             Self::M0 => "Cortex-M0",
+            Self::M0Plus => "Cortex-M0+",
             Self::M3 => "Cortex-M3",
             Self::M23 => "Cortex-M23",
             Self::M4 => "Cortex-M4",
@@ -33,6 +37,7 @@ impl Core {
         cpuid & 0xff0ffff0
             == match self {
                 Self::M0 => 0x410cc200,
+                Self::M0Plus => 0x410cc600,
                 Self::M3 => 0x410fc230,
                 Self::M23 => 0x410cd200,
                 Self::M4 => 0x410fc240,
@@ -73,6 +78,8 @@ pub struct PageRules {
     pub options_required: u32,
     pub options_forbidden: u32,
     pub protection: Protection,
+    #[serde(default)]
+    pub check_slib: bool,
     pub second_bank: u32,
     pub recovery: Recovery,
 }
@@ -83,11 +90,16 @@ pub enum Source {
     Stm32F1,
     Gd32Main,
     Gd32E23,
+    Inventory,
+    Pyocd,
 }
 #[derive(Deserialize, Clone, Copy)]
 pub enum Substitute {
     #[serde(rename = "f0-1024")]
     F0Small,
+    At415Small,
+    At415Large,
+    Ftfa,
     #[serde(rename = "f0-2048")]
     F0Large,
     #[serde(rename = "sector")]
@@ -124,6 +136,7 @@ enum Density {
     Upper,
     Flash,
     BlankUpper,
+    PfSize,
     Pair,
 }
 #[derive(Deserialize)]
@@ -195,7 +208,15 @@ impl Policy<'_> {
             self.device
                 .variants
                 .iter()
-                .filter(|v| v.prefixes.iter().any(|prefix| name.starts_with(prefix)))
+                .filter(|v| {
+                    v.prefixes.iter().any(|prefix| {
+                        if matches!(self.device.source, Source::Inventory | Source::Pyocd) {
+                            name == prefix
+                        } else {
+                            name.starts_with(prefix)
+                        }
+                    })
+                })
                 .flat_map(|v| &v.kib)
                 .filter_map(|&(flash, ram)| (u32::from(flash) == kib).then_some(u32::from(ram))),
         )
@@ -211,6 +232,9 @@ impl Policy<'_> {
             .any(|v| v.kib.iter().any(|&(flash, _)| u32::from(flash) == kib))
     }
     pub fn capacity(&self, density: u32) -> u32 {
+        if self.identity.density == Density::PfSize {
+            return if density == 0x07000000 { 128 } else { 0 };
+        }
         if self.identity.density == Density::Upper {
             density >> 16
         } else {
@@ -232,6 +256,7 @@ impl Policy<'_> {
             && self.algorithm.core.matches(values[0])
             && values[2] & 0xb0000 == 0
             && !matches!(self.controller, Controller::Sector(c) if !v8 && values[5] & c.variant.accelerator_mask() != 0)
+            && (!matches!(self.controller, Controller::Ftfa { .. }) || values[5] & 12 == 0)
             && (!v8 || (values[3] == 0x200 && values[1] & (1 << 20) == 0))
             && self
                 .controller
@@ -240,6 +265,22 @@ impl Policy<'_> {
     pub fn probe_addresses(&self) -> [u32; 11] {
         let [code, size] = self.signature();
         let uid = self.uid_base();
+        if matches!(self.controller, Controller::Ftfa { .. }) {
+            // SIM registers remain accessible while the Flash module clock is off.
+            return [
+                0xe000ed00,
+                0xe000edf0,
+                0xe000ed14,
+                0x4004803c,
+                0x40048040,
+                0x40048100,
+                code,
+                size,
+                uid,
+                uid + 4,
+                uid + 8,
+            ];
+        }
         [
             0xe000ed00,
             0xe000edf0,
@@ -287,7 +328,7 @@ impl Policy<'_> {
                 v.kib.iter().any(|&(f, r)| {
                     u32::from(f) == self.capacity(density)
                         && match self.identity.density {
-                            Density::Flash | Density::Upper => true,
+                            Density::Flash | Density::Upper | Density::PfSize => true,
                             Density::BlankUpper => matches!(ram, 0 | 0xffff),
                             Density::Pair => r == ram,
                         }
@@ -422,16 +463,19 @@ impl SectorVariant {
 pub enum Controller {
     Page(PageRules),
     Sector(SectorRules),
+    Ftfa { name: String },
 }
 impl Controller {
     fn name(&self) -> &str {
         match self {
+            Self::Ftfa { name } => name,
             Self::Page(c) => &c.name,
             Self::Sector(c) => &c.name,
         }
     }
     fn validate(&self) -> Result<(), String> {
         match self {
+            Self::Ftfa { .. } => Ok(()),
             Self::Page(c) => c.validate(),
             Self::Sector(s)
                 if matches!(
@@ -446,31 +490,64 @@ impl Controller {
             Self::Sector(_) => Err("Invalid sector geometry".into()),
         }
     }
+    pub fn flash_base(&self) -> u32 {
+        if matches!(self, Self::Ftfa { .. }) {
+            0
+        } else {
+            FLASH_BASE
+        }
+    }
+    pub fn reserved_prefix(&self) -> u32 {
+        if matches!(self, Self::Ftfa { .. }) {
+            FTFA_RESERVED
+        } else {
+            0
+        }
+    }
     pub fn base(&self) -> u32 {
         match self {
+            Self::Ftfa { .. } => 0x40020000,
             Self::Page(_) => 0x40022000,
             Self::Sector(_) => 0x40023c00,
         }
     }
     pub fn idle(&self, sr: u32, cr: u32) -> bool {
-        sr == 0
-            && cr
-                == match self {
-                    Self::Page(_) => 128,
-                    Self::Sector(_) => 1 << 31,
-                }
+        match self {
+            // FTFA is probed through SIM before the clocked module is read.
+            Self::Ftfa { .. } => sr & 1 != 0 && cr & 0x100 == 0,
+            Self::Page(_) => sr == 0 && cr == 128,
+            Self::Sector(_) => sr == 0 && cr == 1 << 31,
+        }
+    }
+    fn accepts_signature(&self, d: &Device) -> bool {
+        match self {
+            Self::Ftfa { .. } => {
+                d.source == Source::Pyocd && d.mask == 0xffff0070 && d.code == 0x25150000
+            }
+            Self::Page(p) if p.check_slib => {
+                d.source == Source::Inventory && d.mask == u32::MAX && d.code >> 16 == 0x7003
+            }
+            _ => !matches!(d.source, Source::Inventory | Source::Pyocd) && d.mask & 0xfff == 0xfff,
+        }
     }
     pub fn requires_range_check(&self) -> bool {
         match self {
-            Self::Page(p) => p.protection == Protection::RangeCheck,
-            Self::Sector(_) => true,
+            Self::Page(p) => p.check_slib || p.protection == Protection::RangeCheck,
+            Self::Sector(_) | Self::Ftfa { .. } => true,
         }
     }
     fn accepts_identity(&self, i: &Identity) -> bool {
         let pair = (i.density_address, i.uid_address);
         match self {
+            Self::Ftfa { .. } => i.density == Density::PfSize && i.vendor == "NXP",
+            Self::Page(p) if p.check_slib => {
+                i.vendor == "ArteryTek"
+                    && i.code_address == 0xe0042000
+                    && i.density == Density::Flash
+                    && pair == (0x1ffff7e0, 0x1ffff7e8)
+            }
             Self::Page(_) => {
-                i.density != Density::Upper
+                !matches!(i.density, Density::Upper | Density::PfSize)
                     && matches!(pair, (0x1ffff7cc | 0x1ffff7e0, 0x1ffff7ac | 0x1ffff7e8))
             }
             Self::Sector(c) => {
@@ -491,7 +568,28 @@ impl Controller {
     }
     fn compatible(&self, a: &Algorithm) -> bool {
         match self {
+            Self::Ftfa { .. } => {
+                matches!(a.substitute, Some(Substitute::Ftfa))
+                    && a.loader_prefix.as_deref().is_some_and(|path| {
+                        path.starts_with("target_") && path.ends_with(".py") && !path.contains('/')
+                    })
+                    && a.core == Core::M0Plus
+                    && a.ram_base == 0x1ffff000
+                    && a.regions == [(0, 1024)]
+                    && a.workspace == Some([4096, 4096, 1024])
+            }
             Self::Page(c) => {
+                if c.check_slib {
+                    return a.loader_prefix.as_deref() == Some("dfp/")
+                        && a.workspace == Some([0, 4096, 1024])
+                        && a.core == Core::M4
+                        && a.ram_base == default_ram()
+                        && matches!(
+                            (a.substitute, a.regions.as_slice()),
+                            (Some(Substitute::At415Small), [(0, 1024)])
+                                | (Some(Substitute::At415Large), [(0, 2048)])
+                        );
+                }
                 a.bank_aligned(c.second_bank)
                     && a.ram_base == default_ram()
                     && match a.substitute {
@@ -558,6 +656,18 @@ impl PageRules {
     fn validate(&self) -> Result<(), String> {
         let hsi_and_watchdog = self.clock_required == 3 && self.check_window_watchdog;
         let options = (self.options_required, self.options_forbidden);
+        if self.check_slib {
+            return if hsi_and_watchdog
+                && self.second_bank == 0
+                && options == (4, 0x04000003)
+                && self.protection == Protection::All
+                && self.recovery == Recovery::Stop
+            {
+                Ok(())
+            } else {
+                Err("Invalid sLib controller".into())
+            };
+        }
         // Only combine register masks and cleanup actions reviewed together.
         let valid = match (self.protection, self.recovery) {
             (Protection::RangeCheck, Recovery::Stop) => {
@@ -580,6 +690,16 @@ impl PageRules {
 }
 impl Identity {
     fn validate(&self) -> Result<(), String> {
+        if self.density == Density::PfSize
+            && self.vendor == "NXP"
+            && (self.code_address, self.density_address, self.uid_address)
+                == (0x40048024, 0x4004804c, 0x40048058)
+        {
+            return Ok(());
+        }
+        if self.density == Density::PfSize {
+            return Err("Invalid SIM signature".into());
+        }
         // Only reviewed read-only signature locations are legal in this adapter.
         if self.vendor.is_empty()
             || !matches!(self.code_address, 0xe0042000 | 0x40015800)
@@ -739,7 +859,7 @@ impl Registry {
                 || !p.controller.accepts_identity(p.identity)
                 || d.part == 0
                 || !tags.insert(d.part)
-                || d.mask & 0xfff != 0xfff
+                || !p.controller.accepts_signature(d)
                 || d.code & !d.mask != 0
                 || d.variants.is_empty()
                 || (p.algorithm.exact_ram && p.identity.density != Density::Pair)
@@ -769,6 +889,15 @@ impl Registry {
                             return Err("Invalid sector identity or protection map".into());
                         }
                     }
+                    let valid_capacity = match p.algorithm.substitute {
+                        Some(Substitute::Ftfa) => flash == 128,
+                        Some(Substitute::At415Small) => matches!(flash, 64 | 128),
+                        Some(Substitute::At415Large) => flash == 256,
+                        _ => true,
+                    };
+                    if !valid_capacity {
+                        return Err("Capacity does not match debug driver".into());
+                    }
                     if !size.is_multiple_of(p.algorithm.regions[0].1)
                         || unit.is_none_or(|n| size % n != 0)
                         || (p.identity.density == Density::Pair) != (ram != 0)
@@ -781,7 +910,10 @@ impl Registry {
                                 s == p.device.source
                                     && vendor == p.identity.vendor
                                     && kib == flash
-                                    && (prefix.starts_with(other) || other.starts_with(prefix))
+                                    && (prefix == other
+                                        || (!matches!(s, Source::Inventory | Source::Pyocd)
+                                            && (prefix.starts_with(other)
+                                                || other.starts_with(prefix))))
                             })
                         {
                             return Err(format!(

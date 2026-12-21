@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use super::{arm_read_u32, arm_write_u32, Point, Target};
+use crate::cortex_flash::{code_start, nvmc_profile, probe_step, sector, sector_at};
 use crate::cortex_flash::{identity, Journal, Pages, CONFIG, PAGE, READY};
-use crate::cortex_flash::{nvmc_profile, probe_step, sector, sector_at, STM_BASE};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, io::Write, path::PathBuf};
 
@@ -20,8 +20,9 @@ impl Profile {
         }
     }
     pub fn contains(&self, addr: u32) -> bool {
-        let start = if self.device.is_some() { STM_BASE } else { 0 };
-        addr >= start && addr - start < sector(self.part) * self.pages && addr & 1 == 0
+        let start = code_start(self.part);
+        let end = crate::cortex_flash::flash_base(self.part) + sector(self.part) * self.pages;
+        addr >= start && addr < end && addr & 1 == 0
     }
 }
 pub(super) struct Options {

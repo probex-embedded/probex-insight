@@ -17,7 +17,31 @@ FLASH, RAM, RCC, CTRL = 0x08000000, 0x20000000, 0x40021000, 0x40022000
 CODE, BUFFER = RAM + 0x900, RAM + 0x400
 
 
-def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None):
+def load_image(path, baseline):
+    symbols = subprocess.check_output(["arm-none-eabi-nm", path], text=True)
+    entries = {s: int(addr, 16) for addr, kind, s in
+               (line.split() for line in symbols.splitlines()) if kind == "T"}
+    cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+    cpu.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M0 if baseline else UC_CPU_ARM_CORTEX_M3)
+    cpu.mem_map(RAM, 4096)
+    with TemporaryDirectory() as temp:
+        out = Path(temp) / "code.bin"
+        subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", "-j", "PrgCode", path, out], check=True)
+        cpu.mem_write(CODE, out.read_bytes())
+    def call(name, *args, expect=0):
+        for r, value in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2), args):
+            cpu.reg_write(r, value)
+        cpu.reg_write(UC_ARM_REG_SP, BUFFER)
+        cpu.reg_write(UC_ARM_REG_LR, (CODE - 4) | 1)
+        cpu.emu_start((CODE + entries[name]) | 1, CODE - 4, count=100000)
+        assert cpu.reg_read(UC_ARM_REG_PC) == CODE - 4
+        result = cpu.reg_read(UC_ARM_REG_R0)
+        assert result == expect, (name, result, expect)
+
+    return cpu, call
+
+
+def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None, at=False):
     path = ASSETS / f"ProbeX-STM32F1-{unit // 1024}K.FLM"
     xl = not gd and kib > 512
     if xl:
@@ -26,24 +50,24 @@ def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None):
         path = ASSETS.parent / "gd32-main-flash" / f"ProbeX-{gd}.FLM"
     if f0:
         path = ASSETS.parent / "stm32f0-debug" / f"ProbeX-STM32F0-{unit // 1024}K.FLM"
+    if at:
+        path = ASSETS.parent / "page-debug" / f"ProbeX-AT32F415-{unit // 1024}K.FLM"
     if e23:
         path = e23
     page = 1024 if gd or e23 else 256
-    symbols = subprocess.check_output(["arm-none-eabi-nm", path], text=True)
-    entries = {s: int(addr, 16) for addr, kind, s in
-               (line.split() for line in symbols.splitlines()) if kind == "T"}
-    cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
-    cpu.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M0 if f0 or e23 else UC_CPU_ARM_CORTEX_M3)
-    for start in (RAM, 0x1FFFF000, 0xE000E000):
+    cpu, call = load_image(path, f0 or e23)
+    for start in (0x1FFFF000, 0xE000E000):
         cpu.mem_map(start, 4096)
     cpu.mem_map(FLASH, kib * 1024)
     cpu.mem_write(0xE000ED00, (0x410CD200 if e23 else 0x410CC200 if f0 else 0x411FC231).to_bytes(4, "little"))
     cpu.mem_write(0x1FFFF7CC if f0 else 0x1FFFF7E0, (kib | ram << 16).to_bytes(4, "little"))
-    with TemporaryDirectory() as temp:
-        out = Path(temp) / "code.bin"
-        subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", "-j", "PrgCode", path, out], check=True)
-        cpu.mem_write(CODE, out.read_bytes())
+    if at:
+        cpu.mem_map(0xe0042000, 4096)
+        cpu.mem_write(0xe0042000, {64: 0x70030109, 128: 0x700301c5, 256: 0x70030241}[kib].to_bytes(4, "little"))
+        cpu.mem_write(0xe000ed00, (0x410fc241).to_bytes(4, "little"))
     regs = {RCC: 3, CTRL + 12: 0, CTRL + 16: 128, CTRL + 32: 0xFFFFFFFF}
+    if at:
+        regs[CTRL + 28] = 4
     if f0:
         regs[CTRL + 28] = 0x100
     if e23:
@@ -102,16 +126,6 @@ def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None):
         cpu.mmio_map(base, 4096, read, base, write, base)
     cpu.hook_add(UC_HOOK_MEM_WRITE, store, begin=FLASH, end=FLASH + kib * 1024 - 1)
 
-    def call(name, *args, expect=0):
-        for r, value in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2), args):
-            cpu.reg_write(r, value)
-        cpu.reg_write(UC_ARM_REG_SP, BUFFER)
-        cpu.reg_write(UC_ARM_REG_LR, (CODE - 4) | 1)
-        cpu.emu_start((CODE + entries[name]) | 1, CODE - 4, count=100000)
-        assert cpu.reg_read(UC_ARM_REG_PC) == CODE - 4
-        result = cpu.reg_read(UC_ARM_REG_R0)
-        assert result == expect, (name, result, expect)
-
     target = FLASH + (512 if first_bank else kib) * 1024 - unit
     if dual and not xl:
         assert unit == (2048 if first_bank else 4096)
@@ -132,7 +146,14 @@ def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None):
             call("EraseSector", invalid, expect=1)
         call("ProgramPage", target + 2, 256, BUFFER, expect=1)
         assert not erased and not key and cpu.mem_read(target, unit) == original
-    for clock, image in [(3 if f0 else 0, original[:4] + b"\x00\xbe" + original[6:]), (3, original)]:
+    if at:
+        for reg, bad in [(CTRL, 0x30), (CTRL + 0x74, 8), (RCC, 0), (CTRL + 28, 0)]:
+            old = regs.get(reg, 0)
+            regs[reg] = bad
+            call("EraseSector", target, expect=4 if reg == CTRL + 28 else 1)
+            regs[reg] = old
+        assert not erased and not key
+    for clock, image in [(3 if f0 or at else 0, original[:4] + b"\x00\xbe" + original[6:]), (3, original)]:
         regs[RCC] = clock
         if gd or e23:
             regs[CTRL + 28] = 2
@@ -170,7 +191,74 @@ def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None):
     print(f"PASS {path.name} {kib} KiB (SRAM field {ram}, erase {unit})")
 
 
+def check_ftfa():
+    cpu, call = load_image(ASSETS.parent / "page-debug/ProbeX-KL25-128.FLM", True)
+    cpu.mem_map(0, 128 * 1024)
+    for base in (0x40048000, 0xf0003000, 0x4007e000):
+        cpu.mem_map(base, 4096)
+    for addr, value in [(0x40048024, 0x25150008), (0x4004804c, 0x07000000),
+                        (0x4004803c, 1), (0xf000300c, 0xa000), (0x4007e000, 1 << 24)]:
+        cpu.mem_write(addr, value.to_bytes(4, "little"))
+
+    regs = {0: 0x80, 1: 0, 2: 2, 4: 0x12345678, 8: 0x89abcdef, 16: 0xffffffff}
+    saved = regs.copy()
+    launches = []
+    error = 0
+
+    def read(_, offset, size, data):
+        assert size == (1 if offset < 4 else 4)
+        return regs[offset]
+
+    def write(_, offset, size, value, data):
+        if offset in (4, 8):
+            assert size == 4 and regs[0] & 128
+            regs[offset] = value
+            return
+        assert offset == 0 and size == 1 and value == regs[0] == 128
+        op, addr = divmod(regs[4], 1 << 24)
+        assert 2048 <= addr < 131072
+        launches.append((op, addr))
+        if error:
+            regs[0] |= error
+        elif op == 9:
+            assert addr % 1024 == 0
+            cpu.mem_write(addr, bytes([255]) * 1024)
+        else:
+            assert op == 6 and addr % 4 == 0 and cpu.mem_read(addr, 4) == bytes([255]) * 4
+            cpu.mem_write(addr, regs[8].to_bytes(4, "little"))
+
+    cpu.mmio_map(0x40020000, 4096, read, None, write, None)
+    for bad in (0, 1024, 2049, 131072, 0xfffffc00):
+        call("EraseSector", bad, expect=1)
+        call("ProgramPage", bad, 256, BUFFER, expect=1)
+    for offset, bad in [(0, 0), (1, 128), (2, 0), (16, 0)]:
+        regs[offset] = bad
+        call("EraseSector", 2048, expect=1)
+        regs.update(saved)
+    assert not launches
+    original = bytes(range(256)) * 4
+    for base in (2048, 131072 - 1024):
+        cpu.mem_write(base, original)
+        for image in (original[:4] + bytes([0, 190]) + original[6:], original):
+            call("Init", 0, 0, 1)
+            call("EraseSector", base)
+            call("UnInit", 1)
+            call("Init", 0, 0, 2)
+            for offset in range(0, 1024, 256):
+                cpu.mem_write(BUFFER, image[offset:offset+256])
+                call("ProgramPage", base + offset, 256, BUFFER)
+            call("UnInit", 2)
+            assert regs == saved and cpu.mem_read(base, 1024) == image
+    error = 0x10
+    call("ProgramPage", 2048, 256, BUFFER, expect=3)
+    assert regs == {**saved, 0: 0x90}
+    call("EraseSector", 2048, expect=1)
+    assert len(launches) == 4 * 257 + 1
+    print("PASS FTFA reserved sectors, command restore, error and round trips")
+
+
 if __name__ == "__main__":
+    check_ftfa()
     with TemporaryDirectory() as temp, ZipFile(ASSETS.parent / "programmer-catalog.zip") as archive:
         algorithm = Path(temp) / "ProbeX-GD32E23x.FLM"
         algorithm.write_bytes(archive.read("algorithms/Gd32e23x/" + algorithm.name))
@@ -180,7 +268,9 @@ if __name__ == "__main__":
         check(1024, size, f0=True)
     for size in (64, 128, 256):
         check(2048, size, f0=True)
-    for size in (768,1024):
+    for size in (64, 128, 256):
+        check(2048 if size == 256 else 1024, size, at=True)
+    for size in (768, 1024):
         for first in (False, True):
             check(2048, size, first_bank=first)
     for size in (32, 64, 128):

@@ -129,11 +129,11 @@ export class CortexFlashRun {
   }
 
   private async snapshot() {
-    const { part, pages, device, regions } = this.guard();
+    const { part, pages, device, regions, codeStart } = this.guard();
     const values: number[] = [];
     const invoke = desktopPlanner();
     for (;;) {
-      const input = { part, pages, device, regions, values };
+      const input = { part, pages, device, regions, codeStart, values };
       const step = invoke
         ? await invoke<ProbeStep | null>('cortex_probe', { input })
         : await webStepPlan<ProbeStep>('cortex_probe', input);
