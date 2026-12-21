@@ -5,8 +5,8 @@
 <h1 align="center">ProbeX Insight</h1>
 
 <p align="center">
-  <strong>现代化的开源嵌入式 ELF 调试工作台</strong><br />
-  对标工业级上位机，原生集成 AI 协同硬件调试（MCP）
+  <strong>一套 Rust 引擎贯通桌面与浏览器 WebUSB 的开源嵌入式调试工作台</strong><br />
+  源码调试 · 5 kHz 示波器 · 免 RTT RTOS · 内置 GDB · 可急停 AI 协同调试（MCP）——单 USB 会话零抢占
 </p>
 
 <p align="center">
@@ -28,7 +28,23 @@
 
 ---
 
-**ProbeX Insight** 是一款跨平台（Windows / macOS / Linux）开源嵌入式固件调试与分析工作台，基于 **Tauri v2 + Rust + React 19** 构建。它围绕原生 **ProbeX USB V2.0** 协议引擎打造，提供可自由停靠的多屏仪器界面、低延迟原生单步执行、优化代码 DWARF4/5 调试还原、20 Hz Live Watch、5 kHz SignalWave 波形、RTOS 感知与 SystemView 追踪、内置线程感知 GDB 服务，以及安全可控的 **MCP AI 协同调试能力**。当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（覆盖目录中的 9 个系列、69 个封装型号 / 36 个基础型号与 12 款开发板，并保留 HPM6400 系列兼容配置），并内置 **ARM Cortex-M** 调试与烧录支持（覆盖 7,192 条内置器件/处理器记录、543 款开发板及外部 CMSIS DFP 导入；当前为模型验证状态，待实板验证），详见 [支持的 SoC 与能力矩阵](docs/targets.md)。
+**ProbeX Insight** 是一款基于 **Tauri v2 + Rust + React 19** 构建的跨平台（Windows / macOS / Linux）开源嵌入式 ELF 调试与分析工作台，同时提供原生桌面端与 **WebUSB + Rust/WASM 浏览器端**。它绕过 OpenOCD 等中间层，由单一 Rust 状态机独占 **ProbeX USB V2.0** 硬件会话，把源码/优化变量调试、20 Hz Live Watch、5 kHz SignalWave 实时波形、免 RTT RTOS 体检、SystemView 追踪、内置线程感知 GDB 服务，以及**人在回路、安全可控的 AI 协同调试（MCP）**收口到同一套仪器界面。
+
+当前版本正式支持 **HPMicro RISC-V（RV32）全系列** SoC（9 个系列、69 个封装型号 / 36 个基础型号、12 款开发板，并保留 HPM6400 兼容配置），并内置 **ARM Cortex-M** 调试与多区域 Flash 烧录支持（7,192 条内置器件/处理器记录、543 款开发板及外部 CMSIS DFP 导入；当前为模型验证状态，待实板验证），详见 [支持的 SoC 与能力矩阵](docs/targets.md)。
+
+---
+
+## 为什么选择 ProbeX Insight？
+
+传统嵌入式排障通常要在 IDE/GDB、OpenOCD、J-Scope、SystemView、串口工具和 AI 终端之间来回切换，不仅配置繁琐，还经常互相抢占 USB 调试器和硬件断点。ProbeX Insight 从底层架构上解决了这些割裂：
+
+| 痛点场景 | 传统多工具拼接 | ProbeX Insight |
+| --- | --- | --- |
+| **工具碎片与探针抢占** | IDE + OpenOCD + 示波器 + 串口各自为政，切工具就要断开重连 | **单 Rust 状态机独占 USB 句柄**，工作台、5 kHz 波形、RTT、内置 GDB 与 MCP 共享同一会话与硬件触发器池 |
+| **跨平台与免安装体验** | 换台电脑就得重装驱动、OpenOCD 脚本和桌面客户端 | **桌面 + 浏览器共用同一套 Rust 内核**（`probex-debug.wasm` / `probex-cortex.wasm` + WebUSB），插上探针打开网页即可调试、抓波形与烧录 |
+| **AI 参与硬件排障** | AI 在终端盲敲 GDB/命令行，看不到过程、怕误改内存或砖板 | **人在回路的本机 MCP**：接入你眼前主窗口会话，顶部活动条与 24 步时间线全程可见、随时急停；默认只读、RAM 重下载按 SHA-256 审批、**永不开放任意写内存或 Flash 烧录** |
+| **硬件级安全细节** | SBA 绕过 D-Cache 读到脏数据；硬件断点用完即止；RTOS 栈损坏难察觉 | **RISC-V D-Cache Fail-Closed 保护**；**受保护的 Flash 软件断点**（HPM XPI 扇区备份+断连恢复 / Cortex-M 补丁前校验 FPB remap 与 DMA）；**免 RTT 的 RTOS 损坏链表与越界栈主动告警** |
+| **架构覆盖与工程透明度** | 架构割裂或能力边界不透明 | 原生贯通 **HPMicro RV32 全系列 + ARM Cortex-M（7,192 内置算法）**，严格区分“已实板验证”与“模型验证待实板” |
 
 ---
 

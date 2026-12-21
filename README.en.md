@@ -5,8 +5,8 @@
 <h1 align="center">ProbeX Insight</h1>
 
 <p align="center">
-  <strong>Modern Open-Source Embedded ELF Debugger Workbench</strong><br />
-  Native ProbeX USB V2.0, multi-monitor docking, and built-in AI debugging (MCP)
+  <strong>One Rust Engine for Desktop &amp; Browser WebUSB Embedded Debugging</strong><br />
+  Source &amp; DWARF4/5 · 5 kHz Scope · RTT-Free RTOS · Built-In GDB · Human-in-the-Loop AI (MCP) — Zero Probe Contention
 </p>
 
 <p align="center">
@@ -28,7 +28,23 @@
 
 ---
 
-**ProbeX Insight** is a cross-platform (Windows, macOS, Linux) open-source embedded firmware debugger and analysis workbench powered by **Tauri v2**, **Rust**, and **React 19**. Designed around a native **ProbeX USB V2.0** engine, it combines a dockable multi-monitor instrument UI, low-latency native stepping, DWARF4/5 optimized-code reconstruction, 20 Hz Live Watch, 5 kHz SignalWave waveforms, RTOS & SystemView tracing, a thread-aware built-in GDB RSP server, and a security-hardened **MCP server for AI-assisted hardware debugging**. The current release supports the full **HPMicro RISC-V (RV32)** series (9 families, 69 package-qualified parts across 36 base parts, and 12 boards in the catalog, plus an HPM6400 compatibility profile) and includes built-in **ARM Cortex-M** debugging and Flash programming support (7,192 bundled device/processor records, 543 board entries, and external CMSIS DFP import; model-verified, pending hardware validation). See [Supported Targets](docs/targets.md).
+**ProbeX Insight** is a cross-platform (Windows, macOS, Linux) open-source embedded ELF debugger and analysis workbench built with **Tauri v2**, **Rust**, and **React 19**—shipping both a native Desktop app and a **WebUSB + Rust/WASM** browser workbench. Instead of chaining OpenOCD and separate single-purpose utilities, a single Rust state machine owns the **ProbeX USB V2.0** session and unifies source/optimized-code debugging, 20 Hz Live Watch, 5 kHz SignalWave waveforms, RTT-free RTOS diagnostics, SystemView tracing, a thread-aware built-in GDB RSP server, and **human-in-the-loop AI debugging (MCP)** inside one dockable instrument UI.
+
+The current release supports the full **HPMicro RISC-V (RV32)** series (9 families, 69 package-qualified parts across 36 base parts, and 12 boards in the catalog, plus an HPM6400 compatibility profile) and includes built-in **ARM Cortex-M** debugging and multi-region Flash programming support (7,192 bundled device/processor records, 543 board entries, and external CMSIS DFP import; model-verified, pending hardware validation). See [Supported Targets](docs/targets.md).
+
+---
+
+## What Makes ProbeX Insight Different?
+
+Traditional embedded debugging forces engineers to juggle an IDE/GDB client, OpenOCD, a separate waveform viewer, SystemView, a serial terminal, and ad-hoc AI scripts—constantly fighting over USB handles and hardware breakpoints. ProbeX Insight takes a different architectural approach:
+
+| Challenge | Traditional Multi-Tool Stack | ProbeX Insight |
+| --- | --- | --- |
+| **Fragmented tools & probe contention** | IDE, OpenOCD, scope, and serial tools compete for USB and require constant reconnects | **Single Rust state machine owns the USB handle**—workbench, 5 kHz scope, RTT, built-in GDB, and MCP share one live session and hardware trigger pool |
+| **Desktop vs. zero-install browser** | Switching machines means reinstalling drivers, OpenOCD configs, and heavy IDEs | **Shared Rust engine across Desktop & WebUSB** (`probex-debug.wasm` / `probex-cortex.wasm` + JSPI): debug, capture waveforms, and plan Flash writes straight from the browser |
+| **Safe AI hardware debugging** | AI runs blind CLI commands in the background, risking stale state or bricked Flash | **Human-in-the-loop loopback MCP**: attaches to the visible Desktop session with a live activity strip, 24-step timeline, and instant kill-switch; read-only by default, SHA-256-approved RAM reloads only, **never exposes arbitrary memory writes or Flash programming** |
+| **Hardware-safety guardrails** | SBA silently reads stale cached RAM; debugging stops when hardware breakpoints run out; corrupted RTOS stacks go unnoticed | **Fail-closed RISC-V D-Cache guard**; **guarded Flash software breakpoints** (HPM XPI sector backup & recovery / Cortex-M pre-patch FPB remap & DMA checks); **RTT-free RTOS checks** flagging damaged lists, out-of-range SPs, and low stack margins |
+| **Multi-arch scope & honest status** | Siloed by architecture or vague about what was actually tested on silicon | Native **HPMicro RV32 + ARM Cortex-M (7,192 built-in algorithms)** in one workbench, with strict separation between hardware-verified and model-verified targets |
 
 ---
 
