@@ -19,13 +19,14 @@ flowchart TB
 
   subgraph Shared["单一真相源配置（Rust 与 TypeScript 直接共享）"]
     Catalog["src-tauri/src/hpm-catalog.json\n（HPMicro 全系列 SoC/开发板目录、RAM 区间 / 缓存属性 / XPI 参数）"]
+    CortexAssets["probex-cortex 内置算法目录 & cortex-sram.jsonl\n（7,192 条 Cortex-M 器件/处理器、543 款开发板与 SRAM 范围）"]
   end
 
   subgraph Rust["Tauri v2 Rust 原生引擎（src-tauri/src）"]
     USB["ProbeX USB V2.0 会话（nusb / usb_bulk.rs）\n会话号单调分配 · USB 互斥仲裁"]
-    Engine["DebugEngine 状态机 + DebugExecutor 流水线\nPX01 二进制增量帧 · 写观察点单步退休"]
+    Engine["DebugEngine 状态机 + DebugExecutor / cortex_engine\nPX01 二进制增量帧 · 写观察点单步退休 · Cortex-M 调试与烧录"]
     Image["DebugImage（object + gimli）\nDWARF4/5 行号 · CFI 栈回溯 · entry_value / piece 还原"]
-    GDB["内置 GDB RSP Server（rsp.rs + gdb_threads.rs + rv32.rs）\n共享硬件触发器池 · RTOS 线程感知"]
+    GDB["内置 GDB RSP Server（rsp.rs + gdb_threads.rs + vflash.rs / hpm_vflash.rs）\n共享硬件触发器池 · RTOS 线程感知 · 可选 HPM XPI vFlash"]
     MCP["内置 MCP Server（mcp.rs）\n本机 Streamable HTTP · Bearer 鉴权"]
     Files["WorkspaceFiles（不透明句柄 + DWARF 源码校验）\n文件名/扩展名/大小校验 · 稳定读写校验"]
     UART["原生串口（serialport）"]
@@ -88,14 +89,18 @@ probex-insight/
 │   ├── debug_executor.rs    # 原生单步流水线、写观察点单步退休与停机等待
 │   ├── debug_session.rs     # 硬件触发器池、Live Watch 与共享内存策略
 │   ├── debug_worker.rs      # 常驻 USB 执行线程与 PX01 增量编码发布
+│   ├── cortex_engine.rs     # ARM Cortex-M 运行控制、FPB/DWT 断点与调试桥接
+│   ├── cortex_program.rs    # ARM Cortex-M 内置目录与外部 DFP 多区域 Flash 烧录
 │   ├── debug_image/         # Rust ELF + DWARF4/5 解析、CFI 回溯、entry_value 与 piece 求值
-│   ├── gdb_server/          # 内置 GDB RSP 服务、帧校验、RTOS 线程感知与回放测试
+│   ├── gdb_server/          # 内置 GDB RSP 服务、帧校验、RTOS 线程感知、可选 HPM vFlash 与回放测试
 │   ├── mcp.rs               # 本机 Streamable HTTP MCP 服务与协议/权限校验
 │   ├── hpm6750.rs           # HPM6750 CPU1 ROM 校验唤醒与无损停驻恢复
 │   ├── workspace_files.rs   # 原生文件选择、磁盘变更监控与安全 DWARF 源码加载
 │   └── hpm-catalog.json     # 前后端共享 HPMicro 全系列 RAM / 缓存属性 / XPI 参数与开发板目录
+├── web-debug/               # 编译为 probex-debug.wasm，供 WebUI 复用 Rust ELF/DWARF/单步/回溯
+├── web-cortex/              # 编译为 probex-cortex.wasm，供 WebUI 复用 Cortex-M 目录与烧录规划
 ├── tests/                   # TypeScript 核心引擎、协议与工作台单元测试
-├── scripts/                 # 图标生成、目录同步与构建辅助脚本
+├── scripts/                 # 图标生成、目录同步、WASM 构建与 HIL 回归脚本
 └── docs/                    # 产品文档与架构规范
 ```
 

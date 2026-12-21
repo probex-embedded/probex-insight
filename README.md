@@ -5,8 +5,8 @@
 <h1 align="center">ProbeX Insight</h1>
 
 <p align="center">
-  <strong>现代化的开源嵌入式 ELF 调试工作台</strong><br />
-  对标工业级上位机，原生集成 AI 协同硬件调试（MCP）
+  <strong>一套 Rust 引擎贯通桌面与浏览器 WebUSB 的开源嵌入式调试工作台</strong><br />
+  源码调试 · 5 kHz 示波器 · 免 RTT RTOS · 内置 GDB · 可急停 AI 协同调试（MCP）——单 USB 会话零抢占
 </p>
 
 <p align="center">
@@ -28,19 +28,35 @@
 
 ---
 
-**ProbeX Insight** 是一款跨平台（Windows / macOS / Linux）开源嵌入式固件调试与分析工作台，基于 **Tauri v2 + Rust + React 19** 构建。它围绕原生 **ProbeX USB V2.0** 协议引擎打造，提供可自由停靠的多屏仪器界面、低延迟原生单步执行、优化代码 DWARF4/5 调试还原、20 Hz Live Watch、5 kHz SignalWave 波形、RTOS 感知与 SystemView 追踪、内置线程感知 GDB 服务，以及安全可控的 **MCP AI 协同调试能力**。当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（覆盖目录中的 9 个系列、69 个封装型号 / 36 个基础型号与 12 款开发板，并保留 HPM6400 系列兼容配置），协议、解析与界面层保留对其他架构的扩展能力，详见 [支持的 SoC 与能力矩阵](docs/targets.md)。
+**ProbeX Insight** 是一款基于 **Tauri v2 + Rust + React 19** 构建的跨平台（Windows / macOS / Linux）开源嵌入式 ELF 调试与分析工作台，同时提供原生桌面端与 **WebUSB + Rust/WASM 浏览器端**。它绕过 OpenOCD 等中间层，由单一 Rust 状态机独占 **ProbeX USB V2.0** 硬件会话，把源码/优化变量调试、20 Hz Live Watch、5 kHz SignalWave 实时波形、免 RTT RTOS 体检、SystemView 追踪、内置线程感知 GDB 服务，以及**人在回路、安全可控的 AI 协同调试（MCP）**收口到同一套仪器界面。
+
+当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（9 个系列、69 个封装型号 / 36 个基础型号、12 款开发板，并保留 HPM6400 兼容配置）以及 **ARM Cortex-M** 调试与多区域 Flash 烧录（内置 21 家厂商、7,192 条器件/处理器记录、543 款开发板，Desktop 另支持外部 CMSIS DFP / J-Link 包导入），详见 [支持的 SoC 与能力矩阵](docs/targets.md)。
+
+---
+
+## 为什么选择 ProbeX Insight？
+
+传统嵌入式排障通常要在 IDE/GDB、OpenOCD、J-Scope、SystemView、串口工具和 AI 终端之间来回切换，不仅配置繁琐，还经常互相抢占 USB 调试器和硬件断点。ProbeX Insight 从底层架构上解决了这些割裂：
+
+| 痛点场景 | 传统多工具拼接 | ProbeX Insight |
+| --- | --- | --- |
+| **工具碎片与探针抢占** | IDE + OpenOCD + 示波器 + 串口各自为政，切工具就要断开重连 | **单 Rust 状态机独占 USB 句柄**，工作台、5 kHz 波形、RTT、内置 GDB 与 MCP 共享同一会话与硬件触发器池 |
+| **跨平台与免安装体验** | 换台电脑就得重装驱动、OpenOCD 脚本和桌面客户端 | **桌面 + 浏览器共用同一套 Rust 内核**（`probex-debug.wasm` / `probex-cortex.wasm` + WebUSB），插上探针打开网页即可调试、抓波形与烧录 |
+| **AI 参与硬件排障** | AI 在终端盲敲 GDB/命令行，看不到过程、怕误改内存或砖板 | **人在回路的本机 MCP**：接入你眼前主窗口会话，顶部活动条与 24 步时间线全程可见、随时急停；默认只读、RAM 重下载按 SHA-256 审批、**永不开放任意写内存或 Flash 烧录** |
+| **硬件级安全细节** | SBA 绕过 D-Cache 读到脏数据；硬件断点用完即止；RTOS 栈损坏难察觉 | **RISC-V D-Cache Fail-Closed 保护**；**受保护的 Flash 软件断点**（HPM XPI 扇区备份+断连恢复 / Cortex-M 补丁前校验 FPB remap 与 DMA）；**免 RTT 的 RTOS 损坏链表与越界栈主动告警** |
+| **双架构统一工作台** | RISC-V 与 ARM 需要维护两套调试器、两套上位机 | 原生贯通 **HPMicro RV32 全系列 + 21 家厂商 ARM Cortex-M（7,192 内置算法 + 外部 DFP 导入）**，同一套仪器界面与交互习惯 |
 
 ---
 
 ## 核心特性
 
 ### 1. 工业级可停靠工作台与多屏协同
-- **自由分屏与视角切换**：基于 Dockview 引擎，内置 **Debug**、**Trace & Scope**、**Hardware & Flash**、**Diagnostics** 四大工作视角，支持多实例 **Memory Viewer**。
+- **自由分屏与视角切换**：基于 Dockview 引擎，内置 **Debug**、**Scope & Trace**、**Diagnostics**、**Hardware & Flash** 四大工作视角，支持多实例 **Memory Hex** 与 **Live Scope**。
 - **多屏分离与回挂**：WebUI 和 Desktop 均可从面板组或标签页右键菜单分离面板。独立窗口共享主窗口的调试会话，支持单独回挂和批量收回。
 - **高密度与视觉护眼**：内置 5 套护眼主题（同步示波器与时间线配色）、标准 / 高密度排版切换、中 / 英双语界面与 `Ctrl+K` 全局命令/符号面板。
 
 ### 2. 源码、混合反汇编与优化代码调试
-- **四视图联动**：支持 **Source**、**Mixed**、**Split**、**Disassembly** 视图，提供行断点、条件/次数断点、日志点、Run to Cursor、覆盖率热力（Cov）与最近 256 条 PC 指令轨迹回溯。
+- **四视图联动**：支持 **Source**、**Mixed**、**Split**、**Disassembly** 视图，提供行断点、条件/次数断点、日志点、Run to Cursor、覆盖率热力（Cov）与最近 256 条 PC 指令轨迹回溯；支持 **HPM XPI Flash 软件断点**与受控 **Cortex-M Flash 断点**（Hardware / Auto / Software 策略）。
 - **桌面端自动按需加载源码**：打开带 `-g` 信息的 ELF 后自动定位并按需读取本地 DWARF 源文件，支持路径前缀映射、MD5 字节级校验与断开态重编译自动重载（自动重定位断点与 Watch）。
 - **GCC `-Os / -O2 / -O3` 优化变量还原**：Rust `gimli` 引擎完整支持 DWARF4 与 zlib 压缩 DWARF5（`DW_OP_entry_value`、`DW_OP_piece`、内联函数上下文、作用域生命周期），支持源码 160 ms 悬停求值与 Locals 中直接展开局部结构体/数组。
 
@@ -49,19 +65,19 @@
 - **RISC-V D-Cache 一致性保护**：自动识别 ELF `.noncacheable*` 节与共享目标内存策略，防止 SBA 绕过 CPU 数据缓存读回脏值，支持单变量一键切换 `SBA / 停机刷新`。
 - **SignalWave 高速示波器**：最高 8 通道、**5 kHz** 硬件定时采样与 65,536 组环形缓存，支持边沿/单次触发、A/B 光标 Δt 测量与 **CSV / VCD** 导出。
 
-### 4. RTOS、SystemView、SVD 外设与终端
-- **RTOS Awareness（免 RTT）**：停机直读硬件内存解析 **FreeRTOS / ThreadX / µC/OS-III / RT-Thread** 任务、栈水位、同步对象与调用栈。
-- **SEGGER SystemView 追踪**：运行时自动发现 `SysView` RTT 通道，实时绘制任务/ISR 调度甘特图与事件流。
+### 4. RTOS、SystemView、诊断分析、SVD 与终端
+- **RTOS Awareness（免 RTT）**：停机直读硬件内存解析 **FreeRTOS / ThreadX / µC/OS-III / RT-Thread / Zephyr** 任务、栈水位（含栈指针越界与低栈余量告警）、同步对象与调用栈。
+- **SEGGER SystemView 与性能分析**：运行时自动发现 `SysView` RTT 通道，实时绘制任务/ISR 调度甘特图与事件流；内置 **PC Profiling** 热点采样、**Fault Inspector**（HardFault / Trap 诊断与 `.probex-dump` 离线崩溃快照复盘）与 **ELF Inspector**（内存分布与 ISA 校验）。
 - **CMSIS-SVD 外设检查器**：加载厂商 `.svd` 文件，按读写属性防护访问、展开位域枚举，并支持寄存器快照 Diff 对比。
-- **SEGGER RTT 与原生串口**：内置多通道 RTT 终端与 Rust 原生 UART 串口终端（WebUI 支持 WebSerial）。
+- **SEGGER RTT、SWO/ITM 与原生串口**：内置多通道 RTT 终端、Cortex-M SWO/ITM 与 Semihosting 解码链路，以及 Rust 原生 UART 串口终端（WebUI 支持 WebSerial）。
 
 ### 5. 原生硬件链路、多核与内置 GDB 服务
-- **一键直连与智能下载**：顶栏直接选择调试器、芯片/开发板、接口（JTAG / cJTAG）与频率；按 ELF `PT_LOAD` 物理地址自动区分 RAM 与 Flash XIP 烧录。
-- **双核 HPM6750 调试**：支持 Hart 0 / Hart 1 无损切换，安全校验 ROM 后释放停驻 CPU1，并在断开时自动恢复停驻状态。
-- **内置线程感知 GDB RSP 服务**：复用主窗口 USB 会话，与工作台共享硬件触发器池，支持 GNU GDB `info threads` 查看 RTOS 保存现场，并可一键复制 VS Code `launch.json`。
+- **一键直连与多格式智能下载**：顶栏直接选择调试器、芯片/开发板、接口（JTAG / cJTAG / SWD）与频率；支持 **ELF**（按 `PT_LOAD` 物理地址自动区分 RAM 与 Flash 烧录）、**Intel HEX** 与 **BIN** 下载，涵盖 HPM 双 XPI（XPI0 + XPI1）、HPM5E00 混合窗口及 Cortex-M 多 Bank 自动选择。
+- **多核调试支持**：支持 HPM6700/6400（含 HPM6750 ROM 校验释放/恢复 CPU1 停驻）、HPM6E00 等双核型号 Hart 0 / Hart 1 切换，以及 Cortex-M AP 选择与多核切换。
+- **内置线程感知 GDB RSP 服务**：复用主窗口 USB 会话，同时支持 **RV32** 与 **ARM Cortex-M**，共享硬件触发器池，支持 GNU GDB `info threads` 查看 RTOS 保存现场、可选开启的 **HPM XPI `vFlash` 烧录** 与 **GDB 断点策略（含 XPI 软件断点）**，并可一键复制 VS Code `launch.json`。
 
 ### 6. 安全可控的 AI 协同调试（MCP）
-- 内置 **本机 Streamable HTTP** MCP 服务，让外部 AI 客户端在主窗口中与你协同排障，无需抢占 USB 调试器。
+- 内置 **本机 Streamable HTTP** MCP 服务（支持 RV32 与 ARM Cortex-M 会话），让外部 AI 客户端在主窗口中与你协同排障，无需抢占 USB 调试器。
 - **默认只读、权限分级**：单步、硬件写观察点/监测、以及按完整 SHA-256 审批的 RAM 镜像重下载均需显式勾选，**永不开放任意地址写内存或 Flash 烧录**。
 - **全程可见、随时急停**：主窗口顶部常驻实时活动条、可展开 24 步调试时间线、一键急停按钮与跨镜像 **AI 调试调查** 证据对照弹窗。详情见 [AI 协同调试（MCP）指南](docs/desktop-mcp.md)。
 
@@ -72,9 +88,10 @@
 | 类别 | 支持范围 |
 | --- | --- |
 | **硬件调试器** | ProbeX USB V2.0 系列（**ProbeX OB** / **ProbeX Lite** / **ProbeX Plus**），桌面端基于 `nusb` 原生免驱通信，WebUI 支持 WebUSB |
-| **支持的 SoC 与开发板** | **HPMicro RISC-V 全系列**：HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及对应官方 EVK 开发板。全系列目标共享统一调试链路、RAM 下载与统一 XPI Flash 加载器（按目标配置参数自动探测 NOR Flash 容量与扇区信息）；**HPM6700/6400** 与 **HPM6E00** 双核型号支持 Hart 0/1 切换 |
+| **HPMicro RISC-V（RV32）** | **HPMicro RISC-V 全系列**：HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及 12 款官方 EVK 开发板。共享统一调试链路、RAM 下载与统一 XPI Flash 加载器（自动探测 NOR 容量与扇区，支持 HPM6300/HPM6700 双 XPI 与 HPM5E00 混合窗口）；**HPM6700/6400** 与 **HPM6E00** 双核型号支持 Hart 0/1 切换 |
+| **ARM Cortex-M** | 内置 **21 家厂商、7,192 条器件/处理器记录**（8,085 个 Flash Bank）与 **543 款开发板**（560 个选项，覆盖 ST、NXP、Silicon Labs、ArteryTek、GigaDevice、Cypress、Microchip、NSING、Toshiba、Renesas、TI、XHSC、Nordic 等），支持 SWD / JTAG 调试、多区域 Flash 烧录、TrustZone 安全状态选择与受控 Flash 断点；Desktop 另支持导入外部 CMSIS DFP / J-Link 包 |
 
-> 完整支持 SoC 列表、动态能力矩阵与新增芯片移植方法见 [支持的 SoC 与能力矩阵](docs/targets.md)。
+> 完整支持 SoC 列表、动态能力矩阵与新增芯片移植方法见 [支持的 SoC 与能力矩阵](docs/targets.md) 与 [Cortex-M 目录覆盖说明](docs/cortex-catalog-coverage.md)。
 
 ---
 
@@ -83,7 +100,7 @@
 | 功能 | 浏览器 WebUSB | Desktop |
 | --- | --- | --- |
 | 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与会话管理，支持原生单步采集 |
-| Cortex-M 烧录 | 7,192 条内置器件与处理器记录，使用 WebAssembly JSPI 和 WebUSB，待实板验证 | 同一套内置算法与选择流程，另可导入 DFP，待实板验证 |
+| Cortex-M 烧录 | 7,192 条内置器件与处理器记录，使用 WebAssembly JSPI 和 WebUSB | 同一套内置算法与选择流程，另可导入外部 DFP / J-Link 包 |
 | ELF 与源码 | 手动授权源码，build:web 使用共享 Rust/WASM 索引，保留 TypeScript 回退 | 使用 object 和 gimli，支持授权目录内按需关联源码及优化变量求值 |
 | 调用栈 | WASM 共享回溯，回退模式使用基础 CFI | 原生回溯与任务上下文解析 |
 | 采集与外部工具 | 支持符合条件的 HPM RTT/SystemView，可选本机只读 GDB/MCP 快照 | 支持符合条件的 SystemView 采集、GDB 服务及本机 MCP，LAN 禁用 |
@@ -185,6 +202,9 @@ npm run build:web
 | [docs/user-guide.md](docs/user-guide.md) | 完整产品使用手册（源码、Watch、SignalWave、RTOS/SystemView、SVD、RTT、GDB、多屏弹窗） |
 | [docs/desktop-mcp.md](docs/desktop-mcp.md) | AI 协同调试（MCP）配置指南与工具参考 |
 | [docs/targets.md](docs/targets.md) | 支持芯片/开发板列表、动态能力矩阵与目标移植指南 |
+| [docs/cortex-catalog-coverage.md](docs/cortex-catalog-coverage.md) | Cortex-M 内置 Flash 算法目录与开发板覆盖说明 |
+| [docs/gdb-vflash.md](docs/gdb-vflash.md) | 内置 GDB `vFlash` 烧录与 HPM XPI 断点说明 |
+| [docs/web-parity.md](docs/web-parity.md) | WebUI 构建、只读 Bridge 与双端真机回归说明 |
 | [docs/hardware-verification.md](docs/hardware-verification.md) | 无硬件 CI 范围、实板预检脚本、手动回归清单与记录模板 |
 | [docs/architecture.md](docs/architecture.md) | 前端 Dockview 与 Rust 引擎分层架构总览 |
 | [docs/debug-command-order.md](docs/debug-command-order.md) | 桌面调试状态机、流水线与控制权工程规范 |
@@ -197,5 +217,5 @@ npm run build:web
 - ProbeX Insight 项目源码采用 [BSD 3-Clause License](LICENSE)。以下内置资源另附许可声明。
   - [ProbeX 目录数据许可声明](docs/PROBEX-SOLUTION-NOTICE.txt)
   - [内置 XPI Flash 加载器许可声明](public/loaders/LICENSE.txt)
-  - [Cortex-M 第 05 至 08 批算法许可及来源](public/dfp-flash-NOTICE.txt)
+  - [Cortex-M 第 05 至 09 批算法许可及来源](public/dfp-flash-NOTICE.txt)
 - 欢迎通过 Issue 与 Pull Request 反馈问题、提交新芯片适配或参与功能开发，请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
