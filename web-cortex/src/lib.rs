@@ -201,6 +201,8 @@ pub extern "C" fn patch() {
     struct Input {
         clock_hz: u32,
         jtag: bool,
+        #[serde(default)]
+        ap: u8,
         patch: cortex_patch::Request,
     }
     let result = serde_json::from_slice::<Input>(&INPUT.take())
@@ -216,7 +218,7 @@ pub extern "C" fn patch() {
                 Box::new(cortex_bridge::CortexWireBridge::new(WebUsb)),
                 req.clock_hz,
                 link,
-                0,
+                req.ap,
                 None,
             );
             cortex_patch::execute(&mut arm, req.patch)

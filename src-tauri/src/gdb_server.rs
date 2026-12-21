@@ -2132,7 +2132,12 @@ pub async fn probex_gdb_server_start(
         Some(mut policy) if is_arm => {
             let profile = policy.cortex.take().ok_or("Missing Cortex Flash profile")?;
             let path = points::journal_path(&app, &policy.key)?;
-            if arm.is_none_or(|a| a.ap != 0)
+            if arm.is_none_or(|a| a.ap != profile.ap())
+                || (profile.part >> 30 == 1 && !policy.software())
+                || path
+                    .with_extension("pending")
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
                 || path.try_exists().map_err(|e| e.to_string())?
                 || !profile.valid()
             {

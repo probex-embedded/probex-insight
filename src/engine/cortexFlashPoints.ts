@@ -51,7 +51,7 @@ export class CortexFlashRun {
       this.chip !== this.c.targetId ||
       this.transport?.arch !== 'ARM_CORTEX_M' ||
       this.transport !== this.c.getSession()?.activeTransport ||
-      this.c.getActiveCoreIndex() !== 0 ||
+      this.c.getActiveCoreIndex() !== (profile.generic?.ap ?? 0) ||
       !this.c.isConnected()
     )
       throw Error('Cortex Flash target changed');
@@ -63,7 +63,13 @@ export class CortexFlashRun {
   }
   private baseOf(a: number) {
     const unit = this.unit(a);
-    return Math.floor(a / unit) * unit;
+    const g = this.guard().generic;
+    let origin = 0;
+    if (g) for (const [offset] of g.regions) {
+      if (g.base + offset > a) break;
+      origin = g.base + offset;
+    }
+    return origin + Math.floor((a - origin) / unit) * unit;
   }
 
   private async read(addr: number, n = 4) {
@@ -115,6 +121,7 @@ export class CortexFlashRun {
             this.tokens.push(token);
             continue;
           }
+          if (profile.generic) throw Error('No hardware slots left. Select Software explicitly to use the download Flashloader');
         }
         this.software.add(addr);
       }
@@ -129,16 +136,17 @@ export class CortexFlashRun {
   }
 
   private async snapshot() {
-    const { part, pages, device, regions, codeStart } = this.guard();
+    const { part, pages, device, regions, codeStart, generic } = this.guard();
     const values: number[] = [];
     const invoke = desktopPlanner();
     for (;;) {
-      const input = { part, pages, device, regions, codeStart, values };
+      const input = { part, pages, device, regions, codeStart, values, generic };
       const step = invoke
         ? await invoke<ProbeStep | null>('cortex_probe', { input })
         : await webStepPlan<ProbeStep>('cortex_probe', input);
       if (!step) {
         if (!device && values.length === 1) throw Error('nRF52 Flash requires a Cortex-M4');
+        if (generic) throw Error('Wrong or busy Flashloader target. Check core, halt, thread mode and caches');
         throw Error('Wrong or busy debug target');
       }
       if (step.identity && (values.length === 11 || values.length === 18)) return { values: values.slice(0, 11), identity: step.identity };
@@ -151,7 +159,7 @@ export class CortexFlashRun {
     const profile = this.guard();
     const pages: Pages = {};
     for (const base of bases) {
-      if (!inCortexCode(profile, base) || base % this.unit(base)) throw Error('Invalid backup address');
+      if (!inCortexCode(profile, base) || base !== this.baseOf(base)) throw Error('Invalid backup address');
       pages[base] = Array.from(await this.read(base, this.unit(base)));
     }
     return pages;
@@ -165,12 +173,13 @@ export class CortexFlashRun {
   private async transaction(journal: Journal, restore: boolean, native?: string) {
     if (native !== undefined && localStorage.getItem(this.key) !== null)
       throw Error('Cortex backup changed');
-    const { values } = await this.snapshot();
+    const { values, identity } = await this.snapshot();
+    if (!same(identity, journal.identity)) throw Error('Wrong device or Flash bank for this backup');
     // S_RETIRE_ST is read-to-clear. Ignore execution before this transaction,
     // but reject any new retirement observed during verification, as in RSP.
     values[1] = values[1]! & ~(1 << 24);
     const live = await this.pages(Object.keys(journal.original).map(Number));
-    const input = { journal, checks: values, live, restore };
+    const input = { journal, checks: values, live, restore, generic: this.guard().generic };
     const invoke = desktopPlanner();
     const result = invoke
       ? { Ok: await invoke<Plan>('plan_cortex_pages', input) }
@@ -192,6 +201,12 @@ export class CortexFlashRun {
       this.journal = journal;
       this.patched = patched;
     }
+    const verify = async () => {
+      if (!same((await this.snapshot()).values, values)) throw Error('Device changed during Flash verification');
+      for (const [key, expected] of Object.entries(restore ? journal.original : patched))
+        if (!same(await this.read(Number(key), this.unit(Number(key))), expected))
+          throw Error('Flash page changed during transaction');
+    };
     const checkRecord = () => {
       if (localStorage.getItem(this.key) !== (native === undefined ? text : null))
         throw Error('Cortex backup changed');
@@ -204,12 +219,14 @@ export class CortexFlashRun {
         if (localStorage.getItem(this.key) !== pending) throw Error('Missing FLM backup');
         await this.c.debugPatch({ device, journal, restore, preflight: false });
         this.guard();
+        await verify();
+        this.guard();
         if (localStorage.getItem(this.key) !== pending) throw Error('FLM backup changed');
         if (native === undefined) localStorage.setItem(this.key, text);
         else localStorage.removeItem(this.key);
       } catch (cause) {
         throw new FlashCommitUnknown(
-          'Debug FLM interrupted. Inspect target context and Flash before continuing.',
+          "Debug FLM interrupted. Inspect target context and Flash before continuing. " + String(cause),
           { cause },
         );
       }
@@ -241,12 +258,11 @@ export class CortexFlashRun {
       if (!same(await this.read(base, this.unit(base)), (restore ? journal.original : patched)[base]!))
         throw Error('Flash page verification failed');
     }
-    checkRecord();
-    if (!same((await this.snapshot()).values, values)) throw Error('Device changed during Flash verification');
-    for (const [key, expected] of Object.entries(restore ? journal.original : patched))
-      if (!same(await this.read(Number(key), this.unit(Number(key))), expected))
-        throw Error('Flash page changed during transaction');
-    checkRecord();
+    if (!device || !flm.length) {
+      checkRecord();
+      await verify();
+      checkRecord();
+    }
     if (restore && native === undefined) localStorage.removeItem(this.key);
   }
 
@@ -292,7 +308,7 @@ export class CortexFlashRun {
         for (let i = 0; i < 2; i++) {
           const offset = a + i - addr;
           if (data[offset] === (i ? 0xbe : 0))
-            data[offset] = j.original[this.baseOf(a)]![(a % this.unit(a)) + i]!;
+            data[offset] = j.original[this.baseOf(a)]![(a - this.baseOf(a)) + i]!;
         }
     });
     return true;
@@ -302,7 +318,7 @@ export class CortexFlashRun {
     if (!this.parked || this.stepped || !this.software.has(pc)) return;
     const j = await this.verify();
     const page = j.original[this.baseOf(pc)]!;
-    const off = pc % this.unit(pc);
+    const off = pc - this.baseOf(pc);
     const instruction = page[off]! | (page[off + 1]! << 8);
     const readRegs = async () => {
       const r = await this.c.readCoreRegisters();

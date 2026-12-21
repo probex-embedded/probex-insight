@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
-import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, cortexPointProfile, targetProfile } from '../engine/targetProfile';
+import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { memoryProfile } from '../engine/targetRegions';
 import { ramPolicy } from '../engine/targetMemory';
 import { dispatchPopoutRpc } from '../services/windowSync';
@@ -1316,10 +1316,10 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
       }
       const cortexPoints = arch === 'ARM_CORTEX_M' && cortexPointProfile(state.selectedChipId);
       if (arch === 'ARM_CORTEX_M' && pointMode === 'SW' && !cortexPoints) {
-        useUiStore.getState().setErrorBanner('Selected Cortex-M Flash bank has no approved debug loader');
+        useUiStore.getState().setErrorBanner(cortexPointFailure(state.selectedChipId) ?? 'Selected Cortex-M Flash bank has no approved debug loader');
         return;
       }
-      const hardwareOnly = arch === 'ARM_CORTEX_M' && !cortexPoints && pointMode === 'Auto';
+      const hardwareOnly = arch === 'ARM_CORTEX_M' && (!cortexPoints || !!cortexPoints.generic) && pointMode === 'Auto';
       const needsXpi = allowFlash || (!hardwareOnly && !cortexPoints && pointMode !== 'HW');
       if (needsXpi && overrides.enabled === 'none') {
         useUiStore.getState().setErrorBanner('请重新选择并保存 XPI Flash 地址窗口。');

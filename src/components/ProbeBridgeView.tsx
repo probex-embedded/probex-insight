@@ -3,7 +3,7 @@ import { asyncCallback } from '../engine/asyncCallback';
 import { TargetPicker } from './TargetPicker';
 import { supportedTarget } from '../engine/platform';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
-import { cortexPointProfile, targetProfile } from '../engine/targetProfile';
+import { cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { useDebugStore } from '../stores/useDebugStore';
 import { useWorkspaceText } from '../i18n';
 import { useLinkSettings } from './ConnectionSettings';
@@ -198,7 +198,8 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const [pointMode, setPointMode] = useState<'Auto' | 'SW' | 'HW'>('HW');
   const canGdbFlash = caps.gdbFlash;
   const arch = probexSession?.activeTransport?.arch;
-  const canFlashPoints = canGdbFlash || (arch === 'ARM_CORTEX_M' && !!cortexPointProfile(selectedChipId));
+  const cortexPoints = arch === 'ARM_CORTEX_M' && cortexPointProfile(selectedChipId);
+  const canFlashPoints = canGdbFlash || !!cortexPoints;
   const presets = useMemo(() => initPresets(selectedChipId,arch), [selectedChipId, arch]);
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [scriptDraft, setScriptDraft] = useState('');
@@ -782,6 +783,9 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                         {gdbServerStatus.recoveryRequired ? tr("重试清理断点") : gdbServerStatus.running ? tr("停止服务") : tr("启动 GDB Server")}
                       </Button>
                     </div>
+                    {!canFlashPoints && arch === 'ARM_CORTEX_M' && !gdbServerStatus.running && (
+                      <span className="text-xs text-oz-muted">{cortexPointFailure(selectedChipId)}</span>
+                    )}
                     {canFlashPoints && !gdbServerStatus.running && (
                       <div className="flex flex-col gap-1.5 text-[11px] text-oz-muted">
                         {canGdbFlash && <label className="flex items-start gap-2">
@@ -799,7 +803,10 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                             <option value="SW">Software</option>
                           </select>
                         </label>
-                        {pointMode !== 'HW' && (
+                        {cortexPoints && cortexPoints.generic && pointMode === 'SW' && (
+                          <strong className="text-oz-warning-text">{tr('通用 Flashloader 可能改变时钟和看门狗状态，请确认芯片和 Flash 区域。')}</strong>
+                        )}
+                        {pointMode !== 'HW' && !(cortexPoints && cortexPoints.generic && pointMode === 'Auto') && (
                           <strong className="text-oz-warning-text">{tr('GDB Z0 断点可能擦写 Flash，暂停时可能保留补丁。请正常断开调试后再断电。')}</strong>
                         )}
                         {caps.gdbFlashExperimental && (

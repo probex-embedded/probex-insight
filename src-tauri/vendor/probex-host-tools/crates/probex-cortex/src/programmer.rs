@@ -2153,7 +2153,7 @@ impl<'a> Arm<'a> {
         combine(result, restore, "Restoring FLM work RAM and core registers")
     }
 
-    fn upload_loader(&mut self, loader: &Loader, layout: &Layout) -> Result<(), String> {
+    fn upload_loader(&mut self, loader: &Loader, layout: &Layout) -> Result<Vec<u8>, String> {
         let mut code = if let Some(pinned) = loader.pinned {
             pinned.header.to_vec()
         } else if loader.fixed.is_some() {
@@ -2162,7 +2162,8 @@ impl<'a> Arm<'a> {
             vec![0, 0xbe, 0xfd, 0xe7]
         };
         code.extend_from_slice(&loader.code);
-        self.write(layout.code, &code)
+        self.write(layout.code, &code)?;
+        Ok(code)
     }
 
     fn run_loader(
@@ -2632,6 +2633,10 @@ impl<'a> Arm<'a> {
             .arm_core_resume(self.clock, self.ap)
             .map(|_| ())
             .map_err(error)
+    }
+
+    pub fn active_ap(&self) -> u8 {
+        self.ap
     }
 
     /// Select a CoreSight AP for subsequent engine-native operations.

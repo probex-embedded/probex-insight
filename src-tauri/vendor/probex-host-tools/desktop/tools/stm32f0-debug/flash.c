@@ -59,7 +59,7 @@ static uint32_t check(uint32_t address, uint32_t size)
 #ifdef AT32_PAGE
     uint32_t pid = REG(0xe0042000);
     uint32_t kib = REG(0x1ffff7e0) & 0xffff;
-    if (!AT32_PAGE)
+    if ((REG(0x1ffff7f0) >> 24) != UID_SERIES || !AT32_PAGE)
         return INVALID;
     uint32_t total = kib << 10;
 #else

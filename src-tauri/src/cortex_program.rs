@@ -98,6 +98,8 @@ struct BoardBinding {
 pub struct CortexCatalogBank {
     #[serde(skip_serializing_if = "Option::is_none")]
     debug_patch: Option<crate::cortex_patch::DebugBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flashloader: Option<Result<crate::cortex_flash::Generic, String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     boards: Vec<BoardBinding>,
     name: String,
@@ -234,6 +236,9 @@ pub(crate) fn catalog_devices_response(
                         || (bank.size.is_some_and(|size| size > 0) && catalog.loader(bank).is_ok())
                 })
                 .map(|bank| CortexCatalogBank {
+                    flashloader: pack_id
+                        .is_none()
+                        .then(|| crate::cortex_patch::download_binding(catalog, device, bank)),
                     debug_patch: if pack_id.is_none() {
                         crate::cortex_patch::descriptor(catalog, device, bank)
                     } else {
@@ -762,6 +767,54 @@ mod tests {
                 assert!(batch::prepare(&bindings, &image, &[], &settings).is_err());
             }
         }
+    }
+
+    #[test]
+    fn flash_breakpoint_coverage() {
+        let targets = bundled_targets(&Catalog::bundled_shared());
+        let mut report = String::from("vendor\tdevice\tcore\tpath\tbank or reason\n");
+        let mut counts = [0; 3];
+        for t in targets {
+            let mut route = 2;
+            let mut detail = String::new();
+            for b in t.banks {
+                match b.flashloader.unwrap() {
+                    Err(_)
+                        if b.debug_patch.is_some()
+                            || crate::debug_mcu::nvmc_device(&t.vendor, &t.name) =>
+                    {
+                        route = 0;
+                        detail = b.name;
+                        break;
+                    }
+                    Ok(g) => {
+                        assert_eq!(g.device, t.name);
+                        assert!(g.size <= b.size.unwrap());
+                        crate::cortex_patch::check_download(&g)
+                            .unwrap_or_else(|e| panic!("{} {e}", t.name));
+                        route = 1;
+                        detail = b.name;
+                    }
+                    Err(reason) if route == 2 => detail = reason,
+                    _ => {}
+                }
+            }
+            assert!(!detail.is_empty());
+            counts[route] += 1;
+            report += &format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                t.vendor,
+                t.name,
+                t.core,
+                ["dedicated", "download", "blocked"][route],
+                detail
+            );
+        }
+        if let Some(path) = std::env::var_os("PROBEX_GENERIC_AUDIT") {
+            std::fs::write(path, report).unwrap();
+        }
+        println!("{counts:?}");
+        assert_eq!(counts, [1110, 6039, 43]);
     }
 
     #[test]

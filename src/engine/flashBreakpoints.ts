@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { cortexPointProfile, inCortexCode } from './targetProfile';
+import { cortexPointFailure, cortexPointProfile, inCortexCode } from './targetProfile';
 import { findChipById } from './chipDatabase';
 import { planHpmStep, showOriginalCode, stopRegisters } from './hpmStep';
 import { TriggerBankFull } from './session/riscvDebug';
@@ -21,6 +21,10 @@ export function instructionPatch(bytes: Uint8Array) {
 
 export function flashPointRange(chip: string, address: number, length: number, options: HpmXpiOverrides) {
   const arm = cortexPointProfile(chip);
+  if (!arm) {
+    const reason = cortexPointFailure(chip);
+    if (reason) throw Error(reason);
+  }
   if (arm && length === 2 && inCortexCode(arm, address)) return;
   if (!Number.isInteger(address) || (address & 1) || !findXpiBankForRange(chip, address, address + length))
     throw Error('Software breakpoints require an aligned HPM XPI or supported Cortex-M Flash instruction');

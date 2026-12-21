@@ -76,7 +76,8 @@ int WaitPartition(U32 expected) {
     return 0;
 }
 
-int PrepareFlashWorkArea(void) {
+// Read-only checks shared by halted debug sessions and full downloads.
+int CheckDebugFlash(void) {
     const U32 base = 0x20400000;
     U32 start = PROBEX_DFP_HookValue(0);
     U32 length = (PROBEX_DFP_HookValue(1) + 7) & ~7;
@@ -98,6 +99,15 @@ int PrepareFlashWorkArea(void) {
             PROBEX_SYS_Report("Halt Cortex-M7 core 1 before programming shared Flash.");
             return -1;
         }
+    }
+    return 0;
+}
+
+int PrepareFlashWorkArea(void) {
+    U32 start = PROBEX_DFP_HookValue(0);
+    U32 length = (PROBEX_DFP_HookValue(1) + 7) & ~7;
+    if (CheckDebugFlash() != 0) {
+        return -1;
     }
     saved_partition = PROBEX_MEM_ReadU32(mc_me + 0x300);
     saved_clocks = PROBEX_MEM_ReadU32(mc_me + 0x330);

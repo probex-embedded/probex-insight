@@ -1820,6 +1820,15 @@ mod tests {
                 target.reset,
                 [0x0040_0b00, 0x0040_0b20, 0x0040_0b00, 0x0040_0000]
             );
+            let mmio = target.mmio.clone();
+            assert_eq!(
+                program
+                    .run_with_state("CheckDebugFlash", &[], &mut target, &mut globals)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(target.mmio, mmio);
+            assert_eq!(target.initialized, None);
             for hook in ["PrepareFlashWorkArea", "FinishFlashWorkArea"] {
                 assert_eq!(
                     program

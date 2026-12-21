@@ -9,7 +9,19 @@ export interface CortexBoard {
   aliases: string;
 }
 
+export interface GenericFlashloader {
+  ap: number;
+  erased: number;
+  part: number;
+  device: string;
+  core: string;
+  base: number;
+  size: number;
+  regions: [number, number][];
+}
+
 export interface CortexCatalogBank {
+  flashloader?: { Ok: GenericFlashloader } | { Err: string };
   debugPatch?: { part: number; codeStart?: number; regions: [number, number][] };
   boards?: CortexBoard[];
   name: string;

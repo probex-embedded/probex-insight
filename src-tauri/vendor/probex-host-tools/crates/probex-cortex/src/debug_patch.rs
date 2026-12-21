@@ -40,11 +40,18 @@ impl Arm<'_> {
         preflight: bool,
     ) -> Result<(), String> {
         use crate::debug_mcu::identify;
-        let part = u16::try_from(identity[0]).map_err(|_| "Invalid debug identity")?;
+        let part = target.part();
         let uid = &identity[2..];
         let loader = target.loader();
         let plan = &target.work(settings, images)?;
-        if part != target.part() || identity[1] != loader.flash.size / 1024 || self.ap != 0 {
+        let generic = part == 0;
+        if self.ap != settings.ap
+            || if generic {
+                identity[0] >> 30 != 1 || identity[1] != loader.flash.size
+            } else {
+                identity[0] != u32::from(part) || identity[1] != loader.flash.size / 1024
+            }
+        {
             return Err("Wrong debug target or capacity".into());
         }
         let reset = Cell::new(false);
@@ -52,33 +59,73 @@ impl Arm<'_> {
             return Err("Debug FLM requires a halted target".into());
         }
         let cpuid = self.word(0xe000ed00)?;
-        let policy = crate::debug_mcu::policy(part).ok_or("Unsupported debug device")?;
-        let core = policy.algorithm.core;
+        let policy = crate::debug_mcu::policy(part);
+        let core = if generic {
+            [
+                Core::M0,
+                Core::M0Plus,
+                Core::M3,
+                Core::M4,
+                Core::M7,
+                Core::M23,
+                Core::M33,
+            ]
+            .into_iter()
+            .find(|c| c.name() == settings.core)
+            .ok_or("Unsupported Flashloader core context")?
+        } else {
+            policy
+                .as_ref()
+                .ok_or("Unsupported debug device")?
+                .algorithm
+                .core
+        };
         if !core.matches(cpuid) {
             return Err("Wrong debug core".into());
         }
-        if core == Core::M33 && self.word(0xe000ed44)? != 0x200 {
+        if (core == Core::M33 || generic && core == Core::M23) && self.word(0xe000ed44)? != 0x200 {
             return Err("Unverified Armv8-M security domain".into());
         }
-        let [code_addr, size_addr] = policy.signature();
-        let controller = Controller::new(policy.controller, loader);
-        let code_at_start = self.word(code_addr)?;
-        if !policy.matches_code(code_at_start) {
-            return Err("Unverified chip designer or identity".into());
-        }
-        let density_at_start = self.word(size_addr)?;
-        let vendor_ok = |arm: &mut Self| -> Result<bool, String> {
-            for (addr, mask, expected) in policy.designer_checks() {
-                if arm.word(addr)? & mask != expected {
+        let controller = policy.as_ref().map_or(Controller::Download, |p| {
+            Controller::new(p.controller, loader)
+        });
+        let signature = if let Some(p) = policy.as_ref() {
+            let [code_addr, size_addr] = p.signature();
+            let code = self.word(code_addr)?;
+            if !p.matches_code(code) {
+                return Err("Unverified chip designer or identity".into());
+            }
+            let density = self.word(size_addr)?;
+            if !p.accepts_uid(uid[2])
+                || !target.accepts_density(density)
+                || identify(code, density) != Some(part)
+            {
+                return Err("Unverified chip designer or identity".into());
+            }
+            Some((code, density))
+        } else {
+            None
+        };
+        let same_chip = |arm: &mut Self| -> Result<bool, String> {
+            if let (Some(p), Some((code, density))) = (&policy, signature) {
+                let [code_addr, size_addr] = p.signature();
+                if arm.word(code_addr)? != code || arm.word(size_addr)? != density {
                     return Ok(false);
                 }
+                for (addr, mask, expected) in p.designer_checks() {
+                    if arm.word(addr)? & mask != expected {
+                        return Ok(false);
+                    }
+                }
+                let base = p.uid_base();
+                Ok(uid == [arm.word(base)?, arm.word(base + 4)?, arm.word(base + 8)?])
+            } else {
+                Ok(arm.word(0xe000ed00)? == uid[0]
+                    && arm.word(0xe000ed14)? == uid[1]
+                    && arm.word(0xe000ed0c)? == uid[2])
             }
-            Ok(true)
         };
-        if !vendor_ok(self)?
-            || !target.accepts_density(density_at_start)
-            || identify(code_at_start, density_at_start) != Some(part)
-        {
+        if !same_chip(self)? {
             return Err("Unverified chip designer or identity".into());
         }
         let layout = &plan.layout;
@@ -86,10 +133,28 @@ impl Arm<'_> {
             return Err("Expected complete debug sectors".into());
         }
         let uninit = loader.uninit.ok_or("FLM lacks UnInit")?;
+        let xip = loader.external_flash;
+        let check_setup = |arm: &mut Self| {
+            if target.bank().setup.is_some() {
+                let script = settings
+                    .script
+                    .as_ref()
+                    .filter(|s| s.has("CheckDebugFlash"))
+                    .ok_or("Missing attached Flash checks")?;
+                arm.hook_with_args(
+                    Some(script),
+                    "CheckDebugFlash",
+                    &mut None,
+                    &mut |_| {},
+                    [layout.ram.start.into(), layout.ram.size.into(), 0, 0],
+                )?;
+            }
+            Ok::<(), String>(())
+        };
+        check_setup(self)?;
         for (part, sector) in images.iter().zip(&plan.sectors) {
             if part.region != *sector
                 || part.bytes.len() != sector.size as usize
-                || !sector.size.is_multiple_of(loader.page)
                 || before
                     .get(&sector.start)
                     .is_none_or(|b| b.len() != part.bytes.len())
@@ -100,27 +165,49 @@ impl Arm<'_> {
         self.check_device_id(plan)?;
         let state = self.patch_guard(&reset, core, controller)?;
         controller.check(&state.flash, plan, loader.flash.start)?;
-        let same_chip = |arm: &mut Self| -> Result<bool, String> {
-            let base = policy.uid_base();
-            Ok(arm.word(code_addr)? == code_at_start
-                && arm.word(size_addr)? == density_at_start
-                && vendor_ok(arm)?
-                && policy.capacity(density_at_start) * 1024 == loader.flash.size
-                && uid == [arm.word(base)?, arm.word(base + 4)?, arm.word(base + 8)?])
-        };
-        if !same_chip(self)? {
-            return Err("Debug UID changed".into());
-        }
+        let active = Cell::new(false);
+        // A successful UnInit alone does not prove that the debugger and
+        // CPU can fetch the original XIP window again.
+        let started = Cell::new(false);
+        let completed = Cell::new(false);
         let result = self.with_debug_context(
             core,
             layout.ram,
             preflight,
             |arm| {
+                if active.get() {
+                    return Err(
+                        "Unconfirmed Flashloader cleanup. Keep halted and inspect the backup"
+                            .into(),
+                    );
+                }
+                if started.get() && !completed.get() {
+                    return Err(
+                        "Flash transaction incomplete. Keep halted and inspect the Flash backup"
+                            .into(),
+                    );
+                }
                 if !same_chip(arm)? {
                     return Err("Target changed during debug FLM recovery".into());
                 }
                 arm.check_device_id(plan)?;
-                controller.validate_environment(arm, &state.flash)
+                controller.validate_environment(arm, &state.flash)?;
+                // Called before RAM recovery and again after restoring the
+                // registers, immediately before installing the application PC.
+                if started.get() {
+                    for part in images {
+                        if arm.read(part.region.start, part.bytes.len())? != part.bytes {
+                            return Err(format!(
+                                "Flash mapping changed before PC recovery at {:#x}",
+                                part.region.start
+                            ));
+                        }
+                    }
+                    if arm.patch_guard(&reset, core, controller)? != state {
+                        return Err("Context changed before PC recovery".into());
+                    }
+                }
+                Ok(())
             },
             |arm| {
                 if !same_chip(arm)? || arm.patch_guard(&reset, core, controller)? != state {
@@ -132,9 +219,7 @@ impl Arm<'_> {
                 if work.patch_guard(reset, core, controller)? != state {
                     return Err("Debug context changed before upload".into());
                 }
-                work.upload_loader(loader, layout)?;
-                let mut code = vec![0, 0xbe, 0xfd, 0xe7];
-                code.extend(&loader.code);
+                let code = work.upload_loader(loader, layout)?;
                 if work.read(layout.code, code.len())? != code {
                     return Err("FLM upload mismatch".into());
                 }
@@ -145,6 +230,8 @@ impl Arm<'_> {
                     {
                         return Err("Target changed before FLM entry".into());
                     }
+                    started.set(generic);
+                    active.set(generic);
                     let value =
                         arm.call_entry(loader, layout, entry, args, timeout, Some(reset))?;
                     if arm.word(DFSR)? != 2
@@ -174,12 +261,18 @@ impl Arm<'_> {
                         }
                         return error;
                     }
+
                     Ok(())
                 };
                 let init = |arm: &mut Self, mode| {
-                    call(arm, loader.init, [loader.flash.start, 0, mode], 5000)
+                    let clock = if generic { settings.cpu_hz } else { 0 };
+                    call(arm, loader.init, [loader.flash.start, clock, mode], 5000)
                 };
-                let finish = |arm: &mut Self, mode| call(arm, uninit, [mode, 0, 0], 5000);
+                let finish = |arm: &mut Self, mode| {
+                    call(arm, uninit, [mode, 0, 0], 5000)?;
+                    active.set(false);
+                    Ok::<_, String>(())
+                };
                 if let Some(check) = loader.check_range {
                     init(work, 3)?;
                     for s in &plan.sectors {
@@ -187,26 +280,45 @@ impl Arm<'_> {
                     }
                     finish(work, 3)?;
                 }
+                // Use the download ABI's verify operation to establish
+                // memory-mapped read mode. Never read XIP in erase/program mode.
+                let mapped_read = |arm: &mut Self, s: Range| -> Result<Vec<u8>, String> {
+                    if !xip {
+                        return arm.read(s.start, s.size as usize);
+                    }
+                    init(arm, 3)?;
+                    let data = arm.read(s.start, s.size as usize)?;
+                    finish(arm, 3)?;
+                    if arm.read(s.start, s.size as usize)? != data {
+                        return Err(format!(
+                            "XIP mapping changed after UnInit at {:#x}",
+                            s.start
+                        ));
+                    }
+                    Ok(data)
+                };
                 for part in images {
                     let s = part.region;
-                    init(work, 1)?;
-                    if work.read(s.start, s.size as usize)? != before[&s.start]
+                    check_setup(work)?;
+                    if !xip {
+                        init(work, 1)?;
+                    }
+                    if mapped_read(work, s)? != before[&s.start]
                         || work.patch_guard(reset, core, controller)? != state
                     {
                         return Err("Sector or context changed before debug erase".into());
                     }
+                    if xip {
+                        init(work, 1)?;
+                    }
                     call(work, loader.erase_sector, [s.start, 0, 0], loader.erase_ms)?;
                     finish(work, 1)?;
-                    if work
-                        .read(s.start, s.size as usize)?
-                        .iter()
-                        .any(|&b| b != 255)
-                    {
+                    if mapped_read(work, s)?.iter().any(|&b| b != loader.erased) {
                         return Err("Debug erase failed verification".into());
                     }
                     init(work, 2)?;
-                    for (i, bytes) in part.bytes.chunks_exact(loader.page as usize).enumerate() {
-                        if bytes.iter().all(|&b| b == 255) {
+                    for (address, bytes) in page_chunks(loader, s, &part.bytes) {
+                        if bytes.iter().all(|&b| b == loader.erased) {
                             continue;
                         }
                         if !work.patch_halt(reset)? {
@@ -219,15 +331,16 @@ impl Arm<'_> {
                         call(
                             work,
                             loader.program_page,
-                            [s.start + i as u32 * loader.page, loader.page, layout.buffer],
+                            [address, bytes.len() as u32, layout.buffer],
                             loader.program_ms,
                         )?;
                     }
                     finish(work, 2)?;
-                    if work.read(s.start, s.size as usize)? != part.bytes {
+                    if mapped_read(work, s)? != part.bytes {
                         return Err("Debug sector verification failed".into());
                     }
                 }
+                completed.set(true);
                 Ok(())
             },
         );

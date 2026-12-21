@@ -42,7 +42,7 @@ def load_image(path, baseline):
     return cpu, call
 
 
-def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None, at=None, pid=0, mode=0):
+def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None, at=None, pid=0, mode=0, series=0):
     path = ASSETS / f"ProbeX-STM32F1-{unit // 1024}K.FLM"
     xl = not gd and kib > 512
     if xl:
@@ -64,6 +64,7 @@ def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None, at=No
     cpu.mem_write(0x1FFFF7CC if f0 else 0x1FFFF7E0, (kib | ram << 16).to_bytes(4, "little"))
     if at:
         cpu.mem_map(0xe0042000, 4096)
+        cpu.mem_write(0x1ffff7f0, (series << 24).to_bytes(4, "little"))
         cpu.mem_write(0xe0042000, pid.to_bytes(4, "little"))
         cpu.mem_write(0xe000ed00, (0x410fc241).to_bytes(4, "little"))
     regs = {RCC: 3, CTRL + 12: 0, CTRL + 16: 128 | mode, CTRL + 32: 0xFFFFFFFF}
@@ -149,8 +150,9 @@ def check(unit, kib, gd=None, ram=0, f0=False, first_bank=False, e23=None, at=No
         call("ProgramPage", target + 2, 256, BUFFER, expect=1)
         assert not erased and not key and cpu.mem_read(target, unit) == original
     if at:
-        for address, good, bad in [(0xe0042000, pid, pid ^ 0x8000),
-                                   (0x1ffff7e0, kib, 32 if kib == 64 else 64)]:
+        for address, good, bad in [(0x1ffff7f0, series << 24, (series ^ 1) << 24),
+                                   (0xe0042000, pid, pid ^ 0x8000),
+                                   (0x1ffff7e0, kib, 512)]:
             cpu.mem_write(address, bad.to_bytes(4, "little"))
             call("EraseSector", FLASH, expect=1)
             call("ProgramPage", FLASH, 256, BUFFER, expect=1)
@@ -274,19 +276,24 @@ if __name__ == "__main__":
     tools = ASSETS.parents[1] / "tools"
     profiles = json.loads((tools / "page-debug-profiles.json").read_bytes())
     ids = (tools / "page-debug-ids.tsv").read_text().splitlines()[1:]
-    admitted = {name for name, alg, _ in (line.split("\t") for line in
-                (tools / "page-debug-review.tsv").read_text().splitlines()[1:]) if alg != "-"}
+    banks = json.loads((tools / "kinetis-banks.json").read_bytes())
+    profiles.update({name: p for name, p in banks.items() if "sdid" in p})
     for family, p in profiles.items():
         if "sdid" in p:
-            check_ftfa(family, p["kib"] * 1024, int(p["sdid"], 16) << 16, {128: 7, 256: 9}[p["kib"]] << 24)
+            code = int(p["sdid"], 16) << (0 if "loader" in p else 16)
+            check_ftfa(family, p["kib"] * 1024, code, {64: 5, 128: 7, 256: 9}[p["kib"]] << 24)
             continue
+        # Exercise unlisted package bits for every class as well as published examples.
+        for size, signature in p["classes"].items():
+            unit, = [int(u) for u, sizes in p["sectors"].items() if int(size) in sizes]
+            check(unit, int(size), at=family, pid=int(signature, 16) | 0x56a, series=p["uidSeries"])
         for row in ids:
             name, pid, size = row.split()
-            if name not in admitted or not name.startswith(family):
+            if not name.startswith(family):
                 continue
             unit, = [int(u) for u, sizes in p["sectors"].items() if int(size) in sizes]
             for mode in ([0, 0x20000] if p["lpm"] else [0]):
-                check(unit, int(size), at=family, pid=int(pid, 16), mode=mode)
+                check(unit, int(size), at=family, pid=int(pid, 16), mode=mode, series=p["uidSeries"])
     with TemporaryDirectory() as temp, ZipFile(ASSETS.parent / "programmer-catalog.zip") as archive:
         algorithm = Path(temp) / "ProbeX-GD32E23x.FLM"
         algorithm.write_bytes(archive.read("algorithms/Gd32e23x/" + algorithm.name))

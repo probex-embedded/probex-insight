@@ -636,7 +636,7 @@
     "core": "Cortex-M0+",
     "source": "target_MKL26Z256xxx4.py",
     "start": 0,
-    "size": 131072,
+    "size": 262144,
     "page": 1024,
     "erased": 255,
     "regions": [
@@ -656,8 +656,8 @@
     "stack": 536872960,
     "stack_size": 496,
     "buffer": 536872960,
-    "ram_start": 536866816,
-    "ram_size": 16384
+    "ram_start": 536862720,
+    "ram_size": 32768
   },
   {
     "vendor": "NXP",
@@ -666,7 +666,7 @@
     "core": "Cortex-M0+",
     "source": "target_MKL27Z256xxx4.py",
     "start": 0,
-    "size": 65536,
+    "size": 262144,
     "page": 1024,
     "erased": 255,
     "regions": [
@@ -686,8 +686,8 @@
     "stack": 536872960,
     "stack_size": 464,
     "buffer": 536873472,
-    "ram_start": 536866816,
-    "ram_size": 16384
+    "ram_start": 536862720,
+    "ram_size": 32768
   },
   {
     "vendor": "NXP",
@@ -1768,5 +1768,35 @@
     "buffer": 536875008,
     "ram_start": 536870912,
     "ram_size": 524288
+  },
+  {
+    "vendor": "NXP",
+    "family": "Kinetis KL",
+    "model": "MKL27Z64VLH4",
+    "core": "Cortex-M0+",
+    "source": "target_MKL27Z256xxx4.py",
+    "start": 0,
+    "size": 65536,
+    "page": 1024,
+    "erased": 255,
+    "regions": [
+      [
+        0,
+        1024
+      ]
+    ],
+    "offset": 18956,
+    "length": 1584,
+    "static_offset": 1576,
+    "init": 632,
+    "erase_sector": 568,
+    "program_page": 664,
+    "uninit": 736,
+    "base": 536870912,
+    "stack": 536872960,
+    "stack_size": 464,
+    "buffer": 536873472,
+    "ram_start": 536866816,
+    "ram_size": 16384
   }
 ]

@@ -1,0 +1,44 @@
+﻿厂商,型号,内核,阻塞原因,原始诊断
+Analog Devices (Maxim),MAX32600,Cortex-M4,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+Analog Devices (Maxim),MAX32620,Cortex-M4,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+Analog Devices (Maxim),MAX32625,Cortex-M4,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+Analog Devices (Maxim),MAX32630,Cortex-M4,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+Infineon (Cypress),CY8C624ABZI-S2D44,Cortex-M0+,工作 RAM 范围或大小不满足要求,Flashloader workspace lies outside the bank RAM
+Infineon (Cypress),CY8C624ABZI-S2D44,Cortex-M4,工作 RAM 范围或大小不满足要求,Flashloader workspace lies outside the bank RAM
+NSING,N32H760xIx7,Cortex-M7,Flash 地址或扇区布局不兼容,"Incompatible Flashloader geometry (base 0x15000000, length 1966080, erased 0xff, external true)"
+NSING,N32H762xIx7,Cortex-M7,Flash 地址或扇区布局不兼容,"Incompatible Flashloader geometry (base 0x15000000, length 1966080, erased 0xff, external true)"
+NSING,N32H765xIx7,Cortex-M7,Flash 地址或扇区布局不兼容,"Incompatible Flashloader geometry (base 0x15000000, length 1966080, erased 0xff, external true)"
+NXP,LPC1110FD20,Cortex-M0,没有可用的完整代码擦除扇区,No complete code sectors for Flashloader breakpoints
+NXP,LPC1114FN28_102,Cortex-M0,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+NXP,LPC11U24FBD64_401,Cortex-M0,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+NXP,LPC54102J256,Cortex-M4,工作 RAM 范围或大小不满足要求,Flashloader workspace lies outside the bank RAM
+NXP,LPC54102J256BD64,Cortex-M4,工作 RAM 范围或大小不满足要求,Flashloader workspace lies outside the bank RAM
+NXP,LPC54102J256UK49,Cortex-M4,工作 RAM 范围或大小不满足要求,Flashloader workspace lies outside the bank RAM
+NXP,LPC54102J512,Cortex-M4,工作 RAM 范围或大小不满足要求,Flashloader workspace lies outside the bank RAM
+NXP,LPC54102J512BD64,Cortex-M4,工作 RAM 范围或大小不满足要求,Flashloader workspace lies outside the bank RAM
+NXP,LPC54102J512UK49,Cortex-M4,工作 RAM 范围或大小不满足要求,Flashloader workspace lies outside the bank RAM
+NXP,MIMXRT1051,Cortex-M7,工作 RAM 范围或大小不满足要求,Flashloader workspace lies outside the bank RAM
+NXP,MIMXRT1052,Cortex-M7,工作 RAM 范围或大小不满足要求,Flashloader workspace lies outside the bank RAM
+NXP,MK20DX128xxx5,Cortex-M4,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+NXP,MK64FN1M0VLL12,Cortex-M4,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+NXP,MK64FN1M0xxx12,Cortex-M4,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+NXP,MKL02Z32xxx4,Cortex-M0+,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+NXP,MKL05Z32xxx4,Cortex-M0+,缺少 UnInit，无法确认调试现场恢复,Flashloader lacks UnInit for in-session recovery
+Renesas,R7FA8D1AF,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7FA8D1AH,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7FA8D1BF,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7FA8D1BH,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7FA8E1AF,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7FA8E2AF,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7FA8M1AF,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7FA8M1AH,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7FA8T1AF,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7FA8T1AH,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7KA8D2KF,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7KA8M2JF,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7KA8P1KF,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+Renesas,R7KA8T2LF,Cortex-M85,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M85
+STMicroelectronics,STM32N657X0HxQ,Cortex-M55,尚未支持该内核的现场保存,No Flashloader context save for Cortex-M55
+Toshiba,TMPM072FSUG,Cortex-M0,没有可用的完整代码擦除扇区,No complete code sectors for Flashloader breakpoints
+Toshiba,TMPM073FSDUG,Cortex-M0,没有可用的完整代码擦除扇区,No complete code sectors for Flashloader breakpoints
+Toshiba,TMPM074FSUG,Cortex-M0,没有可用的完整代码擦除扇区,No complete code sectors for Flashloader breakpoints

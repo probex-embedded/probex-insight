@@ -7,13 +7,70 @@ use std::collections::BTreeMap;
 pub(crate) use crate::debug_mcu as mcu;
 #[cfg(test)]
 pub use mcu::FLASH_BASE as STM_BASE;
+// Generic profiles are resolved from the bundled bank again at execution.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Generic {
+    pub part: u32,
+    pub device: String,
+    pub core: String,
+    pub ap: u8,
+    pub erased: u8,
+    pub base: u32,
+    pub size: u32,
+    pub regions: Vec<(u32, u32)>,
+}
+impl Generic {
+    pub fn valid(&self) -> bool {
+        self.part >> 30 == 1
+            && matches!(self.erased, 0 | 255)
+            && self.size > 0
+            && self.base.checked_add(self.size).is_some()
+            && self
+                .regions
+                .first()
+                .is_some_and(|r| r.0 == 0 && r.1 != 0 && self.size.is_multiple_of(r.1))
+            && self.regions.iter().enumerate().all(|(i, &(off, n))| {
+                let end = self.regions.get(i + 1).map_or(self.size, |r| r.0);
+                off < end
+                    && end <= self.size
+                    && (2..=0x100000).contains(&n)
+                    && n.is_multiple_of(2)
+                    && self.base.is_multiple_of(2)
+                    && (end - off).is_multiple_of(n)
+            })
+    }
+    pub fn pages(&self) -> u32 {
+        self.size / self.regions[0].1
+    }
+    pub fn start(&self) -> u32 {
+        // Preserve the vector/configuration area on zero-based devices.
+        if self.base == 0 {
+            self.regions[0].1.max(2048)
+        } else {
+            self.base
+        }
+    }
+}
+pub fn generic(part: u32) -> Option<Generic> {
+    if part >> 30 != 1 {
+        return None;
+    }
+    crate::cortex_patch::generic(part).filter(|p| p.part == part && p.valid())
+}
+
 fn controller(part: u32) -> Option<&'static mcu::Controller> {
     Some(mcu::policy(part.try_into().ok()?)?.controller)
 }
 pub fn flash_base(part: u32) -> u32 {
+    if let Some(p) = generic(part) {
+        return p.base;
+    }
     controller(part).map_or(0, mcu::Controller::flash_base)
 }
 pub fn code_start(part: u32) -> u32 {
+    if let Some(p) = generic(part) {
+        return p.start();
+    }
     controller(part).map_or(0, |c| c.flash_base() + c.reserved_prefix())
 }
 
@@ -37,6 +94,12 @@ impl ProbeInput {
         // Check cached descriptors before the frontend uses them to read a sector.
         match (&self.device, &self.regions) {
             (Some(_), Some(regions)) => {
+                if let Some(p) = generic(self.part) {
+                    if p.regions != *regions || self.code_start != Some(p.start()) {
+                        return None;
+                    }
+                    return probe_step(self.part, self.pages, self.device.as_deref(), &self.values);
+                }
                 let algorithm = mcu::policy(u16::try_from(self.part).ok()?)?.algorithm;
                 let size = self.pages.checked_mul(algorithm.regions[0].1)?;
                 if self.code_start.unwrap_or(mcu::FLASH_BASE) != code_start(self.part)
@@ -75,6 +138,31 @@ pub fn probe_step(
     }
     if n >= 2 && values[1] & 0x027f0005 != 0x30001 {
         return None;
+    }
+    if let Some(p) = generic(part) {
+        if device != Some(p.device.as_str()) || pages != p.pages() {
+            return None;
+        }
+        let reads = match n {
+            0 => vec![0xe000ed00],
+            1 if generic_core(&p, values[0]) => vec![0xe000edf0],
+            // No vendor-specific register reads. Sample the halt state again after SCB reads.
+            2 => vec![
+                0xe000ed14, 0xe000ed04, 0xe000ed0c, 0xe000ed10, 0xe000edfc, 0xe000ed0c, 0xe000ed00,
+                0xe000edf0, 0xe000ed14,
+            ],
+            11 => {
+                return Some(ProbeStep {
+                    reads: vec![],
+                    identity: Some(identity_for(part, values.try_into().ok()?).ok()?),
+                })
+            }
+            _ => return None,
+        };
+        return Some(ProbeStep {
+            reads,
+            identity: None,
+        });
     }
     let (addresses, uid_index) = if nvmc_profile(part, pages) {
         if device.is_some()
@@ -170,11 +258,30 @@ pub fn flm_sector(id: u32) -> Option<u32> {
 }
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn sector(id: u32) -> u32 {
+    if let Some(p) = generic(id) {
+        return p.regions[0].1;
+    }
     flm_sector(id).unwrap_or(PAGE)
 }
 // Profile.pages counts units of the first region for wire compatibility.
 // Actual journal entries always cover a complete physical erase sector.
+pub fn sector_base(id: u32, address: u32) -> u32 {
+    if let Some(p) = generic(id) {
+        let offset = address.saturating_sub(p.base);
+        let i = p.regions.partition_point(|r| r.0 <= offset);
+        let (start, unit) = p.regions[i - 1];
+        return p.base + start + (offset - start) / unit * unit;
+    }
+    let unit = sector_at(id, address);
+    address / unit * unit
+}
 pub fn sector_at(id: u32, address: u32) -> u32 {
+    if let Some(p) = generic(id) {
+        let i = p
+            .regions
+            .partition_point(|r| r.0 <= address.saturating_sub(p.base));
+        return p.regions[i - 1].1;
+    }
     let Some(policy) = u16::try_from(id).ok().and_then(mcu::policy) else {
         return PAGE;
     };
@@ -186,6 +293,9 @@ pub fn sector_at(id: u32, address: u32) -> u32 {
     policy.algorithm.regions[idx - 1].1
 }
 pub fn bounds(id: [u32; 5]) -> (u32, u32) {
+    if let Some(p) = generic(id[0]) {
+        return (p.start(), p.base + p.size);
+    }
     if controller(id[0]).is_some() {
         (code_start(id[0]), flash_base(id[0]) + id[1] * 1024)
     } else {
@@ -219,6 +329,32 @@ pub fn require_m4(cpuid: u32) -> Result<(), String> {
     }
     Ok(())
 }
+fn generic_core(p: &Generic, cpuid: u32) -> bool {
+    use mcu::Core::*;
+    [M0, M0Plus, M3, M4, M7, M23, M33]
+        .iter()
+        .any(|c| c.name() == p.core && c.matches(cpuid))
+}
+pub fn identity_for(part: u32, c: [u32; 11]) -> Result<[u32; 5], String> {
+    if part >> 30 != 1 {
+        return identity(c);
+    }
+    let p = generic(part).ok_or("Missing bundled Flashloader layout")?;
+    if !generic_core(&p, c[0])
+        || c[0] != c[8]
+        || c[4] != c[7]
+        || c[2] != c[10]
+        || c[2] & 0xb0000 != 0
+        || c[3] & 0x1ff != 0
+        || [c[1], c[9]].iter().any(|v| v & 0x027f0005 != 0x30001)
+    {
+        return Err(
+            "Flashloader requires a matching halted core in thread mode with caches off".into(),
+        );
+    }
+    Ok([part, p.size, c[0], c[2], c[4]])
+}
+
 pub fn identity(checks: [u32; 11]) -> Result<[u32; 5], String> {
     let [cpuid, dhcsr, ccr, icache, ready, config, part, size, count, lo, hi] = checks;
     if !nvmc_profile(part, count) {
@@ -227,6 +363,7 @@ pub fn identity(checks: [u32; 11]) -> Result<[u32; 5], String> {
         let policy = mcu::policy(id as u16).ok_or("Missing debug policy")?;
         let kib = policy.capacity(kib);
         if !policy.accepts(kib)
+            || !policy.accepts_uid(c)
             || !policy.valid_probe(&checks)
             || dhcsr & 0x027f0005 != 0x30001
             || [a, b, c] == [0; 3]
@@ -252,19 +389,21 @@ pub fn identity(checks: [u32; 11]) -> Result<[u32; 5], String> {
 }
 impl Journal {
     pub fn plan(&self, checks: [u32; 11], live: &Pages, restore: bool) -> Result<Plan, String> {
-        if identity(checks)? != self.identity
+        if identity_for(self.identity[0], checks)? != self.identity
             || self.addresses.is_empty()
             || live.len() != self.original.len()
         {
             return Err("Wrong device or incomplete Flash backup".into());
         }
         let (start, limit) = bounds(self.identity);
+        let erased =
+            generic(self.identity[0]).map_or(0xffff, |g| u16::from_le_bytes([g.erased; 2]));
         let mut patched = Pages::new();
         let mut end = 0;
         for &addr in &self.addresses {
             let page = sector_at(self.identity[0], addr);
-            let base = addr / page * page;
-            let off = (addr - base) as usize;
+            let base = sector_base(self.identity[0], addr);
+            let off = addr.checked_sub(base).ok_or("Address below Flash")? as usize;
             let bytes = self.original.get(&base).ok_or("Missing original page")?;
             if addr < start
                 || addr >= limit
@@ -275,8 +414,10 @@ impl Journal {
                 return Err("Invalid or overlapping Thumb breakpoint".into());
             }
             let h = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
-            end = addr + if h >= 0xe800 { 4 } else { 2 };
-            if h & 0xff00 == 0xbe00 || h == 0xffff || end > base + page {
+            end = addr
+                .checked_add(if h >= 0xe800 { 4 } else { 2 })
+                .ok_or("Thumb address overflow")?;
+            if h & 0xff00 == 0xbe00 || h == erased || end > base + page {
                 return Err("Existing BKPT, erased or page-straddling instruction".into());
             }
             patched.entry(base).or_insert_with(|| bytes.clone())[off..off + 2]
@@ -299,7 +440,7 @@ impl Journal {
                 ));
             }
             let image = if restore { before } else { after };
-            if controller(self.identity[0]).is_some() {
+            if generic(self.identity[0]).is_some() || controller(self.identity[0]).is_some() {
                 // FLM consumes complete sector images, never an MMIO write list.
                 flm.push(base);
                 continue;
@@ -491,7 +632,7 @@ mod tests {
         let devices = changed["devices"].as_array_mut().unwrap();
         let row = devices
             .iter_mut()
-            .find(|row| row["part"] == "0x8100")
+            .find(|row| row["part"] == "0x8e06")
             .unwrap();
         row["variants"][0]["prefixes"][0] = json!("AT32F421PF8P7");
         assert!(mcu::Registry::parse(&changed.to_string()).is_err());

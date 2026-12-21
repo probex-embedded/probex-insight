@@ -178,7 +178,17 @@ fn apply_wch_core(device: &mut Device) {
     }
 }
 
+#[derive(Deserialize)]
+struct BankGeometry {
+    loader: String,
+    kib: u32,
+}
+
 fn read_devices() -> Result<Vec<Device>, String> {
+    // Some MCUX packs use the family maximum for every package.
+    let geometry: BTreeMap<String, BankGeometry> =
+        serde_json::from_str(include_str!("../../../desktop/tools/kinetis-banks.json"))
+            .map_err(show)?;
     let mut archive = open()?;
     let data = pack_file(&mut archive, "", "devices.json", MAX_DESCRIPTION)?;
     let records: Vec<Record> = serde_json::from_slice(&data).map_err(show)?;
@@ -186,6 +196,24 @@ fn read_devices() -> Result<Vec<Device>, String> {
     let mut devices = Vec::with_capacity(records.len());
     for Record { mut device, script } in records {
         apply_wch_core(&mut device);
+        if device.vendor == "NXP" && !device.banks.is_empty() {
+            if let Some((_, g)) = geometry
+                .iter()
+                .find(|(prefix, _)| device.name.starts_with(prefix.as_str()))
+            {
+                let [bank] = device.banks.as_mut_slice() else {
+                    return Err(format!("Unexpected banks for {}", device.name));
+                };
+                if bank.name != g.loader
+                    || bank.start != 0
+                    || !matches!(bank.origin, Origin::Bundled(Source::Nxp))
+                    || bank.size.is_none_or(|size| size < g.kib * 1024)
+                {
+                    return Err(format!("Unexpected Flash layout for {}", device.name));
+                }
+                bank.size = Some(g.kib * 1024);
+            }
+        }
         if let Some(path) = script {
             let source = match scripts.entry(path.clone()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),

@@ -1322,7 +1322,7 @@ export function toggleBreakpoint(
   const chip = session.selectedChipId;
   const arm = cortexPointProfile(chip);
   const inFlash = (arm && inCortexCode(arm, clean)) || findXpiBankForRange(chip, clean, clean + 2);
-  const type = debug.breakpointPolicy === 'Auto' && !inFlash ? 'HW' : debug.breakpointPolicy;
+  const type = debug.breakpointPolicy === 'Auto' && (!inFlash || arm?.generic) ? 'HW' : debug.breakpointPolicy;
   if (type !== 'HW' && !debug.breakpoints.some(b=>matchesPoint(b,pc)||matchesPoint(b,clean))) {
     try {
       if (session.gdbServerStatus.running || debug.status === 'running') throw Error('Stop GDB Server and halt before adding Flash breakpoints');

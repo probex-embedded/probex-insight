@@ -725,11 +725,16 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
         },
       });
     const targets = [
+      { name: 'DownloadM4', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x40000001, code: 0, density: 64, uid: 0xe000ed0c },
       { name: 'MKL25Z128xxx4', core: 'Cortex-M0+', cpuid: 0x410cc601, part: 0x2515, code: 0x25150008, density: 0x07000000, uid: 0x40048058 },
+      { name: 'K32L2B11VFM0A', core: 'Cortex-M0+', cpuid: 0x410cc601, part: 0x4116, code: 0x41160d88, density: 0x05000000, uid: 0x40048058 },
+      { name: 'MKL26Z256xxx4', core: 'Cortex-M0+', cpuid: 0x410cc601, part: 0x2616, code: 0x26160008, density: 0x09000000, uid: 0x40048058 },
+      { name: 'AT32F423C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0xae07, code: 0x7003210b, density: 64, uid: 0x1ffff7e8 },
       { name: 'MKL46Z256xxx4', core: 'Cortex-M0+', cpuid: 0x410cc601, part: 0x4616, code: 0x46160008, density: 0x09000000, uid: 0x40048058 },
-      { name: 'AT32F415C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x7109, code: 0x70030109, density: 64, uid: 0x1ffff7e8 },
-      { name: 'AT32F425C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x9106, code: 0x50092106, density: 64, uid: 0x1ffff7e8 },
-      { name: 'AT32F421C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x8100, code: 0x50020100, density: 64, uid: 0x1ffff7e8 },
+      { name: 'AT32F415R8T7-7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x7e07, code: 0x700305ab, density: 64, uid: 0x1ffff7e8 },
+      { name: 'AT32F415C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x7e07, code: 0x70030109, density: 64, uid: 0x1ffff7e8 },
+      { name: 'AT32F425C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x9e06, code: 0x50092106, density: 64, uid: 0x1ffff7e8 },
+      { name: 'AT32F421C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x8e06, code: 0x50020100, density: 64, uid: 0x1ffff7e8 },
       { name: 'STM32F205RG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x411, code: 0x10000411, density: 1024 << 16, uid: 0x1fff7a10 },
       { name: 'STM32F407VG', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x413, code: 0x10000413, density: 1024 << 16, uid: 0x1fff7a10 },
       { name: 'STM32F722ZE', core: 'Cortex-M7', cpuid: 0x410fc271, part: 0x452, code: 0x10000452, density: 512 << 16, uid: 0x1ff07a10 },
@@ -745,14 +750,15 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
       { name: 'GD32F103ZG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x1430, code: 0x13090430, density: 0x600400, uid: 0x1ffff7e8 },
     ];
     for (const { name, core, cpuid, part, code, density, uid } of targets) {
-      const kl = name.startsWith("MKL");
+      const kl = name.startsWith("MKL") || name.startsWith("K32");
+      const uidHigh = ({ 0x7e07: 5, 0x8e06: 9, 0x9e06: 15, 0xae07: 18 } as Record<number, number>)[part]! << 24;
       const at = name.startsWith("AT32");
       const base = kl ? 0 : 0x08000000;
       const split = part === 0x419;
       const dual = split || (density & 0xffff) > 512;
       const sector = !kl && (density & 0xffff) === 0;
       const unit = part === 0x449 || part === 0x451 ? 32768 : 16384;
-      const kib = kl ? (part === 0x4616 ? 256 : 128) : sector ? density >>> 16 : density & 0xffff;
+      const kib = kl ? (density === 0x09000000 ? 256 : density === 0x07000000 ? 128 : 64) : sector ? density >>> 16 : density & 0xffff;
       const densityAddress = kl ? 0x4004804c : sector ? (part === 0x449 || part === 0x451 ? 0x1ff0f440 : part === 0x452 ? 0x1ff07a20 : 0x1fff7a20)
         : core === 'Cortex-M0' ? 0x1ffff7cc : 0x1ffff7e0;
       const { id: targetId } = registerImportedCortexTarget(
@@ -760,7 +766,7 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
         {
           name,
           vendor: kl ? 'NXP' : at ? 'ArteryTek' : name.startsWith('GD') ? 'GigaDevice' : 'STMicroelectronics',
-          ap: 0,
+          ap: part === 0x40000001 ? 3 : 0,
           core,
           hasScript: true,
           banks: [
@@ -768,7 +774,10 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
               name: 'Main Flash',
               start: base,
               size: kib * 1024,
-              debugPatch: { part, codeStart: kl ? 2048 : base, regions: split ? [[0, unit], [65536, 65536], [131072, 131072],
+              flashloader: part === 0x40000001 ? { Ok: {
+                device: name, ap: 3, core, part, base, erased: 0, size: kib * 1024, regions: [[0, 1024]],
+              } } : undefined,
+              debugPatch: part === 0x40000001 ? undefined : { part, codeStart: kl ? 2048 : base, regions: split ? [[0, unit], [65536, 65536], [131072, 131072],
                 [1048576, unit], [1114112, 65536], [1179648, 131072]] : sector ? [[0, unit], [4 * unit, 4 * unit], [8 * unit, 8 * unit]] : part === 0x430 ? [[0, 2048]] : dual ? [[0, 2048], [524288, 4096]] : [[0, 1024]] },
               securityStates: ['disabled'],
             },
@@ -792,13 +801,15 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
         [0x40023844, 1 << 14],
         [0x40023c14, part === 0x451 ? 0x2fffaa31 : 0x0fffaa31],
         [uid, 123],
-        [sector ? 0x40023c10 : 0x40022010, sector ? 0x80000000 : part >= 0x8000 ? 0x20080 : 128],
+        [uid + 8, uidHigh],
+        [sector ? 0x40023c10 : 0x40022010, sector ? 0x80000000 : part === 0x8e06 || part === 0x9e06 ? 0x20080 : 128],
       ]);
       const calls: string[] = [];
       let fail = false;
+      let activeAp = 0;
       const c = {
         targetId,
-        getActiveCoreIndex: () => 0,
+        getActiveCoreIndex: () => activeAp,
         isConnected: () => true,
         getSession: () => ({ activeTransport, link }),
         async readPhysicalMemory(address: number, len: number) {
@@ -825,7 +836,7 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
           preflight,
         }: import('../src/engine/webCortex').PatchRequest) {
           assert.equal(device, name);
-          assert.deepEqual(journal.identity, [part, kib, 123, 0, 0]);
+          assert.deepEqual(journal.identity, part === 0x40000001 ? [part, kib * 1024, cpuid, 0, 123] : [part, kib, 123, 0, uidHigh]);
           assert.deepEqual(Object.keys(journal.original), dual ? [String(first), String(second)] : [String(first)]);
           if (preflight) {
             calls.push('check');
@@ -833,6 +844,7 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
           }
           assert.equal(JSON.parse(saved.get(link)!).pending, true);
           calls.push(restore ? 'restore' : 'patch');
+          if (fail && part === 0x40000001) return; // Transport acknowledged a dropped write.
           for (const [start, data] of [[first, page], [second, bank1]] as const) {
             if (start === second && !dual) continue;
             if (fail && (!dual || start === second)) throw Error('lost receipt');
@@ -847,14 +859,20 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
       const run = new CortexFlashRun(c, link);
       run.software.add(first + 4);
       run.software.add(first + 6);
+      if (part === 0x40000001) {
+        await assert.rejects(run.arm(), /target changed/);
+        assert.deepEqual(calls, []);
+        activeAp = 3;
+      }
       if (dual) {
         run.software.add(second + 4);
         run.software.add(second + bank1.length - 2);
       }
-      regs.set(densityAddress, at || core === 'Cortex-M0' ? 32 : 0x140040);
+      regs.set(part === 0x40000001 ? 0xe000ed00 : densityAddress, at || core === 'Cortex-M0' ? 32 : 0x140040);
       await assert.rejects(run.arm(), /Wrong or busy/);
       assert.deepEqual(calls, []);
       regs.set(densityAddress, density);
+      regs.set(0xe000ed00, cpuid);
       if (split || part === 0x451) {
         regs.set(0x40023824, 1 << 14);
         await assert.rejects(run.arm(), /Wrong or busy/);
@@ -887,7 +905,8 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
       assert.deepEqual(calls, ['check', 'patch', 'check', 'restore']);
       assert.equal(saved.has(link), false);
       fail = true;
-      await assert.rejects(run.arm(), /FLM interrupted/);
+      await assert.rejects(run.arm(), part === 0x40000001 ? /Flash page changed/ : /FLM interrupted/);
+      assert.equal(JSON.parse(saved.get(link)!).pending, true);
       if (dual) {
         assert.equal(page[5], 190);
         assert.equal(bank1[5], 1);
@@ -913,7 +932,7 @@ test('WASM checks the selected capability before requesting the UID', async (t) 
     });
   for (const [device, part, pages, codeStart, values, size] of [
     ['MKL25Z128xxx4', 0x2515, 128, 2048, [0x410cc601, 0x30001, 0, 1, 0, 0, 0x25150008], 0x4004804c],
-    ['AT32F415C8T7', 0x7109, 64, 0x08000000, [0x410fc241, 0x30001, 0, 0, 128, 0, 0x70030109], 0x1ffff7e0],
+    ['AT32F415C8T7', 0x7e07, 64, 0x08000000, [0x410fc241, 0x30001, 0, 0, 128, 0, 0x70030109], 0x1ffff7e0],
   ] as const) {
     const request = { device, part, pages, codeStart, regions: [[0, 1024]], values };
     const step = (words: readonly number[]) => webStepPlan<{reads: number[]}>('cortex_probe', { ...request, values: words });
@@ -945,4 +964,25 @@ test('WASM refuses stale sector tables and a sibling with the same ID and Flash 
   assert.equal(await webStepPlan('cortex_probe', {
     ...request, values: [], regions: [[0, 1024], [32768, 2048]],
   }), null);
+});
+
+test('download FLM plans a region-relative sector and rejects stale layouts', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array(readFileSync('public/probex-debug.wasm'))));
+  const { webStepPlan } = await import('../src/engine/webStepPlan');
+  const part = 0x40000022;
+  const generic = { part, ap: 0, device: 'Mixed', core: 'Cortex-M4', base: 0, size: 8192,
+    regions: [[0, 1024], [2048, 3072]], erased: 0 };
+  const checks = [0x410fc241, 0x30001, 0, 0, 0, 0, 0, 0, 0x410fc241, 0x30001, 0];
+  const original = { 5120: Array(3072).fill(1) };
+  const journal = { identity: [part, 8192, checks[0], 0, 0], original, addresses: [5124] };
+  const request = { journal, checks, live: original, restore: false };
+  const plan = await webStepPlan<{ Ok: { actions: object; flm: number[]; patched: typeof original } }>(
+    'cortex_pages', { ...request, generic });
+  assert.deepEqual(plan?.Ok.flm, [5120]);
+  assert.deepEqual(plan?.Ok.actions, {});
+  assert.deepEqual(plan?.Ok.patched[5120].slice(3, 7), [1, 0, 190, 1]);
+  for (const layout of [undefined, { ...generic, regions: [[0, 1024]] }]) {
+    const result = await webStepPlan<{Err: string}>('cortex_pages', { ...request, generic: layout });
+    assert.ok(result?.Err);
+  }
 });

@@ -73,6 +73,20 @@ def memory_regions(memory, env, name, keys):
             yield {k.arg: value(k.value, env) for k in node.keywords if k.arg in keys}
 
 
+def reviewed_memory(devices):
+    # The upstream KL26 and KL27 default maps describe smaller packages.
+    # Keep the 64 KiB board map independent from the 256 KiB chip.
+    for model, old_kib in [("MKL26Z256xxx4", 128), ("MKL27Z256xxx4", 64)]:
+        entry = devices.get(model)
+        if not entry:
+            continue
+        if (entry["start"], entry["size"], entry["regions"]) != (0, old_kib*1024, [[0, 1024]]):
+            raise ValueError(f"Review upstream geometry for {model}")
+        if old_kib == 64:
+            devices["MKL27Z64VLH4"] = dict(entry, model="MKL27Z64VLH4")
+        entry.update(size=256*1024, ram_start=0x1fffe000, ram_size=32768)
+
+
 def pyocd(root):
     code = bytearray()
     devices = {}
@@ -174,6 +188,7 @@ def pyocd(root):
             else:
                 print("No compatible primary algorithm:", path.name)
     assert devices
+    reviewed_memory(devices)
     (ASSETS / "pyocd-devices.json").write_text(json.dumps(list(devices.values()), indent=2) + "\n")
     (ASSETS / "pyocd-flash.dat").write_bytes(code)
     (ASSETS / "pyocd-catalog-NOTICE.txt").write_text(

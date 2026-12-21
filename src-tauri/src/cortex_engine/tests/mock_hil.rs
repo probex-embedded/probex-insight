@@ -76,6 +76,10 @@ struct MockState {
     fail_bank1: bool,
     ignore_reset: bool,
     loader: LoaderShape,
+    external: bool,
+    xip_modes: Vec<u32>,
+    corrupt_on_register_restore: bool,
+    fail_remap: bool,
     init_calls: usize,
     erase_calls: usize,
     program_calls: usize,
@@ -115,6 +119,10 @@ impl Default for MockState {
             fail_bank1: false,
             ignore_reset: false,
             loader: LoaderShape::default(),
+            external: false,
+            xip_modes: Vec::new(),
+            corrupt_on_register_restore: false,
+            fail_remap: false,
             init_calls: 0,
             erase_calls: 0,
             program_calls: 0,
@@ -169,6 +177,10 @@ impl MockState {
                 mapping_fault: None,
                 drop_restore: false,
             },
+            external: false,
+            xip_modes: Vec::new(),
+            corrupt_on_register_restore: false,
+            fail_remap: false,
             init_calls: 0,
             erase_calls: 0,
             program_calls: 0,
@@ -218,6 +230,18 @@ impl MockState {
         }
         if let Some(offset) = address.checked_sub(self.flash_base) {
             if offset as usize + length <= self.flash.len() {
+                if self.external {
+                    assert!(
+                        !matches!(self.xip_modes.last(), Some(1 | 2)),
+                        "read while XIP disabled"
+                    );
+                    if self.fail_remap
+                        && self.program_calls > 0
+                        && self.xip_modes.last() == Some(&0)
+                    {
+                        return vec![0; length];
+                    }
+                }
                 let bytes = self.flash[offset as usize..offset as usize + length].to_vec();
                 if self.change_flash_on_read == Some(address) {
                     self.flash[offset as usize] ^= 1;
@@ -300,6 +324,7 @@ impl MockState {
         let mut result = 0u32;
         if entry == self.loader.init {
             self.init_calls += 1;
+            self.xip_modes.push(self.regs[2]);
             if self.exception_on_init {
                 self.regs[16] |= 3;
                 self.write_ram(0xe000ed04, &3u32.to_le_bytes());
@@ -367,8 +392,10 @@ impl MockState {
                 result = 1;
             }
             self.dfsr = 2;
-        } else if Some(entry) == self.loader.uninit
-            || Some(entry) == self.loader.verify
+        } else if Some(entry) == self.loader.uninit {
+            self.xip_modes.push(0);
+            self.dfsr = 2;
+        } else if Some(entry) == self.loader.verify
             || Some(entry) == self.loader.blank_check
             || Some(entry) == self.loader.check_range
         {
@@ -399,6 +426,9 @@ impl MockState {
         if self.loader.drop_restore && selector == 7 && self.program_calls > 0 {
             self.regs[7] = value ^ 1;
             return;
+        }
+        if selector == 7 && self.corrupt_on_register_restore && self.program_calls > 0 {
+            self.flash[4] ^= 1;
         }
         if selector == 0x21 && self.loader.erase_timeout.is_none() {
             if let Some((addr, value)) = self.loader.mapping_fault {
@@ -1856,7 +1886,7 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
         m.flash[..n as usize].copy_from_slice(&bytes);
         let original = m.flash.clone();
         let journal = Journal {
-            identity: [id, kib, 123, 0, 0],
+            identity: [id, kib, 123, 0, mock_series(name)],
             addresses: vec![FLASH_START + 4, FLASH_START + 6],
             original: [(FLASH_START, bytes)].into(),
         };
@@ -2102,7 +2132,36 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
 
 // Use the same wire-level FLM model when driven through the RSP owner.
 pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
-    let mut m = flash_patch_state(fail, name);
+    let mut m = if matches!(name, "STM32F303C8" | "LPC54005") {
+        let catalog = probex_cortex::catalog::Catalog::bundled_shared();
+        let d = catalog
+            .devices
+            .iter()
+            .find(|d| d.name == name && !d.banks.is_empty())
+            .unwrap();
+        let loader = catalog.loader(&d.banks[0]).unwrap();
+        let mut state = MockState::new(&loader);
+        state.loader.erase_size = loader.regions[0].1;
+        state.flash[..2048].fill(1);
+        state.debug_enabled = true;
+        state.halted = true;
+        state.regs[13] = 0x20002000;
+        state.regs[17] = state.regs[13];
+        state.regs[16] = 0x01000000;
+        state.regs[15] = FLASH_START + 4;
+        if loader.external_flash {
+            state.external = true;
+            state.flash_base = loader.flash.start;
+            state.flash[..8192].fill(1);
+            state.regs[15] = state.flash_base + 4;
+            state.fail_remap = fail;
+        } else {
+            state.fail_dfsr = fail;
+        }
+        state
+    } else {
+        flash_patch_state(fail, name)
+    };
     if name == "STM32F429ZI" {
         m.flash[0xffffc..0x100002].fill(1);
         m.fail_dfsr = false;
@@ -2153,7 +2212,7 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     };
     let p = Profile::bundled_flash(
         name,
-        if matches!(id, 0x2515 | 0x4616) {
+        if matches!(id, 0x2515 | 0x2616 | 0x4616 | 0x4116..=0x4118) {
             "NXP"
         } else if name.starts_with("AT32") {
             "ArteryTek"
@@ -2235,26 +2294,45 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
         m.write_ram(
             debug_id,
             &(match id {
-                0x8100 => 0x50020100u32,
-                0x9106 => 0x50092106,
-                _ => 0x70030000 | (id - 0x7000),
+                0x8e06 => 0x50020100u32,
+                0x9e06 => 0x50092106,
+                0xae07 => 0x7003210b,
+                0x7e07 if name.ends_with("-7") => 0x700305ab,
+                0x7e07 => 0x70030109,
+                0x7e09 => 0x70030241,
+                _ => panic!("unexpected AT32 profile"),
             })
             .to_le_bytes(),
         );
         m.write_ram(size, &(l.flash.size / 1024).to_le_bytes());
         m.write_ram(0x4002201c, &4u32.to_le_bytes());
-        if matches!(id, 0x8100 | 0x9106) {
+        m.write_ram(uid + 8, &mock_series(name).to_le_bytes());
+        if matches!(id, 0x8e06 | 0x9e06) {
             m.write_ram(0x40022010, &0x20080u32.to_le_bytes());
         }
     }
-    if matches!(id, 0x2515 | 0x4616) {
+    if matches!(id, 0x2515 | 0x2616 | 0x4616 | 0x4116..=0x4118) {
         m.flash_base = 0;
         m.flash[2048..4096].fill(1);
         m.regs[15] = 2052;
         m.cpuid = 0x410cc601;
         for (address, value) in [
-            (debug_id, (id << 16) | 8),
-            (size, if id == 0x4616 { 0x09000000 } else { 0x07000000 }),
+            (
+                debug_id,
+                if matches!(id, 0x4116..=0x4118) {
+                    0x41160d88
+                } else {
+                    (id << 16) | 8
+                },
+            ),
+            (
+                size,
+                match l.flash.size / 1024 {
+                    64 => 0x05000000,
+                    128 => 0x07000000,
+                    _ => 0x09000000,
+                },
+            ),
             (0x4004803c, 1),
             (0x4007e000, 1 << 24),
             (0xf000300c, 0xa000),
@@ -2772,6 +2850,16 @@ fn stm32_xl_checks_both_banks_before_patching_and_restores_equal_pages() {
     assert!(state.lock().unwrap().flash.iter().all(|b| *b == 1));
 }
 
+fn mock_series(name: &str) -> u32 {
+    (match name.get(..8) {
+        Some("AT32F415") => 5,
+        Some("AT32F421") => 9,
+        Some("AT32F425") => 15,
+        Some("AT32F423") => 18,
+        _ => 0,
+    }) << 24
+}
+
 #[test]
 fn guarded_page_drivers_fail_before_erasing_or_changing_the_application() {
     use crate::{
@@ -2802,7 +2890,7 @@ fn guarded_page_drivers_fail_before_erasing_or_changing_the_application() {
             64,
             FLASH_START,
             vec![
-                (0xe0042000, 0x70030108),
+                (0xe0042000, 0x70032108),
                 (0x40022074, 8),
                 (0x40022074, 1),
                 (0x40022000, 0x30),
@@ -2822,13 +2910,31 @@ fn guarded_page_drivers_fail_before_erasing_or_changing_the_application() {
             "AT32F421C8T7",
             64,
             FLASH_START,
-            vec![(0x40022000, 0x40), (0xe0042000, 0x50020101)],
+            vec![(0x40022000, 0x40), (0xe0042000, 0x50010101)],
         ),
         (
             "AT32F425C8T7",
             64,
             FLASH_START,
             vec![(0x40022000, 0x80), (0x40022010, 0x20082)],
+        ),
+        (
+            "K32L2B11VFM0A",
+            64,
+            0x800,
+            vec![(0x40048024, 0x41160008), (0x4004804c, 0x07000000)],
+        ),
+        (
+            "MKL26Z256xxx4",
+            256,
+            0x800,
+            vec![(0x40048024, 0x25150008), (0x4004804c, 0x07000000)],
+        ),
+        (
+            "AT32F423C8T7",
+            64,
+            FLASH_START,
+            vec![(0x1ffff7f0, 5 << 24), (0x40022000, 0x40)],
         ),
         ("AT32F415CCT7", 256, FLASH_START, vec![(0x1ffff7e0, 128)]),
     ] {
@@ -2844,7 +2950,7 @@ fn guarded_page_drivers_fail_before_erasing_or_changing_the_application() {
                     restore,
                     preflight: false,
                     journal: Journal {
-                        identity: [id, kib, 123, 0, 0],
+                        identity: [id, kib, 123, 0, mock_series(name)],
                         addresses: vec![base + 4],
                         original: [(base, vec![1; unit as usize])].into(),
                     },
@@ -2903,7 +3009,7 @@ fn page_recovery_never_installs_pc_with_a_dirty_controller_or_lost_register() {
                 restore: false,
                 device: name.into(),
                 journal: Journal {
-                    identity: [id, kib, 123, 0, 0],
+                    identity: [id, kib, 123, 0, mock_series(name)],
                     addresses: vec![base + 4],
                     original: [(base, vec![1; 1024])].into(),
                 },
@@ -2921,4 +3027,123 @@ fn page_recovery_never_installs_pc_with_a_dirty_controller_or_lost_register() {
         assert!(m.halted);
         assert_ne!(m.regs[15], pc, "{name} {addr:#x} {err}");
     }
+}
+
+#[test]
+fn nxp_board_and_setup_flash_transactions() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{download_binding, execute, Request},
+    };
+    let catalog = probex_cortex::catalog::Catalog::bundled_shared();
+    let mut records = 0;
+    // Cover each record that has only board-bound or setup-dependent banks.
+    for d in catalog.devices.iter().filter(|d| {
+        d.vendor == "NXP"
+            && !d.banks.is_empty()
+            && d.banks
+                .iter()
+                .all(|b| b.board_profile.is_some() || b.setup.is_some())
+    }) {
+        let (b, g) = d
+            .banks
+            .iter()
+            .find_map(|b| download_binding(&catalog, d, b).ok().map(|g| (b, g)))
+            .unwrap_or_else(|| panic!("No code bank for {}", d.name));
+        let loader = catalog.loader(b).unwrap();
+        let base = g.start();
+        let unit = loader.sector(base).unwrap().size;
+        let mut m = MockState::new(&loader);
+        m.external = loader.external_flash;
+        m.flash_base = g.base;
+        m.loader.erase_size = unit;
+        m.flash = vec![1; (base - g.base + unit) as usize];
+        m.cpuid = match d.core.as_str() {
+            "Cortex-M7" => 0x410fc271,
+            "Cortex-M33" => 0x410fd211,
+            "Cortex-M0+" => 0x410cc601,
+            "Cortex-M4" => CPUID_M4,
+            _ => panic!("{}", d.name),
+        };
+        m.halted = true;
+        m.debug_enabled = true;
+        m.regs[13] = 0x20010000;
+        m.regs[17] = m.regs[13];
+        m.regs[15] = base + 8;
+        m.regs[16] = 0x01000000;
+        m.write_ram(0xe000ed08, &g.base.to_le_bytes());
+        m.write_ram(0xe000ed44, &0x200u32.to_le_bytes());
+        if b.setup.is_some() {
+            let id = (d.flash_regions[0].size >> 18) | (((d.flash_regions[1].size >> 16) - 1) << 8);
+            m.write_ram(0x40290008, &id.to_le_bytes());
+        }
+        let area = b.ram.unwrap();
+        let bytes = vec![0x5a; area.size as usize];
+        m.write_ram(area.start, &bytes);
+        let saved = m.regs;
+        let cpuid = m.cpuid;
+        let request = |restore, preflight| Request {
+            device: d.name.clone(),
+            preflight,
+            restore,
+            journal: Journal {
+                identity: [g.part, g.size, cpuid, 0, 0],
+                addresses: vec![base + 4],
+                original: [(base, vec![1; unit as usize])].into(),
+            },
+        };
+        let state = Arc::new(Mutex::new(m));
+        let mut arm = probex_cortex::programmer::Arm::from_wire(
+            Box::new(CortexWireBridge::new(MockFirmware {
+                state: state.clone(),
+            })),
+            1_000_000,
+            ArmLink::Swd,
+            d.ap,
+            None,
+        );
+        for (restore, preflight) in [(false, true), (false, false), (true, false)] {
+            execute(&mut arm, request(restore, preflight))
+                .unwrap_or_else(|e| panic!("{} {} {e}", d.name, b.name));
+            let m = state.lock().unwrap();
+            assert_eq!(m.regs, saved, "{}", d.name);
+            assert!(
+                m.read_ram(area.start, bytes.len()) == bytes,
+                "work RAM changed for {}",
+                d.name
+            );
+            assert_eq!(
+                m.erase_calls,
+                if preflight {
+                    0
+                } else if restore {
+                    2
+                } else {
+                    1
+                }
+            );
+            let i = (base - g.base + 4) as usize;
+            assert_eq!(
+                m.flash[i..i + 2],
+                if preflight || restore {
+                    [1, 1]
+                } else {
+                    [0, 190]
+                }
+            );
+            if m.external && !preflight {
+                assert!(m.xip_modes.ends_with(&[3, 0, 1, 0, 3, 0, 2, 0, 3, 0]));
+            }
+        }
+        if d.name == "LPC54005" || d.name == "MCXE315" {
+            state.lock().unwrap().corrupt_on_register_restore = true;
+            let err = execute(&mut arm, request(false, false)).unwrap_err();
+            assert!(err.contains("before PC recovery"), "{err}");
+            let m = state.lock().unwrap();
+            assert!(m.halted);
+            assert_ne!(m.regs[15], saved[15]);
+        }
+        records += 1;
+    }
+    assert_eq!(records, 183);
 }

@@ -102,6 +102,7 @@ def inventory(folder, registry):
                                         "static", "layout", "regions", "fixed", "pinned", "header", "alignment")}}
                 if role == "debug":
                     row["approved"] = device_rules[image["part"]]
+                    row["part"] = hex(image["part"])
                 row[role] = profiles[key]["id"]
             download = profiles[key_for(row, normal)]
             status, reasons = classify({**row, "debug": debug}, normal, download["observation"],
@@ -139,6 +140,16 @@ def aggregate(groups):
 
 def report(out, rows, profiles, scans):
     out.mkdir(parents=True, exist_ok=True)
+    # Report native bindings. The report is never an input to admission.
+    pages = {}
+    for r in rows:
+        if r["vendor"] == "ArteryTek" or (r["vendor"] == "NXP" and r["device"].startswith(("MK", "K32"))):
+            name = r["device"]
+            entry = pages.setdefault(name, dict(device=name, algorithm="-", part_or_reason="no compatible layout"))
+            if r.get("approved"):
+                entry.update(algorithm=r["approved"], part_or_reason=r["part"])
+    table(out / "page-debug-review.tsv", ["device", "algorithm", "part_or_reason"],
+          [pages[n] for n in sorted(pages)])
     by_id = {p["id"]: p for p in profiles}
     for row in rows:
         p = by_id[row["download"]]
@@ -191,9 +202,9 @@ def report(out, rows, profiles, scans):
     mixed = sum(len({r["class"] for r in group_rows}) > 1 for group_rows in algorithms.values())
     lines = [
         "# 内置 Flash 算法批量审核", "",
-        f"当前可用调试路径覆盖 **{covered:,} / {len(devices):,} 条目标记录（{covered/len(devices):.2%}）**。"
+        f"专用调试路径覆盖 **{covered:,} / {len(devices):,} 条目标记录（{covered/len(devices):.2%}）**。"
         f"其中 {paths['flm']} 条直接使用下载算法，{paths['substitute']} 条使用调试替代算法，"
-        f"{paths['nvmc']} 条走 NVMC 直写。下表只对原始下载算法分类。", "",
+        f"{paths['nvmc']} 条走 NVMC 直写。下表只对原始下载算法分类。手动选择 Software 时还可尝试[通用 Flashloader](../cortex-debug-flash.md)，详见[逐目标路径](flashloader.tsv)。", "",
         "| 分类 | 代码摘要 | 算法指纹 | 目标记录 | Bank 绑定 |", "|---|---:|---:|---:|---:|",
     ]
     for status, label in zip(CLASSES, ["可直接复用", "需要额外保护或审核", "需要替代算法", "暂不支持"]):

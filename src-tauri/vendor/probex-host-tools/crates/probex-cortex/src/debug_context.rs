@@ -86,14 +86,18 @@ impl Arm<'_> {
         if ram.start & 3 != 0
             || ram.size & 3 != 0
             || ram.size == 0
-            || ram.size > 4096
+            || ram.size > 64 * 1024
             || ram.end() > 0x40000000
-            || ram.start < 0x20000000
+            || (ram.start < 0x10000000 && !(ram.start == 0 && core == Core::M33))
         {
             return Err("Invalid debug work RAM".into());
         }
         let reset = Cell::new(false);
         let state = self.core_snapshot(&reset, core)?;
+        // SRAM below the code boundary can be targeted by FPB v1.
+        if ram.start < 0x20000000 && state.fp & 1 != 0 {
+            return Err("Disable FPB before using lower SRAM for Flashloader".into());
+        }
         let saved = self.save_context(core, ram, &state)?;
         validate(self)?;
         if self.core_snapshot(&reset, core)? != state {
@@ -239,7 +243,8 @@ impl Arm<'_> {
             || !matches!(cause, 0 | 1 | 2 | 16)
             || [saved[13], saved[17], saved[18]]
                 .iter()
-                .any(|&sp| ram.end() > u64::from(sp) && sp >= ram.start)
+                // An unused PSP is commonly zero, even with SRAM mapped at zero.
+                .any(|&sp| sp != 0 && ram.end() > u64::from(sp) && sp >= ram.start)
         {
             return Err(
                 "Debug FLM requires privileged Thumb thread mode and a separate stack".into(),

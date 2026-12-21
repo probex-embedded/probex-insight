@@ -189,12 +189,31 @@ pub extern "C" fn thumb_step() -> usize {
 
 #[path = "../../src-tauri/src/cortex_flash.rs"]
 mod cortex_flash;
+// The planner receives a layout per synchronous request. Only the transport
+// can execute an FLM, after resolving the bank against its own catalog.
+mod cortex_patch {
+    use super::cortex_flash::Generic;
+    thread_local! {static LAYOUT: std::cell::RefCell<Option<Generic>>=const {std::cell::RefCell::new(None)};}
+    pub fn generic(id: u32) -> Option<Generic> {
+        LAYOUT.with_borrow(|p| p.as_ref().filter(|p| p.part == id).cloned())
+    }
+    pub fn set(p: Option<Generic>) {
+        LAYOUT.set(p);
+    }
+}
+#[derive(serde::Deserialize)]
+struct Probe {
+    #[serde(flatten)]
+    input: cortex_flash::ProbeInput,
+    generic: Option<cortex_flash::Generic>,
+}
 // Keep the step planner independent of the DFP parser and bundled catalog.
 #[allow(dead_code)]
 #[path = "../../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs"]
 pub(crate) mod debug_mcu;
 #[derive(serde::Deserialize)]
 struct FlashInput {
+    generic: Option<cortex_flash::Generic>,
     journal: cortex_flash::Journal,
     checks: [u32; 11],
     live: cortex_flash::Pages,
@@ -203,10 +222,11 @@ struct FlashInput {
 #[no_mangle]
 pub extern "C" fn cortex_probe() -> usize {
     SESSION.with_borrow_mut(|s| {
-        let Ok(input) = serde_json::from_slice::<cortex_flash::ProbeInput>(&s.input) else {
+        let Ok(input) = serde_json::from_slice::<Probe>(&s.input) else {
             return 0;
         };
-        s.output = serde_json::to_vec(&input.step()).unwrap_or_default();
+        cortex_patch::set(input.generic);
+        s.output = serde_json::to_vec(&input.input.step()).unwrap_or_default();
         s.output.len()
     })
 }
@@ -216,6 +236,7 @@ pub extern "C" fn cortex_pages() -> usize {
         let Ok(req) = serde_json::from_slice::<FlashInput>(&s.input) else {
             return 0;
         };
+        cortex_patch::set(req.generic);
         let result = req.journal.plan(req.checks, &req.live, req.restore);
         s.output = serde_json::to_vec(&result).unwrap_or_default();
         s.output.len()

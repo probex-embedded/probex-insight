@@ -18,7 +18,7 @@ class PageTests(unittest.TestCase):
             directory = Path(work)
             (directory / "AT32F421.pdf").write_bytes(b"wrong revision")
             with self.assertRaises(ValueError):
-                page.manual_rows({"AT32F421": {"series": [], "sha256": "wrong"}}, directory)
+                page.manual_rows({"AT32F421": {"classes": {}, "sha256": "wrong"}}, directory)
 
     def test_incomplete_or_modified_offline_table(self):
         profiles = page.read_json(page.PROFILES)
@@ -34,19 +34,26 @@ class PageTests(unittest.TestCase):
         for bad in [row, row.replace(b"C8", b"K8"), row.replace(b"5009", b"5002"),
                     row.replace(b"64", b"128")]:
             with self.assertRaises(ValueError):
-                list(page.candidates(profiles, b"header\n" + row + bad))
+                page.verify_samples(profiles, b"header\n" + row + bad)
 
-    def test_wrong_bank_and_workspace(self):
-        devices = dict(page.catalog())
-        kl = devices["MKL46Z256xxx4"]
-        self.assertTrue(page.eligible(kl, "KL46", 256, 8192))
-        for change in [dict(size=131072), dict(regions=[[0, 2048]]), dict(ram_size=8192),
-                       dict(source="target_MKL25Z128xxx4.py")]:
-            self.assertFalse(page.eligible({**kl, **change}, "KL46", 256, 8192))
-        at = devices["AT32F421C8T7"]
-        self.assertTrue(page.eligible(at, "AT32F421", 64, 0))
-        for change in [dict(ap=1), dict(banks=at["banks"]*2), dict(core="Cortex-M0")]:
-            self.assertFalse(page.eligible({**at, **change}, "AT32F421", 64, 0))
+    def test_layouts_are_independent_of_package_inventory(self):
+        profiles = page.read_json(page.PROFILES)
+        profiles.update({k: v for k, v in page.KINETIS.items() if "sdid" in v})
+        layouts = list(page.layouts(profiles))
+        self.assertEqual(sum(f == "AT32F415" for f, *_ in layouts), 2)
+        self.assertEqual(sum(f == "K32L2B11" for f, *_ in layouts), 1)
+        self.assertTrue(all(prefix == family or prefix == "M" + family + "Z"
+                            for family, prefix, *_ in layouts))
+        # An extra manual example has no effect on the controller definition.
+        page.verify_samples(profiles, b"header\nAT32F425NEW\t0x500921fa\t64\n")
+        self.assertEqual(layouts, list(page.layouts(profiles)))
+
+    def test_unmapped_capacity_or_unmasked_class(self):
+        for bad in ({"64": "0x50092000"}, {"64": "0x50092123", "32": "0x50092000"}):
+            profiles = page.read_json(page.PROFILES)
+            profiles["AT32F425"]["classes"] = bad
+            with self.assertRaises(ValueError):
+                list(page.layouts(profiles))
 
 
 if __name__ == "__main__":

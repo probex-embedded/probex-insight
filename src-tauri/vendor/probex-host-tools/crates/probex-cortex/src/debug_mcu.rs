@@ -94,6 +94,7 @@ pub enum Source {
     Gd32E23,
     Inventory,
     Pyocd,
+    Nxp,
 }
 #[derive(Deserialize, Clone, Copy)]
 pub enum Substitute {
@@ -209,15 +210,7 @@ impl Policy<'_> {
             self.device
                 .variants
                 .iter()
-                .filter(|v| {
-                    v.prefixes.iter().any(|prefix| {
-                        if matches!(self.device.source, Source::Inventory | Source::Pyocd) {
-                            name == prefix
-                        } else {
-                            name.starts_with(prefix)
-                        }
-                    })
-                })
+                .filter(|v| v.prefixes.iter().any(|prefix| name.starts_with(prefix)))
                 .flat_map(|v| &v.kib)
                 .filter_map(|&(flash, ram)| (u32::from(flash) == kib).then_some(u32::from(ram))),
         )
@@ -235,6 +228,7 @@ impl Policy<'_> {
     pub fn capacity(&self, density: u32) -> u32 {
         if self.identity.density == Density::PfSize {
             return match density {
+                0x05000000 => 64,
                 0x07000000 => 128,
                 0x09000000 => 256,
                 _ => 0,
@@ -248,6 +242,9 @@ impl Policy<'_> {
     }
     pub fn signature(&self) -> [u32; 2] {
         [self.identity.code_address, self.identity.density_address]
+    }
+    pub fn accepts_uid(&self, high: u32) -> bool {
+        uid_series(&self.algorithm.name).is_none_or(|series| high >> 24 == series)
     }
     pub fn uid_base(&self) -> u32 {
         self.identity.uid_address
@@ -526,9 +523,15 @@ impl Controller {
     }
     fn accepts_signature(&self, d: &Device) -> bool {
         match self {
-            Self::Ftfa { .. } => d.source == Source::Pyocd && d.mask == 0xffff0070,
-            Self::Page(p) if p.check_slib => d.source == Source::Inventory && d.mask == u32::MAX,
-            _ => !matches!(d.source, Source::Inventory | Source::Pyocd) && d.mask & 0xfff == 0xfff,
+            Self::Ftfa { .. } => matches!(
+                (d.source, d.mask),
+                (Source::Pyocd, 0xffff0070) | (Source::Nxp, 0xffff0ff0)
+            ),
+            Self::Page(p) if p.check_slib => d.source == Source::Inventory && d.mask == 0xffff_f000,
+            _ => {
+                !matches!(d.source, Source::Inventory | Source::Pyocd | Source::Nxp)
+                    && d.mask & 0xfff == 0xfff
+            }
         }
     }
     pub fn requires_range_check(&self) -> bool {
@@ -572,7 +575,10 @@ impl Controller {
             Self::Ftfa { .. } => {
                 matches!(a.substitute, Some(Substitute::Ftfa))
                     && a.loader_prefix.as_deref().is_some_and(|path| {
-                        path.starts_with("target_") && path.ends_with(".py") && !path.contains('/')
+                        path == "mcux-devices-kinetis/"
+                            || path.starts_with("target_")
+                                && path.len() > "target_".len()
+                                && !path.contains('/')
                     })
                     && a.core == Core::M0Plus
                     && matches!(a.workspace, Some([offset,4096,1024]) if offset > 0 && a.ram_base.checked_add(offset) == Some(default_ram()))
@@ -906,7 +912,7 @@ impl Registry {
                                 && page_identity(
                                     &p.algorithm.name,
                                     p.controller.name(),
-                                    (&v.prefixes[0], d.part, d.code),
+                                    (&v.prefixes[0], d.part, d.code, d.mask),
                                     flash,
                                     p.algorithm.regions[0].1,
                                     matches!(p.controller, Controller::Page(c) if c.preserve_lpm),
@@ -929,10 +935,7 @@ impl Registry {
                                 s == p.device.source
                                     && vendor == p.identity.vendor
                                     && kib == flash
-                                    && (prefix == other
-                                        || (!matches!(s, Source::Inventory | Source::Pyocd)
-                                            && (prefix.starts_with(other)
-                                                || other.starts_with(prefix))))
+                                    && (prefix.starts_with(other) || other.starts_with(prefix))
                             })
                         {
                             return Err(format!(
@@ -956,6 +959,9 @@ pub fn policy(part: u16) -> Option<Policy<'static>> {
 }
 pub fn identify(code: u32, density: u32) -> Option<u16> {
     registry()?.identify(code, density)
+}
+pub fn nvmc_device(vendor: &str, name: &str) -> bool {
+    registry().is_some_and(|r| r.nvmc_vendor == vendor && r.nvmc.iter().any(|n| n.name == name))
 }
 pub fn nvmc_profile(part: u32, pages: u32) -> bool {
     registry().is_some_and(|r| r.nvmc.iter().any(|n| n.part == part && n.pages == pages))

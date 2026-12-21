@@ -12,6 +12,7 @@ mod sector;
 
 #[derive(Clone, Copy)]
 pub(super) enum Controller<'a> {
+    Download,
     Ftfa(Range),
     Page(page::Controller),
     Sector(sector::Controller<'a>),
@@ -19,6 +20,7 @@ pub(super) enum Controller<'a> {
 
 #[derive(PartialEq)]
 pub(super) enum State {
+    Download,
     Ftfa(ftfa::State),
     Page(page::State),
     Sector(sector::State),
@@ -37,6 +39,7 @@ impl<'a> Controller<'a> {
     }
     pub fn capture(self, arm: &mut Arm<'_>) -> Result<State, String> {
         match self {
+            Self::Download => Ok(State::Download),
             Self::Ftfa(_) => ftfa::State::capture(arm).map(State::Ftfa),
             Self::Page(p) => p.capture(arm).map(State::Page),
             Self::Sector(s) => sector::State::capture(arm, s).map(State::Sector),
@@ -44,6 +47,7 @@ impl<'a> Controller<'a> {
     }
     pub fn check(self, state: &State, plan: &FlashPlan, base: u32) -> Result<(), String> {
         match (self, state) {
+            (Self::Download, State::Download) => Ok(()),
             (Self::Ftfa(flash), State::Ftfa(_)) => ftfa::check(plan, flash, base),
             (Self::Page(p), State::Page(s)) => p.check(s, plan, base),
             (Self::Sector(v), State::Sector(s)) => s.check(v, plan),
@@ -54,6 +58,7 @@ impl<'a> Controller<'a> {
     // PC if the underlying Flash mapping or its protection changed.
     pub fn validate_environment(self, arm: &mut Arm<'_>, state: &State) -> Result<(), String> {
         match (self, state) {
+            (Self::Download, State::Download) => Ok(()),
             (Self::Ftfa(_), State::Ftfa(_)) if self.capture(arm)? == *state => Ok(()),
             (Self::Page(p), State::Page(saved)) if p.can_restore(arm, saved)? => Ok(()),
             (Self::Sector(driver), State::Sector(saved))

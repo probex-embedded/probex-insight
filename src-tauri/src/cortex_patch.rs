@@ -37,6 +37,120 @@ pub fn descriptor(
         regions: target.loader().regions.clone(),
     })
 }
+type Catalog = probex_cortex::catalog::Catalog;
+type Device = probex_cortex::catalog::Device;
+type Bank = probex_cortex::types::Bank;
+
+fn key(device: &Device, bank: &Bank) -> u32 {
+    // Stable across catalog reordering. Reject any hash collision on lookup.
+    let key = format!(
+        "{}|{}|{}|{:?}|{}|{}|{}|{:?}",
+        device.vendor,
+        device.name,
+        device.core,
+        device.processor,
+        device.ap,
+        bank.name,
+        bank.start,
+        bank.size
+    );
+    0x40000000
+        | (key.bytes().fold(2166136261u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(16777619)
+        }) & 0x3fffffff)
+}
+fn location(id: u32) -> Option<(usize, usize)> {
+    use std::{collections::HashMap, sync::OnceLock};
+    static INDEX: OnceLock<HashMap<u32, Option<(usize, usize)>>> = OnceLock::new();
+    *INDEX
+        .get_or_init(|| {
+            let mut out = HashMap::new();
+            for (i, d) in Catalog::bundled_shared().devices.iter().enumerate() {
+                for (j, b) in d.banks.iter().enumerate() {
+                    out.entry(key(d, b))
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some((i, j)));
+                }
+            }
+            out
+        })
+        .get(&id)?
+}
+fn fallback(catalog: &Catalog, d: &Device, b: &Bank) -> Result<DebugTarget, String> {
+    if descriptor(catalog, d, b).is_some() || flash::mcu::nvmc_device(&d.vendor, &d.name) {
+        return Err("Use the dedicated Flash breakpoint path".into());
+    }
+    if !matches!(
+        d.core.as_str(),
+        "Cortex-M0"
+            | "Cortex-M0+"
+            | "Cortex-M3"
+            | "Cortex-M4"
+            | "Cortex-M7"
+            | "Cortex-M23"
+            | "Cortex-M33"
+    ) {
+        return Err(format!("No Flashloader context save for {}", d.core));
+    }
+    DebugTarget::download(catalog, d, b)
+}
+pub fn download_binding(catalog: &Catalog, d: &Device, b: &Bank) -> Result<flash::Generic, String> {
+    let part = key(d, b);
+    location(part).ok_or("Ambiguous Flashloader bank")?;
+    let target = fallback(catalog, d, b)?;
+    let l = target.loader();
+    let p = flash::Generic {
+        part,
+        device: d.name.clone(),
+        core: d.core.clone(),
+        ap: d.ap,
+        erased: l.erased,
+        base: l.flash.start,
+        size: l.flash.size,
+        regions: l.regions.clone(),
+    };
+    if !p.valid() || p.start() >= p.base + p.size {
+        return Err("No complete code sectors for Flashloader breakpoints".into());
+    }
+    Ok(p)
+}
+pub fn generic(id: u32) -> Option<flash::Generic> {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+    static CACHE: OnceLock<Mutex<HashMap<u32, flash::Generic>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
+    if let Some(p) = cache.get(&id) {
+        return Some(p.clone());
+    }
+    let (i, j) = location(id)?;
+    let catalog = Catalog::bundled_shared();
+    let d = &catalog.devices[i];
+    let p = download_binding(&catalog, d, &d.banks[j]).ok()?;
+    cache.insert(id, p.clone());
+    Some(p)
+}
+#[cfg(test)]
+pub(crate) fn check_download(g: &flash::Generic) -> Result<(), String> {
+    let catalog = Catalog::bundled_shared();
+    let (i, j) = location(g.part).unwrap();
+    let d = &catalog.devices[i];
+    let profile =
+        Profile::bundled_flash(&d.name, &d.vendor, &d.core, d.processor.as_deref(), d.ap)?;
+    let target = fallback(&catalog, d, &d.banks[j])?;
+    let mut settings = profile.settings("debug".into(), 1_000_000, ArmLink::Swd, None, None)?;
+    settings.security_state = Some(probex_cortex::programmer::CortexSecurityState::Disabled);
+    target.configure(&mut settings);
+    for address in [g.start(), g.base + g.size - 2] {
+        let sector = target.loader().sector(address)?;
+        assert_eq!(sector.start, flash::sector_base(g.part, address));
+        assert_eq!(sector.size, flash::sector_at(g.part, address));
+        assert!(sector.start >= g.start());
+        probex_cortex::programmer::plan(target.loader(), target.bank(), &[], &[sector], &settings)?;
+    }
+    Ok(())
+}
 fn profile(name: &str) -> Result<Profile, String> {
     let catalog = probex_cortex::catalog::Catalog::bundled_shared();
     let mut found = catalog
@@ -93,19 +207,42 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
         restore,
         preflight,
     } = request;
-    let p = profile(&device)?;
-    let target = resolve(&p)?;
+    let id = journal.identity[0];
+    let (p, target) = if id >> 30 == 1 {
+        let layout = generic(id).ok_or("No matching Flashloader bank")?;
+        if layout.device != device || layout.size != journal.identity[1] {
+            return Err("Wrong Flashloader backup".into());
+        }
+        let (i, j) = location(id).ok_or("Unknown Flashloader bank")?;
+        let catalog = Catalog::bundled_shared();
+        let d = &catalog.devices[i];
+        (
+            Profile::bundled_flash(&d.name, &d.vendor, &d.core, d.processor.as_deref(), d.ap)?,
+            fallback(&catalog, d, &d.banks[j])?,
+        )
+    } else {
+        let p = profile(&device)?;
+        let target = resolve(&p)?;
+        if id != u32::from(target.part())
+            || journal.identity[1] != target.loader().flash.size / 1024
+        {
+            return Err("Wrong debug bank".into());
+        }
+        (p, target)
+    };
     let loader = target.loader();
-    let id = u32::from(target.part());
     let count = loader.flash.size / loader.regions[0].1;
-    if journal.identity[0] != id || journal.identity[1] != loader.flash.size / 1024 {
-        return Err("Wrong debug bank".into());
+    let mut settings = p.settings("debug".into(), 1_000_000, ArmLink::Swd, None, None)?;
+    if id >> 30 == 1 {
+        settings.security_state = Some(probex_cortex::programmer::CortexSecurityState::Disabled);
     }
-    let settings = p.settings("debug".into(), 1_000_000, ArmLink::Swd, None, None)?;
+    if arm.active_ap() != settings.ap {
+        return Err("Flashloader AP differs from the active core".into());
+    }
     let sample = |arm: &mut Arm<'_>| -> Result<[u32; 11], String> {
         let mut values = Vec::with_capacity(crate::cortex_flash::MAX_PROBE_WORDS);
         loop {
-            if values.len() == 8 && !target.accepts_density(values[7]) {
+            if id >> 30 != 1 && values.len() == 8 && !target.accepts_density(values[7]) {
                 return Err("Wrong debug MCU family or SRAM size".into());
             }
             let step = probe_step(id, count, Some(&device), &values)
@@ -119,7 +256,7 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
         }
     };
     let checks = sample(arm)?;
-    if flash::identity(checks)? != journal.identity {
+    if flash::identity_for(id, checks)? != journal.identity {
         return Err("Flash identity changed".into());
     }
     let mut live = Pages::new();
@@ -127,7 +264,7 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
         let limit = loader.flash.start + loader.flash.size;
         let unit = flash::sector_at(id, base);
         if !(flash::code_start(id)..limit).contains(&base)
-            || base % unit != 0
+            || flash::sector_base(id, base) != base
             || loader.sector(base)? != Range::new(base, unit)?
         {
             return Err("Unexpected FLM sector".into());
@@ -166,7 +303,7 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
             return Ok(());
         }
     }
-    if flash::identity(sample(arm)?)? != journal.identity {
+    if flash::identity_for(id, sample(arm)?)? != journal.identity {
         return Err("Target changed during debug FLM".into());
     }
     for (&base, bytes) in expected {
@@ -185,7 +322,7 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
 mod flm_audit;
 #[cfg(test)]
 pub(crate) fn page_admissions() -> std::collections::BTreeMap<&'static str, (&'static str, u16)> {
-    include_str!("../vendor/probex-host-tools/desktop/tools/page-debug-review.tsv")
+    include_str!("../../docs/flm-audit/page-debug-review.tsv")
         .lines()
         .skip(1)
         .filter_map(|line| {
@@ -211,6 +348,45 @@ mod tests {
     use super::*;
     use probex_cortex::programmer;
     use sha2::{Digest, Sha256};
+    #[test]
+    fn controller_layout_admits_unlisted_packages_but_not_incompatible_banks() {
+        let catalog = probex_cortex::catalog::Catalog::bundled_shared();
+        for (model, alias) in [
+            ("AT32F415C8T7", "AT32F415NEW"),
+            ("K32L2B11VFM0A", "K32L2B11NEW"),
+            ("MKL26Z256xxx4", "MKL26Z256NEW"),
+        ] {
+            let mut device = catalog
+                .devices
+                .iter()
+                .find(|d| d.name == model)
+                .unwrap()
+                .clone();
+            let bank = device.banks[0].clone();
+            let expected = DebugTarget::resolve(&catalog, &device, &bank)
+                .unwrap()
+                .part();
+            device.name = alias.into();
+            assert_eq!(
+                DebugTarget::resolve(&catalog, &device, &bank)
+                    .unwrap()
+                    .part(),
+                expected
+            );
+            let mut wrong = bank.clone();
+            wrong.ram.as_mut().unwrap().size = 1024;
+            assert!(DebugTarget::resolve(&catalog, &device, &wrong).is_none());
+            wrong = bank.clone();
+            wrong.start = 0x10000000;
+            assert!(DebugTarget::resolve(&catalog, &device, &wrong).is_none());
+            wrong = bank.clone();
+            wrong.default = false;
+            assert!(DebugTarget::resolve(&catalog, &device, &wrong).is_none());
+            device.ap = 1;
+            assert!(DebugTarget::resolve(&catalog, &device, &bank).is_none());
+        }
+    }
+
     #[test]
     fn reject_geometry_drift_in_second_bank_and_partial_last_sectors() {
         let p = profile("GD32F103ZG").unwrap();
@@ -282,6 +458,43 @@ mod tests {
         );
         assert_eq!(counts.values().sum::<usize>(), 1012 + pages.len());
     }
+    #[test]
+    fn kinetis_capacity_matches_download_loader_and_erase_boundaries() {
+        let catalog = probex_cortex::catalog::Catalog::bundled_shared();
+        for (prefix, kib, count, unit, patch) in [
+            ("K32L2A31", 256, 3, 2048, false),
+            ("K32L2B11", 64, 5, 1024, true),
+            ("K32L2B21", 128, 5, 1024, true),
+            ("K32L2B31", 256, 5, 1024, true),
+            ("MKL26Z256xxx4", 256, 1, 1024, true),
+            ("MKL27Z256xxx4", 256, 1, 1024, false),
+            ("MKL27Z64VLH4", 64, 1, 1024, false),
+        ] {
+            let mut found = 0;
+            for device in catalog
+                .devices
+                .iter()
+                .filter(|d| d.name.starts_with(prefix) && !d.banks.is_empty())
+            {
+                found += 1;
+                let [bank] = device.banks.as_slice() else {
+                    panic!("{}", device.name)
+                };
+                let loader = catalog.loader(bank).unwrap();
+                let end = kib * 1024;
+                assert_eq!((bank.start, bank.size), (0, Some(end)), "{}", device.name);
+                assert_eq!(loader.flash, Range::new(0, end).unwrap());
+                assert_eq!(
+                    loader.sector(end - 1).unwrap(),
+                    Range::new(end - unit, unit).unwrap()
+                );
+                assert!(loader.sector(end).is_err());
+                assert_eq!(descriptor(&catalog, device, bank).is_some(), patch);
+            }
+            assert_eq!(found, count, "{prefix}");
+        }
+    }
+
     #[test]
     fn audit_debug_loaders() {
         let catalog = probex_cortex::catalog::Catalog::bundled_shared();

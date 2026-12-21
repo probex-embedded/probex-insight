@@ -10,7 +10,7 @@ enum { BASE = 0, SECTOR = 1024, CHUNK = 256, INVALID = 1, TIMEOUT = 2, ERROR = 3
 
 static uint32_t ready(void)
 {
-    if ((REG(0x40048024) & 0xffff0070u) != SIM_ID ||
+    if ((REG(0x40048024) & SIM_MASK) != SIM_ID ||
         REG(0x4004804c) != SIM_DENSITY || !(REG(0x4004803c) & 1) ||
         (REG(0x40048040) & 0x100) || (REG(0x40048034) & (1 << 18)) ||
         (REG(0x40048100) & 12) || (REG(0xf000300c) & 0xe000) != 0xa000 ||

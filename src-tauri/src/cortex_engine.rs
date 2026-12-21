@@ -814,7 +814,7 @@ pub async fn cortex_debug_arm(
                 let wire = Box::new(CortexWireBridge::new(exchange));
                 let mut arm = Arm::from_wire(wire, clock_hz, link, ap, None);
                 let value = match action.as_str() {
-                    "debug_patch" if programming && ap == 0 => {
+                    "debug_patch" if programming => {
                         crate::cortex_patch::execute(&mut arm, patch.ok_or("Missing Flash journal")?)?;
                         (serde_json::Value::Null, Some(Target::Halted))
                     }

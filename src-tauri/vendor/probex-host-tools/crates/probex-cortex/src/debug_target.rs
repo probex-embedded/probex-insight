@@ -18,6 +18,7 @@ fn bank_source(bank: &Bank) -> Option<mcu::Source> {
     Some(match bank.origin {
         Origin::Bundled(Source::Stm32Expanded) => mcu::Source::Stm32Expanded,
         Origin::Bundled(Source::Inventory) => mcu::Source::Inventory,
+        Origin::Bundled(Source::Nxp) => mcu::Source::Nxp,
         Origin::Pyocd(_) => mcu::Source::Pyocd,
         Origin::Stm32F1(_) => mcu::Source::Stm32F1,
         Origin::Gd32MainFlash(_) => mcu::Source::Gd32Main,
@@ -101,14 +102,25 @@ impl DebugTarget {
         let algorithm = policy.algorithm;
         if bank.stm32f1_device_id().is_some_and(|id| id != part)
             || algorithm.loader_prefix.as_ref().is_some_and(|prefix| {
-                if bank.is_pyocd() {
-                    // pyOCD names one source file, while packs can bind a directory.
-                    bank.loader != *prefix
-                } else {
-                    !bank.loader.starts_with(prefix)
-                }
+                !bank.loader.starts_with(prefix)
+                    || (bank.is_pyocd() && !bank.loader.ends_with(".py"))
+                    || (matches!(bank.origin, Origin::Bundled(Source::Nxp))
+                        && bank.loader.rsplit('/').next() != Some(bank.name.as_str()))
             })
             || (algorithm.exact_ram && bank.ram?.size != signature_ram? * 1024)
+        {
+            return None;
+        }
+        if matches!(
+            algorithm.substitute,
+            Some(Substitute::SlibPage | Substitute::Ftfa)
+        ) && (!bank.default
+            || bank.setup.is_some()
+            || bank.board_profile.is_some()
+            || matches!(algorithm.substitute, Some(Substitute::SlibPage))
+                && policy
+                    .variant_ram(&device.family, flash.size / 1024)
+                    .is_none())
         {
             return None;
         }
@@ -135,7 +147,9 @@ impl DebugTarget {
         if declared.start != algorithm.ram_base {
             return None;
         }
-        if let Some(substitute) = algorithm.substitute {
+        // A verified download image can execute in place. Use the shared
+        // controller driver only when the download ABI or fingerprint differs.
+        if let Some(substitute) = algorithm.substitute.filter(|_| !approved(&policy, &loader)) {
             let raw: &[u8] = match substitute {
                 Substitute::SlibPage | Substitute::Ftfa => page_asset(&algorithm.name)?,
                 Substitute::Sector => sector_asset(&algorithm.name)?,
@@ -187,7 +201,86 @@ impl DebugTarget {
             signature_ram,
         })
     }
-    /// Revalidate a replacement before considering it for this binding.
+    /// Resolve a catalog download algorithm for an explicit Software request.
+    /// Only a read-only debug check may run. No reset, board setup or mass erase.
+    pub fn download(catalog: &Catalog, device: &Device, bank: &Bank) -> Result<Self, String> {
+        if bank.name.eq_ignore_ascii_case("Data Flash") {
+            return Err("Data Flash is not executable code Flash".into());
+        }
+        // An attached session must never run SetupTarget or initialize ECC
+        // RAM by wiping the application's workspace.
+        if bank.setup.is_some()
+            && !device
+                .default_script()?
+                .is_some_and(|s| s.has("CheckDebugFlash"))
+        {
+            return Err("Missing in-session Flashloader setup checks".into());
+        }
+        if !matches!(
+            bank.ownership,
+            FlashOwnership::Unknown
+                | FlashOwnership::Disabled
+                | FlashOwnership::DisabledOrNonSecure
+        ) || device.physical_start(bank.start) != bank.start
+        {
+            return Err("Flashloader needs a physical non-aliased bank".into());
+        }
+        let mut loader = catalog.loader(bank)?;
+        let size = bank.size.ok_or("Missing bank size")?.min(loader.flash.size);
+        let flash = Range::new(bank.start, size)?;
+        let count = loader.regions.partition_point(|r| r.0 < flash.size);
+        if loader.external_flash != bank.is_external_flash()
+            || !matches!(loader.erased, 0 | 255)
+            || loader.page == 0
+            || loader.flash.start != flash.start
+            || count == 0
+            || loader.regions[0].0 != 0
+            || loader.regions[..count]
+                .iter()
+                .enumerate()
+                .any(|(i, &(offset, unit))| {
+                    let end = loader.regions[..count].get(i + 1).map_or(size, |r| r.0);
+                    offset >= end
+                        || unit < 2
+                        || unit % 2 != 0
+                        || !(end - offset).is_multiple_of(unit)
+                })
+        {
+            return Err(format!("Incompatible Flashloader geometry (base {:#x}, length {}, erased {:#x}, external {})",loader.flash.start,loader.flash.size,loader.erased,loader.external_flash));
+        }
+        if loader.uninit.is_none() {
+            return Err("Flashloader lacks UnInit for in-session recovery".into());
+        }
+        loader.flash = flash;
+        loader.regions.truncate(count);
+        let ram = bank.ram.ok_or("Flashloader has no working RAM")?;
+        let stack_bytes = default_stack(&loader, Some(ram));
+        let layout = Layout::new(&loader, ram, stack_bytes)?;
+        // Some boards declare tightly coupled SRAM at zero. Only allow
+        // this for disjoint mapped Flash and the exact bundled work area.
+        if (layout.ram.start < 0x10000000
+            && !(loader.external_flash && ram.start == 0 && layout.ram.start == 0))
+            || device
+                .flash_regions
+                .iter()
+                .any(|region| region.overlaps(layout.ram))
+            || layout.ram.end() > 0x40000000
+            || layout.ram.size > 65536
+            || !ram.contains(layout.ram)
+            || layout.ram.overlaps(flash)
+        {
+            return Err("Flashloader workspace lies outside the bank RAM".into());
+        }
+        Ok(Self {
+            part: 0,
+            bank: bank.clone(),
+            loader,
+            ram,
+            stack_bytes,
+            signature_ram: None,
+        })
+    }
+
     pub fn accepts_loader(&self, candidate: &Loader) -> bool {
         mcu::policy(self.part).is_some_and(|policy| approved(&policy, candidate))
             && geometry(candidate, self.loader.flash, &self.loader.regions)

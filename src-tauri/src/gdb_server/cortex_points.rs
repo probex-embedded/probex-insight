@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use super::{arm_read_u32, arm_write_u32, Point, Target};
-use crate::cortex_flash::{code_start, nvmc_profile, probe_step, sector, sector_at};
-use crate::cortex_flash::{identity, Journal, Pages, CONFIG, PAGE, READY};
+use crate::cortex_flash::{code_start, nvmc_profile, probe_step, sector, sector_at, sector_base};
+use crate::cortex_flash::{identity_for, Journal, Pages, CONFIG, PAGE, READY};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, io::Write, path::PathBuf};
 
@@ -13,7 +13,15 @@ pub(crate) struct Profile {
     pub device: Option<String>,
 }
 impl Profile {
+    pub fn ap(&self) -> u8 {
+        crate::cortex_flash::generic(self.part).map_or(0, |g| g.ap)
+    }
     pub fn valid(&self) -> bool {
+        if self.part >> 30 == 1 {
+            return crate::cortex_flash::generic(self.part).is_some_and(|g| {
+                self.device.as_ref() == Some(&g.device) && self.pages == g.pages()
+            });
+        }
         match &self.device {
             Some(device) => crate::cortex_patch::binding(device) == Ok((self.part, self.pages)),
             None => nvmc_profile(self.part, self.pages),
@@ -103,19 +111,19 @@ impl Session {
     pub fn original(&self, pc: u32) -> Option<u16> {
         let (j, _) = self.run.as_ref()?;
         j.addresses.binary_search(&pc).ok()?;
-        let unit = sector_at(j.identity[0], pc);
-        let data = &j.original[&(pc / unit * unit)];
-        let i = (pc % unit) as usize;
+        let base = sector_base(j.identity[0], pc);
+        let data = &j.original[&base];
+        let i = (pc - base) as usize;
         Some(u16::from_le_bytes([data[i], data[i + 1]]))
     }
     pub fn overlay(&self, addr: u32, bytes: &mut [u8]) {
         if let Some((j, _)) = &self.run {
             for &a in &j.addresses {
-                let unit = sector_at(j.identity[0], a);
+                let base = sector_base(j.identity[0], a);
                 for i in 0..2 {
                     if let Some(b) = bytes.get_mut((a + i).wrapping_sub(addr) as usize) {
                         if *b == [0, 0xbe][i as usize] {
-                            *b = j.original[&(a / unit * unit)][((a + i) % unit) as usize]
+                            *b = j.original[&base][(a + i - base) as usize]
                         }
                     }
                 }
@@ -125,7 +133,7 @@ impl Session {
     pub async fn verify(&self, usb: &impl Target) -> Result<(), String> {
         if let Some((j, patched)) = &self.run {
             let path = &usb.cortex_options().ok_or("Missing Flash profile")?.path;
-            if identity(checks(usb).await?)? != j.identity
+            if identity_for(j.identity[0], checks(usb).await?)? != j.identity
                 || fs::read(path).map_err(io)? != backup(j)
             {
                 return Err("Flash backup or device changed".into());
@@ -146,7 +154,7 @@ impl Session {
             return Ok(());
         }
         let options = usb.cortex_options().ok_or("Missing Cortex policy")?;
-        if !options.profile.valid() {
+        if !options.profile.valid() || (!options.software && options.profile.part >> 30 == 1) {
             return Err("Invalid profile".into());
         }
         let unit = sector(options.profile.part);
@@ -158,10 +166,7 @@ impl Session {
         let addresses: Vec<_> = self.points.iter().map(|p| p.1).collect();
         for base in addresses
             .iter()
-            .map(|&a| {
-                let n = sector_at(options.profile.part, a);
-                a / n * n
-            })
+            .map(|&a| sector_base(options.profile.part, a))
             .collect::<BTreeSet<_>>()
         {
             if !options.profile.contains(base) {
@@ -173,7 +178,7 @@ impl Session {
         let journal = match &self.run {
             Some((j, _)) => j.clone(),
             None => Journal {
-                identity: identity(state)?,
+                identity: identity_for(options.profile.part, state)?,
                 addresses,
                 original: live.clone(),
             },
@@ -223,11 +228,6 @@ impl Session {
                     },
                 )
                 .await?;
-                if fs::read(&pending).map_err(io)? != data || path.try_exists().map_err(io)? {
-                    return Err("FLM backup changed".into());
-                }
-                fs::rename(&pending, path).map_err(io)?;
-                self.uncertain = false;
             }
         } else {
             for (&base, ops) in &plan.actions {
@@ -264,6 +264,14 @@ impl Session {
             if usb.read_memory(base, page.len()).await? != *page {
                 return Err("Flash page changed during transaction".into());
             }
+        }
+        if self.uncertain {
+            let pending = path.with_extension("pending");
+            if fs::read(&pending).map_err(io)? != data || path.try_exists().map_err(io)? {
+                return Err("FLM backup changed".into());
+            }
+            fs::rename(&pending, path).map_err(io)?;
+            self.uncertain = false;
         }
         if restore {
             if fs::read(path).map_err(io)? != data {
@@ -308,8 +316,8 @@ async fn debug_patch(
     }
     let cfg = usb
         .arm_config()
-        .filter(|a| a.ap == 0)
-        .ok_or("Missing AP0")?;
+        .filter(|a| usb.cortex_options().is_some_and(|o| o.profile.ap() == a.ap))
+        .ok_or("Mismatched Cortex Flash AP")?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::task::spawn_blocking(move || {
         let link = if cfg.jtag {
@@ -321,7 +329,7 @@ async fn debug_patch(
             Box::new(CortexWireBridge::new(Bridge(tx))),
             cfg.clock_hz,
             link,
-            0,
+            cfg.ap,
             None,
         );
         crate::cortex_patch::execute(&mut arm, request)

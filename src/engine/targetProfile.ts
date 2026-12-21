@@ -256,6 +256,7 @@ const nrfCodeFlash = new Map(
   capabilities.nvmc.map(({ name, part, pages }) => [name, { part, pages }] as const),
 );
 type CortexPointProfile = {
+  generic?: import('./cortexEngine').GenericFlashloader;
   part: number;
   pages: number;
   device?: string;
@@ -266,20 +267,20 @@ type CortexPointProfile = {
 
 // Cached catalog data can predate region descriptors. Validate the entire
 // layout before using any entry to size a physical memory read.
-function validRegions(regions: [number, number][], size: number) {
+function validRegions(regions: [number, number][], size: number, generic = false) {
   if (!Array.isArray(regions) || regions[0]?.[0] !== 0) return false;
   let previous = -1;
   let unit = 1;
   for (const entry of regions) {
     if (!Array.isArray(entry) || entry.length !== 2) return false;
     const [offset, next] = entry;
-    if (!Number.isInteger(offset) || offset <= previous || offset >= size || offset % unit ||
-        !Number.isInteger(next) || next < 1024 || next > size || (next & (next - 1)) || offset % next)
+    if (!Number.isInteger(offset) || offset <= previous || offset >= size || (offset - Math.max(0, previous)) % unit ||
+        !Number.isInteger(next) || next > size || (generic ? next < 2 || next > 0x100000 || next % 2 : next < 1024 || (next & (next - 1)) || offset % next))
       return false;
     previous = offset;
     unit = next;
   }
-  return size % unit === 0;
+  return (size - previous) % unit === 0;
 }
 
 export function cortexSectorSize(profile: CortexPointProfile, address = profile.base ?? 0x08000000) {
@@ -306,14 +307,14 @@ export function cortexPointProfile(chip: string): CortexPointProfile | undefined
     !target ||
     target.packId !== BUILTIN_CORTEX ||
     target.securityState !== 'disabled' ||
-    target.device.ap !== 0 ||
     !target.flashBank
   )
     return;
   const { device, flashBank: bank } = target;
   const patch = bank.debugPatch;
-  if (device.processor || (bank.physicalStart ?? bank.start) !== bank.start) return;
+  if ((bank.physicalStart ?? bank.start) !== bank.start) return;
   if (patch) {
+    if (device.processor || device.ap !== 0) return;
     const codeStart = patch.codeStart ?? 0x08000000;
     if (![0, 0x08000000].includes(bank.start) || !bank.size || !Number.isSafeInteger(bank.size) || bank.size > 0xffff * 1024 ||
         !Number.isInteger(patch.part) || patch.part <= 0 || patch.part > 0xffff ||
@@ -324,7 +325,27 @@ export function cortexPointProfile(chip: string): CortexPointProfile | undefined
     if (Number.isInteger(pages)) return { device: device.name, part: patch.part, pages, regions: patch.regions, base: bank.start, codeStart };
     return;
   }
-  if (device.vendor !== capabilities.nvmcVendor || device.hasScript || bank.start !== 0) return;
+  if (bank.flashloader && 'Ok' in bank.flashloader) {
+    const g = bank.flashloader.Ok;
+    if (!g || ![0, 255].includes(g.erased) || !Number.isInteger(g.part) || g.part < 0x40000000 || g.part >= 0x80000000 ||
+        g.ap !== device.ap || g.device !== device.name || g.core !== device.core || g.base !== bank.start || !bank.size || g.size > bank.size ||
+        !Number.isInteger(g.base) || g.base < 0 || !Number.isInteger(g.size) || g.base + g.size > 0xffffffff ||
+        g.base % 2 || !validRegions(g.regions, g.size, true)) return;
+    const unit = g.regions[0]![1];
+    const codeStart = g.base || Math.max(unit, 2048);
+    const pages = g.size / unit;
+    if (codeStart >= g.base + g.size || !Number.isInteger(pages)) return;
+    return { generic: g, device: g.device, part: g.part, pages, regions: g.regions, base: g.base, codeStart };
+  }
+  if (device.processor || device.ap !== 0 || device.vendor !== capabilities.nvmcVendor || device.hasScript || bank.start !== 0) return;
   const profile = nrfCodeFlash.get(target.device.name);
   if (profile && target.flashBank.size === profile.pages * 4096) return profile;
+}
+
+export function cortexPointFailure(chip: string) {
+  const target = importedCortexTarget(chip);
+  if (!target) return;
+  const loader = target.flashBank?.flashloader;
+  if (loader && 'Err' in loader) return loader.Err;
+  return 'Flashloader requires a selected built-in physical code bank and a single security domain';
 }

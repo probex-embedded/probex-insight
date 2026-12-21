@@ -2,6 +2,22 @@
 
 本轮读取 7,192 条内置目标记录，逐 Bank 解析 8,085 条烧录绑定。按加载到 RAM 的算法代码字节计算 SHA-256，得到 385 个不同的代码摘要。同一份代码可配不同的地址、容量、扇区和工作区。准入以目标和所选 Bank 为单位。完整结果见 [逐 Bank 清单](cortex-debug-flash.tsv)。
 
+## Software 策略与覆盖率
+
+[逐目标路径](flm-audit/flashloader.tsv)按设备记录统计，每条选择一个可用 Bank 举例。共 7,192 条，其中 1,110 条有专用路径，6,039 条可尝试通用 Flashloader，43 条返回无法写入的原因。运行 python3 -B scripts/page-debug.py --write 可更新清单。
+
+- Software 优先使用专用路径。其余内置设备使用所选 Bank 的下载算法，按目录与 FLM 交集限定地址。Auto 不会自动运行通用下载算法。Hardware 保持原行为。
+- WebUI、Desktop 和 GDB Server 共用现场预检。调试时不执行板级初始化脚本或整片擦除。先保存完整扇区，再调用 FLM 擦除、按页写入含 Thumb BKPT 的镜像并回读整个扇区。移除时先比对补丁，数据变化时保留备份并报错。
+- 覆盖率依据通用路径首尾扇区的烧录规划。实际写入还取决于现场、保护状态和算法返回值。通用路径缺少统一的芯片 UID 与外设状态校验，需确认型号、容量和 Bank。下载算法可能改变时钟、看门狗等状态。执行中断且无法确认清理成功时保留备份，在检查原始扇区和设备状态前不要继续运行。
+
+### 外部 Flash 与 XIP
+
+选择与实物一致的板卡和 Bank。开始时须能通过当前 AP 读取 XIP 窗口，内核必须停在受支持的单安全域，缓存关闭。工作区使用所选算法声明的 RAM，禁止覆盖正在使用的向量表或栈。调试期间不重跑复位、板级配置或 ECC 清零。
+
+外部算法通过 Init(3) 建立读取模式。每次擦除前、擦除后、写入后均对比读取模式与 UnInit 后的整扇区内容。擦写模式内不读取 XIP。通用算法在恢复 RAM 前和恢复寄存器后分别校验全部目标扇区。校验失败时不写回应用 PC。三端在最终回读确认前保留未完成标记与备份，并阻止继续运行。回读校验不能证明控制器时序和所有外设寄存器均已还原。
+
+本批 183 条 NXP 记录包含 162 条外部 Flash、19 条 MCXE3 内部 Flash 和 2 条板卡绑定的 MKE。MCXE3 复用只读的容量、工作区与双核状态检查，要求运行中的 SRAM 已完成初始化。模拟探针逐条测试一个可用 Bank 的写入与撤销，未执行真机验证。其余记录见[阻塞清单](flm-audit/flashloader-blocked.csv)。
+
 ## 批量算法分析
 
 [全量审核结果](flm-audit/README.md)包含分类统计、厂商覆盖率和优先复核清单。审核范围为内置目录中能被 `Catalog::loader` 解析的所有 Bank，另含实际选用的调试替代算法。仅有 DFP 链接、没有可解析算法的目标不进入分母。
@@ -35,7 +51,7 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 
 这是路径采样。外设没有真实时序、写一清零、只读或自动上锁等语义。独立调用可能缺少初始化状态，固件可能停在身份检查、轮询或 ROM 调用处。非零残留、异常和超时均需复核。只采样首地址无法证明整片 Flash、所有 Bank、其他安全域或异常恢复正确。已审批算法另用文末的专用控制器仿真测试，真机结论仍需 HIL。
 
-## 支持范围
+## 专用路径支持范围
 
 | 路径 | 目标数 | 范围 |
 | --- | ---: | --- |
@@ -46,12 +62,12 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 | 调试专用 FLM | 85 | STM32F205、207、215、217，M3 |
 | 调试专用 FLM | 324 | STM32F401、405、407、410、411、412、415、417、427、429、437、439、446、469、479，M4 |
 | 调试专用 FLM | 198 | STM32F722、723、732、733、745、746、756、765、767、768、769、777、778、779，M7 |
-| 调试专用 FLM | 50 | AT32F415（13）、F421（21）、F425（14）、MKL25Z128xxx4 和 MKL46Z256xxx4 |
+| 调试专用 FLM | 94 | AT32F415（14）、F421（24）、F423（22）、F425（16）、KL25/KL26/KL46（3）、K32L2B（15） |
 | 停核直写 | 4 | nRF52832_xxAA、nRF52832_xxAB、nRF52833_xxAA、nRF52840_xxAA |
 
 选择内置芯片或开发板对应的 Main Flash。KL25Z128 和 KL46Z256 的物理 Flash 从零开始，断点从 `0x800` 起开放。其他 FLM 使用从 `0x08000000` 开始的物理代码窗口，拒绝地址零的启动别名。更新前已缓存的设备如缺少调试算法字段，需要从新目录重新选择。WebUSB 使用支持 WebAssembly JSPI 的浏览器。默认 Hardware 走 FPB，Auto 优先 FPB，显式 Software 才强制写入。无法确认调试现场时会停止操作。
 
-共计 1,066 条目录记录，其中 1,062 条走 FLM。目录可能同时收录基本型号与封装后缀。通过目录审核的记录仍需每次进行现场预检。
+共计 1,110 条目录记录，其中 1,106 条走 FLM。目录可能同时收录基本型号与封装后缀。通过目录审核的记录仍需每次进行现场预检。
 
 ## 通用执行模型
 
@@ -62,7 +78,7 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 3. **每次操作单独预检。** [事务执行器](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_patch.rs) 调用通用烧录规划器生成实际扇区集合。内核模块保存寄存器和工作 RAM，控制器模块检查保护和时钟。任一步失败都不能自动切换为普通下载或重新擦除。
 4. **失败后按证据恢复。** 核对停核、复位、异常和芯片身份后才能恢复原现场。控制器仅处理已知的可逆变化。无法确认写入结果时保留日志并禁止自动继续。
 
-目前 1,062 条 FLM 绑定复用 21 份调试算法，另有 4 条 NVMC 记录使用停核直写。两条路径共用地址规划和日志格式。普通下载算法的数量、调试算法的数量和设备记录数分别统计。
+目前 1,106 条 FLM 绑定复用 27 份调试算法，另有 4 条 NVMC 记录使用停核直写。两条路径共用地址规划和日志格式。普通下载算法的数量、调试算法的数量和设备记录数分别统计。
 
 ## 贡献者接入指南
 
@@ -100,7 +116,7 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 恢复前重新检查整份内核快照，包括 VTOR、FPB、DEMCR、缓存与浮点状态。只有工作 RAM 写回并逐字节读回一致后才恢复寄存器。每批写入前确认停核且未复位，最后一批恢复 PC。若检测到目标已重新启动，不再为旧操作请求停核。链路丢失或目标状态变化仍可能导致现场只恢复了一部分，此时需保留日志并人工检查。
 
 - M4、M7 和 M33 检查 CPACR、浮点活动状态和缓存。浮点可访问时保存并读回校验 S0–S31 和 FPSCR。拒绝惰性浮点压栈、活动异常、工作区与栈指针或向量表重叠等情况。
-- M33 仅接受单安全域证据，检查 MSPLIM、PSPLIM，拒绝安全扩展或状态不明确的目标。目前只有模拟探针覆盖，尚未放行量产设备。[GD32E50x 手册第 270 页](https://www.gd32mcu.com/data/documents/userManual/GD32E50x_User_Manual_Rev2.2.pdf#page=270) 和 [DFP 1.3.2](https://gd32mcu.com/data/documents/pack/GigaDevice.GD32E50x_DFP.1.3.2.pack) 未提供足以准入的实测身份匹配值。
+- M33 仅接受单安全域证据，检查 MSPLIM、PSPLIM，拒绝安全扩展或状态不明确的目标。专用路径目前只有模拟探针覆盖。[GD32E50x 手册第 270 页](https://www.gd32mcu.com/data/documents/userManual/GD32E50x_User_Manual_Rev2.2.pdf#page=270) 和 [DFP 1.3.2](https://gd32mcu.com/data/documents/pack/GigaDevice.GD32E50x_DFP.1.3.2.pack) 未提供足以准入的实测身份匹配值。
 - [STM32F401](https://github.com/STMicroelectronics/cmsis-device-f4/blob/master/Include/stm32f401xc.h) 和 [STM32F746](https://github.com/STMicroelectronics/cmsis-device-f7/blob/master/Include/stm32f746xx.h) 共用[扇区算法源码](../src-tauri/vendor/probex-host-tools/desktop/tools/stm32-sector-debug/flash.c)。扇区分别为 16/64/128 和 32/128/256 KiB，按实际容量截断。编程单次 1 KiB，逐字节写入。拒绝 DMA 或窗口看门狗时钟开启、HSI 未就绪、硬件看门狗模式、Flash 加速器开启或目标受保护的情况。算法不改变时钟、等待周期、选项字节或看门狗。
 - [STM32F1](https://github.com/STMicroelectronics/cmsis-device-f1/blob/master/Include/stm32f103xb.h) 也要求 HSI 已就绪、OBR 的 IWDG_SW 置位。STM32F0 和 STM32F1 的页式驱动通过 `checkWindowWatchdog` 检查 APB1 窗口看门狗时钟，开启时拒绝执行。软件模式无法证明应用没有启动独立看门狗。不能排除运行途中复位时，应优先用硬件断点。
 - 扇区算法返回超时后，仅在确认同一目标仍停核、控制器已空闲、命令与环境完全符合预期时清理完成位并重新上锁。超时依然返回失败。忙、状态异常或响应丢失时禁止猜测控制器状态。复位或异常进入后禁止回写原寄存器现场。保留未确认的扇区日志供恢复。
@@ -178,6 +194,10 @@ STM32F101/103 的 768 KiB 和 1 MiB 型号使用同一份 XL 算法，两个 Ban
 
 ## NXP 和 AT32 页擦写
 
+三端通过同一份控制器配置选择驱动。新封装只需目录提供匹配的系列、内核、主 Flash 和工作 RAM。每次调试仍会读取硬件身份和容量，核对物理地址、擦除布局及保护状态。下载算法满足执行条件且指纹一致时直接复用，否则使用同一 Flashloader 加载匹配的调试驱动。全量审核从 Rust 导出实际选择结果。
+
+旧版 AT32 断点标识按封装分配。升级前请先清除软件断点并恢复原扇区，升级后重新选择设备，避免将旧恢复日志误用于新布局。
+
 在仓库根目录运行。需要 Python 3、Unicorn 2.1.4、Arm GNU Toolchain、Rust、rustfmt 和项目的 Web 构建依赖。从手册重提 PID 表还需 pdftotext。
 
 ```sh
@@ -189,13 +209,16 @@ python3 -B scripts/page-debug.py
 python3 -B scripts/page-debug.py --write --manual-dir /tmp/probex-manuals --fetch
 ```
 
-新系列先审核寄存器语义、擦除粒度、看门狗、缓存、工作区和异常恢复条件，再更新[系列配置](../src-tauri/vendor/probex-host-tools/desktop/tools/page-debug-profiles.json)。AT32 使用手册中的完整 PID、型号和容量。更新手册时，逐行审核提取结果后再更新配置中的 `pidSha256`。离线重建也会核对这个摘要。Kinetis 的 SDID、容量和 RAM 偏移取自人工审核的配置。脚本校验下载的手册哈希，已有缓存可省略 `--fetch`。不传目录时直接使用仓库中的 PID 表。[逐型号清单](../src-tauri/vendor/probex-host-tools/desktop/tools/page-debug-review.tsv)列出匹配算法和待审原因。容量提示用于筛查，不能单独作为准入证据。
+新系列先审核寄存器语义、擦除粒度、看门狗、缓存、工作区和异常恢复条件，再更新[系列配置](../src-tauri/vendor/probex-host-tools/desktop/tools/page-debug-profiles.json)。AT32 按控制器类、UID 系列和容量定义擦除布局。手册 PID 表仅用于回归采样，更新样本时复核提取结果及 `pidSha256`。Kinetis 的 SDID、容量和 RAM 偏移取自人工审核的配置。脚本校验下载的手册哈希，已有缓存可省略 `--fetch`。不传目录时直接使用仓库中的 PID 表。[逐型号清单](flm-audit/page-debug-review.tsv)列出匹配算法和待审原因。容量提示用于筛查，不能单独作为准入证据。
 
+- [K32 L2 容量表](https://www.nxp.com/docs/en/fact-sheet/K32-L2-FS.pdf)与内置 FLM 的 FlashDevice 描述符一致。[封装配置](../src-tauri/vendor/probex-host-tools/desktop/tools/kinetis-banks.json)修正 K32L2A31 的 3 条记录和 K32L2B11、21 的 10 条记录。A31 使用 2 KiB 扇区，只开放普通烧录。B11、21、31 分别为 64、128、256 KiB，按 [K32L2B 手册](https://www.mouser.com/pdfdocs/NXP_K32L2B_RM.pdf) 检查 SIM_SDID 和 FCFG1，保留前两个扇区。通用 K32L2B 条目不自动选择容量。
+- [KL26](https://www.nxp.com/docs/en/data-sheet/KL26P121M48SF4.pdf) 和 [KL27](https://www.nxp.com/docs/pcn_attachments/16881_KL27P64M48SF6.pdf) 的 256 KiB 型号均使用 32 KiB RAM。FRDM-KL27Z 单独保留 MKL27Z64VLH4 的 64 KiB 映射。KL27 的 SUBFAMID 未能唯一确认，仅开放普通烧录。
+- [AT32F423](https://www.arterychip.com/download/RM/RM_AT32F423_V2.04_EN.pdf) 的 64、128 KiB 型号使用 1 KiB 扇区，256 KiB 型号使用 2 KiB 扇区。主机与 RAM 算法均核对 UID 高字节的系列号，避免相同 PID 跨系列误识别。
 - [KL46 参考手册](https://community.nxp.com/pwmxy87654/attachments/pwmxy87654/kinetis/30012/2/KL46P121M48SF4RM.pdf) 中的 256 KiB 配置复用下述 FTFA 约束。工作区从 `0x20000000` 开始。
-- [AT32F421](https://www.arterychip.com/download/RM/RM_AT32F421_V2.05_EN.pdf) 和 [AT32F425](https://www.arterychip.com/download/RM/RM_AT32F425_V2.06_EN.pdf) 按 1 KiB 擦除。要求两组预取均已关闭。每次写控制寄存器保留 LPMEN，结束后核对原值。未列出独立 PID 的封装保持关闭。
+- [AT32F421](https://www.arterychip.com/download/RM/RM_AT32F421_V2.05_EN.pdf) 和 [AT32F425](https://www.arterychip.com/download/RM/RM_AT32F425_V2.06_EN.pdf) 按 1 KiB 擦除。要求两组预取均已关闭。每次写控制寄存器保留 LPMEN，结束后核对原值。
 
 - [KL25 参考手册](https://community.nxp.com/pwmxy87654/attachments/pwmxy87654/kinetis/8734/1/KL25P80M48SF0RM.pdf) 第 12、18、27 章。FRDM-KL25Z 使用 MKL25Z128xxx4，按 1 KiB 擦除。保留向量表和 Flash 配置所在的前两个扇区。要求 RUN 模式、FTFA 时钟开启、COP 关闭、DMA 和 USB 时钟关闭、缓存和推测读取关闭。算法只发送扇区擦除与长字编程命令，完成后恢复命令缓冲。忙超时保留备份并停核。
-- [AT32F415 参考手册](https://www.arterychip.com/file/download/2002) 第 5、23 章。64 和 128 KiB 型号采用 1 KiB 扇区，256 KiB 型号采用 2 KiB 扇区。按完整 IDCODE 和容量匹配，AT-START-F415 对应 AT32F415RCT7-7。手册中未核到 AT32F415R8T7-7 的独立 ID，暂不准入。要求 HICK 稳定，预取、sLib、扩展映射和硬件看门狗关闭，整片无读写保护。
+- [AT32F415 参考手册](https://www.arterychip.com/file/download/2002) 第 5、23 章。64 和 128 KiB 型号采用 1 KiB 扇区，256 KiB 型号采用 2 KiB 扇区。按 IDCODE 高 20 位、UID 系列和容量匹配，AT-START-F415 对应 AT32F415RCT7-7。要求 HICK 稳定，预取、sLib、扩展映射和硬件看门狗关闭，整片无读写保护。
 - 恢复时先核对控制器状态和工作 RAM，再回读通用寄存器及已保存的浮点寄存器。控制器仍忙、命令缓冲区改变或寄存器回读不一致时，保持停核并保留 Flash 日志，不写回原 PC。两端和 GDB 都不会代改上述应用配置。条件不满足时使用硬件断点。验证范围为寄存器模型、Unicorn 和协议回放，尚未实板验证。
 
 ## GD32F1、GD32E23 和 AT32
@@ -231,7 +254,7 @@ HD、XD 和 CL 复用同一份 ProbeX-GD32F10x.FLM。按所选型号和容量核
 
 - **GD32E23** 只接入目录中已审核的 [E230](https://www.keil.arm.com/devices/gigadevice-gd32e230c6/processors/) 和 [E231](https://www.keil.arm.com/devices/gigadevice-gd32e231c6/processors/) 单安全域型号。核对 [DBG ID 和修订号](https://openocd.org/doc-release/doxygen/stm32f1x_8c_source.html)、[Flash 和 SRAM 配对](https://www.gd32mcu.com/data/documents/userManual/GD32E23x_User_Manual_Rev2.6.pdf#page=36) 以及 UID。M23 的 ID_PFR1 不能单独证明安全扩展缺失。校验活动 SP 与 CONTROL 选择的 MSP 或 PSP 一致，拒绝异常返回、跨域返回和 SRAM 断点冲突。保持硬件单步，不推测安全域或写入安全栈限制。
 - 只有算法从约定的 BKPT 返回超时码、身份和停核状态仍一致、控制器已经空闲且仅出现预期变化时，才清理编程或擦除状态、恢复等待周期寄存器或地址寄存器并重新上锁。返回原错误并保留日志。若仍忙、发生复位或返回位置不明，禁止尝试控制器写入。
-- **AT32** 的 378 条记录支持主 Flash 烧录。其中 48 条通过软件断点准入。
+- **AT32** 的 378 条记录支持主 Flash 烧录。其中 76 条通过软件断点准入。
 
 ## 审核口径
 
@@ -248,10 +271,10 @@ TSV 中每行代表一个 Bank。地址、容量和编程页长分别见 `start`
 | small-workspace | 10 | 16 KiB 型号的工作区条件尚未验证 |
 | processor-selection | 1,533 | 非 AP0 或具有明确处理器选择，需核对实际执行核、工作区和共享 Flash |
 | external-or-board | 344 | 外部或板级存储，需要证明时钟、引脚和 XIP 映射能恢复 |
-| debug-page | 50 | 复用调试现场与恢复日志，使用专用页擦写算法 |
-| fixed-work-area | 67 | 预设固定布局，需确认保留区、复位和辅助核操作 |
-| extended-context | 3,049 | 尚未通过设备级审核的扩展内核，需要验证缓存、浮点、安全域、控制器和工作区 |
-| script-or-setup | 922 | 需审核脚本或初始化步骤，确认不依赖复位及不可逆配置 |
+| debug-page | 94 | 复用调试现场与恢复日志，使用专用页擦写算法 |
+| fixed-work-area | 66 | 预设固定布局，需确认保留区、复位和辅助核操作 |
+| extended-context | 3,021 | 尚未通过设备级审核的扩展内核，需要验证缓存、浮点、安全域、控制器和工作区 |
+| script-or-setup | 907 | 需审核脚本或初始化步骤，确认不依赖复位及不可逆配置 |
 | unreviewed-side-effects | 1,068 | 尚需逐算法确认控制器、时钟、看门狗及失败路径的副作用 |
 
 外部导入 DFP 没有获得软件断点权限。普通下载继续沿用原有流程。Armv8-M 和 Armv8.1-M 的执行上下文诊断与硬件单步策略保持不变。

@@ -37,6 +37,31 @@ def run(*args, **env):
     subprocess.run(args, cwd=ROOT, env={**os.environ, **env}, check=True)
 
 
+def sync_blocked(routes, write):
+    reasons = {
+        "lacks UnInit": "缺少 UnInit，无法确认调试现场恢复",
+        "workspace": "工作 RAM 范围或大小不满足要求",
+        "No complete": "没有可用的完整代码擦除扇区",
+        "context save": "尚未支持该内核的现场保存",
+        "geometry": "Flash 地址或扇区布局不兼容",
+    }
+    with routes.open() as stream:
+        rows = sorted(row for row in csv.reader(stream, delimiter="\t") if row[3] == "blocked")
+    dest = routes.with_name("flashloader-blocked.csv")
+    with TemporaryDirectory() as work:
+        generated = Path(work) / dest.name
+        with generated.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream, lineterminator="\n")
+            writer.writerow(["厂商", "型号", "内核", "阻塞原因", "原始诊断"])
+            for vendor, name, core, _, message in rows:
+                reason = next((text for key, text in reasons.items() if key in message), message)
+                writer.writerow([vendor, name, core, reason, message])
+        if write:
+            dest.write_bytes(generated.read_bytes())
+        elif dest.read_bytes() != generated.read_bytes():
+            raise ValueError(f"Stale {dest}")
+
+
 def sync_summary(report, write):
     with report.open() as stream:
         counts = Counter(row["policy"] for row in csv.DictReader(stream, delimiter="\t"))
@@ -45,7 +70,11 @@ def sync_summary(report, write):
     algorithms = len({a["fingerprint"] for a in manifest["algorithms"]})
     path = report.with_suffix(".md")
     original = path.read_text()
-    text = original
+    with (report.parent / "flm-audit/flashloader.tsv").open() as stream:
+        routes = Counter(row["path"] for row in csv.DictReader(stream, delimiter="\t"))
+    text = re.sub(r"共 [\d,]+ 条，其中 [\d,]+ 条有专用路径，[\d,]+ 条可尝试通用 Flashloader，[\d,]+ 条返回",
+                  f"共 {sum(routes.values()):,} 条，其中 {routes['dedicated']:,} 条有专用路径，"
+                  f"{routes['download']:,} 条可尝试通用 Flashloader，{routes['blocked']:,} 条返回", original)
     for policy, n in counts.items():
         text, found = re.subn(rf"(?m)^\| {re.escape(policy)} \| [\d,]+ \|", f"| {policy} | {n:,} |", text)
         if found != 1:
@@ -85,16 +114,23 @@ def main():
     run(*py, "scripts/check-debug-flm.py")
     if args.quick:
         return
+    run(*py, "scripts/audit_flm.py", *([] if args.write else ["--check"]))
     report = ROOT / "docs/cortex-debug-flash.tsv"
     with TemporaryDirectory() as work:
         actual = Path(work) / report.name
         run("cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml",
-            PROBEX_PATCH_AUDIT=str(actual))
+            PROBEX_PATCH_AUDIT=str(actual), PROBEX_GENERIC_AUDIT=str(Path(work) / "flashloader.tsv"))
+        routes = ROOT / "docs/flm-audit/flashloader.tsv"
+        generated = (Path(work) / routes.name).read_bytes()
+        if args.write:
+            routes.write_bytes(generated)
+        elif routes.read_bytes() != generated:
+            raise ValueError(f"Stale {routes}")
+        sync_blocked(routes, args.write)
         if args.write:
             report.write_bytes(actual.read_bytes())
         elif report.read_bytes() != actual.read_bytes():
             raise ValueError(f"Stale {report}")
-    run(*py, "scripts/audit_flm.py", *([] if args.write else ["--check"]))
     run(*py, "scripts/test_flm_audit.py")
     sync_summary(report, args.write)
     run("npm", "test")

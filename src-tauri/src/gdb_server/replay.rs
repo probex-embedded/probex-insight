@@ -276,6 +276,7 @@ r +$OK#9a",
 }
 
 struct ArmReplayTarget {
+    fail_final_read: AtomicBool,
     wire: Option<Mutex<Box<dyn crate::cortex_bridge::ArmExchange>>>,
     cortex: Option<cortex_points::Options>,
     events: Mutex<Vec<&'static str>>,
@@ -300,6 +301,7 @@ impl Default for ArmReplayTarget {
             regs: Mutex::new(regs),
             cortex: None,
             wire: None,
+            fail_final_read: AtomicBool::new(false),
             running: AtomicBool::new(false),
             memory: Mutex::new((0xe000_ed00..).zip(0x410f_c241u32.to_le_bytes()).collect()),
             faults: Default::default(),
@@ -309,6 +311,20 @@ impl Default for ArmReplayTarget {
 }
 
 impl Target for ArmReplayTarget {
+    async fn read_memory(&self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
+        if len > 4
+            && self
+                .fail_final_read
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && self
+                .cortex
+                .as_ref()
+                .is_some_and(|o| o.path.with_extension("pending").exists())
+        {
+            return Err("Injected lost final read".into());
+        }
+        arm_read_memory(self, addr, len).await
+    }
     fn cortex_options(&self) -> Option<&cortex_points::Options> {
         self.cortex.as_ref()
     }
@@ -1317,7 +1333,22 @@ async fn arm_context_monitor_samples_mem_ap_and_predicate_without_writes() {
 
 #[tokio::test]
 async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
+    let catalog = probex_cortex::catalog::Catalog::bundled_shared();
+    let d = catalog
+        .devices
+        .iter()
+        .find(|d| d.name == "STM32F303C8" && !d.banks.is_empty())
+        .unwrap();
+    let download = crate::cortex_patch::download_binding(&catalog, d, &d.banks[0]).unwrap();
+    let d = catalog
+        .devices
+        .iter()
+        .find(|d| d.name == "LPC54005" && !d.banks.is_empty())
+        .unwrap();
+    let xip = crate::cortex_patch::download_binding(&catalog, d, &d.banks[0]).unwrap();
     for (name, part) in [
+        ("LPC54005", xip.part),
+        ("STM32F303C8", download.part),
         ("STM32F103C8", 0x410),
         ("STM32F401CC", 0x423),
         ("STM32F205RG", 0x411),
@@ -1332,24 +1363,34 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
         ("STM32F030C8", 0x440),
         ("GD32F103ZG", 0x1430),
         ("STM32F103ZG", 0x430),
-        ("AT32F415C8T7", 0x7109),
+        ("AT32F415C8T7", 0x7e07),
+        ("AT32F415R8T7-7", 0x7e07),
         ("MKL25Z128xxx4", 0x2515),
         ("MKL46Z256xxx4", 0x4616),
-        ("AT32F421C8T7", 0x8100),
-        ("AT32F425C8T7", 0x9106),
+        ("MKL26Z256xxx4", 0x2616),
+        ("K32L2B11VFM0A", 0x4116),
+        ("K32L2B21VFT0A", 0x4117),
+        ("K32L2B31VLH0A", 0x4118),
+        ("AT32F423C8T7", 0xae07),
+        ("AT32F421C8T7", 0x8e06),
+        ("AT32F425C8T7", 0x9e06),
     ] {
         let dual = matches!(part, 0x1430 | 0x430);
         let points = match part {
+            p if p == xip.part => [0x10000004, 0x10001004],
             0x419 => [0x080ffffc, 0x08100000],
-            0x2515 | 0x4616 => [0x804, 0xc04],
+            0x2515 | 0x2616 | 0x4616 | 0x4116..=0x4118 => [0x804, 0xc04],
             0x430 => [0x0807fffc, 0x080807fc],
             0x1430 => [0x0807fffc, 0x08080ffc],
             _ => [0x08000004, 0x08000404],
         };
         let commands = points.map(|a| format!("Z0,{a:x},2"));
-        for fail in [false, true] {
+        for (fail, late) in [(false, false), (true, false), (true, true)] {
+            if late && part != xip.part {
+                continue;
+            }
             let path = std::env::temp_dir().join(format!(
-                "probex-flm-{name}-{}-{fail}.json",
+                "probex-flm-{name}-{}-{fail}-{late}.json",
                 std::process::id()
             ));
             let target = ArmReplayTarget {
@@ -1357,14 +1398,21 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
                     profile: cortex_points::Profile {
                         device: Some(name.into()),
                         part,
-                        pages: crate::cortex_patch::binding(name).unwrap().1,
+                        pages: if part == xip.part {
+                            xip.pages()
+                        } else if part == download.part {
+                            download.pages()
+                        } else {
+                            crate::cortex_patch::binding(name).unwrap().1
+                        },
                     },
                     software: true,
                     path: path.clone(),
                 }),
                 wire: Some(Mutex::new(
-                    crate::cortex_engine::tests::mock_hil::flash_patch_wire(fail, name),
+                    crate::cortex_engine::tests::mock_hil::flash_patch_wire(fail && !late, name),
                 )),
+                fail_final_read: AtomicBool::new(late),
                 ..Default::default()
             };
             let mut ctx = GdbSessionContext::default();
@@ -1394,6 +1442,14 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
             }
             let result = ctx.cortex.update(&target, false).await;
             if fail {
+                if late {
+                    assert_eq!(result, Err("Injected lost final read".into()));
+                } else if part == xip.part {
+                    assert!(
+                        matches!(&result, Err(e) if e.contains("XIP mapping changed")),
+                        "{result:?}"
+                    );
+                }
                 assert!(result.is_err());
                 assert!(ctx.cortex.uncertain);
                 assert_eq!(
@@ -1449,7 +1505,9 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
                 assert_eq!(
                     target
                         .read_memory(
-                            if matches!(part, 0x2515 | 0x4616) {
+                            if part == xip.part {
+                                xip.base
+                            } else if matches!(part, 0x2515 | 0x2616 | 0x4616 | 0x4116..=0x4118) {
                                 0x800
                             } else {
                                 0x08000000

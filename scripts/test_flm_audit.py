@@ -100,7 +100,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(expected, actual)
         self.assertEqual({a["fingerprint"] for a in algorithms}, {r["fingerprint"] for r in rows})
         self.assertEqual(len({r["index"] for r in rows}), 7192)
-        pages = {r["device"] for r in table(ROOT / "src-tauri/vendor/probex-host-tools/desktop/tools/page-debug-review.tsv")
+        pages = {r["device"] for r in table(ROOT / "docs/flm-audit/page-debug-review.tsv")
                  if r["algorithm"] != "-"}
         self.assertEqual(pages, {r["device"] for r in rows if r["path"] == "substitute"
                                  and r["vendor"] in ("NXP", "ArteryTek")})
