@@ -38,6 +38,9 @@ struct LoaderShape {
     blank_check: Option<u32>,
     check_range: Option<u32>,
     erase_size: u32,
+    debug_part: Option<u32>,
+    erase_timeout: Option<(u32, u32)>,
+    mapping_fault: Option<(u32, u32)>,
 }
 
 struct MockState {
@@ -157,6 +160,9 @@ impl MockState {
                 blank_check: loader.blank_check,
                 check_range: loader.check_range,
                 erase_size: 2048,
+                debug_part: None,
+                erase_timeout: None,
+                mapping_fault: None,
             },
             init_calls: 0,
             erase_calls: 0,
@@ -303,13 +309,22 @@ impl MockState {
         } else if entry == self.loader.erase {
             self.erase_calls += 1;
             let address = self.regs[0];
-            let page = if self.flash.len() > FLASH_SIZE && address >= FLASH_START + 0x80000 {
+            let page = if let Some(part) = self.loader.debug_part {
+                crate::cortex_flash::sector_at(part, address)
+            } else if self.flash.len() > FLASH_SIZE && address >= FLASH_START + 0x80000 {
                 4096
             } else {
                 self.loader.erase_size.max(1)
             };
             let start = address & !(page - 1);
-            if start >= FLASH_START
+            if let Some((_, command)) = self.loader.erase_timeout.filter(|(addr, _)| *addr == start)
+            {
+                result = 2;
+                self.write_ram(0x40023c10, &command.to_le_bytes());
+                if let Some((addr, value)) = self.loader.mapping_fault {
+                    self.write_ram(addr, &value.to_le_bytes());
+                }
+            } else if start >= FLASH_START
                 && (start - FLASH_START) as usize + page as usize <= self.flash.len()
             {
                 let offset = (start - FLASH_START) as usize;
@@ -376,6 +391,11 @@ impl MockState {
     }
 
     fn set_core_register(&mut self, selector: u8, value: u32) {
+        if selector == 0x21 && self.loader.erase_timeout.is_none() {
+            if let Some((addr, value)) = self.loader.mapping_fault {
+                self.write_ram(addr, &value.to_le_bytes());
+            }
+        }
         if self.reset_after_fp_write && selector == 0x21 {
             self.reset_st = true;
         }
@@ -2073,8 +2093,16 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
 
 // Use the same wire-level FLM model when driven through the RSP owner.
 pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
+    let mut m = flash_patch_state(fail, name);
+    if name == "STM32F429ZI" {
+        m.flash[0xffffc..0x100002].fill(1);
+        m.fail_dfsr = false;
+        if fail {
+            m.loader.erase_timeout = Some((FLASH_START + 0x100000, 2 | (16 << 3)));
+        }
+    }
     Box::new(MockFirmware {
-        state: Arc::new(Mutex::new(flash_patch_state(fail, name))),
+        state: Arc::new(Mutex::new(m)),
     })
 }
 
@@ -2173,6 +2201,13 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     }
     if sector {
         sector_environment(&mut m);
+        m.loader.debug_part = Some(id);
+        m.flash.resize(l.flash.size as usize, 255);
+        m.write_ram(0x40023844, &(1u32 << 14).to_le_bytes());
+        m.write_ram(0x40023c18, &0x0fff0000u32.to_le_bytes());
+        if id == 0x451 {
+            m.write_ram(0x40023c14, &0x2fffaa31u32.to_le_bytes());
+        }
         if policy.algorithm.core.name() == "Cortex-M3" {
             m.primask = 1;
         }
@@ -2193,6 +2228,9 @@ fn sector_guard_and_timeout_recovery_require_idle_hardware() {
         "STM32F407VG",
         "STM32F746ZG",
         "STM32F722ZE",
+        "STM32F429ZI",
+        "STM32F765BG",
+        "STM32F767ZI",
     ] {
         let (id, pages) = binding(name).unwrap();
         let size = crate::cortex_flash::sector(id);
@@ -2471,4 +2509,167 @@ fn physical_sector_protection_does_not_restart_at_a_region_boundary() {
             }
         }
     }
+}
+
+#[test]
+fn cross_bank_recovery_requires_the_original_mapping_and_intact_sectors() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{execute, Request},
+    };
+    let name = "STM32F429ZI";
+    let mut m = flash_patch_state(false, name);
+    let split = FLASH_START + 0x100000;
+    let mut journal = Journal {
+        identity: [0x419, 2048, 123, 0, 0],
+        addresses: vec![split - 2, split],
+        original: Default::default(),
+    };
+    for (base, size, offset) in [(split - 0x20000, 0x20000, 0x1fffe), (split, 0x4000, 0)] {
+        let start = (base - FLASH_START) as usize;
+        let bytes = &mut m.flash[start..start + size];
+        bytes[offset..offset + 2].fill(1);
+        journal.original.insert(base, bytes.to_vec());
+    }
+    let original = m.flash.clone();
+    let state = Arc::new(Mutex::new(m));
+    let run = |restore| {
+        execute(
+            &mut debug_arm(&state),
+            Request {
+                device: name.into(),
+                journal: journal.clone(),
+                restore,
+                preflight: false,
+            },
+        )
+    };
+    let write = |addr, value: u32| state.lock().unwrap().write_ram(addr, &value.to_le_bytes());
+    for (addr, bad, good) in [
+        (0x40023c18, 0xffe0000, 0xfff0000),
+        (0x40023c14, 0x07ffaa31, 0xfffaa31),
+        (0x40023844, 0, 1 << 14),
+        (0x40023824, 1 << 14, 0),
+        (0x40023c14, 0xfffaa30, 0xfffaa31),
+        (0x40013800, 1 << 8, 0),
+        (0x40023c14, 0x4fffaa31, 0xfffaa31),
+    ] {
+        write(addr, bad);
+        assert!(run(false).is_err());
+        assert_eq!(state.lock().unwrap().erase_calls, 0);
+        write(addr, good);
+    }
+    state.lock().unwrap().loader.erase_timeout = Some((split, 2 | (16 << 3)));
+    assert!(run(false).unwrap_err().contains("returned 0x2"));
+    {
+        let mut m = state.lock().unwrap();
+        assert_eq!(&m.flash[0xffffe..0x100002], &[0, 190, 1, 1]);
+        assert_eq!(m.regs[15], FLASH_START + 4);
+        assert_eq!(m.read_ram(0x40023c10, 4), (1u32 << 31).to_le_bytes());
+        m.loader.erase_timeout = None;
+    }
+    write(0x40013800, 1 << 8);
+    assert!(run(true).is_err());
+    write(0x40013800, 0);
+    state.lock().unwrap().flash[0x100001] = 3;
+    assert!(run(true).is_err());
+    state.lock().unwrap().flash[0x100001] = 1;
+    assert_eq!(state.lock().unwrap().erase_calls, 2);
+    run(true).unwrap();
+    assert_eq!(state.lock().unwrap().erase_calls, 3);
+    assert_eq!(state.lock().unwrap().flash, original);
+    run(false).unwrap();
+    assert_eq!(
+        &state.lock().unwrap().flash[0xffffe..0x100002],
+        &[0, 190, 0, 190]
+    );
+    run(true).unwrap();
+    assert_eq!(state.lock().unwrap().flash, original);
+    // The same local sector on bank zero is not our command.
+    state.lock().unwrap().loader.erase_timeout = Some((split, 2));
+    assert!(run(false)
+        .unwrap_err()
+        .contains("Unverified sector controller"));
+    assert_eq!(
+        state.lock().unwrap().read_ram(0x40023c10, 4),
+        2u32.to_le_bytes()
+    );
+}
+
+#[test]
+fn bank_change_on_timeout_never_relocks_or_installs_the_old_pc() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{execute, Request},
+    };
+    for fault in [
+        (0x40013800, 256),
+        (0x40023824, 1 << 14),
+        (0x40023844, 0),
+        (0x40023c18, 0xffe0000),
+        (0x40023c14, 0x4fffaa31),
+    ] {
+        let name = "STM32F429ZI";
+        let mut m = flash_patch_state(false, name);
+        let split = FLASH_START + 0x100000;
+        let command = 2 | (16 << 3);
+        m.loader.erase_timeout = Some((split, command));
+        m.loader.mapping_fault = Some(fault);
+        m.flash[0x100000..0x100002].fill(1);
+        let journal = Journal {
+            identity: [0x419, 2048, 123, 0, 0],
+            addresses: vec![split],
+            original: [(split, m.flash[0x100000..0x104000].to_vec())].into(),
+        };
+        let state = Arc::new(Mutex::new(m));
+        let error = execute(
+            &mut debug_arm(&state),
+            Request {
+                device: name.into(),
+                journal,
+                restore: false,
+                preflight: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("returned 0x2"), "{error}");
+        let m = state.lock().unwrap();
+        assert_eq!(m.erase_calls, 1);
+        assert_eq!(m.program_calls, 0);
+        assert_eq!(m.read_ram(0x40023c10, 4), command.to_le_bytes());
+        assert_ne!(m.regs[15], FLASH_START + 4);
+        assert!(m.halted);
+    }
+}
+
+#[test]
+fn bank_swap_during_register_restore_stops_before_pc_write() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{execute, Request},
+    };
+    let name = "STM32F429ZI";
+    let mut m = flash_patch_state(false, name);
+    m.loader.mapping_fault = Some((0x40013800, 256));
+    let journal = Journal {
+        identity: [0x419, 2048, 123, 0, 0],
+        addresses: vec![FLASH_START + 4],
+        original: [(FLASH_START, m.flash[..16384].to_vec())].into(),
+    };
+    let state = Arc::new(Mutex::new(m));
+    let error = execute(
+        &mut debug_arm(&state),
+        Request {
+            device: name.into(),
+            journal,
+            restore: false,
+            preflight: false,
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("unstable Flash mapping"), "{error}");
+    let m = state.lock().unwrap();
+    assert_eq!(&m.flash[4..6], &[0, 190]);
+    assert_ne!(m.regs[15], FLASH_START + 4);
+    assert!(m.halted);
 }

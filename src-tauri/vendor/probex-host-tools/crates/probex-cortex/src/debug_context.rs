@@ -109,7 +109,7 @@ impl Arm<'_> {
             if self.core_snapshot(&reset, core)? != state {
                 return Err("Debug core context changed before recovery".into());
             }
-            self.restore_context(saved, &reset)?;
+            self.restore_context(saved, &reset, validate)?;
             if self.core_snapshot(&reset, core)? != state {
                 return Err("Debug core context changed during recovery".into());
             }
@@ -310,7 +310,12 @@ impl Arm<'_> {
 
         Ok(())
     }
-    fn restore_context(&mut self, context: SavedContext, reset: &Cell<bool>) -> Result<(), String> {
+    fn restore_context(
+        &mut self,
+        context: SavedContext,
+        reset: &Cell<bool>,
+        validate: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
         let SavedContext {
             floating,
             registers: saved,
@@ -335,15 +340,22 @@ impl Arm<'_> {
             );
         }
         ops.push(Reg::Write(20, saved[19]));
-        for i in (0..=14).chain([17, 18, 16, 15]) {
+        for i in (0..=14).chain([17, 18, 16]) {
             ops.push(Reg::Write(i, saved[i as usize]));
         }
+        // Recheck the target and mapping after RAM and register transfers,
+        // immediately before installing the original PC.
         for batch in ops.chunks(16) {
             if !self.patch_halt(reset)? {
                 return Err("Lost halt during register recovery".into());
             }
             self.regs(batch)?;
         }
+        validate(self)?;
+        if !self.patch_halt(reset)? {
+            return Err("Lost halt before PC recovery".into());
+        }
+        self.regs(&[Reg::Write(15, saved[15])])?;
         if !self.patch_halt(reset)?
             || self.patch_registers()? != saved
             || (floating.is_some() && Some(self.float_registers()?) != floating)

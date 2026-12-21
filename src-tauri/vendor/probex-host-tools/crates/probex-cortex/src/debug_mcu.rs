@@ -304,12 +304,100 @@ fn unique<T>(mut choices: impl Iterator<Item = T>) -> Option<T> {
 pub enum SectorVariant {
     F4,
     F7,
+    F4Dual,
+    F7Selectable,
+}
+
+/// All offsets are relative to the Flash window. A journal identifies a
+/// physical chip and capacity, so only one mapping per pair may be writable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BankMap {
+    size: u32,
+    count: u32,
+}
+impl BankMap {
+    pub fn physical(self, offset: u32) -> Option<(u32, u32)> {
+        let bank = offset.checked_div(self.size)?;
+        (bank < self.count).then_some((bank, offset % self.size))
+    }
+    pub fn logical(self, bank: u32, local: u32) -> Option<u32> {
+        (bank < self.count && local < self.size).then(|| bank * self.size + local)
+    }
 }
 impl SectorVariant {
+    pub fn managed(self) -> bool {
+        matches!(self, Self::F4Dual | Self::F7Selectable)
+    }
+
+    fn catalog_map(self, bytes: u32) -> Option<BankMap> {
+        let count = match (self, bytes) {
+            (_, 0) => return None,
+            (Self::F4Dual, 0x200000) => 2,
+            (Self::F4Dual, 0x80000 | 0x100000) | (Self::F7Selectable, 0x100000 | 0x200000) => 1,
+            (Self::F4 | Self::F7, _) => 1,
+            _ => return None,
+        };
+        Some(BankMap {
+            size: bytes / count,
+            count,
+        })
+    }
+
+    pub fn safe_options(self, options: u32) -> bool {
+        let (mask, expected) = match self {
+            Self::F4 | Self::F4Dual => (0x8000ff23, 0xaa21),
+            Self::F7 | Self::F7Selectable => (0xff33, 0xaa31),
+        };
+        options & mask == expected
+    }
+
+    pub fn mapping(self, bytes: u32, options: u32, remap: u32) -> Option<BankMap> {
+        let compatible = match self {
+            Self::F4Dual => options & (1 << 30) == 0,       // DB1M
+            Self::F7Selectable => options & (1 << 29) != 0, // nDBANK
+            _ => true,
+        };
+        if !compatible || self.managed() && remap & (1 << 8) != 0 {
+            return None;
+        }
+        self.catalog_map(bytes)
+    }
+
+    // The remap register is meaningful only with SYSCFG clocked and
+    // released from reset. Bracket the read so a transition cannot look
+    // like a valid zero mapping. Both transports and the executor use this.
+    pub fn bank_probe(self, bytes: u32, values: &[u32]) -> Option<&'static [u32]> {
+        const OPTIONS: u32 = 0x40023c14;
+        const CLOCK: u32 = 0x40023844;
+        const RESET: u32 = 0x40023824;
+        const MEMRMP: u32 = 0x40013800;
+        const SYSCFG: u32 = 1 << 14;
+        if values.is_empty() {
+            return Some(&[OPTIONS, CLOCK, RESET]);
+        }
+        let [options, clock, reset, tail @ ..] = values else {
+            return None;
+        };
+        if !self.safe_options(*options) || clock & SYSCFG == 0 || reset & SYSCFG != 0 {
+            return None;
+        }
+        match tail {
+            [] => {
+                self.mapping(bytes, *options, 0)?;
+                Some(&[MEMRMP, RESET, CLOCK, OPTIONS])
+            }
+            [remap, r, c, o] if (r, c, o) == (reset, clock, options) => {
+                self.mapping(bytes, *options, *remap)?;
+                Some(&[])
+            }
+            _ => None,
+        }
+    }
+
     pub fn accelerator_mask(self) -> u32 {
         match self {
-            Self::F4 => 0x1f00,
-            Self::F7 => 0xb00,
+            Self::F4 | Self::F4Dual => 0x1f00,
+            Self::F7 | Self::F7Selectable => 0xb00,
         }
     }
 }
@@ -324,7 +412,7 @@ pub struct SectorRules {
 impl SectorVariant {
     pub fn slots(self) -> u32 {
         match self {
-            Self::F4 => 12,
+            Self::F4 | Self::F4Dual | Self::F7Selectable => 12,
             Self::F7 => 8,
         }
     }
@@ -348,7 +436,9 @@ impl Controller {
             Self::Sector(s)
                 if matches!(
                     (s.variant, s.unit_kib),
-                    (SectorVariant::F4, 16) | (SectorVariant::F7, 16 | 32)
+                    (SectorVariant::F4 | SectorVariant::F4Dual, 16)
+                        | (SectorVariant::F7Selectable, 32)
+                        | (SectorVariant::F7, 16 | 32)
                 ) =>
             {
                 Ok(())
@@ -390,9 +480,11 @@ impl Controller {
                     && i.code_address == 0xe0042000
                     && pair
                         == match c.variant {
-                            SectorVariant::F4 => (0x1fff7a20, 0x1fff7a10),
+                            SectorVariant::F4 | SectorVariant::F4Dual => (0x1fff7a20, 0x1fff7a10),
                             SectorVariant::F7 if c.unit_kib == 16 => (0x1ff07a20, 0x1ff07a10),
-                            SectorVariant::F7 => (0x1ff0f440, 0x1ff0f420),
+                            SectorVariant::F7 | SectorVariant::F7Selectable => {
+                                (0x1ff0f440, 0x1ff0f420)
+                            }
                         }
             }
         }
@@ -420,19 +512,29 @@ impl Controller {
                     (SectorVariant::F4, Core::M3, 16) => {
                         ("STM32F2xx_DFP/STM32F2xx_", default_ram())
                     }
-                    (SectorVariant::F4, Core::M4, 16) => {
+                    (SectorVariant::F4 | SectorVariant::F4Dual, Core::M4, 16) => {
                         ("STM32F4xx_DFP/STM32F4xx_", default_ram())
                     }
                     (SectorVariant::F7, Core::M7, 16) => ("STM32F7xx_DFP/STM32F7x2_", 0x20010000),
+                    (SectorVariant::F7Selectable, Core::M7, 32) => {
+                        ("STM32F7xx_DFP/STM32F7x_", 0x20020000)
+                    }
                     (SectorVariant::F7, Core::M7, 32) => ("STM32F7xx_DFP/STM32F7x_", 0x20010000),
                     _ => return false,
                 };
+                let mut regions = vec![(0, u), (4 * u, 4 * u), (8 * u, 8 * u)];
+                if c.variant == SectorVariant::F4Dual {
+                    regions.extend_from_within(..);
+                    for (offset, _) in &mut regions[3..] {
+                        *offset += 0x100000;
+                    }
+                }
                 matches!(a.substitute, Some(Substitute::Sector))
                     && a.name.strip_suffix("-sector") == Some(c.name.as_str())
                     && a.loader_prefix.as_deref() == Some(prefix)
                     && a.ram_base == ram
                     && a.workspace == Some([1024, 3072, 1024])
-                    && a.regions == [(0, u), (4 * u, 4 * u), (8 * u, 8 * u)]
+                    && a.regions == regions
             }
         }
     }
@@ -654,7 +756,9 @@ impl Registry {
                             || u32::from(flash) < 4 * s.unit_kib
                             || d.mask != 0xfff
                             || d.code != u32::from(d.part)
-                            || u32::from(flash) > max
+                            || s.variant
+                                .catalog_map(size)
+                                .is_none_or(|map| map.size > max * 1024)
                         {
                             return Err("Invalid sector identity or protection map".into());
                         }

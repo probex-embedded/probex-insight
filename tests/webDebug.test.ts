@@ -729,6 +729,8 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
       { name: 'STM32F205RG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x411, code: 0x10000411, density: 1024 << 16, uid: 0x1fff7a10 },
       { name: 'STM32F407VG', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x413, code: 0x10000413, density: 1024 << 16, uid: 0x1fff7a10 },
       { name: 'STM32F722ZE', core: 'Cortex-M7', cpuid: 0x410fc271, part: 0x452, code: 0x10000452, density: 512 << 16, uid: 0x1ff07a10 },
+      { name: 'STM32F429ZI', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x419, code: 0x10000419, density: 2048 << 16, uid: 0x1fff7a10 },
+      { name: 'STM32F765BG', core: 'Cortex-M7', cpuid: 0x410fc271, part: 0x451, code: 0x10000451, density: 1024 << 16, uid: 0x1ff0f420 },
       { name: 'STM32F401CC', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x423, code: 0x10000423, density: 256 << 16, uid: 0x1fff7a10 },
       { name: 'STM32F746ZG', core: 'Cortex-M7', cpuid: 0x410fc271, part: 0x449, code: 0x10000449, density: 1024 << 16, uid: 0x1ff0f420 },
       { name: 'GD32E230C8', core: 'Cortex-M23', cpuid: 0x410cd200, part: 0x3410, code: 0x19090410, density: 0x80040, uid: 0x1ffff7ac },
@@ -738,11 +740,12 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
       { name: 'GD32F103ZG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x1430, code: 0x13090430, density: 0x600400, uid: 0x1ffff7e8 },
     ];
     for (const { name, core, cpuid, part, code, density, uid } of targets) {
-      const dual = (density & 0xffff) > 512;
+      const split = part === 0x419;
+      const dual = split || (density & 0xffff) > 512;
       const sector = (density & 0xffff) === 0;
-      const unit = part === 0x449 ? 32768 : 16384;
+      const unit = part === 0x449 || part === 0x451 ? 32768 : 16384;
       const kib = sector ? density >>> 16 : density & 0xffff;
-      const densityAddress = sector ? (part === 0x449 ? 0x1ff0f440 : part === 0x452 ? 0x1ff07a20 : 0x1fff7a20)
+      const densityAddress = sector ? (part === 0x449 || part === 0x451 ? 0x1ff0f440 : part === 0x452 ? 0x1ff07a20 : 0x1fff7a20)
         : core === 'Cortex-M0' ? 0x1ffff7cc : 0x1ffff7e0;
       const { id: targetId } = registerImportedCortexTarget(
         BUILTIN_CORTEX,
@@ -757,7 +760,8 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
               name: 'Main Flash',
               start: base,
               size: kib * 1024,
-              debugPatch: { part, regions: sector ? [[0, unit], [4 * unit, 4 * unit], [8 * unit, 8 * unit]] : dual ? [[0, 2048], [524288, 4096]] : [[0, 1024]] },
+              debugPatch: { part, regions: split ? [[0, unit], [65536, 65536], [131072, 131072],
+                [1048576, unit], [1114112, 65536], [1179648, 131072]] : sector ? [[0, unit], [4 * unit, 4 * unit], [8 * unit, 8 * unit]] : dual ? [[0, 2048], [524288, 4096]] : [[0, 1024]] },
               securityStates: ['disabled'],
             },
           ],
@@ -767,15 +771,17 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
       assert.throws(() => flashPointRange(targetId, 0, 2, {}));
       flashPointRange(targetId, base + 4, 2, {});
       const activeTransport = { arch: 'ARM_CORTEX_M' };
-      const first = sector ? base + 8 * unit : dual ? base + 0x7f800 : base;
-      const second = base + 0x80000;
+      const first = split ? base + 0xe0000 : sector ? base + 8 * unit : dual ? base + 0x7f800 : base;
+      const second = base + (split ? 0x100000 : 0x80000);
       const page = new Uint8Array(sector ? 8 * unit : dual ? 2048 : 1024).fill(1);
-      const bank1 = new Uint8Array(4096).fill(1);
+      const bank1 = new Uint8Array(split ? unit : 4096).fill(1);
       const regs = new Map([
         [0xe000ed00, cpuid],
         [0xe000edf0, 0x30001],
         [sector || core === 'Cortex-M3' ? 0xe0042000 : 0x40015800, code],
         [densityAddress, density],
+        [0x40023844, 1 << 14],
+        [0x40023c14, part === 0x451 ? 0x2fffaa31 : 0x0fffaa31],
         [uid, 123],
         [sector ? 0x40023c10 : 0x40022010, sector ? 0x80000000 : 128],
       ]);
@@ -793,7 +799,7 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
             return new Uint8Array(Uint32Array.of(dhcsr).buffer);
           }
           if (dual && address === second) {
-            assert.equal(len, 4096);
+            assert.equal(len, bank1.length);
             return bank1.slice();
           }
           if (address === first) {
@@ -834,12 +840,21 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
       run.software.add(first + 6);
       if (dual) {
         run.software.add(second + 4);
-        run.software.add(second + 4094);
+        run.software.add(second + bank1.length - 2);
       }
       regs.set(densityAddress, core === 'Cortex-M0' ? 32 : 0x140040);
       await assert.rejects(run.arm(), /Wrong or busy/);
       assert.deepEqual(calls, []);
       regs.set(densityAddress, density);
+      if (split || part === 0x451) {
+        regs.set(0x40023824, 1 << 14);
+        await assert.rejects(run.arm(), /Wrong or busy/);
+        regs.set(0x40023824, 0);
+        regs.set(0x40013800, 256);
+        await assert.rejects(run.arm(), /Wrong or busy/);
+        regs.set(0x40013800, 0);
+        assert.deepEqual(calls, []);
+      }
       await run.arm();
       assert.deepEqual([...page.slice(4, 8)], [0, 190, 0, 190]);
       if (dual) {
@@ -868,8 +883,8 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
         assert.equal(page[5], 190);
         assert.equal(bank1[5], 1);
         const pending = JSON.parse(saved.get(link)!);
-        assert.equal(pending.journal.original[first].length, 2048);
-        assert.equal(pending.journal.original[second].length, 4096);
+        assert.equal(pending.journal.original[first].length, page.length);
+        assert.equal(pending.journal.original[second].length, bank1.length);
       }
       await assert.rejects(recovery.restore(true), /Interrupted debug FLM/);
       assert.ok(saved.has(link));

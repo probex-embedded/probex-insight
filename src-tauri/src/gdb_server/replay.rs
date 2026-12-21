@@ -1325,12 +1325,20 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
         ("STM32F722ZE", 0x452),
         ("STM32F745ZG", 0x449),
         ("STM32F746ZG", 0x449),
+        ("STM32F429ZI", 0x419),
+        ("STM32F765BG", 0x451),
         ("GD32F130C8", 0x2410),
         ("GD32E230C8", 0x3410),
         ("STM32F030C8", 0x440),
         ("GD32F103ZG", 0x1430),
     ] {
         let dual = part == 0x1430;
+        let points = match part {
+            0x419 => [0x080ffffc, 0x08100000],
+            0x1430 => [0x0807fffc, 0x08080ffc],
+            _ => [0x08000004, 0x08000404],
+        };
+        let commands = points.map(|a| format!("Z0,{a:x},2"));
         for fail in [false, true] {
             let path = std::env::temp_dir().join(format!(
                 "probex-flm-{name}-{}-{fail}.json",
@@ -1355,7 +1363,9 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
             for (cmd, expected) in [
                 ("Z0,0,2", "E0E"),
                 (
-                    if dual || matches!(part, 0x411 | 0x413 | 0x449) {
+                    if part == 0x419 {
+                        "Z0,8200000,2"
+                    } else if dual || matches!(part, 0x411 | 0x413 | 0x449 | 0x451) {
                         "Z0,8100000,2"
                     } else if part == 0x452 {
                         "Z0,8080000,2"
@@ -1366,8 +1376,8 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
                     },
                     "E0E",
                 ),
-                (if dual { "Z0,807fffc,2" } else { "Z0,8000004,2" }, "OK"),
-                (if dual { "Z0,8080ffc,2" } else { "Z0,8000404,2" }, "OK"),
+                (commands[0].as_str(), "OK"),
+                (commands[1].as_str(), "OK"),
             ] {
                 assert_eq!(
                     handle_gdb_command(cmd, cmd.as_bytes(), &target, &mut ctx).await,
@@ -1385,11 +1395,15 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
                 assert!(ctx.cortex.update(&target, true).await.is_err());
                 let pending = path.with_extension("pending");
                 assert!(pending.exists());
-                if dual {
-                    assert_eq!(target.read_memory(0x0807fffc, 2).await.unwrap(), [0, 190]);
+                if dual || part == 0x419 {
+                    assert_eq!(target.read_memory(points[0], 2).await.unwrap(), [0, 190]);
                     let backup: serde_json::Value =
                         serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
-                    for (addr, n) in [(0x0807f800u32, 2048), (0x08080000, 4096)] {
+                    for (addr, n) in if dual {
+                        [(0x0807f800u32, 2048), (0x08080000, 4096)]
+                    } else {
+                        [(0x080e0000, 131072), (0x08100000, 16384)]
+                    } {
                         assert_eq!(
                             backup["journal"]["original"][addr.to_string()]
                                 .as_array()
@@ -1403,11 +1417,7 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
             } else {
                 result.unwrap();
                 assert!(path.exists());
-                for a in if dual {
-                    [0x0807fffc, 0x08080ffc]
-                } else {
-                    [0x08000004, 0x08000404]
-                } {
+                for a in points {
                     assert_eq!(target.read_memory(a, 2).await.unwrap(), [0, 190]);
                     assert_eq!(ctx.cortex.original(a), Some(0x101));
                     let mut bytes = [0, 190];
@@ -1416,6 +1426,9 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
                 }
                 ctx.cortex.update(&target, true).await.unwrap();
                 assert!(!path.exists());
+                for a in points {
+                    assert_eq!(target.read_memory(a, 2).await.unwrap(), [1, 1]);
+                }
                 if dual {
                     assert_eq!(
                         target.read_memory(0x0807f800, 6144).await.unwrap(),
@@ -1454,5 +1467,5 @@ fn rsp_accepts_exactly_the_advertised_flash_geometry() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 743);
+    assert_eq!(checked, 1000);
 }

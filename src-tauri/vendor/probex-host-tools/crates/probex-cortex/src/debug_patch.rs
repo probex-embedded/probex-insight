@@ -119,7 +119,8 @@ impl Arm<'_> {
                 if !same_chip(arm)? {
                     return Err("Target changed during debug FLM recovery".into());
                 }
-                arm.check_device_id(plan)
+                arm.check_device_id(plan)?;
+                controller.validate_environment(arm, &state.flash)
             },
             |arm| {
                 if !same_chip(arm)? || arm.patch_guard(&reset, core, controller)? != state {

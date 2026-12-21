@@ -47,6 +47,16 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 builder.validate([profile], [])
 
+    def test_managed_layouts_cannot_use_legacy_drivers_or_partial_banks(self):
+        for name, model, kib in [
+            ("f4", "429", 1024), ("f4", "469", 512), ("f7", "767", 1024),
+            ("f42", "429", 1536), ("f76", "767", 512), ("f76", "767", 1536),
+        ]:
+            profile = deepcopy(next(p for p in PROFILES if p["name"] == name))
+            profile["devices"] = {"0x419": {model: [kib]}}
+            with self.subTest(name=name, model=model, kib=kib), self.assertRaises(ValueError):
+                builder.validate([profile], [])
+
     def test_all_model_capacity_pairs_are_reviewed(self):
         # The manifest and FLM are generated together. Use the independently
         # checked catalog snapshot to detect a swapped ID or unused approval.

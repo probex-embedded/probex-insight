@@ -44,13 +44,13 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 | 内置 FLM | 121 | GD32F101、F103、F105、F107 分别为 29、35、19、17 条，F130、F150、F170、F190 分别为 9、4、5、3 条。其中 36 条横跨两个硬件 Bank |
 | 内置 FLM | 15 | GD32E230、GD32E231，单安全域 Cortex-M23，1 KiB 擦除 |
 | 调试专用 FLM | 85 | STM32F205、207、215、217，M3 |
-| 调试专用 FLM | 155 | STM32F401、405、407、410、411、412、415、417、446，M4 |
-| 调试专用 FLM | 110 | STM32F722、723、732、733、745、746、756，M7 |
+| 调试专用 FLM | 324 | STM32F401、405、407、410、411、412、415、417、427、429、437、439、446、469、479，M4 |
+| 调试专用 FLM | 198 | STM32F722、723、732、733、745、746、756、765、767、768、769、777、778、779，M7 |
 | 停核直写 | 4 | nRF52832_xxAA、nRF52832_xxAB、nRF52833_xxAA、nRF52840_xxAA |
 
 选择内置芯片或开发板对应的 Main Flash。这些 FLM 使用从 `0x08000000` 开始的物理代码窗口，拒绝地址零的启动别名。更新前已缓存的设备如缺少调试算法字段，需要从新目录重新选择。WebUSB 使用支持 WebAssembly JSPI 的浏览器。默认 Hardware 走 FPB，Auto 优先 FPB，显式 Software 才强制写入。无法确认调试现场时会停止操作。
 
-共计 747 条目录记录，其中 743 条走 FLM。目录可能同时收录基本型号与封装后缀。通过目录审核的记录仍需每次进行现场预检。
+共计 1,004 条目录记录，其中 1,000 条走 FLM。目录可能同时收录基本型号与封装后缀。通过目录审核的记录仍需每次进行现场预检。
 
 ## 通用执行模型
 
@@ -61,7 +61,7 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 3. **每次操作单独预检。** [事务执行器](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_patch.rs) 调用通用烧录规划器生成实际扇区集合。内核模块保存寄存器和工作 RAM，控制器模块检查保护和时钟。任一步失败都不能自动切换为普通下载或重新擦除。
 4. **失败后按证据恢复。** 核对停核、复位、异常和芯片身份后才能恢复原现场。控制器仅处理已知的可逆变化。无法确认写入结果时保留日志并禁止自动继续。
 
-目前 743 条 FLM 绑定复用 12 份调试算法，另有 4 条 NVMC 记录使用停核直写。两条路径共用地址规划和日志格式。普通下载算法的数量、调试算法的数量和设备记录数分别统计。
+目前 1,000 条 FLM 绑定复用 14 份调试算法，另有 4 条 NVMC 记录使用停核直写。两条路径共用地址规划和日志格式。普通下载算法的数量、调试算法的数量和设备记录数分别统计。
 
 ## 贡献者接入指南
 
@@ -82,7 +82,7 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 {"prefixes": ["EXAMPLE239"], "kib": [[16, 4]]}
 ```
 
-`kib` 的第二项为签名中的 SRAM 容量，零表示签名不提供该字段。`regions` 使用字节偏移和擦除字节数，`workspace` 依次给出相对 RAM 的偏移、长度和栈大小，单位均为字节。同一份经审核的代码可以用于不同的布局。为每种布局定义独立的算法名称，保留实际代码指纹。控制器的 `secondBank` 是第二个 Bank 相对于 Flash 起点的字节偏移，零表示单 Bank。它必须落在扇区边界上。若两侧擦除粒度相同，无需在 `regions` 重复声明。
+`kib` 的第二项为签名中的 SRAM 容量，零表示签名不提供该字段。`regions` 使用字节偏移和擦除字节数，`workspace` 依次给出相对 RAM 的偏移、长度和栈大小，单位均为字节。同一份经审核的代码可以用于不同的布局。为每种布局定义独立的算法名称，保留实际代码指纹。页式控制器的 `secondBank` 是第二个 Bank 相对于 Flash 起点的字节偏移，零表示单 Bank。它必须落在扇区边界上。若两侧擦除粒度相同，无需在 `regions` 重复声明。
 
 清单格式或引用无效时停用该清单。运行时若硬件签名同时匹配多个身份，停止探测，不按声明顺序选取。新增内置来源、只读寄存器地址、替代算法二进制或控制器动作仍须在 Rust 中审核接入。
 
@@ -100,13 +100,13 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 
 - M4、M7 和 M33 检查 CPACR、浮点活动状态和缓存。浮点可访问时保存并读回校验 S0–S31 和 FPSCR。拒绝惰性浮点压栈、活动异常、工作区与栈指针或向量表重叠等情况。
 - M33 仅接受单安全域证据，检查 MSPLIM、PSPLIM，拒绝安全扩展或状态不明确的目标。目前只有模拟探针覆盖，尚未放行量产设备。[GD32E50x 手册第 270 页](https://www.gd32mcu.com/data/documents/userManual/GD32E50x_User_Manual_Rev2.2.pdf#page=270) 和 [DFP 1.3.2](https://gd32mcu.com/data/documents/pack/GigaDevice.GD32E50x_DFP.1.3.2.pack) 未提供足以准入的实测身份匹配值。
-- [STM32F401](https://github.com/STMicroelectronics/cmsis-device-f4/blob/master/Include/stm32f401xc.h) 和 [STM32F746](https://github.com/STMicroelectronics/cmsis-device-f7/blob/master/Include/stm32f746xx.h) 共用[单 Bank 算法源码](../src-tauri/vendor/probex-host-tools/desktop/tools/stm32-sector-debug/flash.c)。扇区分别为 16/64/128 和 32/128/256 KiB，按实际容量截断。编程单次 1 KiB，逐字节写入。拒绝 DMA 或窗口看门狗时钟开启、HSI 未就绪、硬件看门狗模式、Flash 加速器开启或目标受保护的情况。算法不改变时钟、等待周期、选项字节或看门狗。
+- [STM32F401](https://github.com/STMicroelectronics/cmsis-device-f4/blob/master/Include/stm32f401xc.h) 和 [STM32F746](https://github.com/STMicroelectronics/cmsis-device-f7/blob/master/Include/stm32f746xx.h) 共用[扇区算法源码](../src-tauri/vendor/probex-host-tools/desktop/tools/stm32-sector-debug/flash.c)。扇区分别为 16/64/128 和 32/128/256 KiB，按实际容量截断。编程单次 1 KiB，逐字节写入。拒绝 DMA 或窗口看门狗时钟开启、HSI 未就绪、硬件看门狗模式、Flash 加速器开启或目标受保护的情况。算法不改变时钟、等待周期、选项字节或看门狗。
 - [STM32F1](https://github.com/STMicroelectronics/cmsis-device-f1/blob/master/Include/stm32f103xb.h) 也要求 HSI 已就绪、OBR 的 IWDG_SW 置位。STM32F0 和 STM32F1 的页式驱动通过 `checkWindowWatchdog` 检查 APB1 窗口看门狗时钟，开启时拒绝执行。软件模式无法证明应用没有启动独立看门狗。不能排除运行途中复位时，应优先用硬件断点。
 - 扇区算法返回超时后，仅在确认同一目标仍停核、控制器已空闲、命令与环境完全符合预期时清理完成位并重新上锁。超时依然返回失败。忙、状态异常或响应丢失时禁止猜测控制器状态。复位或异常进入后禁止回写原寄存器现场。保留未确认的扇区日志供恢复。
 
-### STM32F2、F4、F7 单 Bank 批量准入
+### STM32F2、F4、F7 扇区批量准入
 
-[逐型号清单](stm32-sector-admission.tsv)列出新增审核的 602 条目录记录及每条的绑定数量，不含原有 F401 和 F746 共 59 条。F2 新增 85/85，F4 新增 122/330，F7 新增 84/187。合计新增 291 条。多个封装可以共用同一硬件 ID，不能用封装名推断芯片版本。
+[逐型号清单](stm32-sector-admission.tsv)列出新增审核的 602 条目录记录及每条的绑定数量，不含原有 F401 和 F746 共 59 条。F2 新增 85/85，F4 新增 291/330，F7 新增 172/187。合计新增 548 条，暂缓 54 条。多个封装可以共用同一硬件 ID，不能用封装名推断芯片版本。
 
 | 控制器配置 | 核心 | ID | 扇区 KiB | 最大保护位数 | 容量半字地址 |
 |---|---|---|---|---:|---|
@@ -114,12 +114,25 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 | f4 | M4 | 423、433、413、458、431、441、421 | 16、64、128 | 12 | 0x1FFF7A22 |
 | f72 | M7 | 452 | 16、64、128 | 8 | 0x1FF07A22 |
 | f7 | M7 | 449 | 32、128、256 | 8 | 0x1FF0F442 |
+| f42 | M4 | 419、434 | 每 Bank 16、64、128 | 每 Bank 12 | 0x1FFF7A22 |
+| f76 | M7 | 451 | 32、128、256 | 12 | 0x1FF0F442 |
 
 ID 按十六进制列出。先匹配 CPUID、停核、设备 ID 和版本，再取相应地址的对齐字高半字，匹配型号容量后才访问 UID。ID 参考 [OpenOCD STM32F2x 驱动](https://github.com/openocd-org/openocd/blob/master/src/flash/nor/stm32f2x.c)，不执行其 ID 修正逻辑。寄存器和保护位参见 ST 的 [F205](https://github.com/STMicroelectronics/cmsis-device-f2/blob/master/Include/stm32f205xx.h)、[F407](https://github.com/STMicroelectronics/cmsis-device-f4/blob/master/Include/stm32f407xx.h)、[F722](https://github.com/STMicroelectronics/cmsis-device-f7/blob/master/Include/stm32f722xx.h)、[F745](https://github.com/STMicroelectronics/cmsis-device-f7/blob/master/Include/stm32f745xx.h) 及 [F4 HAL 扇区定义](https://github.com/STMicroelectronics/stm32f4xx-hal-driver/blob/master/Inc/stm32f4xx_hal_flash_ex.h)。
 
+#### 第六阶段的 257 条候选
+
+| 布局 | 目录记录 | 运行时准入条件 |
+|---|---:|---|
+| F42x、43x、46x、47x，512 KiB 或 1 MiB | 95 | 单 Bank，DB1M 清零 |
+| 同系列 2 MiB | 74 | 两个 1 MiB Bank，保守要求 DB1M 清零，拒绝交换 |
+| F76x、77x，1 MiB 或 2 MiB | 88 | nDBANK 置位的单 Bank。30 条有两份下载描述，仅允许与单 Bank 扇区表一致的那份 |
+
+三端在确认身份后检查选项字锁定状态、SYSCFG 时钟和复位状态。读取 MEMRMP 前后两次采样必须一致，SYSCFG 必须已脱离复位。禁止打开外设时钟或从启动选项猜测当前映射。每个身份与容量组合只允许一种物理布局，因而现有日志可以沿用。恢复时即使扇区看似已经还原，也要重新探测。时钟关闭、映射交换、F4 的 1 MiB 双 Bank 或 F7 的双 Bank 模式均停止操作。寄存器见 [F429](https://github.com/STMicroelectronics/cmsis-device-f4/blob/master/Include/stm32f429xx.h)、[F469](https://github.com/STMicroelectronics/cmsis-device-f4/blob/master/Include/stm32f469xx.h)、[F767](https://github.com/STMicroelectronics/cmsis-device-f7/blob/master/Include/stm32f767xx.h) 和 [F7 HAL 模式定义](https://github.com/STMicroelectronics/stm32f7xx-hal-driver/blob/master/Inc/stm32f7xx_hal_flash_ex.h)。
+
+`BankMap` 在窗口偏移和物理 Bank、局部偏移之间双向转换。F4 的第二个 Bank 从 `0x08100000` 重新计算扇区，写保护取 OPTCR1 的局部 nWRP 位，擦除命令用局部编号加 16，参见 [OpenOCD 扇区编码](https://github.com/openocd-org/openocd/blob/master/src/flash/nor/stm32f2x.c#L589-L598)。主机和片上算法在首次擦除前检查整个计划。主机在每次调用前核对映射和两组保护位。超时后仅当控制器空闲且命令与目标物理扇区匹配时允许重新上锁。恢复工作 RAM 前、写回原 PC 前分别复核身份、映射与保护状态。若这些条件变化，保持停核并保留日志。日志可区分完整原图与完整补丁，遇到部分写入或状态不明时保留备份并禁止自动继续。
+
 | 暂缓原因 | 记录 | 补充条件 |
 |---|---:|---|
-| bank-mode | 257 | F42x/43x/46x/47x、F76x/77x 需要按容量核对 Bank 选择、地址映射和保护寄存器。部分型号同时收录两套布局，不能按排列顺序选择。 |
 | extended-protection | 36 | F413/423 待核对扩展保护位与扇区编号，暂不按小容量截断放行。 |
 | value-line-axi | 14 | F730/750 的 64 KiB AXI 绑定需独立确认物理窗口、身份和执行映射。 |
 | alternate-source | 4 | pyOCD 的通用型号记录缺少本批审核的 DFP 来源和精确容量约束。 |
@@ -202,14 +215,14 @@ TSV 中每行代表一个 Bank。地址、容量和编程页长分别见 `start`
 | debug-flm | 194 | 内置 ProbeX STM32F1 和 GD32F1 算法。校验代码摘要、全部扇区几何、范围检查方式和退出入口 |
 | gd-identity | 26 | 低容量 GD32F101 和 GD32F1x0 无法可靠区分 UID 地址 |
 | debug-f0 | 184 | TSV 的页长与摘要对应普通下载算法。断点专用算法单独固定代码摘要，并逐扇区与目录对照 |
-| debug-sector | 350 | STM32F2、F4 和 F7 已审核的单 Bank，必须通过时钟、加速器、保护及扩展现场检查 |
+| debug-sector | 607 | STM32F2、F4 和 F7 已审核的 Bank 布局，必须通过时钟、加速器、保护及扩展现场检查 |
 | debug-e23 | 15 | 单安全域 M23，核对内置算法摘要、物理容量、扇区和工作区 |
 | direct-nvmc | 4 | 已适配停核写入，无需调用目录中的 FLM |
 | capacity-or-xl | 22 | 16 KiB 型号的工作区条件或 XL 双 Bank 控制器尚未验证 |
 | processor-selection | 1,533 | 非 AP0 或具有明确处理器选择，需核对实际执行核、工作区和共享 Flash |
 | external-or-board | 344 | 外部或板级存储，需要证明时钟、引脚和 XIP 映射能恢复 |
 | fixed-work-area | 69 | 预设固定布局，需确认保留区、复位和辅助核操作 |
-| extended-context | 3,001 | 尚未通过设备级审核的扩展内核，需要验证缓存、浮点、安全域、控制器和工作区 |
+| extended-context | 2,744 | 尚未通过设备级审核的扩展内核，需要验证缓存、浮点、安全域、控制器和工作区 |
 | script-or-setup | 922 | 需审核脚本或初始化步骤，确认不依赖复位及不可逆配置 |
 | unreviewed-side-effects | 1,043 | 尚需逐算法确认控制器、时钟、看门狗及失败路径的副作用 |
 
@@ -219,7 +232,7 @@ TSV 中每行代表一个 Bank。地址、容量和编程页长分别见 `start`
 
 1. WebUI、Desktop 和 GDB 使用同一 Rust 规划器。FLM 和 NVMC 共用 `probe_step`，先确认内核和停核状态，再核对设备及容量，最后读取 UID。取整扇区原文后，检查断点对齐、重叠、跨扇区宽指令和已有 BKPT。FLM 路径再次从内置目录解析精确型号和 Bank，检查实际 CPUID、DBGMCU ID、容量及 96 位 UID。电子签名地址见 [ST RM0008](https://www.st.com/resource/en/reference_manual/rm0008-stm32f103xx-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=1077)。
 2. 只读预检覆盖停核、特权线程、异常、写保护、FPB 重映射、跟踪、MPU、DMA 时钟、RAM 和寄存器。执行前持久化原始扇区、地址、身份及校验和。实际写入阶段再次校验，复用 Flashloader 的布局、上传和调用逻辑。跳过常规连接、复位及下载脚本，禁止整片擦除。
-3. 主机验证每个完整扇区的边界。STM32F0、F1 及本批单 Bank 扇区驱动额外调用 ProbeXCheckRange。GD32F1 无此入口，要求 FMC_WP 全为 1，选项保护位清零。擦除前再次比对保护寄存器及原文，擦除后验空、按页编程并回读。STM32F0 和 STM32F1 每页 256 字节，GD32F1、GD32E23 及本批扇区驱动每页 1024 字节。调试器保存工作 RAM 和寄存器，包括 MSP、PSP、xPSR、CONTROL 和屏蔽寄存器。返回后核对寄存器、RAM、控制器及关键调试状态。DFSR 的加载器陷阱由调试器清除，原停机原因由上层记录。
+3. 主机验证每个完整扇区的边界。STM32F0、F1 及本批扇区驱动额外调用 ProbeXCheckRange。GD32F1 无此入口，要求 FMC_WP 全为 1，选项保护位清零。擦除前再次比对保护寄存器及原文，擦除后验空、按页编程并回读。STM32F0 和 STM32F1 每页 256 字节，GD32F1、GD32E23 及本批扇区驱动每页 1024 字节。调试器保存工作 RAM 和寄存器，包括 MSP、PSP、xPSR、CONTROL 和屏蔽寄存器。返回后核对寄存器、RAM、控制器及关键调试状态。DFSR 的加载器陷阱由调试器清除，原停机原因由上层记录。
 4. 正常重连只恢复能与备份及预期补丁匹配的内容，已恢复扇区不会再次擦写。FLM 执行期间 WebUI 和 Desktop 保存 pending 标记，GDB 使用同目录的 .pending 文件。断线、目标复位、部分写入或恢复无法确认时，保留记录并阻止自动继续，避免用旧上下文覆盖新启动状态。此时应保留备份，核对设备、Flash 内容与固件，无法确认时用已知正确的完整固件重新建立调试现场。RAM 和寄存器快照只存在于本次连接，不能跨断电恢复。
 
 FLM 会临时运行内核。外设计时、看门狗、NMI 和运行期间产生的外部事件无法回滚。多扇区写入也不具备掉电原子性。需要严格保持时间或外设状态的场景应选择 Hardware。当前证据来自模拟探针、GNU GDB 回环和模拟执行，仍需真机验证。

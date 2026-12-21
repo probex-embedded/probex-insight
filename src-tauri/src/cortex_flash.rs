@@ -44,6 +44,7 @@ pub struct ProbeStep {
 }
 
 pub use mcu::nvmc_profile;
+pub const MAX_PROBE_WORDS: usize = 11 + 7;
 
 // Authorise each batch from the previous observations. Never touch vendor
 // registers before confirming the core and halt, or UID before capacity.
@@ -54,6 +55,9 @@ pub fn probe_step(
     values: &[u32],
 ) -> Option<ProbeStep> {
     let n = values.len();
+    if n > MAX_PROBE_WORDS {
+        return None;
+    }
     if n >= 2 && values[1] & 0x027f0005 != 0x30001 {
         return None;
     }
@@ -114,6 +118,20 @@ pub fn probe_step(
                 || !policy.valid_probe(values))
         {
             return None;
+        }
+        // Additional evidence is ephemeral. Only the canonical mode for
+        // this identity may reach a client, including a no-op restore.
+        if let mcu::Controller::Sector(s) = policy.controller {
+            if s.variant.managed() && n >= 11 {
+                let identity = identity(values[..11].try_into().ok()?).ok()?;
+                let reads = s
+                    .variant
+                    .bank_probe(kib.checked_mul(1024)?, &values[11..])?;
+                return Some(ProbeStep {
+                    identity: reads.is_empty().then_some(identity),
+                    reads: reads.to_vec(),
+                });
+            }
         }
         (policy.probe_addresses(), 8)
     };
@@ -369,6 +387,31 @@ mod tests {
             .unwrap();
         controller["secondBank"] = serde_json::json!(524289);
         assert!(mcu::Registry::parse(&data.to_string()).is_err());
+    }
+    #[test]
+    fn bank_translation_is_bijective_and_bounded() {
+        use mcu::SectorVariant::{F4Dual, F7Selectable};
+        for (variant, bytes, options, count) in [
+            (F4Dual, 0x80000, 0, 1),
+            (F4Dual, 0x100000, 0, 1),
+            (F4Dual, 0x200000, 0, 2),
+            (F7Selectable, 0x200000, 1 << 29, 1),
+        ] {
+            let map = variant.mapping(bytes, options, 0).unwrap();
+            let size = bytes / count;
+            for bank in 0..count {
+                for local in [0, 1, size / 2, size - 2, size - 1] {
+                    let offset = bank * size + local;
+                    assert_eq!(map.physical(offset), Some((bank, local)));
+                    assert_eq!(map.logical(bank, local), Some(offset));
+                }
+                assert_eq!(map.logical(bank, size), None);
+            }
+            assert_eq!(map.physical(bytes), None);
+            assert_eq!(map.logical(count, 0), None);
+            assert!(variant.mapping(bytes, options, 256).is_none());
+            assert!(variant.mapping(bytes, 1 << 30, 0).is_none());
+        }
     }
     #[test]
     fn protection_covers_every_group_and_partial_tail() {

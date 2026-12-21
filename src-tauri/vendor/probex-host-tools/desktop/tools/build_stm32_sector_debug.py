@@ -19,8 +19,10 @@ CPU = {"M3": 0x410fc230, "M4": 0x410fc240, "M7": 0x410fc270}
 # The register layout, physical protection map and DFP origin form a single
 # reviewed contract. Profiles select a layout, never arbitrary MMIO addresses.
 LAYOUTS = {
+    ("M4", "f4Dual", 16): (0x1fff7a20, 0x1fff7a10, 12, r"4[23][79]|4[67]9", "STM32F4xx_DFP/STM32F4xx_"),
+    ("M7", "f7Selectable", 32): (0x1ff0f440, 0x1ff0f420, 12, r"76[5789]|77[789]", "STM32F7xx_DFP/STM32F7x_"),
     ("M3", "f4", 16): (0x1fff7a20, 0x1fff7a10, 12, r"2[0-9]{2}", "STM32F2xx_DFP/STM32F2xx_"),
-    ("M4", "f4", 16): (0x1fff7a20, 0x1fff7a10, 12, r"4[0-9]{2}", "STM32F4xx_DFP/STM32F4xx_"),
+    ("M4", "f4", 16): (0x1fff7a20, 0x1fff7a10, 12, r"4(?![23][79]|[67]9)[0-9]{2}", "STM32F4xx_DFP/STM32F4xx_"),
     ("M7", "f7", 32): (0x1ff0f440, 0x1ff0f420, 8, r"7[45][0-9]", "STM32F7xx_DFP/STM32F7x_"),
     ("M7", "f7", 16): (0x1ff07a20, 0x1ff07a10, 8, r"7[23][0-9]", "STM32F7xx_DFP/STM32F7x2_"),
 }
@@ -65,7 +67,9 @@ def validate(profiles, reserved):
                 previous = 0
                 for kib in sizes:
                     if (type(kib) is not int or kib <= previous or kib < 4 * unit
-                            or kib > (slots - 4) * 8 * unit
+                            or kib > (slots - 4) * 8 * unit * (2 if variant == "f4Dual" else 1)
+                            or (variant == "f4Dual" and kib not in (512, 1024, 2048))
+                            or (variant == "f7Selectable" and kib not in (1024, 2048))
                             or (kib != 4 * unit and kib % (8 * unit))
                             or (model, kib) in selectors):
                         raise ValueError(f"Invalid or ambiguous capacity {model} {kib}")
@@ -115,7 +119,7 @@ def generate(profiles):
         name, core, variant = (profile[k] for k in ("name", "core", "variant"))
         unit = profile["unitKiB"]
         density, uid, slots, _, loader = LAYOUTS[core, variant, unit]
-        ram = 0x20010000 if core == "M7" else 0x20000000
+        ram = 0x20020000 if variant == "f7Selectable" else 0x20010000 if core == "M7" else 0x20000000
         label = "ProbeX-STM32" + name.upper()
         if (label in assets or any(c["name"] == name for c in manifest["controllers"])
                 or any(i["name"] == name for i in manifest["identities"])
@@ -132,7 +136,8 @@ def generate(profiles):
                 requireRevision=True, variants=variants, identity=name, source="stm32Expanded"))
             valid = " || ".join(f"kib == {n}" for n in sorted(set().union(*groups)))
             clauses.append(f"(id == {part} && ({valid}))")
-        defines = dict(F7=int(core == "M7"), CPU_ID=hex(CPU[core]), SMALL_BYTES=unit*1024,
+        defines = dict(DUAL=int(variant == "f4Dual"), SELECTABLE=int(variant == "f7Selectable"),
+                       F7=int(core == "M7"), CPU_ID=hex(CPU[core]), SMALL_BYTES=unit*1024,
                        DENSITY=hex(density), SLOTS=slots, FLASH_NAME=f'"{label}"',
                        BUFFER=hex(ram + WORKSPACE[0] + WORKSPACE[2]),
                        KNOWN_ID="(" + " || ".join(f"id == {part}" for part in profile["devices"]) + ")",
@@ -148,8 +153,11 @@ def generate(profiles):
         manifest["identities"].append(dict(name=name, vendor="STMicroelectronics", codeAddress="0xe0042000",
             densityAddress=hex(density), uidAddress=hex(uid), density="upper", excludeRevisions=[]))
         u = unit * 1024
+        regions = [[0,u],[4*u,4*u],[8*u,8*u]]
+        if variant == "f4Dual":
+            regions += [[offset + 0x100000, size] for offset, size in regions]
         manifest["algorithms"].append(dict(name=name+"-sector", loaderPrefix=loader, controller=name,
-            core=core, regions=[[0,u],[4*u,4*u],[8*u,8*u]], fingerprint=fingerprint(data), substitute="sector",
+            core=core, regions=regions, fingerprint=fingerprint(data), substitute="sector",
             workspace=WORKSPACE, ramBase=hex(ram)))
     bindings.extend(["        _ => return None,", "    })", "}", ""])
     result = {ASSETS / (label+".FLM"): data for label, data in assets.items()}

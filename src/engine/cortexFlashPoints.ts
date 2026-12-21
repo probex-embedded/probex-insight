@@ -141,8 +141,8 @@ export class CortexFlashRun {
         if (!device && values.length === 1) throw Error('nRF52 Flash requires a Cortex-M4');
         throw Error('Wrong or busy debug target');
       }
-      if (step.identity && values.length === 11) return { values, identity: step.identity };
-      if (!step.reads.length || values.length + step.reads.length > 11) throw Error('Invalid Flash probe plan');
+      if (step.identity && (values.length === 11 || values.length === 18)) return { values: values.slice(0, 11), identity: step.identity };
+      if (!step.reads.length || values.length + step.reads.length > 18) throw Error('Invalid Flash probe plan');
       for (const address of step.reads) values.push(await this.word(address));
     }
   }

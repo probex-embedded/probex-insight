@@ -46,23 +46,21 @@ fn backup(journal: &Journal) -> Vec<u8> {
     serde_json::to_vec(&Backup { journal, checksum }).unwrap()
 }
 async fn checks(usb: &impl Target) -> Result<[u32; 11], String> {
-    let mut values = [0; 11];
+    let mut values = Vec::with_capacity(crate::cortex_flash::MAX_PROBE_WORDS);
     let profile = &usb.cortex_options().ok_or("Missing Flash profile")?.profile;
-    let mut n = 0;
     loop {
         let step = probe_step(
             profile.part,
             profile.pages,
             profile.device.as_deref(),
-            &values[..n],
+            &values,
         )
         .ok_or("Wrong or busy Cortex Flash target")?;
         if step.identity.is_some() {
-            return Ok(values);
+            return Ok(values[..11].try_into().unwrap());
         }
         for address in step.reads {
-            values[n] = arm_read_u32(usb, address).await?;
-            n += 1;
+            values.push(arm_read_u32(usb, address).await?);
         }
     }
 }

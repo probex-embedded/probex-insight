@@ -33,7 +33,7 @@ impl<'a> Controller<'a> {
     pub fn capture(self, arm: &mut Arm<'_>) -> Result<State, String> {
         match self {
             Self::Page(p) => p.capture(arm).map(State::Page),
-            Self::Sector(s) => sector::State::capture(arm, s.variant).map(State::Sector),
+            Self::Sector(s) => sector::State::capture(arm, s).map(State::Sector),
         }
     }
     pub fn check(self, state: &State, plan: &FlashPlan, base: u32) -> Result<(), String> {
@@ -41,6 +41,19 @@ impl<'a> Controller<'a> {
             (Self::Page(p), State::Page(s)) => p.check(s, plan, base),
             (Self::Sector(v), State::Sector(s)) => s.check(v, plan),
             _ => Err("Controller snapshot mismatch".into()),
+        }
+    }
+    // A timeout may leave SR/CR dirty. Never restore the application's
+    // PC if the underlying Flash mapping or its protection changed.
+    pub fn validate_environment(self, arm: &mut Arm<'_>, state: &State) -> Result<(), String> {
+        match (self, state) {
+            (Self::Page(_), State::Page(_)) => Ok(()),
+            (Self::Sector(driver), State::Sector(saved))
+                if sector::State::environment(arm, driver)? == *saved =>
+            {
+                Ok(())
+            }
+            _ => Err("Flash environment changed during debug FLM".into()),
         }
     }
     pub fn recover_timeout(

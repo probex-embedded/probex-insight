@@ -13,6 +13,12 @@ fn sector_asset(name: &str) -> Option<&'static [u8]> {
         "f72-sector" => {
             include_bytes!("../../../desktop/assets/stm32-sector-debug/ProbeX-STM32F72.FLM")
         }
+        "f42-sector" => {
+            include_bytes!("../../../desktop/assets/stm32-sector-debug/ProbeX-STM32F42.FLM")
+        }
+        "f76-sector" => {
+            include_bytes!("../../../desktop/assets/stm32-sector-debug/ProbeX-STM32F76.FLM")
+        }
         _ => return None,
     })
 }

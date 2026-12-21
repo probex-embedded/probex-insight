@@ -23,7 +23,10 @@ def check(profile, part, kib):
     assert set(entries) == {"Init", "UnInit", "EraseSector", "ProgramPage", "ProbeXCheckRange"}
     cpu = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB | uc.UC_MODE_MCLASS)
     cpu.ctl_set_cpu_model(getattr(arm, "UC_CPU_ARM_CORTEX_" + core))
-    ram = 0x20010000 if f7 else 0x20000000
+    selectable = profile["variant"] == "f7Selectable"
+    managed = selectable or profile["variant"] == "f4Dual"
+    dual = managed and not f7 and kib == 2048
+    ram = 0x20020000 if selectable else 0x20010000 if f7 else 0x20000000
     density = (0x1ff0f440 if small == 32768 else 0x1ff07a20) if f7 else 0x1fff7a20
     for base in (ram, density & ~4095, 0xe000e000, 0xe0042000):
         cpu.mem_map(base, 4096)
@@ -37,11 +40,20 @@ def check(profile, part, kib):
         subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", "-j", "PrgCode", image, binary], check=True)
         cpu.mem_write(trap + 4, binary.read_bytes())
     regs = {RCC: 3, CTRL: 3, CTRL + 12: 0, CTRL + 16: LOCK, CTRL + 20: 0xfffaa31}
+    if managed:
+        cpu.mem_map(0x40013000, 4096)
+        regs[RCC + 0x44] = 1 << 14
+        if selectable:
+            regs[CTRL + 20] |= 1 << 29
+        if dual:
+            regs[CTRL + 24] = 0xfff0000
     keys, erases = [], []
     error = False
 
     def read(_, offset, size, data):
         assert size == 4
+        if not dual:
+            assert RCC + offset != CTRL + 24
         return regs.get(RCC + offset, 0)
 
     def write(_, offset, size, value, data):
@@ -102,7 +114,7 @@ def check(profile, part, kib):
     density_reads = []
     cpu.hook_add(uc.UC_HOOK_MEM_READ, lambda *args: density_reads.append(args[2]),
                  begin=density, end=density + 3)
-    for address, bad in [(0xe000ed00, 0), (density, 0), (density, 2048 << 16),
+    for address, bad in [(0xe000ed00, 0), (density, 0), (density, 4096 << 16),
                          (0xe0042000, part), (0xe0042000, 0xffff0000 | part),
                          (0xe0042000, 0x10000fff)]:
         old = bytes(cpu.mem_read(address, 4))
@@ -125,15 +137,34 @@ def check(profile, part, kib):
         call("EraseSector", target, expected=1)
         call("ProgramPage", target, 1024, sp, expected=1)
     cpu.mem_write(density, (kib << 16).to_bytes(4, "little"))
-    for index, unit in enumerate([small] * 4 + [small * 4] + [small * 8] * (3 if f7 else 7)):
+    if managed:
+        for entry, args in [("EraseSector", (target,)), ("ProgramPage", (target, 1024, sp))]:
+            regs[RCC + 0x24] = 1 << 14
+            call(entry, *args, expected=1)
+            regs[RCC + 0x24] = 0
+            regs[RCC + 0x44] = 0
+            call(entry, *args, expected=1)
+            regs[RCC + 0x44] = 1 << 14
+            cpu.mem_write(0x40013800, (256).to_bytes(4, "little"))
+            call(entry, *args, expected=1)
+            cpu.mem_write(0x40013800, bytes(4))
+            mode = 1 << (29 if f7 else 30)
+            regs[CTRL + 20] ^= mode
+            call(entry, *args, expected=4)
+            regs[CTRL + 20] ^= mode
+    units = [small] * 4 + [small * 4] + [small * 8] * (3 if f7 and not selectable else 7)
+    for ordinal, unit in enumerate(units * (2 if dual else 1)):
+        bank, local = divmod(ordinal, 12)
+        index = bank * 16 + local
+        protection = CTRL + 20 + 4 * bank
         if target == FLASH + kib * 1024:
             break
         call("ProbeXCheckRange", target, unit)
         call("ProbeXCheckRange", target + 2, unit, expected=1)
-        regs[CTRL + 20] ^= 1 << (16 + index)
+        regs[protection] ^= 1 << (16 + local)
         call("EraseSector", target, expected=4)
         call("ProgramPage", target, 1024, sp, expected=4)
-        regs[CTRL + 20] ^= 1 << (16 + index)
+        regs[protection] ^= 1 << (16 + local)
         call("Init", FLASH, 0, 1)
         call("EraseSector", target)
         call("UnInit", 1)

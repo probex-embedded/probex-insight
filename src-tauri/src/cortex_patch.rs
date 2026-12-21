@@ -45,10 +45,21 @@ fn profile(name: &str) -> Result<Profile, String> {
     Profile::bundled_flash(name, &d.vendor, &d.core, None, 0)
 }
 fn resolve(p: &Profile) -> Result<DebugTarget, String> {
-    let bank = p.default_bank(Some(STM_BASE), ArmLink::Swd)?;
+    // Download alternatives can cover the same logical window. Only a
+    // unique, geometry-checked debug binding is usable by all clients.
     let catalog = probex_cortex::catalog::Catalog::bundled_shared();
-    DebugTarget::resolve(&catalog, p.device(), bank)
-        .ok_or_else(|| "Unreviewed debug loader or work area".into())
+    let device = p.device();
+    let mut candidates = device
+        .banks
+        .iter()
+        .filter_map(|bank| DebugTarget::resolve(&catalog, device, bank));
+    let target = candidates
+        .next()
+        .ok_or("Unreviewed debug loader or work area")?;
+    if candidates.next().is_some() {
+        return Err("Ambiguous debug Flash mapping".into());
+    }
+    Ok(target)
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn binding(name: &str) -> Result<(u32, u32), String> {
@@ -87,21 +98,20 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
     }
     let settings = p.settings("debug".into(), 1_000_000, ArmLink::Swd, None, None)?;
     let sample = |arm: &mut Arm<'_>| -> Result<[u32; 11], String> {
-        let mut values = [0; 11];
-        let mut n = 0;
-        while n < values.len() {
-            if n == 8 && !target.accepts_density(values[7]) {
+        let mut values = Vec::with_capacity(crate::cortex_flash::MAX_PROBE_WORDS);
+        loop {
+            if values.len() == 8 && !target.accepts_density(values[7]) {
                 return Err("Wrong debug MCU family or SRAM size".into());
             }
-            for a in probe_step(id, count, Some(&device), &values[..n])
-                .ok_or("Wrong debug MCU family or halt state")?
-                .reads
-            {
-                values[n] = arm.word(a)?;
-                n += 1;
+            let step = probe_step(id, count, Some(&device), &values)
+                .ok_or("Wrong debug MCU family or halt state")?;
+            if step.identity.is_some() {
+                return Ok(values[..11].try_into().unwrap());
+            }
+            for a in step.reads {
+                values.push(arm.word(a)?);
             }
         }
-        Ok(values)
     };
     let checks = sample(arm)?;
     if flash::identity(checks)? != journal.identity {
@@ -227,8 +237,8 @@ mod tests {
                 assert!(!target.accepts_loader(&changed));
             }
         }
-        assert_eq!(counts.len(), 12);
-        assert_eq!(counts.values().sum::<usize>(), 743);
+        assert_eq!(counts.len(), 14);
+        assert_eq!(counts.values().sum::<usize>(), 1000);
     }
     #[test]
     fn audit_debug_loaders() {
@@ -480,7 +490,8 @@ fn sector_catalog_admission() {
             .iter()
             .filter_map(|b| DebugTarget::resolve(&catalog, d, b));
         let (status, part) = if let Some(target) = parts.next() {
-            assert_eq!(banks.len(), 1, "{name}");
+            assert!(parts.next().is_none(), "{name}");
+            assert_eq!(binding(name).unwrap().0, u32::from(target.part()), "{name}");
             let id = u32::from(target.part());
             let loader = target.loader();
             let pages = loader.flash.size / loader.regions[0].1;
@@ -514,8 +525,48 @@ fn sector_catalog_admission() {
                     addresses[n..end]
                 );
             }
+            let mut proof = checks.to_vec();
+            if matches!(policy.controller,flash::mcu::Controller::Sector(s) if s.variant.managed())
+            {
+                let step = |words: &[u32]| probe_step(id, pages, Some(name), words);
+                let options = if id == 0x451 { 0x2fffaa31 } else { 0x0fffaa31 };
+                let clock = 1 << 14;
+                assert_eq!(
+                    step(&proof).unwrap().reads,
+                    [0x40023c14, 0x40023844, 0x40023824]
+                );
+                proof.extend([options, clock, 0]);
+                assert_eq!(
+                    step(&proof).unwrap().reads,
+                    [0x40013800, 0x40023824, 0x40023844, 0x40023c14]
+                );
+                for (i, bad) in [
+                    (11, options & !1),
+                    (11, options | 2),
+                    (
+                        11,
+                        if id == 0x451 {
+                            options & !(1 << 29)
+                        } else {
+                            options | (1 << 30)
+                        },
+                    ),
+                    (12, 0),
+                    (13, clock),
+                ] {
+                    let mut words = proof.clone();
+                    words[i] = bad;
+                    assert!(step(&words).is_none(), "{name} unsafe probe word {i}");
+                }
+                proof.extend([0, 0, clock, options]);
+                for (i, bad) in [(14, 256), (15, clock), (16, 0), (17, options ^ (1 << 16))] {
+                    let mut words = proof.clone();
+                    words[i] = bad;
+                    assert!(step(&words).is_none(), "{name} unstable mapping {i}");
+                }
+            }
             assert_eq!(
-                probe_step(id, pages, Some(name), &checks).unwrap().identity,
+                probe_step(id, pages, Some(name), &proof).unwrap().identity,
                 Some([id, kib, 1, 2, 3])
             );
             for (index, value, n) in [
@@ -561,13 +612,6 @@ fn sector_catalog_admission() {
                 "extended-protection"
             } else if name.starts_with("STM32F730") || name.starts_with("STM32F750") {
                 "value-line-axi"
-            } else if [
-                "STM32F42", "STM32F43", "STM32F46", "STM32F47", "STM32F76", "STM32F77",
-            ]
-            .iter()
-            .any(|p| name.starts_with(p))
-            {
-                "bank-mode"
             } else {
                 panic!("Missing sector binding {name}");
             };
@@ -579,7 +623,7 @@ fn sector_catalog_admission() {
             banks.len()
         )));
     }
-    assert_eq!((baseline, rows.len(), admitted), (59, 602, 291));
+    assert_eq!((baseline, rows.len(), admitted), (59, 602, 548));
     let report = format!(
         "device\tcore\tKiB\tbindings\tpart\tdecision\n{}\n",
         rows.into_iter().collect::<Vec<_>>().join("\n")

@@ -101,8 +101,8 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual({a["fingerprint"] for a in algorithms}, {r["fingerprint"] for r in rows})
         self.assertEqual(len({r["index"] for r in rows}), 6814)
         self.assertEqual(Counter(r["path"] for r in rows if r["path"] != "-"),
-                         {"flm": 209, "substitute": 534, "nvmc": 4})
-        self.assertEqual(len({r["index"] for r in rows if r["path"] != "-"}), 747)
+                         {"flm": 209, "substitute": 791, "nvmc": 4})
+        self.assertEqual(len({r["index"] for r in rows if r["path"] != "-"}), 1004)
         self.assertEqual({r["class"] for r in rows}, {"direct", "guard", "replace", "unsupported"})
 
 

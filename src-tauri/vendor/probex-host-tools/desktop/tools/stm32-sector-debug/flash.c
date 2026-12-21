@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* Debug-only single-bank sector driver.
+/* Debug-only sector driver.
  * No clock, cache, option-byte, watchdog or interrupt configuration.
  * The host independently verifies the CPU, identity, RAM and register state. */
 #include <stdint.h>
@@ -37,6 +37,17 @@ static uint32_t ready(void)
         (REG(0x40023840) & 0x800) || (FLASH(0) & (F7 ? 0xb00 : 0x1f00)) ||
         CR != LOCK || SR != 0)
         return INVALID;
+#if DUAL || SELECTABLE
+    /* Only canonical mappings can be identified by the durable journal.
+     * Do not enable a gated SYSCFG or infer live swap from boot options. */
+    uint32_t options = OPTIONS;
+    if (!(REG(0x40023844) & (1u << 14)) || (REG(0x40023824) & (1u << 14)) ||
+        (REG(0x40013800) & (1u << 8)) || (REG(0x40023824) & (1u << 14)) ||
+        !(REG(0x40023844) & (1u << 14)) || options != OPTIONS)
+        return INVALID;
+    if (DUAL ? (options & (1u << 30)) != 0 : !(options & (1u << 29)))
+        return PROTECTED;
+#endif
     return (OPTIONS & mask) == valid ? 0 : PROTECTED;
 }
 
@@ -53,6 +64,16 @@ uint32_t UnInit(uint32_t mode)
     return capacity() ? ready() : INVALID;
 }
 
+static uint32_t bank(uint32_t offset)
+{
+    return DUAL ? offset >> 20 : 0;
+}
+
+static uint32_t local(uint32_t offset)
+{
+    return DUAL ? offset & 0xfffff : offset;
+}
+
 static uint32_t sector(uint32_t offset)
 {
     return offset < 4 * SMALL ? offset / SMALL : 4 + offset / (8 * SMALL);
@@ -63,11 +84,11 @@ static uint32_t check(uint32_t addr, uint32_t length, uint32_t erase)
     uint32_t size = capacity(), offset = addr - BASE;
     if (offset >= size || length > size - offset)
         return INVALID;
-    uint32_t n = sector(offset);
+    uint32_t n = sector(local(offset));
     uint32_t unit = erase ? (n < 4 ? SMALL : n == 4 ? 4 * SMALL : 8 * SMALL) : CHUNK;
     if (length != unit || (offset & (unit - 1)))
         return INVALID;
-    if (n >= SLOTS || !(OPTIONS & (1u << (16 + n))))
+    if (n >= SLOTS || !((bank(offset) ? FLASH(24) : OPTIONS) & (1u << (16 + n))))
         return PROTECTED;
     return capacity() ? ready() : INVALID;
 }
@@ -112,12 +133,12 @@ static uint32_t finish(uint32_t result)
 
 uint32_t EraseSector(uint32_t addr)
 {
-    uint32_t offset = addr - BASE;
+    uint32_t offset = local(addr - BASE);
     uint32_t unit = offset < 4 * SMALL ? SMALL : offset < 8 * SMALL ? 4 * SMALL : 8 * SMALL;
     uint32_t status = ProbeXCheckRange(addr, unit);
     if (status || (status = unlock()))
         return status;
-    uint32_t command = SER | (sector(offset) << 3);
+    uint32_t command = SER | ((sector(offset) | bank(addr - BASE) << 4) << 3);
     CR = command;
     CR = command | START;
     __asm__ volatile ("dsb" ::: "memory");
@@ -149,8 +170,12 @@ __attribute__((section(".flash_device"))) const struct {
     uint32_t base, size, page_size, reserved;
     uint8_t erased;
     uint32_t program_ms, erase_ms;
-    struct { uint32_t size, offset; } sectors[4];
+    struct { uint32_t size, offset; } sectors[DUAL ? 7 : 4];
 } FlashDevice = {
-    0x0101, FLASH_NAME, 1, BASE, (SLOTS - 4) * 8 * SMALL, CHUNK, 0, 0xff, 3000, 10000,
-    {{SMALL, 0}, {4 * SMALL, 4 * SMALL}, {8 * SMALL, 8 * SMALL}, {UINT32_MAX, UINT32_MAX}},
+    0x0101, FLASH_NAME, 1, BASE, (DUAL + 1) * (SLOTS - 4) * 8 * SMALL, CHUNK, 0, 0xff, 3000, 10000,
+    {{SMALL, 0}, {4 * SMALL, 4 * SMALL}, {8 * SMALL, 8 * SMALL},
+#if DUAL
+     {SMALL, 0x100000}, {4 * SMALL, 0x110000}, {8 * SMALL, 0x120000},
+#endif
+     {UINT32_MAX, UINT32_MAX}},
 };
