@@ -80,7 +80,7 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 - 按 `Ctrl+F5` 或点击 **下载并调试**：
   - **RAM 镜像**：直接装载至目标 RAM，不改动 Flash，存在 `main` 符号时自动运行并停在 `main`。
   - **HPMicro Flash XIP 镜像**：弹出二次确认条展示文件名、地址范围与设备信息，确认后调用统一 HPMicro XPI 算法（[许可说明](../public/loaders/LICENSE.txt)）按目标 XPI 参数初始化并自动探测 NOR Flash 扇区与容量，执行增量擦写、回读校验，并在复位后停机调试。HPM6300/HPM6700 支持勾选 **XPI0 + XPI1 双控制器**下载，HPM5E00 支持 **XPI0 / XPI0 Hybrid** 窗口选择（详见 [targets.md](targets.md#22-hpm6300-和-hpm6700-双-xpi-下载)）。
-  - **Cortex-M Flash 镜像**：支持 ELF 及在硬件面板「其他烧录选项」中选择的 HEX / BIN，支持多区域按地址自动选择算法或手动指定算法，核对目标、AP、安全状态与范围后在同一会话内顺序擦写、回读校验并复位暂停（详见 [targets.md](targets.md#11-内置-cortex-m-烧录流程)）。
+  - **Cortex-M Flash 镜像**：支持 ELF 及在硬件面板「其他烧录选项」中选择的 HEX / BIN，支持多区域按地址自动选择算法或手动指定算法，核对目标、AP、安全状态与范围后在同一会话内顺序擦写、回读校验并复位暂停（详见 [targets.md](targets.md#12-内置-cortex-m-烧录流程)）。
 
 ---
 

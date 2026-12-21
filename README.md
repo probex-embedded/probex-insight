@@ -89,7 +89,7 @@
 | --- | --- |
 | **硬件调试器** | ProbeX USB V2.0 系列（**ProbeX OB** / **ProbeX Lite** / **ProbeX Plus**），桌面端基于 `nusb` 原生免驱通信，WebUI 支持 WebUSB |
 | **HPMicro RISC-V（RV32）** | **HPMicro RISC-V 全系列**：HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及 12 款官方 EVK 开发板。共享统一调试链路、RAM 下载与统一 XPI Flash 加载器（自动探测 NOR 容量与扇区，支持 HPM6300/HPM6700 双 XPI 与 HPM5E00 混合窗口）；**HPM6700/6400** 与 **HPM6E00** 双核型号支持 Hart 0/1 切换 |
-| **ARM Cortex-M（模型验证，待实板）** | 内置 **7,192 条器件/处理器记录**（8,085 个 Flash Bank）与 **543 款开发板**（560 个选项，覆盖 ST、NXP、GigaDevice、ArteryTek 等），支持 SWD / JTAG 调试、多区域 Flash 烧录、TrustZone 安全状态选择与受控 Flash 断点；Desktop 另支持导入外部 CMSIS DFP / J-Link 包。当前全部标注为模型验证，待实板验证 |
+| **ARM Cortex-M（模型验证，待实板）** | 内置 **21 家厂商、7,192 条器件/处理器记录**（8,085 个 Flash Bank）与 **543 款开发板**（560 个选项，覆盖 ST、NXP、Silicon Labs、ArteryTek、GigaDevice、Cypress、Microchip、NSING、Toshiba、Renesas、TI、XHSC、Nordic 等），支持 SWD / JTAG 调试、多区域 Flash 烧录、TrustZone 安全状态选择与受控 Flash 断点；Desktop 另支持导入外部 CMSIS DFP / J-Link 包。当前全部标注为模型验证，待实板验证 |
 
 > 完整支持 SoC 列表、动态能力矩阵与新增芯片移植方法见 [支持的 SoC 与能力矩阵](docs/targets.md) 与 [Cortex-M 目录覆盖说明](docs/cortex-catalog-coverage.md)。
 

@@ -14,7 +14,37 @@ Cortex-M 支持按验证级别分为三类，界面与文档明确区分，**当
 - **仅目录（`catalog`）**：用户通过 Desktop 导入的外部 CMSIS DFP / J-Link 包解析出的器件。目标选择器与 DFP 面板显示“仅目录 / 待实板”标记；编程前校验 CPUID 身份、TrustZone 安全状态与 Secure Flash 归属。**待厂商包与实板验证**。
 - **已验证（`verified`）**：当前没有任何 Cortex-M 条目标记为已验证。
 
-### 1.1 内置 Cortex-M 烧录流程
+### 1.1 内置 Cortex-M 厂商与器件总览（21 家厂商 / 7,192 条记录 / 8,085 个 Flash Bank）
+
+下表汇总当前随 Desktop 与 WebUI（`probex-cortex.wasm`）内置分发的全部 21 家 ARM Cortex-M 厂商（完整逐 Bank 清单见 [cortex-debug-flash.tsv](cortex-debug-flash.tsv)，开发板与 Flash 断点覆盖见 [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md)）。其中另含 543 款开发板（560 个选项，主要覆盖 ST 242、NXP 112、GigaDevice 23、ArteryTek 4 等）；全部条目当前标注为**模型验证，待实板验证**：
+
+| 厂商 | 内置器件/处理器记录 | Flash Bank 数 | 覆盖内核 | 代表系列 |
+| --- | ---: | ---: | --- | --- |
+| **STMicroelectronics** | 3,606 | 4,040 | M0 / M0+ / M3 / M4 / M7 / M33 / M55 | STM32C0 / F0 / F1 / F2 / F3 / F4 / F7 / G0 / G4 / G5 / H5 / H7 / L0 / L1 / L4 / L5 / U0 / U5 / WB / WL 等 |
+| **NXP** | 1,224 | 1,616 | M0 / M0+ / M3 / M4 / M7 / M23 / M33 | i.MX RT10xx/11xx、LPC8xx/11xx/54xx/55xx、MCX A/C/L/N/W、Kinetis K/KE/KM/KW |
+| **Silicon Labs** | 646 | 646 | M0+ / M3 / M4 | EFR32MG/BG/FG、EFM32LG/WG/GG、EZR32 |
+| **ArteryTek（雅特力）** | 378 | 378 | M0+ / M4 | AT32F / AT32A / AT32L / AT32M / AT32W |
+| **GigaDevice（兆易创新）** | 375 | 387 | M3 / M4 / M23 / M33 | GD32F / GD32E / GD32W |
+| **Cypress** | 222 | 222 | M3 | FM3（MB9A / MB9B） |
+| **Microchip** | 185 | 185 | M0+ / M4 | SAM D21 / L21 / C20 / C21 等 |
+| **NSING（国民技术）** | 183 | 183 | M0 / M4 / M7 | N32G / N32H / N32L / N32A / N32M |
+| **Toshiba（东芝）** | 129 | 130 | M0 / M3 / M4 | TMPM3x / TMPM4x |
+| **Renesas（瑞萨）** | 85 | 140 | M4 / M23 / M33 / M85 | RA 系列（R7FA / R7KA） |
+| **Texas Instruments** | 71 | 71 | M4 | TM4C（Tiva C） |
+| **XHSC（小华半导体）** | 30 | 30 | M4 | HC32F |
+| **Nordic Semiconductor** | 20 | 20 | M0 / M4 / M33 | nRF51 / nRF52 / nRF53 / nRF91 |
+| **SONiX（松翰）** | 15 | 15 | M0 | SN32F |
+| **AirM2M（合宙）** | 5 | 5 | M3 | Air32F |
+| **Analog Devices (Maxim)** | 5 | 5 | M4 | MAX32 |
+| **Maxim** | 4 | 4 | M3 | MAX71 |
+| **WCH（沁恒）** | 4 | 4 | M3 | CH32F |
+| **Infineon (Cypress)** | 2 | 2 | M0+ / M4 | PSoC 6（CY8C） |
+| **Analog Devices** | 1 | 1 | M33 | ADuCM410 |
+| **Nuvoton（新唐）** | 1 | 1 | M4 | M46x |
+
+> 说明：上表按 `(device, core, ap)` 汇总为 7,191 条唯一记录；多核或同 AP 多处理器条目展开后应用内共展示 **7,192 条**可选择记录与 **8,085 个** Flash Bank，另单独保留 `STM32F103ZET6` 固定档案。其余未内置的芯片可在 Desktop 中直接导入厂商 CMSIS DFP / J-Link 包。
+
+### 1.2 内置 Cortex-M 烧录流程
 
 在 WebUI 或 Desktop 的目标选择器中打开 **Cortex-M / DFP…**，可直接选择内置器件或开发板（多核器件按处理器分别计数），无需另行提供 DFP：
 
@@ -25,7 +55,7 @@ Cortex-M 支持按验证级别分为三类，界面与文档明确区分，**当
 
 WebUSB 烧录需要支持 WebAssembly JSPI 的浏览器（详见 [WebUI 与 Desktop 对照验证](web-parity.md)）；外部 DFP 包导入与烧录保留在 Desktop。
 
-### 1.2 已接入的 Cortex-M 调试与观测能力（模型 / Mock HIL 验证）
+### 1.3 已接入的 Cortex-M 调试与观测能力（模型 / Mock HIL 验证）
 
 - **调试与烧录引擎**：`probex-cortex` 驱动 AP 安全视图映射（AHB3/AHB5/AXI/APB CSW 安全位、AP IDR 类型）、TrustZone 双视图寄存器读取与恢复、DSCSR 当前安全态、Secure Flash 归属检查、DFP 动态算法序列与查询（截止时间/取消/断开中止）、FLM 前后 FPU/Helium 寄存器与 M7 缓存维护、ES/CSW 还原。
 - **链路与内核差异**：支持 Arm SWD 与 Arm JTAG（设备未声明 JTAG 能力时提供手动 `Arm JTAG (?)` 选项，支持 TAP 链旁路配置如 STM32F103 5-bit / PSoC 6 18-bit）；区分 Cortex-M0/M0+（无 DWT 数据观察点）、M23（受限观察点槽位）及 M33/M35P/M42/M52/M55/M85/STAR-MC1/2/3 的 CPUID/TrustZone/FPU/DSP/Helium/Cache 能力模型。
