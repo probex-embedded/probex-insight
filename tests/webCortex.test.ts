@@ -120,7 +120,25 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     assert.ok(!inCortexCode(p, p.generic.base + p.generic.size));
     downloads++;
   }
-  assert.equal(downloads, 6039);
+  assert.equal(downloads, 6034);
+  const single = catalog.filter(d => d.banks.some(b => b.flashloader && 'Err' in b.flashloader && b.flashloader.Err.includes('Single erase sector')));
+  assert.equal(single.length, 16);
+  for (const device of single) {
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled');
+    assert.equal(cortexPointProfile(id), undefined, device.name);
+  }
+  const selected = catalog.filter(d => /^(CY8C624ABZI-S2D44|MIMXRT105[12]|N32H76[025]xIx7)$/.test(d.name));
+  assert.equal(selected.length, 7);
+  for (const device of selected) {
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled');
+    const generic = cortexPointProfile(id)?.generic;
+    assert.ok(generic);
+    assert.equal(generic.ap, device.ap);
+    // An older catalog may still advertise a single sector at a nonzero base.
+    const flashBank = { ...device.banks[0]!, flashloader: { Ok: { ...generic, size: generic.regions[0]![1] } } };
+    const cached = registerImportedCortexTarget(BUILTIN_CORTEX, { ...device, banks: [flashBank] }, 'disabled');
+    assert.equal(cortexPointProfile(cached.id), undefined);
+  }
   const nrf = catalog.filter(d=>d.name.startsWith('nRF528')).flatMap(d=>{
     const {id}=registerImportedCortexTarget(BUILTIN_CORTEX,d,'disabled');
     const profile=cortexPointProfile(id);

@@ -76,6 +76,10 @@ struct MockState {
     fail_bank1: bool,
     ignore_reset: bool,
     loader: LoaderShape,
+    erased: u8,
+    fixed_service: bool,
+    peer_running: bool,
+    peer_reset_on_upload: Option<u32>,
     external: bool,
     xip_modes: Vec<u32>,
     corrupt_on_register_restore: bool,
@@ -119,6 +123,10 @@ impl Default for MockState {
             fail_bank1: false,
             ignore_reset: false,
             loader: LoaderShape::default(),
+            erased: 255,
+            fixed_service: false,
+            peer_running: false,
+            peer_reset_on_upload: None,
             external: false,
             xip_modes: Vec::new(),
             corrupt_on_register_restore: false,
@@ -177,6 +185,10 @@ impl MockState {
                 mapping_fault: None,
                 drop_restore: false,
             },
+            erased: 255,
+            fixed_service: false,
+            peer_running: false,
+            peer_reset_on_upload: None,
             external: false,
             xip_modes: Vec::new(),
             corrupt_on_register_restore: false,
@@ -358,7 +370,7 @@ impl MockState {
                 && (start - self.flash_base) as usize + page as usize <= self.flash.len()
             {
                 let offset = (start - self.flash_base) as usize;
-                self.flash[offset..offset + page as usize].fill(0xff);
+                self.flash[offset..offset + page as usize].fill(self.erased);
             } else {
                 result = 1;
             }
@@ -533,7 +545,20 @@ impl ArmExchange for MockFirmware {
             0x03 => {
                 let address = le32(body, 4);
                 let words = u16::from_le_bytes(body[8..10].try_into().unwrap()) as usize;
-                out = state.read_memory(address, words * 4);
+                out = match (state.fixed_service, body[10], address) {
+                    (true, 1, CPUID) => 0x410cc601u32.to_le_bytes().to_vec(),
+                    (true, 2, CPUID) => CPUID_M4.to_le_bytes().to_vec(),
+                    (true, 2, DHCSR)
+                        if state
+                            .peer_reset_on_upload
+                            .is_some_and(|a| state.read_ram(a, 2) == [0, 0xbe]) =>
+                    {
+                        state.peer_reset_on_upload = None;
+                        0x02030001u32.to_le_bytes().to_vec()
+                    }
+                    (true, 2, DHCSR) if state.peer_running => 0x10001u32.to_le_bytes().to_vec(),
+                    _ => state.read_memory(address, words * 4),
+                };
             }
             0x04 => {
                 let address = le32(body, 4);
@@ -546,6 +571,9 @@ impl ArmExchange for MockFirmware {
             0x05 => out.push(u8::from(body[0] == 1)),
             0x06 => put32(&mut out, 0x2ba0_1477),
             0x09 => {
+                if state.fixed_service {
+                    assert_eq!(body[4], 1, "ROM service must run on its owner");
+                }
                 let count = body[5] as usize;
                 let mut ops = Vec::with_capacity(count);
                 for index in 0..count {
@@ -2437,6 +2465,33 @@ fn debug_arm(state: &Arc<Mutex<MockState>>) -> probex_cortex::programmer::Arm<'s
 }
 
 #[test]
+fn m0_fixed_vectors_are_reserved_even_without_vtor() {
+    let loader = probex_cortex::flm::Loader::parse(include_bytes!(
+        "../../../vendor/probex-host-tools/desktop/assets/stm32-sector-debug/ProbeX-STM32F4.FLM"
+    ))
+    .unwrap();
+    let mut m = MockState::new(&loader);
+    m.cpuid = 0x410cc200;
+    m.halted = true;
+    m.debug_enabled = true;
+    m.regs[16] = 0x01000000;
+    let state = Arc::new(Mutex::new(m));
+    let mut arm = debug_arm(&state);
+    let mut check = |start| {
+        arm.with_debug_context(
+            probex_cortex::debug_mcu::Core::M0,
+            probex_cortex::Range::new(start, 256).unwrap(),
+            true,
+            |_| Ok(()),
+            |_| Ok(()),
+            |_, _| panic!(),
+        )
+    };
+    assert!(check(188).unwrap_err().contains("Vector table"));
+    check(192).unwrap();
+}
+
+#[test]
 fn extended_debug_context_rejects_unsafe_state_and_restores_failed_calls() {
     use probex_cortex::debug_mcu::Core;
     let loader = probex_cortex::flm::Loader::parse(include_bytes!(
@@ -3031,10 +3086,6 @@ fn page_recovery_never_installs_pc_with_a_dirty_controller_or_lost_register() {
 
 #[test]
 fn nxp_board_and_setup_flash_transactions() {
-    use crate::{
-        cortex_flash::Journal,
-        cortex_patch::{download_binding, execute, Request},
-    };
     let catalog = probex_cortex::catalog::Catalog::bundled_shared();
     let mut records = 0;
     // Cover each record that has only board-bound or setup-dependent banks.
@@ -3045,105 +3096,190 @@ fn nxp_board_and_setup_flash_transactions() {
                 .iter()
                 .all(|b| b.board_profile.is_some() || b.setup.is_some())
     }) {
-        let (b, g) = d
-            .banks
-            .iter()
-            .find_map(|b| download_binding(&catalog, d, b).ok().map(|g| (b, g)))
-            .unwrap_or_else(|| panic!("No code bank for {}", d.name));
-        let loader = catalog.loader(b).unwrap();
-        let base = g.start();
-        let unit = loader.sector(base).unwrap().size;
-        let mut m = MockState::new(&loader);
-        m.external = loader.external_flash;
-        m.flash_base = g.base;
-        m.loader.erase_size = unit;
-        m.flash = vec![1; (base - g.base + unit) as usize];
-        m.cpuid = match d.core.as_str() {
-            "Cortex-M7" => 0x410fc271,
-            "Cortex-M33" => 0x410fd211,
-            "Cortex-M0+" => 0x410cc601,
-            "Cortex-M4" => CPUID_M4,
-            _ => panic!("{}", d.name),
-        };
-        m.halted = true;
-        m.debug_enabled = true;
-        m.regs[13] = 0x20010000;
-        m.regs[17] = m.regs[13];
-        m.regs[15] = base + 8;
-        m.regs[16] = 0x01000000;
-        m.write_ram(0xe000ed08, &g.base.to_le_bytes());
-        m.write_ram(0xe000ed44, &0x200u32.to_le_bytes());
-        if b.setup.is_some() {
-            let id = (d.flash_regions[0].size >> 18) | (((d.flash_regions[1].size >> 16) - 1) << 8);
-            m.write_ram(0x40290008, &id.to_le_bytes());
-        }
-        let area = b.ram.unwrap();
-        let bytes = vec![0x5a; area.size as usize];
-        m.write_ram(area.start, &bytes);
-        let saved = m.regs;
-        let cpuid = m.cpuid;
-        let request = |restore, preflight| Request {
-            device: d.name.clone(),
-            preflight,
-            restore,
-            journal: Journal {
-                identity: [g.part, g.size, cpuid, 0, 0],
-                addresses: vec![base + 4],
-                original: [(base, vec![1; unit as usize])].into(),
-            },
-        };
-        let state = Arc::new(Mutex::new(m));
-        let mut arm = probex_cortex::programmer::Arm::from_wire(
-            Box::new(CortexWireBridge::new(MockFirmware {
-                state: state.clone(),
-            })),
-            1_000_000,
-            ArmLink::Swd,
-            d.ap,
-            None,
-        );
-        for (restore, preflight) in [(false, true), (false, false), (true, false)] {
-            execute(&mut arm, request(restore, preflight))
-                .unwrap_or_else(|e| panic!("{} {} {e}", d.name, b.name));
-            let m = state.lock().unwrap();
-            assert_eq!(m.regs, saved, "{}", d.name);
-            assert!(
-                m.read_ram(area.start, bytes.len()) == bytes,
-                "work RAM changed for {}",
-                d.name
-            );
-            assert_eq!(
-                m.erase_calls,
-                if preflight {
-                    0
-                } else if restore {
-                    2
-                } else {
-                    1
-                }
-            );
-            let i = (base - g.base + 4) as usize;
-            assert_eq!(
-                m.flash[i..i + 2],
-                if preflight || restore {
-                    [1, 1]
-                } else {
-                    [0, 190]
-                }
-            );
-            if m.external && !preflight {
-                assert!(m.xip_modes.ends_with(&[3, 0, 1, 0, 3, 0, 2, 0, 3, 0]));
-            }
-        }
-        if d.name == "LPC54005" || d.name == "MCXE315" {
-            state.lock().unwrap().corrupt_on_register_restore = true;
-            let err = execute(&mut arm, request(false, false)).unwrap_err();
-            assert!(err.contains("before PC recovery"), "{err}");
-            let m = state.lock().unwrap();
-            assert!(m.halted);
-            assert_ne!(m.regs[15], saved[15]);
-        }
+        check_flash_roundtrip(&catalog, d);
         records += 1;
     }
     assert_eq!(records, 183);
+}
+
+#[test]
+fn mapped_flash_and_fixed_service_roundtrips() {
+    let catalog = probex_cortex::catalog::Catalog::bundled_shared();
+    let mut count = 0;
+    for d in &catalog.devices {
+        if !d.banks.is_empty()
+            && matches!(
+                d.name.as_str(),
+                "MIMXRT1051"
+                    | "MIMXRT1052"
+                    | "N32H760xIx7"
+                    | "N32H762xIx7"
+                    | "N32H765xIx7"
+                    | "CY8C624ABZI-S2D44"
+            )
+        {
+            check_flash_roundtrip(&catalog, d);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 7);
+}
+fn check_flash_roundtrip(
+    catalog: &probex_cortex::catalog::Catalog,
+    d: &probex_cortex::catalog::Device,
+) {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{download_binding, execute, Request},
+    };
+    let (b, g) = d
+        .banks
+        .iter()
+        .find_map(|b| download_binding(catalog, d, b).ok().map(|g| (b, g)))
+        .unwrap_or_else(|| panic!("No code bank for {}", d.name));
+    if d.name == "MIMXRT1051" {
+        let mut overlapping = d.clone();
+        overlapping.flash_aliases.push((b.ram.unwrap(), b.start));
+        assert!(download_binding(catalog, &overlapping, b).is_err());
+    }
+    let loader = catalog.loader(b).unwrap();
+    let base = g.start();
+    let unit = loader.sector(base).unwrap().size;
+    let mut m = MockState::new(&loader);
+    m.erased = loader.erased;
+    m.external = loader.external_flash || matches!(d.name.as_str(), "MIMXRT1051" | "MIMXRT1052");
+    m.flash_base = g.base;
+    m.loader.erase_size = unit;
+    m.flash = vec![1; (base - g.base + unit) as usize];
+    m.cpuid = match d.core.as_str() {
+        "Cortex-M7" => 0x410fc271,
+        "Cortex-M33" => 0x410fd211,
+        "Cortex-M0+" => 0x410cc601,
+        "Cortex-M4" => CPUID_M4,
+        _ => panic!("{}", d.name),
+    };
+    m.halted = true;
+    m.debug_enabled = true;
+    m.regs[13] = 0x20010000;
+    m.regs[17] = m.regs[13];
+    m.regs[15] = base + 8;
+    m.regs[16] = 0x01000000;
+    m.write_ram(0xe000ed08, &g.base.to_le_bytes());
+    m.write_ram(0xe000ed44, &0x200u32.to_le_bytes());
+    if let Some(fixed) = loader.fixed {
+        m.fixed_service = true;
+        m.write_ram(fixed.identity.0, &fixed.identity.1.to_le_bytes());
+        m.write_ram(0xe000ed08, &0u32.to_le_bytes());
+        m.write_ram(8, &13u32.to_le_bytes());
+    }
+    if b.setup.is_some() {
+        let id = (d.flash_regions[0].size >> 18) | (((d.flash_regions[1].size >> 16) - 1) << 8);
+        m.write_ram(0x40290008, &id.to_le_bytes());
+    }
+    let area = b.ram.unwrap();
+    let bytes = vec![0x5a; area.size as usize];
+    m.write_ram(area.start, &bytes);
+    let saved = m.regs;
+    let cpuid = m.cpuid;
+    let request = |restore, preflight| Request {
+        device: d.name.clone(),
+        preflight,
+        restore,
+        journal: Journal {
+            identity: [g.part, g.size, cpuid, 0, 0],
+            addresses: vec![base + 4],
+            original: [(base, vec![1; unit as usize])].into(),
+        },
+    };
+    let state = Arc::new(Mutex::new(m));
+    let mut arm = probex_cortex::programmer::Arm::from_wire(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: state.clone(),
+        })),
+        1_000_000,
+        ArmLink::Swd,
+        d.ap,
+        None,
+    );
+    if loader.fixed.is_some() {
+        state.lock().unwrap().peer_running = true;
+        let error = execute(&mut arm, request(false, true)).unwrap_err();
+        assert!(
+            error.contains("Halt both") || error.contains("halt state"),
+            "{error}"
+        );
+        assert_eq!(state.lock().unwrap().init_calls, 0);
+        assert_eq!(arm.active_ap(), d.ap);
+        state.lock().unwrap().peer_running = false;
+        state.lock().unwrap().write_ram(8, &0u32.to_le_bytes());
+        let error = execute(&mut arm, request(false, true)).unwrap_err();
+        assert!(error.contains("NMI vector"), "{error}");
+        assert_eq!(state.lock().unwrap().init_calls, 0);
+        assert_eq!(arm.active_ap(), d.ap);
+        state.lock().unwrap().write_ram(8, &13u32.to_le_bytes());
+        state
+            .lock()
+            .unwrap()
+            .write_ram(0xe000ed08, &g.base.to_le_bytes());
+        let error = execute(&mut arm, request(false, true)).unwrap_err();
+        assert!(error.contains("resides in target Flash"), "{error}");
+        assert_eq!(arm.active_ap(), d.ap);
+        state
+            .lock()
+            .unwrap()
+            .write_ram(0xe000ed08, &0u32.to_le_bytes());
+    }
+    for (restore, preflight) in [(false, true), (false, false), (true, false)] {
+        execute(&mut arm, request(restore, preflight))
+            .unwrap_or_else(|e| panic!("{} {} {e}", d.name, b.name));
+        let m = state.lock().unwrap();
+        assert_eq!(arm.active_ap(), d.ap);
+        assert_eq!(m.regs, saved, "{}", d.name);
+        assert!(
+            m.read_ram(area.start, bytes.len()) == bytes,
+            "work RAM changed for {}",
+            d.name
+        );
+        assert_eq!(
+            m.erase_calls,
+            if preflight {
+                0
+            } else if restore {
+                2
+            } else {
+                1
+            }
+        );
+        let i = (base - g.base + 4) as usize;
+        assert_eq!(
+            m.flash[i..i + 2],
+            if preflight || restore {
+                [1, 1]
+            } else {
+                [0, 190]
+            }
+        );
+        if m.external && !preflight {
+            assert!(m.xip_modes.ends_with(&[3, 0, 1, 0, 3, 0, 2, 0, 3, 0]));
+        }
+    }
+    if let Some(fixed) = loader.fixed {
+        state.lock().unwrap().peer_reset_on_upload = Some(fixed.trap);
+        let err = execute(&mut arm, request(false, false)).unwrap_err();
+        assert!(err.contains("Peer reset"), "{err}");
+        assert_eq!(arm.active_ap(), d.ap);
+        let m = state.lock().unwrap();
+        assert!(m.halted);
+        assert_eq!(m.erase_calls, 2);
+        // Never write a pre-reset RAM backup into the new session.
+        assert_eq!(m.read_ram(fixed.trap, 2), [0, 0xbe]);
+    }
+    if d.name == "LPC54005" || d.name == "MCXE315" {
+        state.lock().unwrap().corrupt_on_register_restore = true;
+        let err = execute(&mut arm, request(false, false)).unwrap_err();
+        assert!(err.contains("before PC recovery"), "{err}");
+        let m = state.lock().unwrap();
+        assert!(m.halted);
+        assert_ne!(m.regs[15], saved[15]);
+    }
 }

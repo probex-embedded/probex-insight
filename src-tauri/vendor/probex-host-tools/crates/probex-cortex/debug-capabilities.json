@@ -1,5 +1,11 @@
 {
   "version": 1,
+  "mappedReadLoaders": [
+    ["NXP", "MIMXRT105x_HYPER_256KB_SEC.FLM"]
+  ],
+  "deferredDownloadFamilies": [
+    ["NXP", "LPC54102"]
+  ],
   "controllers": [
     {"name": "f0", "clockRequired": 3, "checkWindowWatchdog": true, "optionsRequired": 256, "optionsForbidden": 7, "protection": "implemented", "secondBank": 0, "recovery": "stop", "driver": "page"},
     {"name": "f1", "clockRequired": 3, "checkWindowWatchdog": true, "optionsRequired": 4, "optionsForbidden": 3, "protection": "rangeCheck", "secondBank": 0, "recovery": "stop", "driver": "page"},

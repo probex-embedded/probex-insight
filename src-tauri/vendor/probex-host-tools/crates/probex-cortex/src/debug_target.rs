@@ -62,7 +62,9 @@ fn approved(policy: &Policy<'_>, loader: &Loader) -> bool {
 fn geometry(loader: &Loader, flash: Range, regions: &[(u32, u32)]) -> bool {
     loader.flash.start == flash.start
         && loader.flash.contains(flash)
-        && regions.first().is_some_and(|r| r.0 == 0)
+        && regions
+            .first()
+            .is_some_and(|r| r.0 == 0 && r.1 < flash.size)
         && regions.iter().enumerate().all(|(i, &(offset, unit))| {
             let end = regions.get(i + 1).map_or(flash.size, |r| r.0);
             offset < end
@@ -204,6 +206,14 @@ impl DebugTarget {
     /// Resolve a catalog download algorithm for an explicit Software request.
     /// Only a read-only debug check may run. No reset, board setup or mass erase.
     pub fn download(catalog: &Catalog, device: &Device, bank: &Bank) -> Result<Self, String> {
+        let rules = mcu::registry().ok_or("Invalid Flash capabilities")?;
+        if rules
+            .deferred_download_families
+            .iter()
+            .any(|(vendor, family)| *vendor == device.vendor && *family == device.family)
+        {
+            return Err("Family debug Flash support deferred".into());
+        }
         if bank.name.eq_ignore_ascii_case("Data Flash") {
             return Err("Data Flash is not executable code Flash".into());
         }
@@ -229,8 +239,14 @@ impl DebugTarget {
         let size = bank.size.ok_or("Missing bank size")?.min(loader.flash.size);
         let flash = Range::new(bank.start, size)?;
         let count = loader.regions.partition_point(|r| r.0 < flash.size);
-        if loader.external_flash != bank.is_external_flash()
-            || !matches!(loader.erased, 0 | 255)
+        loader.external_flash |= bank.is_external_flash()
+            || rules.mapped_read_loaders.iter().any(|(vendor, name)| {
+                *vendor == device.vendor && bank.loader.rsplit('/').next() == Some(name.as_str())
+            });
+        if count == 1 && loader.regions[0].1 == size {
+            return Err("Single erase sector: Flash software breakpoints disabled".into());
+        }
+        if !matches!(loader.erased, 0 | 255)
             || loader.page == 0
             || loader.flash.start != flash.start
             || count == 0
@@ -256,20 +272,23 @@ impl DebugTarget {
         let ram = bank.ram.ok_or("Flashloader has no working RAM")?;
         let stack_bytes = default_stack(&loader, Some(ram));
         let layout = Layout::new(&loader, ram, stack_bytes)?;
-        // Some boards declare tightly coupled SRAM at zero. Only allow
-        // this for disjoint mapped Flash and the exact bundled work area.
-        if (layout.ram.start < 0x10000000
-            && !(loader.external_flash && ram.start == 0 && layout.ram.start == 0))
+        // Use the selected AP's declared work area. Code-space SRAM and
+        // ITCM are valid unless they overlap a Flash window or alias.
+        if !ram.contains(layout.ram)
+            || !layout.ram.valid_debug_workspace()
+            || device.flash_regions.iter().any(|r| r.overlaps(layout.ram))
             || device
-                .flash_regions
+                .flash_aliases
                 .iter()
-                .any(|region| region.overlaps(layout.ram))
-            || layout.ram.end() > 0x40000000
-            || layout.ram.size > 65536
-            || !ram.contains(layout.ram)
+                .any(|(r, _)| r.overlaps(layout.ram))
+            || device.banks.iter().any(|b| {
+                b.size
+                    .and_then(|size| Range::new(b.start, size).ok())
+                    .is_some_and(|r| r.overlaps(layout.ram))
+            })
             || layout.ram.overlaps(flash)
         {
-            return Err("Flashloader workspace lies outside the bank RAM".into());
+            return Err("Flashloader workspace outside declared RAM or overlapping Flash".into());
         }
         Ok(Self {
             part: 0,

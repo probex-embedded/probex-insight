@@ -41,6 +41,8 @@ def sync_blocked(routes, write):
     reasons = {
         "lacks UnInit": "缺少 UnInit，无法确认调试现场恢复",
         "workspace": "工作 RAM 范围或大小不满足要求",
+        "Single erase sector": "仅一个擦除扇区，禁用 Flash 软件断点",
+        "support deferred": "暂缓支持",
         "No complete": "没有可用的完整代码擦除扇区",
         "context save": "尚未支持该内核的现场保存",
         "geometry": "Flash 地址或扇区布局不兼容",

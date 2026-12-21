@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Attached, single-domain FLM execution. Never attach, reset,
-//! run programming hooks, select a different AP, or call EraseChip.
+//! run programming hooks or call EraseChip. Fixed services temporarily use their owner AP.
 use super::*;
 use std::cell::Cell;
 
@@ -39,13 +39,40 @@ impl Arm<'_> {
         identity: &[u32; 5],
         preflight: bool,
     ) -> Result<(), String> {
+        let Some(fixed) = target.loader().fixed else {
+            return self.patch_on_executor(target, settings, images, before, identity, preflight);
+        };
+        // A fixed ROM service can be owned by a different processor. Never
+        // reset or resume its peer, and restore transport routing on all exits.
+        let selected = self.ap;
+        let memory = self.memory_ap;
+        if selected != settings.ap || ![fixed.program_ap, fixed.secondary_ap].contains(&selected) {
+            return Err("Wrong Flash service AP".into());
+        }
+        self.ap = fixed.program_ap;
+        self.memory_ap = Some(fixed.memory_ap);
+        let result = self.patch_on_executor(target, settings, images, before, identity, preflight);
+        self.memory_ap = memory;
+        self.ap = selected;
+        result
+    }
+
+    fn patch_on_executor(
+        &mut self,
+        target: &DebugTarget,
+        settings: &Settings,
+        images: &[Segment],
+        before: &BTreeMap<u32, Vec<u8>>,
+        identity: &[u32; 5],
+        preflight: bool,
+    ) -> Result<(), String> {
         use crate::debug_mcu::identify;
         let part = target.part();
         let uid = &identity[2..];
         let loader = target.loader();
         let plan = &target.work(settings, images)?;
         let generic = part == 0;
-        if self.ap != settings.ap
+        if self.ap != loader.fixed.map_or(settings.ap, |f| f.program_ap)
             || if generic {
                 identity[0] >> 30 != 1 || identity[1] != loader.flash.size
             } else {
@@ -60,7 +87,9 @@ impl Arm<'_> {
         }
         let cpuid = self.word(0xe000ed00)?;
         let policy = crate::debug_mcu::policy(part);
-        let core = if generic {
+        let core = if loader.fixed.is_some() {
+            Core::M0Plus
+        } else if generic {
             [
                 Core::M0,
                 Core::M0Plus,
@@ -106,7 +135,55 @@ impl Arm<'_> {
         } else {
             None
         };
+        let peer_reset = Cell::new(false);
         let same_chip = |arm: &mut Self| -> Result<bool, String> {
+            if let Some(fixed) = loader.fixed {
+                let peer_word = |arm: &mut Self, address| -> Result<u32, String> {
+                    let data = arm
+                        .wire
+                        .arm_mem_read(arm.clock, fixed.secondary_ap, address, 1)
+                        .map_err(error)?;
+                    Ok(u32::from_le_bytes(
+                        data.try_into().map_err(|_| "Short peer register read")?,
+                    ))
+                };
+                // DHCSR.S_RESET_ST clears on read. Preserve it through recovery.
+                let status = peer_word(arm, DHCSR)?;
+                if peer_reset.get() || status & (1 << 25) != 0 {
+                    peer_reset.set(true);
+                    return Err("Peer reset during shared Flash service".into());
+                }
+                if status & 0x037f000d != 0x30001 {
+                    return Err("Halt both processors before using the shared Flash service".into());
+                }
+                if !Core::M4.matches(peer_word(arm, 0xe000ed00)?)
+                    || peer_word(arm, 0xe000ed14)? & 0xb0000 != 0
+                {
+                    return Err("Unsupported peer core or active caches".into());
+                }
+                let (address, expected) = fixed.identity;
+                if arm.word(address)? != expected {
+                    return Err("Flash service silicon mismatch".into());
+                }
+                // Attached mode cannot replace an application's NMI vector.
+                let nmi = arm
+                    .word(VTOR)?
+                    .checked_add(8)
+                    .ok_or("Invalid vector base")?;
+                // NMI must remain fetchable while Flash is busy or erased.
+                if loader.flash.overlaps(Range::new(nmi, 4)?) {
+                    return Err("Flash service NMI vector resides in target Flash".into());
+                }
+                if arm.word(nmi)? != PSOC6_SROM_NMI_HANDLER {
+                    return Err("Flash service requires the ROM NMI vector".into());
+                }
+                if settings.ap == fixed.secondary_ap {
+                    return Ok(arm.word(0xe000ed00)? == cpuid
+                        && peer_word(arm, 0xe000ed00)? == uid[0]
+                        && peer_word(arm, 0xe000ed14)? == uid[1]
+                        && peer_word(arm, 0xe000ed0c)? == uid[2]);
+                }
+            }
             if let (Some(p), Some((code, density))) = (&policy, signature) {
                 let [code_addr, size_addr] = p.signature();
                 if arm.word(code_addr)? != code || arm.word(size_addr)? != density {

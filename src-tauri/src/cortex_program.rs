@@ -814,7 +814,7 @@ mod tests {
             std::fs::write(path, report).unwrap();
         }
         println!("{counts:?}");
-        assert_eq!(counts, [1110, 6039, 43]);
+        assert_eq!(counts, [1110, 6034, 48]);
     }
 
     #[test]

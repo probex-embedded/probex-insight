@@ -189,6 +189,10 @@ struct Nvmc {
 #[serde(deny_unknown_fields)]
 pub struct Registry {
     version: u32,
+    #[serde(rename = "mappedReadLoaders")]
+    pub mapped_read_loaders: Vec<(String, String)>,
+    #[serde(rename = "deferredDownloadFamilies")]
+    pub deferred_download_families: Vec<(String, String)>,
     controllers: Vec<Controller>,
     algorithms: Vec<Algorithm>,
     identities: Vec<Identity>,
@@ -844,12 +848,20 @@ impl Registry {
             }
             Ok(())
         }
+        for entries in [&self.mapped_read_loaders, &self.deferred_download_families] {
+            let mut seen = BTreeSet::new();
+            for pair in entries {
+                if pair.0.is_empty() || pair.1.is_empty() || !seen.insert(pair) {
+                    return Err("Invalid or duplicate vendor Flash capability".into());
+                }
+            }
+        }
         names(self.controllers.iter().map(Controller::name))?;
         names(self.identities.iter().map(|i| i.name.as_str()))?;
         names(self.algorithms.iter().map(|a| a.name.as_str()))?;
         names(self.nvmc.iter().map(|n| n.name.as_str()))?;
         for n in &self.nvmc {
-            if n.part <= u16::MAX.into() || n.pages == 0 || n.pages.checked_mul(4096).is_none() {
+            if n.part <= u16::MAX.into() || n.pages <= 1 || n.pages.checked_mul(4096).is_none() {
                 return Err(format!("Invalid NVMC geometry {}", n.name));
             }
         }

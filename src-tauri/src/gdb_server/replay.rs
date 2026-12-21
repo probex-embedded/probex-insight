@@ -1528,8 +1528,30 @@ fn rsp_accepts_exactly_the_advertised_flash_geometry() {
     use super::cortex_points::Profile;
     let catalog = probex_cortex::catalog::Catalog::bundled_shared();
     let mut checked = 0;
+    let mut added = 0;
     for device in &catalog.devices {
         for bank in &device.banks {
+            if matches!(
+                device.name.as_str(),
+                "CY8C624ABZI-S2D44"
+                    | "MIMXRT1051"
+                    | "MIMXRT1052"
+                    | "N32H760xIx7"
+                    | "N32H762xIx7"
+                    | "N32H765xIx7"
+            ) {
+                let g = crate::cortex_patch::download_binding(&catalog, device, bank).unwrap();
+                let p = Profile {
+                    device: Some(device.name.clone()),
+                    part: g.part,
+                    pages: g.pages(),
+                };
+                assert!(p.valid() && p.contains(g.start()) && p.contains(g.base + g.size - 2));
+                assert_eq!(p.ap(), device.ap);
+                assert!(!p.contains(g.base + g.size));
+                assert!(!Profile { pages: 1, ..p }.valid());
+                added += 1;
+            }
             let Some(binding) =
                 probex_cortex::programmer::DebugTarget::resolve(&catalog, device, bank)
             else {
@@ -1553,5 +1575,6 @@ fn rsp_accepts_exactly_the_advertised_flash_geometry() {
             checked += 1;
         }
     }
+    assert_eq!(added, 7);
     assert_eq!(checked, 1012 + crate::cortex_patch::page_admissions().len());
 }

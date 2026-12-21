@@ -280,7 +280,7 @@ function validRegions(regions: [number, number][], size: number, generic = false
     previous = offset;
     unit = next;
   }
-  return (size - previous) % unit === 0;
+  return regions[0]![1] < size && (size - previous) % unit === 0;
 }
 
 export function cortexSectorSize(profile: CortexPointProfile, address = profile.base ?? 0x08000000) {

@@ -25,10 +25,9 @@ impl Generic {
             && matches!(self.erased, 0 | 255)
             && self.size > 0
             && self.base.checked_add(self.size).is_some()
-            && self
-                .regions
-                .first()
-                .is_some_and(|r| r.0 == 0 && r.1 != 0 && self.size.is_multiple_of(r.1))
+            && self.regions.first().is_some_and(|r| {
+                r.0 == 0 && r.1 != 0 && r.1 < self.size && self.size.is_multiple_of(r.1)
+            })
             && self.regions.iter().enumerate().all(|(i, &(off, n))| {
                 let end = self.regions.get(i + 1).map_or(self.size, |r| r.0);
                 off < end

@@ -985,8 +985,8 @@ GigaDevice	GD32F470ZK	Cortex-M4	download	Main Flash
 GigaDevice	GD32W515PIQ6	Cortex-M33	download	SiP Flash (TrustZone off)
 GigaDevice	GD32W515TGQ6	Cortex-M33	download	SiP Flash (TrustZone off)
 GigaDevice	GD32W515TIQ6	Cortex-M33	download	SiP Flash (TrustZone off)
-Infineon (Cypress)	CY8C624ABZI-S2D44	Cortex-M0+	blocked	Flashloader workspace lies outside the bank RAM
-Infineon (Cypress)	CY8C624ABZI-S2D44	Cortex-M4	blocked	Flashloader workspace lies outside the bank RAM
+Infineon (Cypress)	CY8C624ABZI-S2D44	Cortex-M0+	download	PSoC 6 Main Flash
+Infineon (Cypress)	CY8C624ABZI-S2D44	Cortex-M4	download	PSoC 6 Main Flash
 Maxim	MAX71616	Cortex-M3	download	MAX716xx_512KB.FLM
 Maxim	MAX71617	Cortex-M3	download	MAX716xx_512KB.FLM
 Maxim	MAX71636	Cortex-M3	download	MAX716xx_1MB.FLM
@@ -1345,9 +1345,9 @@ NSING	N32H493xE	Cortex-M4	download	Main Flash
 NSING	N32H493xG	Cortex-M4	download	Main Flash
 NSING	N32H497xE	Cortex-M4	download	Main Flash
 NSING	N32H497xG	Cortex-M4	download	Main Flash
-NSING	N32H760xIx7	Cortex-M7	blocked	Incompatible Flashloader geometry (base 0x15000000, length 1966080, erased 0xff, external true)
-NSING	N32H762xIx7	Cortex-M7	blocked	Incompatible Flashloader geometry (base 0x15000000, length 1966080, erased 0xff, external true)
-NSING	N32H765xIx7	Cortex-M7	blocked	Incompatible Flashloader geometry (base 0x15000000, length 1966080, erased 0xff, external true)
+NSING	N32H760xIx7	Cortex-M7	download	Code Flash
+NSING	N32H762xIx7	Cortex-M7	download	Code Flash
+NSING	N32H765xIx7	Cortex-M7	download	Code Flash
 NSING	N32L433K8	Cortex-M4	download	Main Flash
 NSING	N32L433KB	Cortex-M4	download	Main Flash
 NSING	N32L436C8	Cortex-M4	download	Main Flash
@@ -1611,7 +1611,7 @@ NXP	LPC1114LVFHN24/103	Cortex-M0	download	LPC1xxx_32.FLM
 NXP	LPC1114LVFHN24/303	Cortex-M0	download	LPC1xxx_32.FLM
 NXP	LPC1102UK	Cortex-M0	download	LPC1xxx_32.FLM
 NXP	LPC1104UK	Cortex-M0	download	LPC1xxx_32.FLM
-NXP	LPC1110FD20	Cortex-M0	blocked	No complete code sectors for Flashloader breakpoints
+NXP	LPC1110FD20	Cortex-M0	blocked	Single erase sector: Flash software breakpoints disabled
 NXP	LPC1111FDH20/002	Cortex-M0	download	LPC1xxx_8.FLM
 NXP	LPC1111FHN33/101	Cortex-M0	download	LPC1xxx_8.FLM
 NXP	LPC1111FHN33/102	Cortex-M0	download	LPC1xxx_8.FLM
@@ -1852,12 +1852,12 @@ NXP	LPC54S018J4M	Cortex-M4	download	LPC540xx_W25Q32JVWJX
 NXP	LPC54S018J4MET180	Cortex-M4	download	LPC540xx_W25Q32JVWJX
 NXP	LPC54S018JBD208	Cortex-M4	download	LPC540xx_W25Q128JVFM
 NXP	LPC54S018JET180	Cortex-M4	download	LPC540xx_W25Q128JVFM
-NXP	LPC54102J256	Cortex-M4	blocked	Flashloader workspace lies outside the bank RAM
-NXP	LPC54102J256BD64	Cortex-M4	blocked	Flashloader workspace lies outside the bank RAM
-NXP	LPC54102J256UK49	Cortex-M4	blocked	Flashloader workspace lies outside the bank RAM
-NXP	LPC54102J512	Cortex-M4	blocked	Flashloader workspace lies outside the bank RAM
-NXP	LPC54102J512BD64	Cortex-M4	blocked	Flashloader workspace lies outside the bank RAM
-NXP	LPC54102J512UK49	Cortex-M4	blocked	Flashloader workspace lies outside the bank RAM
+NXP	LPC54102J256	Cortex-M4	blocked	Family debug Flash support deferred
+NXP	LPC54102J256BD64	Cortex-M4	blocked	Family debug Flash support deferred
+NXP	LPC54102J256UK49	Cortex-M4	blocked	Family debug Flash support deferred
+NXP	LPC54102J512	Cortex-M4	blocked	Family debug Flash support deferred
+NXP	LPC54102J512BD64	Cortex-M4	blocked	Family debug Flash support deferred
+NXP	LPC54102J512UK49	Cortex-M4	blocked	Family debug Flash support deferred
 NXP	LPC54114J256	Cortex-M4	download	ProbeX-LPC54114J256.FLM
 NXP	LPC54114J256BD64	Cortex-M4	download	ProbeX-LPC54114J256.FLM
 NXP	LPC54114J256UK49	Cortex-M4	download	ProbeX-LPC54114J256.FLM
@@ -2478,13 +2478,13 @@ NXP	MIMXRT1043xxxxB	Cortex-M7	download	MIMXRT104x_QSPI_4KB_SEC
 NXP	MIMXRT1046DFQ6B	Cortex-M7	download	MIMXRT104x_QSPI_4KB_SEC
 NXP	MIMXRT1046XFQ5B	Cortex-M7	download	MIMXRT104x_QSPI_4KB_SEC
 NXP	MIMXRT1046xxxxB	Cortex-M7	download	MIMXRT104x_QSPI_4KB_SEC
-NXP	MIMXRT1051	Cortex-M7	blocked	Flashloader workspace lies outside the bank RAM
+NXP	MIMXRT1051	Cortex-M7	download	MIMXRT105x_HYPER_256KB_SEC.FLM
 NXP	MIMXRT1051CVJ5B	Cortex-M7	download	MIMXRT105x_QuadSPI_4KB_SEC
 NXP	MIMXRT1051CVL5B	Cortex-M7	download	MIMXRT105x_QuadSPI_4KB_SEC
 NXP	MIMXRT1051DVJ6B	Cortex-M7	download	MIMXRT105x_QuadSPI_4KB_SEC
 NXP	MIMXRT1051DVL6B	Cortex-M7	download	MIMXRT105x_QuadSPI_4KB_SEC
 NXP	MIMXRT1051xxxxB	Cortex-M7	download	MIMXRT105x_QuadSPI_4KB_SEC
-NXP	MIMXRT1052	Cortex-M7	blocked	Flashloader workspace lies outside the bank RAM
+NXP	MIMXRT1052	Cortex-M7	download	MIMXRT105x_HYPER_256KB_SEC.FLM
 NXP	MIMXRT1052CVJ5B	Cortex-M7	download	MIMXRT105x_QuadSPI_4KB_SEC
 NXP	MIMXRT1052CVL5B	Cortex-M7	download	MIMXRT105x_QuadSPI_4KB_SEC
 NXP	MIMXRT1052DVJ6B	Cortex-M7	download	MIMXRT105x_QuadSPI_4KB_SEC
@@ -4840,13 +4840,13 @@ STMicroelectronics	STM32H725VGTx	Cortex-M7	download	Main Flash
 STMicroelectronics	STM32H725VGYx	Cortex-M7	download	Main Flash
 STMicroelectronics	STM32H725ZETx	Cortex-M7	download	Main Flash
 STMicroelectronics	STM32H725ZGTx	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H730ABIxQ	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H730IBKxQ	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H730IBTxQ	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H730VBHx	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H730VBTx	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H730ZBIx	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H730ZBTx	Cortex-M7	download	Main Flash
+STMicroelectronics	STM32H730ABIxQ	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
+STMicroelectronics	STM32H730IBKxQ	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
+STMicroelectronics	STM32H730IBTxQ	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
+STMicroelectronics	STM32H730VBHx	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
+STMicroelectronics	STM32H730VBTx	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
+STMicroelectronics	STM32H730ZBIx	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
+STMicroelectronics	STM32H730ZBTx	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
 STMicroelectronics	STM32H733VGHx	Cortex-M7	download	Main Flash
 STMicroelectronics	STM32H733VGTx	Cortex-M7	download	Main Flash
 STMicroelectronics	STM32H733ZGIx	Cortex-M7	download	Main Flash
@@ -4929,11 +4929,11 @@ STMicroelectronics	STM32H747XIHx	Cortex-M4	download	STM32H7x_2048.FLM
 STMicroelectronics	STM32H747XIHx	Cortex-M7	download	STM32H7x_2048.FLM
 STMicroelectronics	STM32H747ZIYx	Cortex-M4	download	STM32H7x_2048.FLM
 STMicroelectronics	STM32H747ZIYx	Cortex-M7	download	STM32H7x_2048.FLM
-STMicroelectronics	STM32H750IBKx	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H750IBTx	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H750VBTx	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H750XBHx	Cortex-M7	download	Main Flash
-STMicroelectronics	STM32H750ZBTx	Cortex-M7	download	Main Flash
+STMicroelectronics	STM32H750IBKx	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
+STMicroelectronics	STM32H750IBTx	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
+STMicroelectronics	STM32H750VBTx	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
+STMicroelectronics	STM32H750XBHx	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
+STMicroelectronics	STM32H750ZBTx	Cortex-M7	blocked	Single erase sector: Flash software breakpoints disabled
 STMicroelectronics	STM32H753AIIx	Cortex-M7	download	STM32H7x_2048.FLM
 STMicroelectronics	STM32H753BITx	Cortex-M7	download	STM32H7x_2048.FLM
 STMicroelectronics	STM32H753IIKx	Cortex-M7	download	STM32H7x_2048.FLM
@@ -7033,9 +7033,9 @@ Toshiba	TMPM061FWFG	Cortex-M0	download	TMPM06x_128.FLM
 Toshiba	TMPM066FWUG	Cortex-M0	download	TMPM06x_128.FLM
 Toshiba	TMPM067FWQG	Cortex-M0	download	TMPM06x_128.FLM
 Toshiba	TMPM068FWXBG	Cortex-M0	download	TMPM06x_128.FLM
-Toshiba	TMPM072FSUG	Cortex-M0	blocked	No complete code sectors for Flashloader breakpoints
-Toshiba	TMPM073FSDUG	Cortex-M0	blocked	No complete code sectors for Flashloader breakpoints
-Toshiba	TMPM074FSUG	Cortex-M0	blocked	No complete code sectors for Flashloader breakpoints
+Toshiba	TMPM072FSUG	Cortex-M0	blocked	Single erase sector: Flash software breakpoints disabled
+Toshiba	TMPM073FSDUG	Cortex-M0	blocked	Single erase sector: Flash software breakpoints disabled
+Toshiba	TMPM074FSUG	Cortex-M0	blocked	Single erase sector: Flash software breakpoints disabled
 Toshiba	TMPM332FWUG	Cortex-M3	download	TMPM33x_128.FLM
 Toshiba	TMPM333FDFG	Cortex-M3	download	TMPM33x_512.FLM
 Toshiba	TMPM333FWFG	Cortex-M3	download	TMPM33x_128.FLM

@@ -70,6 +70,15 @@ impl Core {
 fn fp_selectors() -> impl Iterator<Item = u8> {
     std::iter::once(0x21).chain(0x40..=0x5f)
 }
+impl Range {
+    // The debug loader executes from Code or SRAM, never peripheral or system space.
+    pub(in crate::programmer) fn valid_debug_workspace(self) -> bool {
+        self.start.is_multiple_of(4)
+            && self.size.is_multiple_of(4)
+            && (4..=64 * 1024).contains(&self.size)
+            && self.end() <= 1 << 30
+    }
+}
 impl Arm<'_> {
     /// Run synchronous, pre-authorized RAM work while halted. The owner must
     /// revalidate the physical target before upload and again before recovery.
@@ -83,13 +92,7 @@ impl Arm<'_> {
         verify: impl FnOnce(&mut Self) -> Result<(), String>,
         execute: impl FnOnce(&mut Self, &Cell<bool>) -> Result<(), String>,
     ) -> Result<(), String> {
-        if ram.start & 3 != 0
-            || ram.size & 3 != 0
-            || ram.size == 0
-            || ram.size > 64 * 1024
-            || ram.end() > 0x40000000
-            || (ram.start < 0x10000000 && !(ram.start == 0 && core == Core::M33))
-        {
+        if !ram.valid_debug_workspace() {
             return Err("Invalid debug work RAM".into());
         }
         let reset = Cell::new(false);
@@ -211,11 +214,11 @@ impl Arm<'_> {
         ram: Range,
         state: &Snapshot,
     ) -> Result<SavedContext, String> {
-        if core != Core::M0
-            && u64::from(state.vtor) < ram.end()
+        // M0 has a fixed vector table at zero, even without VTOR.
+        if u64::from(state.vtor) < ram.end()
             && u64::from(state.vtor)
                 + 4 * (16
-                    + 32 * (if core == Core::M0Plus {
+                    + 32 * (if matches!(core, Core::M0 | Core::M0Plus) {
                         1
                     } else {
                         1 + u64::from(self.word(0xe000e004)? & 15)
