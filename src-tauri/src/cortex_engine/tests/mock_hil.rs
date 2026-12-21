@@ -2153,7 +2153,7 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     };
     let p = Profile::bundled_flash(
         name,
-        if id == 0x2515 {
+        if matches!(id, 0x2515 | 0x4616) {
             "NXP"
         } else if name.starts_with("AT32") {
             "ArteryTek"
@@ -2232,18 +2232,29 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
         }
     }
     if name.starts_with("AT32") {
-        m.write_ram(debug_id, &(0x70030000 | (id - 0x7000)).to_le_bytes());
+        m.write_ram(
+            debug_id,
+            &(match id {
+                0x8100 => 0x50020100u32,
+                0x9106 => 0x50092106,
+                _ => 0x70030000 | (id - 0x7000),
+            })
+            .to_le_bytes(),
+        );
         m.write_ram(size, &(l.flash.size / 1024).to_le_bytes());
         m.write_ram(0x4002201c, &4u32.to_le_bytes());
+        if matches!(id, 0x8100 | 0x9106) {
+            m.write_ram(0x40022010, &0x20080u32.to_le_bytes());
+        }
     }
-    if id == 0x2515 {
+    if matches!(id, 0x2515 | 0x4616) {
         m.flash_base = 0;
         m.flash[2048..4096].fill(1);
         m.regs[15] = 2052;
         m.cpuid = 0x410cc601;
         for (address, value) in [
-            (debug_id, 0x25150008u32),
-            (size, 0x07000000),
+            (debug_id, (id << 16) | 8),
+            (size, if id == 0x4616 { 0x09000000 } else { 0x07000000 }),
             (0x4004803c, 1),
             (0x4007e000, 1 << 24),
             (0xf000300c, 0xa000),
@@ -2800,6 +2811,24 @@ fn guarded_page_drivers_fail_before_erasing_or_changing_the_application() {
                 (0x40021000, 0),
                 (0x4002101c, 1 << 11),
             ],
+        ),
+        (
+            "MKL46Z256xxx4",
+            256,
+            0x800,
+            vec![(0x40048024, 0x25150008), (0x4004804c, 0x07000000)],
+        ),
+        (
+            "AT32F421C8T7",
+            64,
+            FLASH_START,
+            vec![(0x40022000, 0x40), (0xe0042000, 0x50020101)],
+        ),
+        (
+            "AT32F425C8T7",
+            64,
+            FLASH_START,
+            vec![(0x40022000, 0x80), (0x40022010, 0x20082)],
         ),
         ("AT32F415CCT7", 256, FLASH_START, vec![(0x1ffff7e0, 128)]),
     ] {

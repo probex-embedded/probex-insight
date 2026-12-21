@@ -80,6 +80,8 @@ pub struct PageRules {
     pub protection: Protection,
     #[serde(default)]
     pub check_slib: bool,
+    #[serde(default)]
+    pub preserve_lpm: bool,
     pub second_bank: u32,
     pub recovery: Recovery,
 }
@@ -97,8 +99,7 @@ pub enum Source {
 pub enum Substitute {
     #[serde(rename = "f0-1024")]
     F0Small,
-    At415Small,
-    At415Large,
+    SlibPage,
     Ftfa,
     #[serde(rename = "f0-2048")]
     F0Large,
@@ -233,7 +234,11 @@ impl Policy<'_> {
     }
     pub fn capacity(&self, density: u32) -> u32 {
         if self.identity.density == Density::PfSize {
-            return if density == 0x07000000 { 128 } else { 0 };
+            return match density {
+                0x07000000 => 128,
+                0x09000000 => 256,
+                _ => 0,
+            };
         }
         if self.identity.density == Density::Upper {
             density >> 16
@@ -515,18 +520,14 @@ impl Controller {
         match self {
             // FTFA is probed through SIM before the clocked module is read.
             Self::Ftfa { .. } => sr & 1 != 0 && cr & 0x100 == 0,
-            Self::Page(_) => sr == 0 && cr == 128,
+            Self::Page(c) => sr == 0 && cr & !c.control_mask() == 128,
             Self::Sector(_) => sr == 0 && cr == 1 << 31,
         }
     }
     fn accepts_signature(&self, d: &Device) -> bool {
         match self {
-            Self::Ftfa { .. } => {
-                d.source == Source::Pyocd && d.mask == 0xffff0070 && d.code == 0x25150000
-            }
-            Self::Page(p) if p.check_slib => {
-                d.source == Source::Inventory && d.mask == u32::MAX && d.code >> 16 == 0x7003
-            }
+            Self::Ftfa { .. } => d.source == Source::Pyocd && d.mask == 0xffff0070,
+            Self::Page(p) if p.check_slib => d.source == Source::Inventory && d.mask == u32::MAX,
             _ => !matches!(d.source, Source::Inventory | Source::Pyocd) && d.mask & 0xfff == 0xfff,
         }
     }
@@ -574,9 +575,8 @@ impl Controller {
                         path.starts_with("target_") && path.ends_with(".py") && !path.contains('/')
                     })
                     && a.core == Core::M0Plus
-                    && a.ram_base == 0x1ffff000
+                    && matches!(a.workspace, Some([offset,4096,1024]) if offset > 0 && a.ram_base.checked_add(offset) == Some(default_ram()))
                     && a.regions == [(0, 1024)]
-                    && a.workspace == Some([4096, 4096, 1024])
             }
             Self::Page(c) => {
                 if c.check_slib {
@@ -586,8 +586,8 @@ impl Controller {
                         && a.ram_base == default_ram()
                         && matches!(
                             (a.substitute, a.regions.as_slice()),
-                            (Some(Substitute::At415Small), [(0, 1024)])
-                                | (Some(Substitute::At415Large), [(0, 2048)])
+                            (Some(Substitute::SlibPage), [(0, 1024)])
+                                | (Some(Substitute::SlibPage), [(0, 2048)])
                         );
                 }
                 a.bank_aligned(c.second_bank)
@@ -637,7 +637,15 @@ impl Controller {
         }
     }
 }
+include!("debug_page_ids.rs");
 impl PageRules {
+    pub fn control_mask(&self) -> u32 {
+        if self.check_slib && self.preserve_lpm {
+            1 << 17
+        } else {
+            0
+        }
+    }
     // One protection bit per 4 KiB. Bit 31 also covers the remaining tail.
     pub fn protection_mask(&self, size: u32) -> u32 {
         let groups = size.div_ceil(4096).min(32);
@@ -656,6 +664,9 @@ impl PageRules {
     fn validate(&self) -> Result<(), String> {
         let hsi_and_watchdog = self.clock_required == 3 && self.check_window_watchdog;
         let options = (self.options_required, self.options_forbidden);
+        if self.preserve_lpm && !self.check_slib {
+            return Err("Invalid low-power control".into());
+        }
         if self.check_slib {
             return if hsi_and_watchdog
                 && self.second_bank == 0
@@ -890,9 +901,17 @@ impl Registry {
                         }
                     }
                     let valid_capacity = match p.algorithm.substitute {
-                        Some(Substitute::Ftfa) => flash == 128,
-                        Some(Substitute::At415Small) => matches!(flash, 64 | 128),
-                        Some(Substitute::At415Large) => flash == 256,
+                        Some(Substitute::Ftfa | Substitute::SlibPage) => {
+                            v.prefixes.len() == 1
+                                && page_identity(
+                                    &p.algorithm.name,
+                                    p.controller.name(),
+                                    (&v.prefixes[0], d.part, d.code),
+                                    flash,
+                                    p.algorithm.regions[0].1,
+                                    matches!(p.controller, Controller::Page(c) if c.preserve_lpm),
+                                )
+                        }
                         _ => true,
                     };
                     if !valid_capacity {

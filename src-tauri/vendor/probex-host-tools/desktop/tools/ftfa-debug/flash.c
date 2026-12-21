@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* KL25 RM chapters 12, 18, 27. Debug only. Keep the first two sectors intact. */
+/* Kinetis KL FTFA. Debug only. Keep the first two sectors intact. */
 #include <stdint.h>
 #define REG(a) (*(volatile uint32_t *)(uintptr_t)(a))
 #define BYTE(a) (*(volatile uint8_t *)(uintptr_t)(a))
@@ -10,8 +10,8 @@ enum { BASE = 0, SECTOR = 1024, CHUNK = 256, INVALID = 1, TIMEOUT = 2, ERROR = 3
 
 static uint32_t ready(void)
 {
-    if ((REG(0x40048024) & 0xffff0070u) != 0x25150000 ||
-        REG(0x4004804c) != 0x07000000 || !(REG(0x4004803c) & 1) ||
+    if ((REG(0x40048024) & 0xffff0070u) != SIM_ID ||
+        REG(0x4004804c) != SIM_DENSITY || !(REG(0x4004803c) & 1) ||
         (REG(0x40048040) & 0x100) || (REG(0x40048034) & (1 << 18)) ||
         (REG(0x40048100) & 12) || (REG(0xf000300c) & 0xe000) != 0xa000 ||
         BYTE(0x4007e003) != 1)

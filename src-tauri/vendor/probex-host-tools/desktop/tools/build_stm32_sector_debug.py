@@ -77,7 +77,7 @@ def validate(profiles, reserved):
                     selectors.add((model, kib))
 
 
-def fingerprint(data):
+def fingerprint(data, page=1024):
     # Match debug_target::fingerprint for the single PrgCode section.
     with TemporaryDirectory() as work:
         elf = Path(work) / "loader.elf"
@@ -91,7 +91,7 @@ def fingerprint(data):
         abi = ["Init", "UnInit", "EraseSector", "ProgramPage", "ProbeXCheckRange"]
         if set(entries) != set(abi):
             raise ValueError("Unexpected FLM entry points")
-        fields = struct.pack("<7I", *(entries[name] for name in abi), len(code), 1024)
+        fields = struct.pack("<7I", *(entries[name] for name in abi), len(code), page)
         return hashlib.sha256(code + bytes(-len(code) % 4) + fields).hexdigest()
 
 
@@ -162,12 +162,16 @@ def generate(profiles):
     bindings.extend(["        _ => return None,", "    })", "}", ""])
     result = {ASSETS / (label+".FLM"): data for label, data in assets.items()}
     result[CRATE/"src/debug_sector_assets.rs"] = "\n".join(bindings).encode()
+    result[MANIFEST] = encode_manifest(manifest)
+    return result
+
+
+def encode_manifest(manifest):
     def encode(value):
         if isinstance(value, list):
             return "[\n" + ",\n".join("    " + json.dumps(row) for row in value) + "\n  ]"
         return json.dumps(value)
-    result[MANIFEST] = ("{\n" + ",\n".join(f'  "{k}": {encode(v)}' for k,v in manifest.items()) + "\n}\n").encode()
-    return result
+    return ("{\n" + ",\n".join(f'  "{k}": {encode(v)}' for k,v in manifest.items()) + "\n}\n").encode()
 
 
 if __name__ == "__main__":

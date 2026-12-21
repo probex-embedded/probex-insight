@@ -487,8 +487,20 @@ mod tests {
             *data.pointer_mut(path).unwrap() = value;
             assert!(mcu::Registry::parse(&data.to_string()).is_err(), "{path}");
         }
+        let mut changed = baseline.clone();
+        let devices = changed["devices"].as_array_mut().unwrap();
+        let row = devices
+            .iter_mut()
+            .find(|row| row["part"] == "0x8100")
+            .unwrap();
+        row["variants"][0]["prefixes"][0] = json!("AT32F421PF8P7");
+        assert!(mcu::Registry::parse(&changed.to_string()).is_err());
+
         for (section, name, key, value) in [
             ("controllers", "slib-page", "checkSlib", json!(false)),
+            ("controllers", "slib-lpm", "preserveLpm", json!(false)),
+            ("algorithms", "at421-1", "regions", json!([[0, 2048]])),
+            ("algorithms", "kl46", "workspace", json!([4096, 4096, 1024])),
             ("algorithms", "kl25", "ramBase", json!("0x20000000")),
             ("algorithms", "kl25", "core", json!("M0")),
             ("algorithms", "kl25", "loaderPrefix", json!("target_")),

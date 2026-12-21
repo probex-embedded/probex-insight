@@ -726,7 +726,10 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
       });
     const targets = [
       { name: 'MKL25Z128xxx4', core: 'Cortex-M0+', cpuid: 0x410cc601, part: 0x2515, code: 0x25150008, density: 0x07000000, uid: 0x40048058 },
+      { name: 'MKL46Z256xxx4', core: 'Cortex-M0+', cpuid: 0x410cc601, part: 0x4616, code: 0x46160008, density: 0x09000000, uid: 0x40048058 },
       { name: 'AT32F415C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x7109, code: 0x70030109, density: 64, uid: 0x1ffff7e8 },
+      { name: 'AT32F425C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x9106, code: 0x50092106, density: 64, uid: 0x1ffff7e8 },
+      { name: 'AT32F421C8T7', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x8100, code: 0x50020100, density: 64, uid: 0x1ffff7e8 },
       { name: 'STM32F205RG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x411, code: 0x10000411, density: 1024 << 16, uid: 0x1fff7a10 },
       { name: 'STM32F407VG', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x413, code: 0x10000413, density: 1024 << 16, uid: 0x1fff7a10 },
       { name: 'STM32F722ZE', core: 'Cortex-M7', cpuid: 0x410fc271, part: 0x452, code: 0x10000452, density: 512 << 16, uid: 0x1ff07a10 },
@@ -742,14 +745,14 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
       { name: 'GD32F103ZG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x1430, code: 0x13090430, density: 0x600400, uid: 0x1ffff7e8 },
     ];
     for (const { name, core, cpuid, part, code, density, uid } of targets) {
-      const kl = part === 0x2515;
-      const at = part === 0x7109;
+      const kl = name.startsWith("MKL");
+      const at = name.startsWith("AT32");
       const base = kl ? 0 : 0x08000000;
       const split = part === 0x419;
       const dual = split || (density & 0xffff) > 512;
       const sector = !kl && (density & 0xffff) === 0;
       const unit = part === 0x449 || part === 0x451 ? 32768 : 16384;
-      const kib = kl ? 128 : sector ? density >>> 16 : density & 0xffff;
+      const kib = kl ? (part === 0x4616 ? 256 : 128) : sector ? density >>> 16 : density & 0xffff;
       const densityAddress = kl ? 0x4004804c : sector ? (part === 0x449 || part === 0x451 ? 0x1ff0f440 : part === 0x452 ? 0x1ff07a20 : 0x1fff7a20)
         : core === 'Cortex-M0' ? 0x1ffff7cc : 0x1ffff7e0;
       const { id: targetId } = registerImportedCortexTarget(
@@ -789,7 +792,7 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
         [0x40023844, 1 << 14],
         [0x40023c14, part === 0x451 ? 0x2fffaa31 : 0x0fffaa31],
         [uid, 123],
-        [sector ? 0x40023c10 : 0x40022010, sector ? 0x80000000 : 128],
+        [sector ? 0x40023c10 : 0x40022010, sector ? 0x80000000 : part >= 0x8000 ? 0x20080 : 128],
       ]);
       const calls: string[] = [];
       let fail = false;

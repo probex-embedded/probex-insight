@@ -30,7 +30,7 @@ function checkBoardSelections(catalog: CortexCatalogDevice[], rows: ReturnType<t
     ['Blue Pill F103C8', true], ['WeAct Black Pill F411CE', true],
     ['GD32103B-EVAL', true], ['GD32E230C-EVAL', true],
     ['AT-START-F415', true], ['FRDM-KL25Z', true], ['AT-START-F437', false],
-    ['AT-START-F403A', false], ['AT-START-F421', false],
+    ['AT-START-F403A', false], ['AT-START-F421', true],
   ]);
   const boardIds = new Set<string>();
   for (const row of all) {
@@ -108,10 +108,18 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   const debugBanks = catalog.flatMap((device) =>
     device.banks.filter((b) => b.debugPatch).map((flashBank) => ({ device, flashBank })),
   );
-  assert.equal(debugBanks.length, 1026);
+  const approved = new Map<string, number>();
+  for (const row of readFileSync('src-tauri/vendor/probex-host-tools/desktop/tools/page-debug-review.tsv', 'utf8').trim().split('\n').slice(1)) {
+    const [name, driver, part] = row.split('\t');
+    if (driver !== '-') approved.set(name!, Number(part));
+  }
+  assert.equal(debugBanks.length, 1012 + approved.size);
   // Every admission and deferral must agree with the native catalog snapshot.
   const byName = new Map(catalog.map(d => [d.name, d]));
   assert.equal(byName.get('MKL25Z128xxx4')?.hasScript, true);
+  for (const [name, part] of approved) {
+    assert.equal(byName.get(name)?.banks[0]?.debugPatch?.part, part, name);
+  }
   const at32 = catalog.filter(d => d.vendor === 'ArteryTek');
   assert.equal(at32.length, 378);
   assert.equal(new Set(at32.map(d => d.family)).size, 30);
@@ -119,7 +127,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     assert.equal(d.banks.length, 1);
     assert.ok(d.ramRegions && d.ramRegions.length);
     assert.equal(new Set(d.ramRegions.map(r => JSON.stringify(r))).size, d.ramRegions.length);
-    assert.equal(!!d.banks[0]!.debugPatch, d.name.startsWith('AT32F415') && d.name !== 'AT32F415R8T7-7', d.name);
+    assert.equal(!!d.banks[0]!.debugPatch, approved.has(d.name), d.name);
   }
   const corrected = byName.get('AT32F437ZDT7')!.banks[0]!;
   assert.equal(corrected.name, 'AT32F437_448.FLM');
@@ -140,7 +148,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
       assert.equal(admitted.length, 0, name);
     }
   }
-  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M4").length, 337);
+  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M4").length, 324 + [...approved.keys()].filter(n => n.startsWith("AT32")).length);
   assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M7").length, 198);
   assert.equal(debugBanks.filter((d) => d.device.vendor === 'GigaDevice').length, 136);
   assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M23").length, 15);
@@ -172,7 +180,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     }
     const first = flashBank.start || 2048;
     if (!flashBank.start) {
-      assert.equal(device.name, 'MKL25Z128xxx4');
+      assert.ok(approved.has(device.name));
       for (const a of [0, 1024, 2046]) assert.equal(inCortexCode(policy, a), false);
     }
     assert.ok(inCortexCode(policy, first) && inCortexCode(policy, end - 2));

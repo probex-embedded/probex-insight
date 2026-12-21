@@ -1334,11 +1334,14 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
         ("STM32F103ZG", 0x430),
         ("AT32F415C8T7", 0x7109),
         ("MKL25Z128xxx4", 0x2515),
+        ("MKL46Z256xxx4", 0x4616),
+        ("AT32F421C8T7", 0x8100),
+        ("AT32F425C8T7", 0x9106),
     ] {
         let dual = matches!(part, 0x1430 | 0x430);
         let points = match part {
             0x419 => [0x080ffffc, 0x08100000],
-            0x2515 => [0x804, 0xc04],
+            0x2515 | 0x4616 => [0x804, 0xc04],
             0x430 => [0x0807fffc, 0x080807fc],
             0x1430 => [0x0807fffc, 0x08080ffc],
             _ => [0x08000004, 0x08000404],
@@ -1445,7 +1448,14 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
                 }
                 assert_eq!(
                     target
-                        .read_memory(if part == 0x2515 { 0x800 } else { 0x08000000 }, 2048)
+                        .read_memory(
+                            if matches!(part, 0x2515 | 0x4616) {
+                                0x800
+                            } else {
+                                0x08000000
+                            },
+                            2048
+                        )
                         .await
                         .unwrap(),
                     vec![1; 2048]
@@ -1485,5 +1495,5 @@ fn rsp_accepts_exactly_the_advertised_flash_geometry() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 1026);
+    assert_eq!(checked, 1012 + crate::cortex_patch::page_admissions().len());
 }

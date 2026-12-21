@@ -10,6 +10,7 @@ pub(crate) struct Controller {
     required_clock: u32,
     check_window_watchdog: bool,
     check_slib: bool,
+    control_mask: u32,
     required_options: u32,
     forbidden_options: u32,
     protection_mask: u32,
@@ -20,6 +21,7 @@ pub(crate) struct Controller {
 #[derive(PartialEq)]
 pub(crate) struct State {
     clock: u32,
+    control: u32,
     latency: u32,
     options: u32,
     protection: u32,
@@ -32,6 +34,7 @@ impl Controller {
             required_clock: rules.clock_required,
             check_window_watchdog: rules.check_window_watchdog,
             check_slib: rules.check_slib,
+            control_mask: rules.control_mask(),
             required_options: rules.options_required,
             forbidden_options: rules.options_forbidden,
             protection_mask: rules.protection_mask(size),
@@ -43,8 +46,9 @@ impl Controller {
         if self.second_bank && (arm.word(FLASH + 0x4c)? != 0 || arm.word(FLASH + 0x50)? != 128) {
             return Err("Flash Bank1 busy, unlocked or error flags set".into());
         }
+        let control = arm.word(FLASH + 16)?;
         if arm.word(FLASH + 12)? != 0
-            || arm.word(FLASH + 16)? != 128
+            || control & !self.control_mask != 128
             || arm.word(RCC + 0x14)? & 3 != 0
         {
             return Err("Flash busy, unlocked, error flags or active DMA".into());
@@ -52,10 +56,11 @@ impl Controller {
         if self.check_window_watchdog && arm.word(RCC + 0x1c)? & (1 << 11) != 0 {
             return Err("Window watchdog clock enabled".into());
         }
-        if self.check_slib && (arm.word(FLASH + 0x74)? & 13 != 0 || arm.word(FLASH)? & 0x30 != 0) {
+        if self.check_slib && (arm.word(FLASH + 0x74)? & 13 != 0 || arm.word(FLASH)? & 0xf0 != 0) {
             return Err("Flash security library, extension or prefetch enabled".into());
         }
         Ok(State {
+            control,
             clock: arm.word(RCC)?,
             latency: arm.word(FLASH)?,
             options: arm.word(FLASH + 28)?,
@@ -90,6 +95,7 @@ impl Controller {
         Ok(live.clock == saved.clock
             && live.latency == saved.latency
             && live.options == saved.options
+            && live.control == saved.control
             && live.address == saved.address
             && (!self.check_slib || live.protection == saved.protection))
     }

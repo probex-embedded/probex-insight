@@ -11,6 +11,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 
 include!("debug_sector_assets.rs");
+include!("debug_page_assets.rs");
 
 // Imported packs never participate in capability matching.
 fn bank_source(bank: &Bank) -> Option<mcu::Source> {
@@ -136,15 +137,7 @@ impl DebugTarget {
         }
         if let Some(substitute) = algorithm.substitute {
             let raw: &[u8] = match substitute {
-                Substitute::At415Small => {
-                    include_bytes!("../../../desktop/assets/page-debug/ProbeX-AT32F415-1K.FLM")
-                }
-                Substitute::At415Large => {
-                    include_bytes!("../../../desktop/assets/page-debug/ProbeX-AT32F415-2K.FLM")
-                }
-                Substitute::Ftfa => {
-                    include_bytes!("../../../desktop/assets/page-debug/ProbeX-KL25-128.FLM")
-                }
+                Substitute::SlibPage | Substitute::Ftfa => page_asset(&algorithm.name)?,
                 Substitute::Sector => sector_asset(&algorithm.name)?,
                 Substitute::F0Small => {
                     include_bytes!("../../../desktop/assets/stm32f0-debug/ProbeX-STM32F0-1K.FLM")

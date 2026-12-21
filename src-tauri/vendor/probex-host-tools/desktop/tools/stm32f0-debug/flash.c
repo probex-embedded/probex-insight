@@ -13,20 +13,25 @@ enum {
     INVALID = 1, TIMEOUT = 2, COMMAND_ERROR = 3, PROTECTED = 4,
 };
 
+#ifndef PRESERVE
+#define PRESERVE 0u
+#endif
+#define MODE (F(CR) & PRESERVE)
+
 static uint32_t ready(void)
 {
-#ifdef AT32F415
-    /* AT32F415 RM 5.7. Require HICK, no prefetch, sLib, boot extension,
+#ifdef AT32_PAGE
+    /* AT32 main Flash. Require HICK, no prefetch, sLib, boot extension,
      * read/write protection or hardware watchdog. */
     if ((REG(0xe000ed00) & 0xff0ffff0u) != 0x410fc240 ||
-        (REG(0xe0042000) >> 16) != 0x7003 ||
-        (REG(0x40021000) & 3) != 3 || F(CR) != LOCK || F(SR) != 0 ||
-        (F(0) & 0x30) || (F(0x74) & 13))
+        (REG(0x40021014) & 3) || (REG(0x4002101c) & (1u << 11)) ||
+        (REG(0x40021000) & 3) != 3 || (F(CR) & ~PRESERVE) != LOCK || F(SR) != 0 ||
+        (F(0) & 0xf0) || (F(0x74) & 13))
         return INVALID;
     return (F(OBR) & 0x04000007) == 4 && F(WRPR) == UINT32_MAX ? 0 : PROTECTED;
 #else
     if ((REG(0xe000ed00) & 0xff0ffff0u) != 0x410cc200 ||
-        (REG(0x40021000) & 3) != 3 || F(CR) != LOCK || F(SR) != 0)
+        (REG(0x40021000) & 3) != 3 || (F(CR) & ~PRESERVE) != LOCK || F(SR) != 0)
         return INVALID;
     /* Reject hardware watchdog mode, option errors and both RDP levels. */
     return (F(OBR) & 0x107) == 0x100 ? 0 : PROTECTED;
@@ -51,10 +56,12 @@ static uint32_t check(uint32_t address, uint32_t size)
     uint32_t status = ready();
     if (status)
         return status;
-#ifdef AT32F415
-    uint32_t total = (REG(0x1ffff7e0) & 0xffff) << 10;
-    if (total != FLASH_SIZE && !(SECTOR == 1024 && total == 65536))
+#ifdef AT32_PAGE
+    uint32_t pid = REG(0xe0042000);
+    uint32_t kib = REG(0x1ffff7e0) & 0xffff;
+    if (!AT32_PAGE)
         return INVALID;
+    uint32_t total = kib << 10;
 #else
     uint32_t total = (REG(0x1ffff7cc) & 0xffff) << 10;
 #endif
@@ -79,7 +86,7 @@ static uint32_t unlock(void)
 {
     F(KEYR) = 0x45670123;
     F(KEYR) = 0xcdef89ab;
-    return F(CR) == 0 ? 0 : COMMAND_ERROR;
+    return (F(CR) & ~PRESERVE) == 0 ? 0 : COMMAND_ERROR;
 }
 
 static uint32_t result(void)
@@ -102,8 +109,8 @@ static uint32_t finish(uint32_t status)
     /* Do not issue commands against a still busy controller. The host
      * quarantines this transaction and keeps the original sectors. */
     if (!(F(SR) & BUSY)) {
-        F(CR) = 0;
-        F(CR) = LOCK;
+        F(CR) = MODE;
+        F(CR) = MODE | LOCK;
     }
     return status;
 }
@@ -113,9 +120,9 @@ uint32_t EraseSector(uint32_t address)
     uint32_t status = ProbeXCheckRange(address, SECTOR);
     if (status || (status = unlock()))
         return status;
-    F(CR) = PER;
+    F(CR) = MODE | PER;
     F(AR) = address;
-    F(CR) = PER | START;
+    F(CR) = MODE | PER | START;
     return finish(result());
 }
 
@@ -126,7 +133,7 @@ uint32_t ProgramPage(uint32_t address, uint32_t size, const uint16_t *data)
     uint32_t status = check(address, size);
     if (status || (status = unlock()))
         return status;
-    F(CR) = PG;
+    F(CR) = MODE | PG;
     for (uint32_t i = 0; !status && i < CHUNK / 2; ++i) {
         if (data[i] != UINT16_MAX) {
             ((volatile uint16_t *)(uintptr_t)address)[i] = data[i];

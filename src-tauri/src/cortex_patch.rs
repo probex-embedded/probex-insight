@@ -184,6 +184,29 @@ pub fn execute(arm: &mut Arm<'_>, request: Request) -> Result<(), String> {
 #[path = "flm_audit.rs"]
 mod flm_audit;
 #[cfg(test)]
+pub(crate) fn page_admissions() -> std::collections::BTreeMap<&'static str, (&'static str, u16)> {
+    include_str!("../vendor/probex-host-tools/desktop/tools/page-debug-review.tsv")
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let name = fields.next().unwrap();
+            let driver = fields.next().unwrap();
+            (driver != "-").then(|| {
+                (
+                    name,
+                    (
+                        driver,
+                        u16::from_str_radix(fields.next().unwrap().strip_prefix("0x").unwrap(), 16)
+                            .unwrap(),
+                    ),
+                )
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use probex_cortex::programmer;
@@ -224,11 +247,17 @@ mod tests {
     fn reviewed_executables_are_shared_across_the_catalog() {
         let catalog = probex_cortex::catalog::Catalog::bundled_shared();
         let mut counts = std::collections::BTreeMap::new();
+        let pages = page_admissions();
+        let mut pending = pages.clone();
         for device in &catalog.devices {
             for bank in &device.banks {
                 let Some(target) = DebugTarget::resolve(&catalog, device, bank) else {
                     continue;
                 };
+                if let Some((_, part)) = pending.remove(device.name.as_str()) {
+                    assert_eq!(target.part(), part);
+                }
+
                 let loader = target.loader();
                 assert_eq!(loader.flash.size, bank.size.unwrap());
                 assert!(target.accepts_loader(loader));
@@ -242,8 +271,16 @@ mod tests {
                 assert!(!target.accepts_loader(&changed));
             }
         }
-        assert_eq!(counts.len(), 18);
-        assert_eq!(counts.values().sum::<usize>(), 1026);
+        assert!(pending.is_empty(), "{pending:?}");
+        assert_eq!(
+            counts.len(),
+            15 + pages
+                .values()
+                .map(|v| v.0)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        );
+        assert_eq!(counts.values().sum::<usize>(), 1012 + pages.len());
     }
     #[test]
     fn audit_debug_loaders() {
@@ -252,6 +289,7 @@ mod tests {
         let mut devices = 0;
         let mut gd_groups = [0; 3];
         let mut at32 = 0;
+        let pages = page_admissions();
         let mut unique = std::collections::BTreeSet::new();
         for d in &catalog.devices {
             if d.name.starts_with("AT32") {
@@ -264,7 +302,7 @@ mod tests {
                 assert_eq!(Some(l.flash.size), bank.size, "{}", d.name);
                 assert_eq!(
                     descriptor(&catalog, d, bank).is_some(),
-                    d.name.starts_with("AT32F415") && d.name != "AT32F415R8T7-7",
+                    pages.contains_key(d.name.as_str()),
                     "{}",
                     d.name
                 );
