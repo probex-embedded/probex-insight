@@ -22,6 +22,8 @@ use super::{
     Range,
 };
 
+#[path = "debug_patch.rs"]
+mod debug_patch;
 #[path = "batch.rs"]
 pub mod batch;
 #[path = "dfp_flash.rs"]
@@ -421,6 +423,8 @@ pub struct FlashPlan {
     layout: Layout,
     sectors: Vec<Range>,
     stm32f1_device_id: Option<u16>,
+    debug_flm_part: Option<u16>,
+    debug_f0: bool,
 }
 
 pub fn plan(
@@ -477,6 +481,8 @@ pub fn plan(
         layout,
         sectors: sectors.into_values().collect(),
         stm32f1_device_id: bank.stm32f1_device_id(),
+        debug_flm_part: bank.debug_flm_part(),
+        debug_f0: bank.is_bundled_stm32f0(),
     })
 }
 
@@ -1884,6 +1890,18 @@ impl<'a> Arm<'a> {
         args: [u32; 3],
         ms: u32,
     ) -> Result<u32, String> {
+        self.call_entry(loader, layout, entry, args, ms, None)
+    }
+
+    fn call_entry(
+        &mut self,
+        loader: &Loader,
+        layout: &Layout,
+        entry: u32,
+        args: [u32; 3],
+        ms: u32,
+        reset: Option<&std::cell::Cell<bool>>,
+    ) -> Result<u32, String> {
         let code = layout.code + 4;
         self.write(DFSR, &0x1fu32.to_le_bytes())?;
         self.regs(&[
@@ -1902,13 +1920,25 @@ impl<'a> Arm<'a> {
             Reg::Write(16, 0x0100_0000),
             Reg::Write(15, code + entry),
         ])?;
-        self.wire
+        let resumed = self.wire
             .arm_core_resume(self.clock, self.ap)
             .map_err(error)?;
         let until = Instant::now() + Duration::from_millis(u64::from(ms.clamp(50, 120_000)));
+        if let Some(flag) = reset.filter(|_| resumed.reset_sticky) {
+            flag.set(true);
+            return Err("Reset on debug FLM resume".into());
+        }
         loop {
             let dhcsr = self.word(DHCSR)?;
+            if let Some(flag) = reset.filter(|_| dhcsr & (1 << 25) != 0) {
+                flag.set(true);
+                return Err("Reset during debug FLM call".into());
+            }
             if dhcsr & (1 << 19) != 0 {
+                if reset.is_some() {
+                    // Recovery owns the halt receipt, including its reset flag.
+                    return Err("Lockup during debug FLM".into());
+                }
                 let context = self
                     .halt()
                     .and_then(|()| self.regs(&[Reg::Read(15), Reg::Read(16), Reg::Read(17)]));

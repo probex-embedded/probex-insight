@@ -6,6 +6,7 @@ type Planner = {
   arm_context_plan(): number;
   thumb_access(): number;
   thumb_step(): number;
+  cortex_probe(): number;
   cortex_pages(): number;
   output(): number;
 };
@@ -16,7 +17,7 @@ async function load() {
   const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
   return instance.exports as unknown as Planner;
 }
-export async function webStepPlan<T>(op: 'arm_context_plan' | 'hpm_step' | 'thumb_access' | 'thumb_step' | 'cortex_pages', input: unknown): Promise<T | null> {
+export async function webStepPlan<T>(op: 'arm_context_plan' | 'hpm_step' | 'thumb_access' | 'thumb_step' | 'cortex_probe' | 'cortex_pages', input: unknown): Promise<T | null> {
   try {
     const wasm = await (modulePromise ??= load());
     const request = new TextEncoder().encode(JSON.stringify(input));

@@ -36,7 +36,10 @@ async function program(c: Client, task: () => Promise<void>) {
     if (desktop) await c.programming(true, true);
     try { return await task(); }
     catch (err) {
-      if (err instanceof FlashCommitUnknown) uncertain.add(c);
+      if (err instanceof FlashCommitUnknown) {
+        uncertain.add(c);
+        useDebugStore.getState().setStatus('uncertain');
+      }
       throw err;
     } finally { if (desktop) await c.programming(false); }
   }
@@ -74,7 +77,10 @@ export function gdbPointPolicy(client: Client, mode: 'Auto' | 'SW' | 'HW') {
   const key = journalKey(client);
   if (!key || localStorage.getItem(key)) throw Error('Flash breakpoint recovery required or missing probe serial');
   const cortex = cortexPointProfile(client.targetId);
-  return cortex ? { mode, key, cortex } : { mode, key };
+  if (!cortex) return { mode, key };
+  // The server resolves geometry independently from its bundled catalog.
+  const { part, pages, device } = cortex;
+  return { mode, key, cortex: device ? { part, pages, device } : { part, pages } };
 }
 
 export async function recoverFlashRun(c: Client, serial: string) {

@@ -276,6 +276,7 @@ r +$OK#9a",
 }
 
 struct ArmReplayTarget {
+    wire: Option<Mutex<Box<dyn crate::cortex_bridge::ArmExchange>>>,
     cortex: Option<cortex_points::Options>,
     events: Mutex<Vec<&'static str>>,
     fail_go: AtomicBool,
@@ -298,6 +299,7 @@ impl Default for ArmReplayTarget {
             fail_go: AtomicBool::new(false),
             regs: Mutex::new(regs),
             cortex: None,
+            wire: None,
             running: AtomicBool::new(false),
             memory: Mutex::new((0xe000_ed00..).zip(0x410f_c241u32.to_le_bytes()).collect()),
             faults: Default::default(),
@@ -351,7 +353,7 @@ impl Target for ArmReplayTarget {
             jtag: false,
             epoch: 1,
             dwt_v2: false,
-            ap: 3,
+            ap: if self.wire.is_some() { 0 } else { 3 },
             clock_hz: 1_000_000,
         })
     }
@@ -364,6 +366,11 @@ impl Target for ArmReplayTarget {
         _: u64,
     ) -> Result<Vec<u8>, String> {
         assert_eq!((tunnel, aux), (3, 0));
+        if let Some(wire) = &self.wire {
+            let result = wire.lock().unwrap().exchange(tunnel, op, body, 1500)?;
+            assert_eq!(result.status, 0);
+            return Ok(result.body);
+        }
         match op {
             0x0b => {
                 assert_eq!(
@@ -938,6 +945,7 @@ async fn live_arm_gnu_gdb() {
     let target = ArmReplayTarget {
         cortex: Some(cortex_points::Options {
             profile: cortex_points::Profile {
+                device: None,
                 part: 0x52840,
                 pages: 256,
             },
@@ -1103,6 +1111,7 @@ async fn cortex_flash_rsp_uses_saved_thumb2_and_recovers_on_detach() {
         let target = ArmReplayTarget {
             cortex: Some(cortex_points::Options {
                 profile: cortex_points::Profile {
+                    device: None,
                     part: 0x52840,
                     pages: 256,
                 },
@@ -1303,5 +1312,104 @@ async fn arm_context_monitor_samples_mem_ap_and_predicate_without_writes() {
             assert!(report["vpr"].is_null());
         }
         assert_eq!(*target.regs.lock().unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
+    for (name, part) in [
+        ("STM32F103C8", 0x410),
+        ("GD32F130C8", 0x2410),
+        ("GD32E230C8", 0x3410),
+        ("STM32F030C8", 0x440),
+        ("GD32F103ZG", 0x1430),
+    ] {
+        let dual = part == 0x1430;
+        for fail in [false, true] {
+            let path = std::env::temp_dir().join(format!(
+                "probex-flm-{name}-{}-{fail}.json",
+                std::process::id()
+            ));
+            let target = ArmReplayTarget {
+                cortex: Some(cortex_points::Options {
+                    profile: cortex_points::Profile {
+                        device: Some(name.into()),
+                        part,
+                        pages: if dual { 512 } else { 64 },
+                    },
+                    software: true,
+                    path: path.clone(),
+                }),
+                wire: Some(Mutex::new(
+                    crate::cortex_engine::tests::mock_hil::flash_patch_wire(fail, name),
+                )),
+                ..Default::default()
+            };
+            let mut ctx = GdbSessionContext::default();
+            for (cmd, expected) in [
+                ("Z0,0,2", "E0E"),
+                (if dual { "Z0,8100000,2" } else { "Z0,8010000,2" }, "E0E"),
+                (if dual { "Z0,807fffc,2" } else { "Z0,8000004,2" }, "OK"),
+                (if dual { "Z0,8080ffc,2" } else { "Z0,8000404,2" }, "OK"),
+            ] {
+                assert_eq!(
+                    handle_gdb_command(cmd, cmd.as_bytes(), &target, &mut ctx).await,
+                    expected
+                );
+            }
+            let result = ctx.cortex.update(&target, false).await;
+            if fail {
+                assert!(result.is_err());
+                assert!(ctx.cortex.uncertain);
+                assert_eq!(
+                    handle_gdb_command("c", b"c", &target, &mut ctx).await,
+                    "E01"
+                );
+                assert!(ctx.cortex.update(&target, true).await.is_err());
+                let pending = path.with_extension("pending");
+                assert!(pending.exists());
+                if dual {
+                    assert_eq!(target.read_memory(0x0807fffc, 2).await.unwrap(), [0, 190]);
+                    let backup: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
+                    for (addr, n) in [(0x0807f800u32, 2048), (0x08080000, 4096)] {
+                        assert_eq!(
+                            backup["journal"]["original"][addr.to_string()]
+                                .as_array()
+                                .unwrap()
+                                .len(),
+                            n
+                        );
+                    }
+                }
+                std::fs::remove_file(pending).unwrap();
+            } else {
+                result.unwrap();
+                assert!(path.exists());
+                for a in if dual {
+                    [0x0807fffc, 0x08080ffc]
+                } else {
+                    [0x08000004, 0x08000404]
+                } {
+                    assert_eq!(target.read_memory(a, 2).await.unwrap(), [0, 190]);
+                    assert_eq!(ctx.cortex.original(a), Some(0x101));
+                    let mut bytes = [0, 190];
+                    ctx.cortex.overlay(a, &mut bytes);
+                    assert_eq!(bytes, [1, 1]);
+                }
+                ctx.cortex.update(&target, true).await.unwrap();
+                assert!(!path.exists());
+                if dual {
+                    assert_eq!(
+                        target.read_memory(0x0807f800, 6144).await.unwrap(),
+                        vec![1; 6144]
+                    );
+                }
+                assert_eq!(
+                    target.read_memory(0x08000000, 2048).await.unwrap(),
+                    vec![1; 2048]
+                );
+            }
+        }
     }
 }

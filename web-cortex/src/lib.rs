@@ -6,8 +6,13 @@
 mod cortex_bridge;
 #[path = "../../src-tauri/src/cortex_core.rs"]
 mod cortex_core;
+#[allow(dead_code)]
+#[path = "../../src-tauri/src/cortex_flash.rs"]
+mod cortex_flash;
 #[path = "../../src-tauri/src/cortex_lifecycle.rs"]
 mod cortex_lifecycle;
+#[path = "../../src-tauri/src/cortex_patch.rs"]
+mod cortex_patch;
 #[path = "../../src-tauri/src/cortex_program.rs"]
 mod cortex_program;
 
@@ -186,4 +191,34 @@ pub extern "C" fn lifecycle() {
             })
         });
     emit(&json!({"complete":true,"value":result.as_ref().ok(),"error":result.as_ref().err()}));
+}
+
+#[no_mangle]
+pub extern "C" fn patch() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Input {
+        clock_hz: u32,
+        jtag: bool,
+        patch: cortex_patch::Request,
+    }
+    let result = serde_json::from_slice::<Input>(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(|req| {
+            use probex_cortex::programmer::{Arm, ArmLink};
+            let link = if req.jtag {
+                ArmLink::Jtag { bypass_ir_bits: 0 }
+            } else {
+                ArmLink::Swd
+            };
+            let mut arm = Arm::from_wire(
+                Box::new(cortex_bridge::CortexWireBridge::new(WebUsb)),
+                req.clock_hz,
+                link,
+                0,
+                None,
+            );
+            cortex_patch::execute(&mut arm, req.patch)
+        });
+    emit(&json!({"complete":true,"value":0,"error":result.err()}));
 }

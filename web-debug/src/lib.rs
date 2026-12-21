@@ -197,6 +197,21 @@ struct FlashInput {
     restore: bool,
 }
 #[no_mangle]
+pub extern "C" fn cortex_probe() -> usize {
+    SESSION.with_borrow_mut(|s| {
+        let Ok(input) = serde_json::from_slice::<cortex_flash::ProbeInput>(&s.input) else {
+            return 0;
+        };
+        s.output = serde_json::to_vec(&cortex_flash::probe_step(
+            input.part,
+            input.pages,
+            &input.values,
+        ))
+        .unwrap_or_default();
+        s.output.len()
+    })
+}
+#[no_mangle]
 pub extern "C" fn cortex_pages() -> usize {
     SESSION.with_borrow_mut(|s| {
         let Ok(req) = serde_json::from_slice::<FlashInput>(&s.input) else {

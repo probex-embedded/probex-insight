@@ -50,13 +50,13 @@ async function start(module: WebAssembly.Module, request?: Extract<WorkerCommand
     },
   }});
   const wasm = instance.exports as unknown as {
-    memory: WebAssembly.Memory; reserve_input(n: number): number; program(): void; lifecycle(): void; catalog(): void;
+    memory: WebAssembly.Memory; reserve_input(n: number): number; program(): void; patch(): void; lifecycle(): void; catalog(): void;
   };
   memory = wasm.memory;
   if (!request) return wasm.catalog();
   const input = new TextEncoder().encode(JSON.stringify(request));
   bytes(wasm.reserve_input(input.length), input.length).set(input);
-  await jsp.promising('action' in request ? wasm.lifecycle : wasm.program)();
+  await jsp.promising('patch' in request ? wasm.patch : 'action' in request ? wasm.lifecycle : wasm.program)();
 }
 
 self.onmessage = ({data}: MessageEvent<WorkerCommand>) => {

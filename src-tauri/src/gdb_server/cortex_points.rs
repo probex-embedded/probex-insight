@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use super::{arm_read_u32, arm_write_u32, Point, Target};
-use crate::cortex_flash::{identity, Journal, Pages, CHECKS, CONFIG, PAGE, READY};
+use crate::cortex_flash::{identity, Journal, Pages, CONFIG, PAGE, READY};
+use crate::cortex_flash::{nvmc_profile, probe_step, sector, sector_at, STM_BASE};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, io::Write, path::PathBuf};
 
@@ -9,6 +10,19 @@ use std::{collections::BTreeSet, fs, io::Write, path::PathBuf};
 pub(crate) struct Profile {
     pub part: u32,
     pub pages: u32,
+    pub device: Option<String>,
+}
+impl Profile {
+    pub fn valid(&self) -> bool {
+        match &self.device {
+            Some(device) => crate::cortex_patch::binding(device) == Ok((self.part, self.pages)),
+            None => nvmc_profile(self.part, self.pages),
+        }
+    }
+    pub fn contains(&self, addr: u32) -> bool {
+        let start = if self.device.is_some() { STM_BASE } else { 0 };
+        addr >= start && addr - start < sector(self.part) * self.pages && addr & 1 == 0
+    }
 }
 pub(super) struct Options {
     pub profile: Profile,
@@ -18,6 +32,7 @@ pub(super) struct Options {
 #[derive(Default)]
 pub(super) struct Session {
     pub points: BTreeSet<Point>,
+    pub uncertain: bool,
     run: Option<(Journal, Pages)>,
 }
 
@@ -32,18 +47,19 @@ fn backup(journal: &Journal) -> Vec<u8> {
 }
 async fn checks(usb: &impl Target) -> Result<[u32; 11], String> {
     let mut values = [0; 11];
-    // Do not touch vendor MMIO until the live CPU matches the backend.
-    values[0] = arm_read_u32(usb, CHECKS[0]).await?;
-    crate::cortex_flash::require_m4(values[0])?;
-    for (addr, value) in CHECKS.into_iter().zip(&mut values).skip(1) {
-        *value = arm_read_u32(usb, addr).await?;
-    }
-    let id = identity(values)?;
     let profile = &usb.cortex_options().ok_or("Missing Flash profile")?.profile;
-    if id[0] != profile.part || id[2] != profile.pages {
-        return Err("Wrong nRF52 target".into());
+    let mut n = 0;
+    loop {
+        let step = probe_step(profile.part, profile.pages, &values[..n])
+            .ok_or("Wrong or busy Cortex Flash target")?;
+        if step.identity.is_some() {
+            return Ok(values);
+        }
+        for address in step.reads {
+            values[n] = arm_read_u32(usb, address).await?;
+            n += 1;
+        }
     }
-    Ok(values)
 }
 async fn ready(usb: &impl Target) -> Result<(), String> {
     for _ in 0..512 {
@@ -83,17 +99,19 @@ impl Session {
     pub fn original(&self, pc: u32) -> Option<u16> {
         let (j, _) = self.run.as_ref()?;
         j.addresses.binary_search(&pc).ok()?;
-        let data = &j.original[&(pc / PAGE * PAGE)];
-        let i = (pc % PAGE) as usize;
+        let unit = sector_at(j.identity[0], pc);
+        let data = &j.original[&(pc / unit * unit)];
+        let i = (pc % unit) as usize;
         Some(u16::from_le_bytes([data[i], data[i + 1]]))
     }
     pub fn overlay(&self, addr: u32, bytes: &mut [u8]) {
         if let Some((j, _)) = &self.run {
             for &a in &j.addresses {
+                let unit = sector_at(j.identity[0], a);
                 for i in 0..2 {
                     if let Some(b) = bytes.get_mut((a + i).wrapping_sub(addr) as usize) {
                         if *b == [0, 0xbe][i as usize] {
-                            *b = j.original[&(a / PAGE * PAGE)][((a + i) % PAGE) as usize]
+                            *b = j.original[&(a / unit * unit)][((a + i) % unit) as usize]
                         }
                     }
                 }
@@ -109,7 +127,7 @@ impl Session {
                 return Err("Flash backup or device changed".into());
             }
             for (&base, page) in patched {
-                if usb.read_memory(base, PAGE as usize).await? != *page {
+                if usb.read_memory(base, page.len()).await? != *page {
                     return Err("Patched page changed".into());
                 }
             }
@@ -117,22 +135,36 @@ impl Session {
         Ok(())
     }
     pub async fn update(&mut self, usb: &impl Target, restore: bool) -> Result<(), String> {
+        if self.uncertain {
+            return Err("Unconfirmed debug FLM context".into());
+        }
         if restore != self.active() || self.points.is_empty() {
             return Ok(());
         }
         let options = usb.cortex_options().ok_or("Missing Cortex policy")?;
-        let state = checks(usb).await?;
+        if !options.profile.valid() {
+            return Err("Invalid profile".into());
+        }
+        let unit = sector(options.profile.part);
+        let mut state = checks(usb).await?;
+        // S_RETIRE_ST may describe application execution before the first
+        // halt sample. A new retirement after this point invalidates it.
+        state[1] &= !(1 << 24);
         let mut live = Pages::new();
         let addresses: Vec<_> = self.points.iter().map(|p| p.1).collect();
         for base in addresses
             .iter()
-            .map(|a| a / PAGE * PAGE)
+            .map(|&a| {
+                let n = sector_at(options.profile.part, a);
+                a / n * n
+            })
             .collect::<BTreeSet<_>>()
         {
-            if base >= PAGE * state[8] {
+            if !options.profile.contains(base) {
                 return Err("Outside code Flash".into());
             }
-            live.insert(base, usb.read_memory(base, PAGE as usize).await?);
+            let unit = sector_at(options.profile.part, base);
+            live.insert(base, usb.read_memory(base, unit as usize).await?);
         }
         let journal = match &self.run {
             Some((j, _)) => j.clone(),
@@ -143,6 +175,20 @@ impl Session {
             },
         };
         let plan = journal.plan(state, &live, restore)?;
+        if let Some(device) = &options.profile.device {
+            if !plan.flm.is_empty() {
+                debug_patch(
+                    usb,
+                    crate::cortex_patch::Request {
+                        device: device.clone(),
+                        journal: journal.clone(),
+                        restore,
+                        preflight: true,
+                    },
+                )
+                .await?;
+            }
+        }
         let data = backup(&journal);
         let path = &options.path;
         if !restore {
@@ -155,26 +201,52 @@ impl Session {
         if fs::read(path).map_err(io)? != data {
             return Err("Backup changed".into());
         }
-        for (&base, ops) in &plan.actions {
-            if checks(usb).await? != state
-                || usb.read_memory(base, PAGE as usize).await? != live[&base]
-                || fs::read(path).map_err(io)? != data
-            {
-                return Err("Flash target changed".into());
-            }
-            if let Err(e) = write(usb, ops).await {
-                if ready(usb).await.is_ok() {
-                    write(usb, &[(CONFIG, 0)]).await?
+        if let Some(device) = &options.profile.device {
+            if !plan.flm.is_empty() {
+                let pending = path.with_extension("pending");
+                if pending.try_exists().map_err(io)? {
+                    return Err("Interrupted debug FLM".into());
                 }
-                return Err(e);
+                fs::rename(path, &pending).map_err(io)?;
+                self.uncertain = true;
+                debug_patch(
+                    usb,
+                    crate::cortex_patch::Request {
+                        device: device.clone(),
+                        journal: journal.clone(),
+                        preflight: false,
+                        restore,
+                    },
+                )
+                .await?;
+                if fs::read(&pending).map_err(io)? != data || path.try_exists().map_err(io)? {
+                    return Err("FLM backup changed".into());
+                }
+                fs::rename(&pending, path).map_err(io)?;
+                self.uncertain = false;
             }
-            let expected = if restore {
-                &journal.original
-            } else {
-                &plan.patched
-            };
-            if usb.read_memory(base, PAGE as usize).await? != expected[&base] {
-                return Err("NVMC verification failed".into());
+        } else {
+            for (&base, ops) in &plan.actions {
+                if checks(usb).await? != state
+                    || usb.read_memory(base, unit as usize).await? != live[&base]
+                    || fs::read(path).map_err(io)? != data
+                {
+                    return Err("Flash target changed".into());
+                }
+                if let Err(e) = write(usb, ops).await {
+                    if ready(usb).await.is_ok() {
+                        write(usb, &[(CONFIG, 0)]).await?
+                    }
+                    return Err(e);
+                }
+                let expected = if restore {
+                    &journal.original
+                } else {
+                    &plan.patched
+                };
+                if usb.read_memory(base, unit as usize).await? != expected[&base] {
+                    return Err("NVMC verification failed".into());
+                }
             }
         }
         if checks(usb).await? != state {
@@ -185,7 +257,7 @@ impl Session {
         } else {
             &plan.patched
         } {
-            if usb.read_memory(base, PAGE as usize).await? != *page {
+            if usb.read_memory(base, page.len()).await? != *page {
                 return Err("Flash page changed during transaction".into());
             }
         }
@@ -198,4 +270,67 @@ impl Session {
         }
         Ok(())
     }
+}
+
+// Keep the synchronous FLM runner off the RSP task. Each frame is
+// acknowledged by the same live target before the next one is issued.
+async fn debug_patch(
+    usb: &impl Target,
+    request: crate::cortex_patch::Request,
+) -> Result<(), String> {
+    use crate::cortex_bridge::{ArmExchange, CortexWireBridge, ExchangeReply, FrameRequest};
+    use probex_cortex::programmer::{Arm, ArmLink};
+    struct Bridge(tokio::sync::mpsc::UnboundedSender<FrameRequest>);
+    impl ArmExchange for Bridge {
+        fn exchange(
+            &mut self,
+            tunnel: u8,
+            opcode: u8,
+            body: &[u8],
+            timeout_ms: u64,
+        ) -> Result<ExchangeReply, String> {
+            let (reply, rx) = std::sync::mpsc::sync_channel(1);
+            self.0
+                .send(FrameRequest {
+                    tunnel,
+                    opcode,
+                    body: body.to_vec(),
+                    timeout_ms,
+                    reply,
+                })
+                .map_err(|_| "Lost RSP owner")?;
+            rx.recv().map_err(|_| "Lost RSP frame")?
+        }
+    }
+    let cfg = usb
+        .arm_config()
+        .filter(|a| a.ap == 0)
+        .ok_or("Missing AP0")?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::task::spawn_blocking(move || {
+        let link = if cfg.jtag {
+            ArmLink::Jtag { bypass_ir_bits: 0 }
+        } else {
+            ArmLink::Swd
+        };
+        let mut arm = Arm::from_wire(
+            Box::new(CortexWireBridge::new(Bridge(tx))),
+            cfg.clock_hz,
+            link,
+            0,
+            None,
+        );
+        crate::cortex_patch::execute(&mut arm, request)
+    });
+    while let Some(frame) = rx.recv().await {
+        if !usb.current().await || usb.arm_config() != Some(cfg) {
+            return Err("Lost GDB debug session".into());
+        }
+        let result = usb.patch_exchange(&frame).await;
+        frame
+            .reply
+            .send(result)
+            .map_err(|_| "Closed debug loader")?;
+    }
+    task.await.map_err(|e| e.to_string())?
 }

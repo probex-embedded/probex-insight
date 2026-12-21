@@ -48,7 +48,7 @@ pub(crate) fn journal_path(app: &AppHandle, key: &str) -> Result<PathBuf, String
         .map_err(|e| e.to_string())?
     {
         return Err(format!(
-            "Interrupted GDB XPI operation. Verify target and NOR before recovery. Backup: {}",
+            "Interrupted GDB Flash operation. Verify target and Flash before recovery. Backup: {}",
             path.with_extension("pending").display()
         ));
     }

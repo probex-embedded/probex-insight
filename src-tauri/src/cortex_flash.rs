@@ -1,15 +1,135 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! Halted-core nRF52 NVMC. Generate the same page transactions for RSP and WASM.
-//! No loader, reset, UICR, mass erase or user-supplied programming addresses.
+//! Journal and whole-sector planning shared by RSP, Desktop and WebAssembly.
+//! Only NVMC emits raw writes. FLM sectors are bound to a catalog loader at execution.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+// The small debug WASM module deliberately has no catalog dependency.
+#[allow(dead_code)]
+#[path = "../vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs"]
+pub mod mcu;
+pub const STM_BASE: u32 = 0x0800_0000;
+fn flm_checks(id: u16) -> [u32; 11] {
+    let [code, size] = mcu::signature(id);
+    let uid = mcu::uid_base(id);
+    [
+        0xe000ed00,
+        0xe000edf0,
+        0xe000ed14,
+        0x4002200c,
+        0x40022010,
+        0x40022000,
+        code,
+        size,
+        uid,
+        uid + 4,
+        uid + 8,
+    ]
+}
+pub fn flm_probe([code, density]: [u32; 2]) -> Option<[u32; 2]> {
+    let id = mcu::identify(code, density)?;
+    flm_sector(id.into())?;
+    Some([id.into(), mcu::uid_base(id)])
+}
+#[derive(Deserialize)]
+pub struct ProbeInput {
+    pub part: u32,
+    pub pages: u32,
+    pub values: Vec<u32>,
+}
+
+#[derive(Serialize)]
+pub struct ProbeStep {
+    pub reads: Vec<u32>,
+    pub identity: Option<[u32; 5]>,
+}
+
+pub fn nvmc_profile(part: u32, pages: u32) -> bool {
+    matches!(
+        (part, pages),
+        (0x52840, 256) | (0x52833, 128) | (0x52832, 64 | 128)
+    )
+}
+
+// Authorise each batch from the previous observations. Never touch vendor
+// registers before confirming the core and halt, or UID before capacity.
+pub fn probe_step(part: u32, pages: u32, values: &[u32]) -> Option<ProbeStep> {
+    let n = values.len();
+    if n >= 2 && values[1] & 0x027f0005 != 0x30001 {
+        return None;
+    }
+    let (addresses, uid_index) = if nvmc_profile(part, pages) {
+        if n >= 1 && require_m4(values[0]).is_err()
+            || n >= 9 && (values[6] != part || values[7] != PAGE || values[8] != pages)
+        {
+            return None;
+        }
+        (CHECKS, 9)
+    } else {
+        let id = u16::try_from(part).ok()?;
+        let policy = mcu::policy(id)?;
+        let kib = pages.checked_mul(policy.regions[0].1)? / 1024;
+        if !policy.accepts(kib)
+            || n >= 1 && !policy.core.matches(values[0])
+            || n >= 8
+                && (flm_probe([values[6], values[7]])?[0] != part
+                    || values[7] & 0xffff != kib
+                    || values[2] & 0xb0000 != 0
+                    || values[3] != 0
+                    || values[4] != 128)
+        {
+            return None;
+        }
+        (flm_checks(id), 8)
+    };
+    let end = match n {
+        0 => 1,
+        1 => 2,
+        2 => uid_index,
+        n if n == uid_index => addresses.len(),
+        11 => {
+            return Some(ProbeStep {
+                reads: vec![],
+                identity: Some(identity(values.try_into().ok()?).ok()?),
+            })
+        }
+        _ => return None,
+    };
+    Some(ProbeStep {
+        reads: addresses[n..end].to_vec(),
+        identity: None,
+    })
+}
+pub fn flm_sector(id: u32) -> Option<u32> {
+    Some(mcu::policy(u16::try_from(id).ok()?)?.regions[0].1)
+}
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn sector(id: u32) -> u32 {
+    flm_sector(id).unwrap_or(PAGE)
+}
+// Profile.pages counts units of the first region for wire compatibility.
+// Actual journal entries always cover a complete physical erase sector.
+pub fn sector_at(id: u32, address: u32) -> u32 {
+    let Some(policy) = u16::try_from(id).ok().and_then(mcu::policy) else {
+        return PAGE;
+    };
+    let offset = address.saturating_sub(STM_BASE);
+    let idx = policy
+        .regions
+        .partition_point(|&(start, _)| start <= offset);
+    policy.regions[idx - 1].1
+}
+pub fn bounds(id: [u32; 5]) -> (u32, u32) {
+    if flm_sector(id[0]).is_some() {
+        (STM_BASE, STM_BASE + id[1] * 1024)
+    } else {
+        (0, id[2] * PAGE)
+    }
+}
 pub const PAGE: u32 = 4096;
 pub const CONFIG: u32 = 0x4001e504;
-#[cfg(not(target_arch = "wasm32"))]
 pub const READY: u32 = 0x4001e400;
-#[cfg(not(target_arch = "wasm32"))]
-pub const CHECKS: [u32; 11] = [
+const CHECKS: [u32; 11] = [
     0xe000ed00, 0xe000edf0, 0xe000ed14, 0x4001e540, READY, CONFIG, 0x10000100, 0x10000010,
     0x10000014, 0x10000060, 0x10000064,
 ];
@@ -23,6 +143,7 @@ pub struct Journal {
 }
 #[derive(Serialize)]
 pub struct Plan {
+    pub flm: Vec<u32>,
     pub patched: Pages,
     pub actions: BTreeMap<u32, Vec<(u32, u32)>>,
 }
@@ -34,6 +155,23 @@ pub fn require_m4(cpuid: u32) -> Result<(), String> {
 }
 pub fn identity(checks: [u32; 11]) -> Result<[u32; 5], String> {
     let [cpuid, dhcsr, ccr, icache, ready, config, part, size, count, lo, hi] = checks;
+    if !nvmc_profile(part, count) {
+        let [_, _, _, sr, cr, _, code, kib, a, b, c] = checks;
+        let id = u32::from(mcu::identify(code, kib).ok_or("Unverified MCU revision or density")?);
+        let kib = kib & 0xffff;
+        if !mcu::policy(id as u16).is_some_and(|p| p.accepts(kib))
+            || !mcu::matches_cpu(id as u16, cpuid)
+            || dhcsr & 0x027f0005 != 0x30001
+            || ccr & 0xb0000 != 0
+            || sr != 0
+            || cr != 0x80
+            || [a, b, c] == [0; 3]
+            || [a, b, c] == [u32::MAX; 3]
+        {
+            return Err("Require halted core with idle locked Flash and valid UID".into());
+        }
+        return Ok([id, kib, a, b, c]);
+    }
     require_m4(cpuid)?;
     if dhcsr & 0x027f0005 != 0x30001
         || ccr & 0xb0000 != 0
@@ -43,14 +181,7 @@ pub fn identity(checks: [u32; 11]) -> Result<[u32; 5], String> {
     {
         return Err("Require halted nRF52 with caches disabled and idle NVMC".into());
     }
-    if size != PAGE
-        || !matches!(
-            (part, count),
-            (0x52840, 256) | (0x52833, 128) | (0x52832, 64 | 128)
-        )
-        || [lo, hi] == [0; 2]
-        || [lo, hi] == [u32::MAX; 2]
-    {
+    if size != PAGE || [lo, hi] == [0; 2] || [lo, hi] == [u32::MAX; 2] {
         return Err("Unsupported nRF52 identity or page geometry".into());
     }
     Ok([part, size, count, lo, hi])
@@ -63,22 +194,25 @@ impl Journal {
         {
             return Err("Wrong device or incomplete Flash backup".into());
         }
+        let (start, limit) = bounds(self.identity);
         let mut patched = Pages::new();
         let mut end = 0;
         for &addr in &self.addresses {
-            let base = addr / PAGE * PAGE;
+            let page = sector_at(self.identity[0], addr);
+            let base = addr / page * page;
             let off = (addr - base) as usize;
             let bytes = self.original.get(&base).ok_or("Missing original page")?;
-            if addr >= PAGE * self.identity[2]
+            if addr < start
+                || addr >= limit
                 || addr & 1 != 0
                 || addr < end
-                || bytes.len() != PAGE as usize
+                || bytes.len() != page as usize
             {
                 return Err("Invalid or overlapping Thumb breakpoint".into());
             }
             let h = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
             end = addr + if h >= 0xe800 { 4 } else { 2 };
-            if h & 0xff00 == 0xbe00 || h == 0xffff || end > base + PAGE {
+            if h & 0xff00 == 0xbe00 || h == 0xffff || end > base + page {
                 return Err("Existing BKPT, erased or page-straddling instruction".into());
             }
             patched.entry(base).or_insert_with(|| bytes.clone())[off..off + 2]
@@ -88,6 +222,7 @@ impl Journal {
             return Err("Unreferenced Flash page".into());
         }
         let mut actions = BTreeMap::new();
+        let mut flm = Vec::new();
         for (&base, after) in &patched {
             let before = &self.original[&base];
             let current = live.get(&base).ok_or("Missing live page")?;
@@ -100,6 +235,11 @@ impl Journal {
                 ));
             }
             let image = if restore { before } else { after };
+            if start == STM_BASE {
+                // FLM consumes complete sector images, never an MMIO write list.
+                flm.push(base);
+                continue;
+            }
             let mut ops = vec![(CONFIG, 2), (0x4001e508, base), (CONFIG, 0), (CONFIG, 1)];
             for (i, word) in image.as_chunks::<4>().0.iter().enumerate() {
                 let value = u32::from_le_bytes(*word);
@@ -110,13 +250,133 @@ impl Journal {
             ops.push((CONFIG, 0));
             actions.insert(base, ops);
         }
-        Ok(Plan { patched, actions })
+        Ok(Plan {
+            patched,
+            actions,
+            flm,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn probe_rejects_incomplete_or_unsafe_prefixes_before_vendor_reads() {
+        let part = u32::from(mcu::GD_E23);
+        let mut data = [
+            0x410cd200, 0x30001, 0, 0, 128, 0, 0x19090410, 0x80040, 1, 2, 3,
+        ];
+        for n in 0..=11 {
+            assert_eq!(
+                probe_step(part, 64, &data[..n]).is_some(),
+                matches!(n, 0 | 1 | 2 | 8 | 11)
+            );
+        }
+        for (i, bits) in [
+            (0, 0x100),
+            (1, 1 << 20),
+            (1, 1 << 25),
+            (2, 1 << 16),
+            (3, 1),
+            (4, 128),
+            (6, 1 << 16),
+            (7, 1 << 16),
+        ] {
+            data[i] ^= bits;
+            assert!(probe_step(part, 64, &data[..8]).is_none());
+            data[i] ^= bits;
+        }
+        assert!(probe_step(part + 65536, 64, &[]).is_none());
+    }
+    #[test]
+    fn both_backends_check_selected_capacity_before_uid() {
+        let nrf = [0x410fc241, 0x30001, 0, 0, 1, 0, 0x52832, PAGE, 128, 1, 2];
+        let flm = [
+            0x410cd200, 0x30001, 0, 0, 128, 0, 0x19090410, 0x80040, 1, 2, 3,
+        ];
+        for (part, pages, uid, values) in
+            [(0x52832, 128, 9, nrf), (u32::from(mcu::GD_E23), 64, 8, flm)]
+        {
+            assert!(probe_step(part, pages / 2, &values[..uid]).is_none());
+            assert!(probe_step(part, pages / 2, &values).is_none());
+            let mut n = 0;
+            loop {
+                let step = probe_step(part, pages, &values[..n]).unwrap();
+                if let Some(id) = step.identity {
+                    assert_eq!(id, identity(values).unwrap());
+                    break;
+                }
+                assert!(!step.reads.is_empty());
+                n += step.reads.len();
+            }
+            assert_eq!(n, 11);
+        }
+    }
+    #[test]
+    fn shared_debug_ids_require_matching_density_before_reading_uid() {
+        let code = 0x13030410;
+        assert_eq!(flm_probe([code, 0x80040]), Some([0x2410, 0x1ffff7ac]));
+        assert_eq!(flm_probe([code, 0x140040]), Some([0x1410, 0x1ffff7e8]));
+        assert_eq!(
+            flm_probe([0x13090414, 0x400200]),
+            Some([0x1414, 0x1ffff7e8])
+        );
+        assert_eq!(
+            flm_probe([0x10010410, 0xffff0040]),
+            Some([0x410, 0x1ffff7e8])
+        );
+        assert_eq!(
+            flm_probe([0x10010418, 0xffff0080]),
+            Some([0x418, 0x1ffff7e8])
+        );
+        assert_eq!(
+            flm_probe([0x10010418, 0x600080]),
+            Some([0x1418, 0x1ffff7e8])
+        );
+        for input in [
+            [code, 0x40010],
+            [0x13090430, 0x400400],
+            [0x13090414, 0x600400],
+            [0x10010418, 0x100080],
+            [code, 64],
+            [code, 0xffff0040],
+            [code, 0x60020],
+            [code, 0x80080],
+            [0x13090414, 0x600200],
+            [0x13090414, 0x500300],
+            [0x10010410, 0x80040],
+        ] {
+            assert_eq!(flm_probe(input), None);
+        }
+    }
+
+    #[test]
+    fn gd_mixed_erase_sizes_and_partial_restore() {
+        let boundary = STM_BASE + 0x80000;
+        let checks = [
+            0x411fc231, 0x30001, 0, 0, 128, 0, 0x13090430, 0x600400, 123, 0, 0,
+        ];
+        let original = Pages::from([(boundary - 2048, vec![1; 2048]), (boundary, vec![1; 4096])]);
+        let mut journal = Journal {
+            identity: identity(checks).unwrap(),
+            addresses: vec![boundary - 2, boundary, boundary + 4094],
+            original: original.clone(),
+        };
+        let patch = journal.plan(checks, &original, false).unwrap();
+        assert_eq!(patch.flm, [boundary - 2048, boundary]);
+        let mut mixed = patch.patched;
+        mixed.insert(boundary - 2048, vec![1; 2048]);
+        assert_eq!(journal.plan(checks, &mixed, true).unwrap().flm, [boundary]);
+        mixed.get_mut(&boundary).unwrap()[3000] ^= 1;
+        assert!(journal.plan(checks, &mixed, true).is_err());
+        journal.original.get_mut(&(boundary - 2048)).unwrap()[2047] = 0xf0;
+        assert!(journal.plan(checks, &journal.original, false).is_err());
+        journal.original = Pages::from([(boundary + 2048, vec![1; 2048])]);
+        journal.addresses = vec![boundary + 2050];
+        assert!(journal.plan(checks, &journal.original, false).is_err());
+    }
+
     #[test]
     fn cortex_flash_groups_validates_and_recovers_only_known_pages() {
         let checks = [0x410fc241, 0x30001, 0, 0, 1, 0, 0x52840, PAGE, 256, 1, 2];

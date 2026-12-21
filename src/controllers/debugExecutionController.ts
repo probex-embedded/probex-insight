@@ -35,7 +35,7 @@ import { stopLabel } from '../engine/codeNavigation';
 import { hardwareFrames } from '../engine/nativeDebug';
 import { armFrameStack, armStackLength, armUnwindContext, readArmFaultFrame } from '../engine/armFaultFrame';
 import { findArmStoreWriter } from '../engine/armStoreEvidence';
-import { cortexPointProfile, targetProfile } from '../engine/targetProfile';
+import { cortexPointProfile, inCortexCode, targetProfile } from '../engine/targetProfile';
 import { readHardwareRtosSnapshot, readPausedContexts, type HaltedTaskReader, type RtosWalkEvidence } from '../engine/hardwareRtosParser';
 import { evaluateCExpression, EvalResult } from '../engine/expressionEvaluator';
 import { resolveBreakpointSymbolAnchor } from '../engine/projectWorkspace';
@@ -1320,8 +1320,8 @@ export function toggleBreakpoint(
   const debug = useDebugStore.getState();
   const session = useSessionStore.getState();
   const chip = session.selectedChipId;
-  const armEnd = (cortexPointProfile(chip)?.pages ?? 0) * 4096;
-  const inFlash = (clean >= 0 && clean < armEnd) || findXpiBankForRange(chip, clean, clean + 2);
+  const arm = cortexPointProfile(chip);
+  const inFlash = (arm && inCortexCode(arm, clean)) || findXpiBankForRange(chip, clean, clean + 2);
   const type = debug.breakpointPolicy === 'Auto' && !inFlash ? 'HW' : debug.breakpointPolicy;
   if (type !== 'HW' && !debug.breakpoints.some(b=>matchesPoint(b,pc)||matchesPoint(b,clean))) {
     try {

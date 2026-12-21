@@ -290,7 +290,9 @@ WebUI 通过 WebAssembly、Desktop 通过 Tauri、GDB Server 通过原生 Rust �
 
 ### Cortex-M Flash 软件断点
 
-目前仅为内置的 nRF52832_xxAA、nRF52832_xxAB、nRF52833_xxAA、nRF52840_xxAA 开启。首次设置和恢复前都先检查实际 CPUID，只有 Cortex-M4 才继续读取这些器件的厂商寄存器。目标须使用 AP0、关闭指令缓存、允许正常擦写。参照 Nordic 的 [FICR](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/ficr.html) 和 [NVMC](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/nvmc.html) 寄存器说明，通过 MEM-AP 在停核期间直接操作内部代码 Flash。不会运行下载算法或使用整片擦除。未经过开发板实测，使用前应保留完整固件备份并确保供电稳定。
+内置目录中通过算法与设备审核的 393 条 FLM 记录通过现场预检后可使用经过审核的 1 KiB、2 KiB 或 4 KiB 擦除单元对应的 FLM。它们会在 RAM 中运行，并在恢复原调试现场后校验。适用范围、限制与异常恢复见 [Flash 软件断点审核](cortex-debug-flash.md)。
+
+停核直写路径为内置的 nRF52832_xxAA、nRF52832_xxAB、nRF52833_xxAA、nRF52840_xxAA 开启。首次设置和恢复前都先检查实际 CPUID，只有 Cortex-M4 才继续读取这些器件的厂商寄存器。目标须使用 AP0、关闭指令缓存、允许正常擦写。参照 Nordic 的 [FICR](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/ficr.html) 和 [NVMC](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/nvmc.html) 寄存器说明，通过 MEM-AP 在停核期间直接操作内部代码 Flash。不会运行下载算法或使用整片擦除。未经过开发板实测，使用前应保留完整固件备份并确保供电稳定。
 
 | 策略 | 工作台 | GDB Server |
 | --- | --- | --- |
@@ -300,6 +302,6 @@ WebUI 通过 WebAssembly、Desktop 通过 Tauri、GDB Server 通过原生 Rust �
 
 选择指令起始地址。对 32 位指令只替换首半字。已有 BKPT、重叠的软件断点和跨页的宽指令会被拒绝。调试器无法从孤立的半字判定它是否位于数据、向量表或另一条指令中间。不要在这些位置设置断点。
 
-继续运行前按 4 KiB 页合并补丁，先持久化整页原文、地址、芯片身份和校验和，再逐页擦除、确认空白、编程、回读。高度重复的命中可保留补丁，按保存的原指令模拟跨越。无法模拟时恢复原始页后再硬件单步。程序自身读取代码 Flash 时会看到 BKPT，固件自校验、运行时自编程和看门狗复位可能干扰调试。
+继续运行前按实际擦除扇区合并补丁（nRF52 为 4 KiB），先持久化整页原文、地址、芯片身份和校验和，再逐页擦除、确认空白、编程、回读。高度重复的命中可保留补丁，按保存的原指令模拟跨越。无法模拟时恢复原始页后再硬件单步。程序自身读取代码 Flash 时会看到 BKPT，固件自校验、运行时自编程和看门狗复位可能干扰调试。
 
 正常结束调试前应确认恢复成功。异常断开后用原探针、同一客户端配置和同一芯片选项重连。WebUI 和 Desktop 工作台分别保留本地记录，GDB Server 记录由 Desktop 接管恢复。恢复前核对器件唯一 ID、页几何、备份校验和及所有相关页面。已恢复的页面会跳过。页面只写了一部分、存在其他改动或 NVMC 状态不确定时，保留记录并停止自动恢复。此时先检查板卡和备份，切勿直接继续运行。

@@ -250,18 +250,78 @@ export function supportsSwo(chip: string, connectedArch?: string) {
   );
 }
 
-// Only the selected internal bank of a built-in, single-core nRF52 profile.
+// Selected internal code bank only. The native runner resolves the FLM again.
 const nrfCodeFlash = new Map([
   ['nRF52840_xxAA', { part: 0x52840, pages: 256 }],
   ['nRF52833_xxAA', { part: 0x52833, pages: 128 }],
   ['nRF52832_xxAA', { part: 0x52832, pages: 128 }],
   ['nRF52832_xxAB', { part: 0x52832, pages: 64 }],
 ]);
-export function cortexPointProfile(chip: string) {
+type CortexPointProfile = {
+  part: number;
+  pages: number;
+  device?: string;
+  regions?: [number, number][];
+};
+
+// Cached catalog data can predate region descriptors. Validate the entire
+// layout before using any entry to size a physical memory read.
+function validRegions(regions: [number, number][], size: number) {
+  if (!Array.isArray(regions) || regions[0]?.[0] !== 0) return false;
+  let previous = -1;
+  let unit = 1;
+  for (const entry of regions) {
+    if (!Array.isArray(entry) || entry.length !== 2) return false;
+    const [offset, next] = entry;
+    if (!Number.isInteger(offset) || offset <= previous || offset >= size || offset % unit ||
+        !Number.isInteger(next) || next < 2 || next > size || (next & (next - 1)) || offset % next)
+      return false;
+    previous = offset;
+    unit = next;
+  }
+  return size % unit === 0;
+}
+
+export function cortexSectorSize(profile: CortexPointProfile, address = 0x08000000) {
+  if (!profile.regions) return 4096;
+  let size = profile.regions[0]![1];
+  for (const [offset, unit] of profile.regions) {
+    if (address < 0x08000000 + offset) break;
+    size = unit;
+  }
+  return size;
+}
+export function inCortexCode(profile: CortexPointProfile, address: number) {
+  const start = profile.device ? 0x08000000 : 0;
+  return (
+    Number.isInteger(address) &&
+    !(address & 1) &&
+    address >= start &&
+    address + 2 <= start + profile.pages * cortexSectorSize(profile)
+  );
+}
+export function cortexPointProfile(chip: string): CortexPointProfile | undefined {
   const target = importedCortexTarget(chip);
-  if (!target || target.packId !== BUILTIN_CORTEX || target.securityState !== 'disabled' ||
-      target.device.vendor !== 'Nordic Semiconductor' || target.device.ap !== 0 ||
-      target.device.hasScript || target.flashBank?.start !== 0) return;
+  if (
+    !target ||
+    target.packId !== BUILTIN_CORTEX ||
+    target.securityState !== 'disabled' ||
+    target.device.ap !== 0 ||
+    !target.flashBank
+  )
+    return;
+  const { device, flashBank: bank } = target;
+  const patch = bank.debugPatch;
+  if (device.processor || (bank.physicalStart ?? bank.start) !== bank.start) return;
+  if (patch) {
+    if (bank.start !== 0x08000000 || !bank.size || !Number.isSafeInteger(bank.size) ||
+        !Number.isInteger(patch.part) || patch.part <= 0 || patch.part > 0xffff ||
+        !validRegions(patch.regions, bank.size)) return;
+    const pages = bank.size / patch.regions[0]![1];
+    if (Number.isInteger(pages)) return { device: device.name, part: patch.part, pages, regions: patch.regions };
+    return;
+  }
+  if (device.vendor !== 'Nordic Semiconductor' || device.hasScript || bank.start !== 0) return;
   const profile = nrfCodeFlash.get(target.device.name);
   if (profile && target.flashBank.size === profile.pages * 4096) return profile;
 }

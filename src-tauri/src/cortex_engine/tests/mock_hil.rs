@@ -61,6 +61,11 @@ struct MockState {
     hold_reset: bool,
     fail_dfsr: bool,
     change_flash_on_read: Option<u32>,
+    reset_on_init: bool,
+    protect_on_init: bool,
+    exception_on_init: bool,
+    fail_program: bool,
+    fail_bank1: bool,
     ignore_reset: bool,
     loader: LoaderShape,
     init_calls: usize,
@@ -91,6 +96,11 @@ impl Default for MockState {
             hold_reset: false,
             fail_dfsr: false,
             change_flash_on_read: None,
+            reset_on_init: false,
+            protect_on_init: false,
+            exception_on_init: false,
+            fail_program: false,
+            fail_bank1: false,
             ignore_reset: false,
             loader: LoaderShape::default(),
             init_calls: 0,
@@ -123,6 +133,11 @@ impl MockState {
             hold_reset: false,
             fail_dfsr: false,
             change_flash_on_read: None,
+            reset_on_init: false,
+            protect_on_init: false,
+            exception_on_init: false,
+            fail_program: false,
+            fail_bank1: false,
             ignore_reset: false,
             loader: LoaderShape {
                 init: loader.init,
@@ -261,11 +276,25 @@ impl MockState {
         let mut result = 0u32;
         if entry == self.loader.init {
             self.init_calls += 1;
+            if self.exception_on_init {
+                self.regs[16] |= 3;
+                self.write_ram(0xe000ed04, &3u32.to_le_bytes());
+            }
+            if self.protect_on_init {
+                self.write_ram(0x40022020, &0u32.to_le_bytes());
+            }
+            if self.reset_on_init {
+                self.reset_st = true;
+            }
             self.dfsr = 2;
         } else if entry == self.loader.erase {
             self.erase_calls += 1;
             let address = self.regs[0];
-            let page = self.loader.erase_size.max(1);
+            let page = if self.flash.len() > FLASH_SIZE && address >= FLASH_START + 0x80000 {
+                4096
+            } else {
+                self.loader.erase_size.max(1)
+            };
             let start = address & !(page - 1);
             if start >= FLASH_START
                 && (start - FLASH_START) as usize + page as usize <= self.flash.len()
@@ -278,6 +307,14 @@ impl MockState {
             self.dfsr = 2;
         } else if entry == self.loader.program {
             self.program_calls += 1;
+            if self.fail_program || (self.fail_bank1 && self.regs[0] >= FLASH_START + 0x80000) {
+                result = 4;
+                if self.cpuid == 0x410cd200 {
+                    result = 2;
+                    self.write_ram(0x40022000, &1u32.to_le_bytes());
+                    self.write_ram(0x40022010, &1u32.to_le_bytes());
+                }
+            }
             let address = self.regs[0];
             let length = self.regs[1] as usize;
             let buffer = self.regs[2];
@@ -1656,4 +1693,412 @@ fn thumb_step_preserves_fpb_and_sram_and_never_replays_a_failed_commit() {
         }
         arm_breakpoint_remove(&mut arm, session, 0, 11).unwrap();
     }
+}
+
+#[test]
+fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{binding, execute, Request},
+    };
+    use probex_cortex::programmer::Arm;
+    for (name, code, ram_kib) in [
+        ("STM32F103C8", 0x410u32, 0u32),
+        ("STM32F030F4", 0x444, 0),
+        ("STM32F042K6", 0x445, 0),
+        ("STM32F030C8", 0x440, 0),
+        ("STM32F072CB", 0x448, 0),
+        ("STM32F091CC", 0x442, 0),
+        ("STM32F103RC", 0x414, 0),
+        ("GD32F103C8", 0x13030410, 20),
+        ("GD32F103C4", 0x13030410, 6),
+        ("GD32E230F4", 0x19090410, 4),
+        ("GD32E230C6", 0x19090410, 6),
+        ("GD32E231C8", 0x19090410, 8),
+        ("GD32F170C6", 0x13030410, 4),
+        ("GD32F107VC", 0x10010418, 96),
+        ("GD32F107RG", 0x10010418, 96),
+        ("GD32F101RK", 0x13090430, 80),
+        ("GD32F103VK", 0x13090430, 96),
+        ("GD32F103VE", 0x13090414, 64),
+        ("GD32F130C8", 0x13030410, 8),
+    ] {
+        let (id, pages) = binding(name).unwrap();
+        let n = crate::cortex_flash::sector(id);
+        let f0 = name.starts_with("STM32F0");
+        let m23 = name.starts_with("GD32E23");
+        let profile = Profile::bundled_flash(
+            name,
+            if name.starts_with("GD") {
+                "GigaDevice"
+            } else {
+                "STMicroelectronics"
+            },
+            if m23 {
+                "Cortex-M23"
+            } else if f0 {
+                "Cortex-M0"
+            } else {
+                "Cortex-M3"
+            },
+            None,
+            0,
+        )
+        .unwrap();
+        let mut settings = profile
+            .settings("test".into(), 1_000_000, ArmLink::Swd, None, None)
+            .unwrap();
+        let (loader, _) = crate::cortex_patch::debug_loader(&profile, &mut settings, id).unwrap();
+        let mut m = MockState::new(&loader);
+        m.loader.erase_size = n;
+        m.debug_enabled = true;
+        m.halted = true;
+        m.cpuid = if m23 {
+            0x410cd200
+        } else if f0 {
+            0x410cc200
+        } else {
+            0x411fc231
+        };
+        m.regs[13] = 0x20002000;
+        m.regs[17] = m.regs[13];
+        m.regs[16] = 0x61000000;
+        m.regs[15] = FLASH_START + 4;
+        m.primask = 1;
+        let regs = m.regs;
+        let ram = vec![0xa5; 4096];
+        m.write_ram(0x20000000, &ram);
+        let uid = crate::cortex_flash::mcu::uid_base(id as u16);
+        let [debug_id, density] = crate::cortex_flash::mcu::signature(id as u16);
+        let kib = pages * n / 1024;
+        if name.starts_with("GD32F107") {
+            for (a, v) in [(0xe00fffd0, 7u32), (0xe00fffe4, 0x10), (0xe00fffe8, 0xd)] {
+                m.write_ram(a, &v.to_le_bytes());
+            }
+        }
+        for (a, b) in [
+            (debug_id, code),
+            (0x40021000, 3),
+            (0x4002201c, 0x100),
+            (density, kib | ram_kib << 16),
+            (uid, 123),
+            (0x40022010, 128),
+            (0x40022020, u32::MAX),
+        ] {
+            m.write_ram(a, &b.to_le_bytes());
+        }
+        if kib > 512 {
+            m.write_ram(0x40022050, &128u32.to_le_bytes());
+        }
+        let bytes = vec![1; n as usize];
+        m.flash[..n as usize].copy_from_slice(&bytes);
+        let original = m.flash.clone();
+        let journal = Journal {
+            identity: [id, kib, 123, 0, 0],
+            addresses: vec![FLASH_START + 4, FLASH_START + 6],
+            original: [(FLASH_START, bytes)].into(),
+        };
+        let request = |restore| Request {
+            preflight: false,
+            device: name.into(),
+            journal: journal.clone(),
+            restore,
+        };
+        if m23 {
+            for a in [0xe000ed28, 0xe000ed2c, 0xe0002004] {
+                m.write_ram(a, &u32::MAX.to_le_bytes());
+            }
+            m.write_ram(0x40022000, &0x8001u32.to_le_bytes());
+            m.write_ram(0x40022020, &0xffffu32.to_le_bytes());
+        }
+        if f0 {
+            // Poison unimplemented M3 registers, including VTOR and FP_REMAP.
+            for a in [
+                0xe000ed08, 0xe000ed28, 0xe000ed2c, 0xe000ed90, 0xe000ed94, 0xe0002004,
+            ] {
+                m.write_ram(a, &u32::MAX.to_le_bytes());
+            }
+        }
+        let state = Arc::new(Mutex::new(m));
+        let mut arm = Arm::from_wire(
+            Box::new(CortexWireBridge::new(MockFirmware {
+                state: state.clone(),
+            })),
+            1_000_000,
+            ArmLink::Swd,
+            0,
+            None,
+        );
+        if name.starts_with("GD32F107") {
+            state
+                .lock()
+                .unwrap()
+                .write_ram(0xe00fffe4, &0u32.to_le_bytes());
+            assert!(execute(&mut arm, request(false))
+                .unwrap_err()
+                .contains("designer"));
+            state
+                .lock()
+                .unwrap()
+                .write_ram(0xe00fffe4, &0x10u32.to_le_bytes());
+        }
+        if kib > 512 {
+            for (a, val, reset) in [
+                (0x4002204c, 1u32, 0u32),
+                (0x4002204c, 32, 0),
+                (0x40022050, 0, 128),
+            ] {
+                state.lock().unwrap().write_ram(a, &val.to_le_bytes());
+                assert!(execute(&mut arm, request(false))
+                    .unwrap_err()
+                    .contains("Bank1"));
+                state.lock().unwrap().write_ram(a, &reset.to_le_bytes());
+            }
+        }
+        if ram_kib != 0 {
+            state.lock().unwrap().write_ram(
+                0x1ffff7e0,
+                &(kib | (if ram_kib == 8 { 20 } else { 8 }) << 16).to_le_bytes(),
+            );
+            assert!(execute(&mut arm, request(false))
+                .unwrap_err()
+                .contains("family"));
+            state
+                .lock()
+                .unwrap()
+                .write_ram(0x1ffff7e0, &(kib | ram_kib << 16).to_le_bytes());
+        }
+        if m23 {
+            // Security and exception state cannot be recovered by rewriting PC.
+            for (reg, value) in [
+                (14, 0xfffffff9),
+                (14, 0xfeffffff),
+                (17, 0x20001000),
+                (16, 0x61000003),
+            ] {
+                state.lock().unwrap().regs[reg] = value;
+                assert!(execute(&mut arm, request(false)).is_err());
+                state.lock().unwrap().regs = regs;
+            }
+            let mut m = state.lock().unwrap();
+            m.write_ram(0xe0002000, &0x10000011u32.to_le_bytes());
+            m.write_ram(0xe0002008, &0x20000101u32.to_le_bytes());
+            drop(m);
+            assert!(execute(&mut arm, request(false))
+                .unwrap_err()
+                .contains("SRAM breakpoint"));
+            state
+                .lock()
+                .unwrap()
+                .write_ram(0xe0002000, &0x10000000u32.to_le_bytes());
+        }
+        if f0 {
+            for cpu in [0x410cc600, 0x410fc230] {
+                state.lock().unwrap().cpuid = cpu;
+                assert!(execute(&mut arm, request(false)).is_err());
+            }
+            let mut m = state.lock().unwrap();
+            m.cpuid = 0x410cc200;
+            m.write_ram(0xe0002000, &0x11u32.to_le_bytes());
+            m.write_ram(0xe0002008, &0x20000101u32.to_le_bytes());
+            drop(m);
+            assert!(execute(&mut arm, request(false))
+                .unwrap_err()
+                .contains("SRAM breakpoint"));
+            state
+                .lock()
+                .unwrap()
+                .write_ram(0xe0002000, &0u32.to_le_bytes());
+        }
+        for (a, v) in [
+            (uid, 124u32),
+            (0x4002201c, 2),
+            (0xe000ed04, 1),
+            (0xe000edfc, 1 << 24),
+            (0x40021014, 1),
+            (if f0 { 0x40021000 } else { 0xe000ed08 }, 0x20000000),
+        ] {
+            state.lock().unwrap().write_ram(a, &v.to_le_bytes());
+            assert!(execute(&mut arm, request(false)).is_err());
+            state.lock().unwrap().write_ram(
+                a,
+                &(match a {
+                    0x4002201c => 0x100u32,
+                    0x40021000 => 3,
+                    _ if a == uid => 123,
+                    _ => 0,
+                })
+                .to_le_bytes(),
+            );
+        }
+        state
+            .lock()
+            .unwrap()
+            .write_ram(0x40022020, &0u32.to_le_bytes());
+        assert!(execute(&mut arm, request(false))
+            .unwrap_err()
+            .contains("protected"));
+        state
+            .lock()
+            .unwrap()
+            .write_ram(0x40022020, &u32::MAX.to_le_bytes());
+        execute(
+            &mut arm,
+            Request {
+                preflight: true,
+                ..request(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(state.lock().unwrap().init_calls, 0);
+        if ram_kib != 0 || f0 {
+            state.lock().unwrap().protect_on_init = true;
+            let err = execute(&mut arm, request(false)).unwrap_err();
+            assert!(
+                err.contains("before debug erase") || (f0 && err.contains("before FLM entry")),
+                "{name}: {err}"
+            );
+            let mut m = state.lock().unwrap();
+            assert_eq!(m.erase_calls, 0);
+            assert_eq!(m.regs, regs);
+            assert_eq!(m.read_ram(0x20000000, 4096), ram);
+            m.protect_on_init = false;
+            m.write_ram(0x40022020, &u32::MAX.to_le_bytes());
+        }
+        state.lock().unwrap().change_flash_on_read = Some(FLASH_START);
+        assert!(execute(&mut arm, request(false)).is_err());
+        {
+            let mut m = state.lock().unwrap();
+            assert_eq!(m.erase_calls, 0);
+            m.flash[0] ^= 1;
+        }
+        execute(&mut arm, request(false)).unwrap();
+        {
+            let m = state.lock().unwrap();
+            assert_eq!(m.erase_calls, 1);
+            assert_eq!(&m.flash[4..8], &[0, 190, 0, 190]);
+            assert_eq!(m.regs, regs);
+            assert_eq!(m.primask, 1);
+            assert_eq!(m.read_ram(0x20000000, 4096), ram);
+        }
+        execute(&mut arm, request(true)).unwrap();
+        execute(&mut arm, request(true)).unwrap();
+        {
+            let mut m = state.lock().unwrap();
+            assert_eq!(m.erase_calls, 2);
+            assert_eq!(m.flash, original);
+            assert_eq!(m.regs, regs);
+            assert_eq!(m.read_ram(0x20000000, 4096), ram);
+            m.exception_on_init = name == "STM32F042K6";
+            m.reset_on_init = !m23 && n == 1024 && !m.exception_on_init;
+            m.fail_program = m23 || n == 2048;
+        }
+        let err = execute(&mut arm, request(false)).unwrap_err();
+        let m = state.lock().unwrap();
+        if m.exception_on_init {
+            assert!(err.contains("Unsafe exception state"), "{err}");
+            assert_eq!(m.regs[16] & 0x1ff, 3);
+            assert_eq!(m.erase_calls, 2);
+        } else if m23 {
+            assert!(err.contains("returned 0x2"), "{err}");
+            assert_eq!(m.read_ram(0x40022000, 4), 0x8001u32.to_le_bytes());
+            assert_eq!(m.read_ram(0x40022010, 4), 128u32.to_le_bytes());
+            assert_eq!(m.regs, regs);
+            assert_eq!(m.read_ram(0x20000000, 4096), ram);
+        } else if n == 1024 {
+            assert!(err.contains("Reset"), "{err}");
+            assert_eq!(m.erase_calls, 2);
+        } else {
+            assert!(err.contains("returned 0x4"), "{err}");
+            assert_eq!(m.erase_calls, 3);
+            assert_eq!(m.regs, regs);
+            assert_eq!(m.read_ram(0x20000000, 4096), ram);
+        }
+    }
+}
+
+// Use the same wire-level FLM model when driven through the RSP owner.
+pub(crate) fn flash_patch_wire(fail: bool, name: &str) -> Box<dyn ArmExchange> {
+    let f0 = name.starts_with("STM32F0");
+    let m23 = name.starts_with("GD32E23");
+    let gd = name.starts_with("GD");
+    let (id, pages) = crate::cortex_patch::binding(name).unwrap();
+    let [debug_id, size] = crate::cortex_flash::mcu::signature(id as u16);
+    let uid = crate::cortex_flash::mcu::uid_base(id as u16);
+    let dual = pages > 256;
+    let code = if m23 {
+        0x19090410
+    } else if dual {
+        0x13090430
+    } else if gd {
+        0x13030410
+    } else {
+        id
+    };
+    let density = if dual {
+        0x600400
+    } else if gd {
+        0x80040
+    } else {
+        64
+    };
+    let p = Profile::bundled_flash(
+        name,
+        if gd {
+            "GigaDevice"
+        } else {
+            "STMicroelectronics"
+        },
+        if m23 {
+            "Cortex-M23"
+        } else if f0 {
+            "Cortex-M0"
+        } else {
+            "Cortex-M3"
+        },
+        None,
+        0,
+    )
+    .unwrap();
+    let mut settings = p
+        .settings("test".into(), 1_000_000, ArmLink::Swd, None, None)
+        .unwrap();
+    let (l, _) = crate::cortex_patch::debug_loader(&p, &mut settings, id).unwrap();
+    let mut m = MockState::new(&l);
+    m.loader.erase_size = crate::cortex_flash::sector(id);
+    if dual {
+        m.flash = vec![1; 1024 * 1024];
+        m.write_ram(0x40022050, &128u32.to_le_bytes());
+        m.fail_bank1 = fail;
+    } else {
+        m.flash[..2048].fill(1);
+    }
+    m.debug_enabled = true;
+    m.halted = true;
+    m.cpuid = if m23 {
+        0x410cd200
+    } else if f0 {
+        0x410cc200
+    } else {
+        0x411fc231
+    };
+    m.regs[13] = 0x20002000;
+    m.regs[17] = m.regs[13];
+    m.regs[16] = 0x01000000;
+    m.regs[15] = FLASH_START + 4;
+    for (a, b) in [
+        (debug_id, code),
+        (0x40021000, 3),
+        (0x4002201c, 0x100),
+        (size, density),
+        (uid, 123),
+        (0x40022010, 128),
+        (0x40022020, u32::MAX),
+    ] {
+        m.write_ram(a, &b.to_le_bytes());
+    }
+    m.fail_dfsr = fail && !dual;
+    Box::new(MockFirmware {
+        state: Arc::new(Mutex::new(m)),
+    })
 }

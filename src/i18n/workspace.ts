@@ -397,7 +397,7 @@ export const workspaceEnglish = {
   '编辑条件表达式 / 命中计数门控 / 非停机 Logpoint': 'Edit condition, hit count or logpoint',
   新断点策略: 'New breakpoints',
   '硬件资源用尽时使用 Flash 软件断点。': 'Use Flash when hardware slots run out. ',
-  '支持 HPM XPI 和部分 nRF52 内部 Flash。': 'HPM XPI and selected nRF52 internal Flash. ',
+  '支持 HPM XPI 和已通过审核的 Cortex-M 内部 Flash。': 'HPM XPI and reviewed Cortex-M internal Flash.',
   '继续运行会擦写 Flash，暂停时可能保留补丁。请正常断开调试后再断电。': 'Run may leave Flash patched while halted. Disconnect successfully before removing power.',
   删除断点: 'Delete breakpoint',
   '非停机日志: #{hit} r0={R0}': 'Logpoint: #{hit} r0={R0}',

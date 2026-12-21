@@ -5,6 +5,7 @@ mod cortex_core;
 mod cortex_engine;
 mod cortex_flash;
 mod cortex_lifecycle;
+mod cortex_patch;
 mod cortex_program;
 mod cortex_security;
 mod debug_engine;
@@ -47,6 +48,11 @@ fn arm_context_plan(input: arm_context::Input) -> arm_context::Report {
 #[tauri::command]
 fn plan_thumb_step(input: thumb_step::Stop) -> Option<thumb_step::Step> {
     input.plan()
+}
+
+#[tauri::command]
+fn cortex_probe(input: cortex_flash::ProbeInput) -> Option<cortex_flash::ProbeStep> {
+    cortex_flash::probe_step(input.part, input.pages, &input.values)
 }
 
 #[tauri::command]
@@ -398,6 +404,7 @@ pub fn run() {
             arm_context_plan,
             plan_thumb_step,
             plan_cortex_pages,
+            cortex_probe,
             mcp::mcp_start,
             mcp::mcp_stats,
             mcp::mcp_stop,

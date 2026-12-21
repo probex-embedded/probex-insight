@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { collectArmContext } from '../armExecutionContext';
+import { WebScript } from '../webCortex';
 import { webStepPlan } from '../webStepPlan';
 import { applicationCode } from '../hpmStep';
 import type { NativeRule } from '../nativeBreakpoint';
@@ -188,6 +189,18 @@ export abstract class RiscvDebug extends SessionState {
       programming: this.programmingLoader,
       ...args,
     });
+  }
+
+  async debugPatch(patch: import('../webCortex').PatchRequest) {
+    const active = this.session?.activeTransport;
+    if (active?.arch !== 'ARM_CORTEX_M' || this.armAp() !== 0) throw Error('Expected Cortex-M AP0');
+    const native = this.desktopCortexDebug<void>('debug_patch', { patch });
+    if (native) return native;
+    const worker = new WebScript();
+    try {
+      await this.withScriptWire(exchange => worker.run({ action: 'debugPatch', patch,
+        clockHz: active.clockHz, jtag: active.kind === ProbeXDebugTransportKind.ArmJtag }, exchange));
+    } finally { worker.close(); }
   }
 
   public async removeTemporaryBreakpoint(id: number) {

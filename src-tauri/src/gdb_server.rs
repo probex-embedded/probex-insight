@@ -164,6 +164,15 @@ type Point = (u8, u32, u32);
 // Each implementation is bound to one session. Protocol parsing, receipts,
 // retransmission and disconnect cleanup are shared by TCP and replay.
 trait Target {
+    async fn patch_exchange(
+        &self,
+        frame: &crate::cortex_bridge::FrameRequest,
+    ) -> Result<crate::cortex_bridge::ExchangeReply, String> {
+        let body = self
+            .transact_v2_frame(frame.tunnel, frame.opcode, 0, &frame.body, frame.timeout_ms)
+            .await?;
+        Ok(crate::cortex_bridge::ExchangeReply { status: 0, body })
+    }
     fn cortex_options(&self) -> Option<&cortex_points::Options> {
         None
     }
@@ -518,6 +527,28 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
 impl Target for GdbUsb<'_> {
     fn point_options(&self) -> Option<&points::Options> {
         self.point_options
+    }
+    // A loader resume is internal. The regular RSP transport publishes
+    // running state and rejects DFSR reads until a new application halt.
+    // Use the script transport with this TCP client's exact weak lease.
+    async fn patch_exchange(
+        &self,
+        frame: &crate::cortex_bridge::FrameRequest,
+    ) -> Result<crate::cortex_bridge::ExchangeReply, String> {
+        let (_, lease) = self.owner.ok_or("Missing GDB loader owner")?;
+        let owner = Arc::downgrade(lease);
+        let (status, body) = self
+            .usb
+            .cortex_owned_exchange(
+                self.session,
+                Some(&owner),
+                frame.tunnel,
+                frame.opcode,
+                &frame.body,
+                frame.timeout_ms,
+            )
+            .await?;
+        Ok(crate::cortex_bridge::ExchangeReply { status, body })
     }
     fn cortex_options(&self) -> Option<&cortex_points::Options> {
         self.cortex_options
@@ -1248,6 +1279,7 @@ async fn handle_gdb_command(
 ) -> String {
     if !usb.current().await
         || ctx.flash_failed
+        || ctx.cortex.uncertain
         || (ctx.xpi.active()
             && !ctx.xpi.parked()
             && !matches!(cmd, "D" | "?" | "k")
@@ -1558,9 +1590,7 @@ async fn handle_gdb_command(
                 return "E0E".into();
             }
             let policy = usb.cortex_options().filter(|_| kind == 0);
-            let flash = policy.is_some_and(|o| {
-                matches!(size, 2 | 4) && addr < o.profile.pages * crate::cortex_flash::PAGE
-            });
+            let flash = policy.is_some_and(|o| matches!(size, 2 | 4) && o.profile.contains(addr));
             let forced = policy.is_some_and(|o| o.software);
             if forced && !flash {
                 return "E0E".into();
@@ -1834,6 +1864,16 @@ async fn serve_gdb_client(
 ) {
     let server = app.state::<GdbServerState>();
     let state = app.state::<ProbeXUsbState>();
+    // A new TCP client must not inherit a previous client's interrupted patch.
+    if settings.2.is_some_and(|o| {
+        o.path.try_exists().unwrap_or(true)
+            || o.path
+                .with_extension("pending")
+                .try_exists()
+                .unwrap_or(true)
+    }) {
+        return;
+    }
     let Ok((session, lease)) = state
         .claim_gdb(
             expected_session,
@@ -2090,14 +2130,11 @@ pub async fn probex_gdb_server_start(
         .transpose()?;
     let (point_options, cortex_options) = match point_policy {
         Some(mut policy) if is_arm => {
-            let profile = policy.cortex.take().ok_or("Missing nRF52 profile")?;
+            let profile = policy.cortex.take().ok_or("Missing Cortex Flash profile")?;
             let path = points::journal_path(&app, &policy.key)?;
             if arm.is_none_or(|a| a.ap != 0)
                 || path.try_exists().map_err(|e| e.to_string())?
-                || !matches!(
-                    (profile.part, profile.pages),
-                    (0x52840, 256) | (0x52833, 128) | (0x52832, 64 | 128)
-                )
+                || !profile.valid()
             {
                 return Err("Invalid Cortex Flash profile or pending recovery".into());
             }

@@ -7,7 +7,7 @@ import { automaticBanks, BUILTIN_CORTEX, registerImportedCortexTarget } from '..
 import { planFlash } from '../src/engine/flashMap';
 import { pickerCatalog, pickerGroups } from '../src/engine/targetPickerCatalog';
 import { supportedTarget } from '../src/engine/platform';
-import { cortexPointProfile, targetProfile } from '../src/engine/targetProfile';
+import { cortexPointProfile, inCortexCode, cortexSectorSize, targetProfile } from '../src/engine/targetProfile';
 
 function checkBoardSelections(catalog: CortexCatalogDevice[], rows: ReturnType<typeof pickerCatalog>) {
   const boards = pickerGroups(rows, '', 'board').vendors;
@@ -78,7 +78,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     },
   } });
   const wasm = instance.exports as unknown as {
-    memory: WebAssembly.Memory; reserve_input(size: number): number; catalog(): void; program(): void;
+    memory: WebAssembly.Memory; reserve_input(size: number): number; catalog(): void; program(): void; patch(): void;
   };
   wasm.catalog();
   const catalog = result as CortexCatalogDevice[];
@@ -92,6 +92,70 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     return [d.name];
   });
   assert.deepEqual(nrf.sort(),['nRF52832_xxAA','nRF52832_xxAB','nRF52833_xxAA','nRF52840_xxAA']);
+  const debugBanks = catalog.flatMap((device) =>
+    device.banks.filter((b) => b.debugPatch).map((flashBank) => ({ device, flashBank })),
+  );
+  assert.equal(debugBanks.length, 393);
+  assert.equal(debugBanks.filter((d) => d.device.vendor === 'GigaDevice').length, 136);
+  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M23").length, 15);
+  assert.equal(debugBanks.filter(({device}) => device.name.startsWith('STM32F0')).length, 184);
+  const sample = debugBanks.find(({ device }) => device.name === 'GD32F103ZG')!;
+  for (const debugPatch of [
+    0x1430, // cached pre-descriptor catalog
+    { part: 0x1430, regions: [null] },
+    { part: 0x1430, regions: [[0, 2048], [1024, 1024]] },
+    { part: 0x1430, regions: [[0, 2048], [2048, 4096]] },
+    { part: 0x1430, regions: [[0, 2048], [0, 4096]] },
+    { part: 0x52840, regions: [[0, 4096]] },
+  ]) {
+    const bank = { ...sample.flashBank, debugPatch } as typeof sample.flashBank;
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, { ...sample.device, banks: [bank] }, 'disabled');
+    assert.equal(cortexPointProfile(id), undefined);
+  }
+  for (const { device, flashBank } of debugBanks) {
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', { flashBank });
+    const policy = cortexPointProfile(id);
+    assert.ok(policy, device.name);
+    assert.equal(policy.device, device.name);
+    assert.equal(cortexSectorSize(policy) * policy.pages, flashBank.size);
+    const end = flashBank.start + flashBank.size!;
+    if (device.vendor === 'GigaDevice' && end > 0x08080000) {
+      assert.equal(cortexSectorSize(policy, 0x0807fffe), 2048);
+      assert.equal(cortexSectorSize(policy, 0x08080000), 4096);
+      assert.equal(cortexSectorSize(policy, end - 2), 4096);
+    }
+    assert.ok(inCortexCode(policy, flashBank.start) && inCortexCode(policy, end - 2));
+    for (const addr of [0, flashBank.start - 2, end - 1, end])
+      assert.equal(inCortexCode(policy, addr), false);
+  }
+  for (const device of [
+    'GD32F130C6',
+    'GD32F103ZG',
+    'GD32F107VC',
+    'GD32E230C8',
+    'STM32F030C8',
+    'AT32F403ACCT7',
+    'STM32F103C4',
+    'STM32F103ZG',
+    'STM32F407VG',
+    'STM32F103C8',
+  ]) {
+    const input = new TextEncoder().encode(
+      JSON.stringify({
+        clockHz: 1000000,
+        jtag: false,
+        patch: {
+          device,
+          journal: { identity: [0x410, 128, 1, 2, 3], original: {}, addresses: [] },
+          restore: false,
+          preflight: true,
+        },
+      }),
+    );
+    new Uint8Array(wasm.memory.buffer, wasm.reserve_input(input.length), input.length).set(input);
+    wasm.patch();
+    assert.ok((result as { error: string }).error);
+  }
   const rows = pickerCatalog(catalog);
   assert.equal(new Set(rows.map(r => r.target.id)).size, rows.length);
   const chips = pickerGroups(rows, '', 'chip');

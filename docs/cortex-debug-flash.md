@@ -1,0 +1,127 @@
+# Cortex-M Flash 软件断点兼容性审核
+
+本轮读取 6,814 条内置目标记录，逐 Bank 解析 7,707 条烧录绑定。按加载到 RAM 的算法代码字节计算 SHA-256，得到 358 个不同的代码摘要。同一份代码可配不同的地址、容量、扇区和工作区。准入以目标和所选 Bank 为单位。完整结果见 [逐 Bank 清单](cortex-debug-flash.tsv)。
+
+## 支持范围
+
+| 路径 | 目标数 | 范围 |
+| --- | ---: | --- |
+| 调试专用 FLM | 184 | STM32F0 13 个子系列，105 条按 1 KiB 擦除，79 条按 2 KiB 擦除 |
+| 内置 FLM | 73 | STM32F100（17）、F101（20）、F102（6）、F103（20）、F105（6）、F107（4）。其中 36 个目标按 1 KiB 擦除，37 个按 2 KiB 擦除 |
+| 内置 FLM | 121 | GD32F101、F103、F105、F107 分别为 29、35、19、17 条，F130、F150、F170、F190 分别为 9、4、5、3 条。其中 36 条横跨两个硬件 Bank |
+| 内置 FLM | 15 | GD32E230、GD32E231，单安全域 Cortex-M23，1 KiB 擦除 |
+| 停核直写 | 4 | nRF52832_xxAA、nRF52832_xxAB、nRF52833_xxAA、nRF52840_xxAA |
+
+选择内置芯片或开发板对应的 Main Flash。这些 FLM 使用从 `0x08000000` 开始的物理代码窗口，拒绝地址零的启动别名。更新前已缓存的设备如缺少调试算法字段，需要从新目录重新选择。WebUSB 使用支持 WebAssembly JSPI 的浏览器。默认 Hardware 走 FPB，Auto 优先 FPB，显式 Software 才强制写入。无法确认调试现场时会停止操作。
+
+共计 397 条目录记录，其中 393 条走 FLM。目录可能同时收录基本型号与封装后缀。通过目录审核的记录仍需每次进行现场预检。
+
+## 贡献者接入指南
+
+先判断新目标在哪一层出现了差异。已有内核、控制器和算法的同系列新型号，通常只需要补目录匹配和测试。不要在 WebUI、Desktop、RSP 命令或断点事务中增加型号判断。
+
+| 变化 | 接入位置 | 需要验证 |
+| --- | --- | --- |
+| 新型号或封装 | [目录绑定](../src-tauri/src/cortex_patch.rs) 的 `eligible` 和内置 Bank 来源 | 型号、AP、实际 RAM、Flash 容量及算法来源一致。家族算法的最大范围必须收窄到实际 Bank |
+| 新硬件身份或擦除布局 | [设备策略](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs) 的 `policy` 和只读签名规则 | 唯一识别后才读 UID。擦除表从偏移零开始，按偏移升序排列，每一段与 FLM 一致 |
+| 新控制器 | [控制器适配](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_controller.rs) | 只读预检、保护位、时钟、忙状态、成功后的状态等价性，以及能确证的错误清理 |
+| 新内核能力 | [现场保护](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_patch.rs) | 只访问已实现寄存器，验证栈、向量表和安全域。复位或异常后禁止写回旧现场 |
+
+[共享规划器](../src-tauri/src/cortex_flash.rs) 负责分批读取、地址校验和整扇区日志。目录向前端返回 `part` 和 `regions`，其中每项为相对偏移和擦除字节数。目录、GDB 和执行器通过同一绑定函数核对物理 Bank、实际容量和每个擦除区间。相邻区间的分界必须对两侧的擦除单位都对齐。执行器对最终使用的算法再次核对布局。GDB 协议和持久化日志无需携带算法或寄存器地址。旧缓存缺少几何信息时需重选设备。
+
+目前这组 FLM 适配器只适用于 AP0、单安全域、物理基址 `0x08000000` 和兼容的控制器寄存器布局。不同基址、TrustZone 双域、外部存储或其他控制器需要补相应能力和测试。普通下载成功不能证明能恢复调试现场。
+
+## STM32F0 调试专用算法
+
+普通下载保留目录中原有的 6 份 DFP 算法。这些算法在初始化时修改 FLASH_ACR，存在配置和刷新独立看门狗的路径。软件断点只使用[自研 FLM](../src-tauri/vendor/probex-host-tools/desktop/tools/stm32f0-debug/flash.c)，两种构建均按 256 字节编程。算法只向 Flash 控制器的 KEYR、SR、CR、AR 和目标 Flash 半字写入。没有整片擦除入口，不写时钟、等待周期、选项字节或看门狗。
+
+| DBGMCU ID | 型号 | 容量 KiB | 擦除 KiB |
+| --- | --- | --- | ---: |
+| 0x444 | F030x4/x6、F031、F038 | 16、32 | 1 |
+| 0x445 | F042、F048、F070x6 | 16、32 | 1 |
+| 0x440 | F030x8、F051、F058 | 16、32、64 | 1 |
+| 0x448 | F070xB、F071、F072、F078 | 64、128 | 2 |
+| 0x442 | F030xC、F091、F098 | 128、256 | 2 |
+
+表内容量为每组的并集。运行时还要与所选 Bank 精确匹配。器件 ID 和页组织参见 ST [RM0091](https://www.st.com/resource/en/reference_manual/rm0091-stm32f0x1stm32f0x2stm32f0x8-advanced-armbased-32bit-mcus-stmicroelectronics.pdf) 和 [RM0360 调试章节](https://docs.dirba.io/rm0360-stm32f030x4-x6-x8-xc-070x6-xb/26-debug-support-dbg/)。调试 ID、容量和 UID 分别从 `0x40015800`、`0x1FFFF7CC` 和 `0x1FFFF7AC` 读取，见 [ST CMSIS 头文件](https://pigweed.googlesource.com/third_party/github/STMicroelectronics/cmsis_device_f0/%2B/585a3b869a351f4c372a51171b5ffa2b5be2efaf/Include/stm32f030x6.h)。
+
+- 只接受 HSI 已启用且就绪、软件看门狗模式、无读写保护、控制器空闲且上锁的现场。调试 ID 无法读取时停止，不代为开时钟。软件模式仍可能已启动看门狗，运行期间发生复位时禁止回写旧现场。
+- 在声明的工作 RAM 内使用 `[0x20000100, 0x20000800)`，保留可能映射到地址零的 SRAM 向量表。M0 不访问 M3 的 VTOR、FP_REMAP、MPU、CFSR 和 HFSR。检测到 SRAM 断点冲突、活动异常或 DMA 时拒绝执行。
+- Armv6-M 区分 Cortex-M0 和 M0+。M0+ 有可选的 VTOR 和 MPU，需按具体芯片审核，禁止套用 STM32F0 身份。意外复位、异常进入或丢失停核证据时保留备份，避免伪造异常返回。控制器持续忙时不强行重锁，也不自动重试擦除。
+
+## GD32F1、GD32E23 和 AT32
+
+共检查 724 条记录。GD32F1 的 147 条中有 121 条可进入运行时预检。第二阶段审核剩余的 98 条，新增 36 条单 Bank 和 36 条双 Bank，另有 26 条保持关闭。以下数量是目录适配范围，未进行板级 HIL。
+
+### GD32F1 身份识别
+
+| 内置算法 | 记录 | 调试 ID 筛选 | Flash 容量 KiB | UID 首地址 |
+| --- | ---: | --- | --- | --- |
+| GD32F10x-MD | 22 | `0x13030410` | 16、32、64、128 | `0x1FFFF7E8` |
+| GD32F10x HD | 18 | `0x13090414` | 256、384、512 | `0x1FFFF7E8` |
+| GD32F10x XD | 24 | `0x13090430` | 768、1024、2048、3072 | `0x1FFFF7E8` |
+| GD32F10x CL | 36 | 低 16 位 `0x0418`，有效版本及厂商校验 | 64、128、256、384、512、768、1024 | `0x1FFFF7E8` |
+| GD32F1x0 | 21 | `0x13030410` | 32、64 | `0x1FFFF7AC` |
+
+HD、XD 和 CL 复用同一份 ProbeX-GD32F10x.FLM。按所选型号和容量核对 [Flash 与 SRAM 组合](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs)，对应 GD32F10x DFP 2.0.3 和 GD32F1x0 DFP 3.2.1。先读取 `0x1FFFF7E0` 中的两个容量字段，再按算法组选择 UID 地址。电子签名布局见 [GD32F10x 手册](https://www.gd32mcu.com/data/documents/userManual/GD32F10x_User_Manual_Rev2.9.pdf#page=42) 和 [GD32F1x0 手册](https://www.gd32mcu.com/data/documents/userManual/GD32F1x0_User_Manual_Rev3.6.pdf#page=46)。
+
+[公开样本](https://mecrisp-stellaris-folkdoc.sourceforge.io/bluepill-diags-v1.640.html)包括 GD32F103VK、GD32F103VE 和 GD32F130C8，不能外推到所有批次。CL 的筛选条件只经过模拟验证。执行器还要求 CoreSight ROM 表的 JEP106 厂商为 GigaDevice（续码 7、标识 81，参考[读取示例](https://www.blaatschaap.be/some-side-notes/)），防止把同样使用 0x418 的其他厂商芯片误作 GD32。实际芯片的调试 ID 或厂商码不符合时拒绝执行。
+
+**以下两组不自动选择 UID 地址。** [GD32F101 数据手册](https://www.gd32mcu.com/data/documents/datasheet/GD32F101xx%20Datasheet_Rev3.3.pdf#page=9) 和 [GD32F150 数据手册](https://macrogroup.ru/upload/iblock/830/5rua7khaeb9a8cuxgzsx6pyg2g0bp21v/GD32F150xxDatasheetRev3.5.pdf#page=9) 显示容量组合存在重叠。需要独立的只读型号证据，不能依赖用户所选型号或猜测哪个地址看起来像 UID。
+
+| Flash / SRAM KiB | 记录 | 保留硬件断点的系列 |
+| --- | ---: | --- |
+| 16 / 4 | 16 | GD32F101、F130、F150、F170、F190 的 x4 |
+| 32 / 6 | 10 | GD32F101、F150、F190 的 x6 |
+
+### GD32F1 双 Bank 事务
+
+同一个目录 Main Flash 包含两个擦除区域。Bank0 从 `0x08000000` 开始，每次擦除 2 KiB。Bank1 从 `0x08080000` 开始，每次擦除 4 KiB。两者均按 1 KiB 编程。协议中的 pages 继续按首区单位表达容量。备份、原指令读取、断点跨越、写入和恢复按每个地址查实际扇区。执行前再次与 FLM 的扇区表比对。
+
+双 Bank 器件即便只改 Bank0，也会在写入前核对两个控制器是否空闲、无错误且已上锁。执行各入口前复核设备标识和保护状态，完成后回读。第二组控制器的寄存器见 [GD32F10x 手册](https://download.gigadevice.com/User_Manual/GD32F10x_User_Manual_Rev2.9.pdf#page=60)。跨 Bank 写入中断时保留全事务原文和待处理标记，禁止自动运行或再次擦除。已恢复的完整扇区无需重写。出现半写扇区时需人工检查。
+
+- **GD32E23** 只接入目录中已审核的 [E230](https://www.keil.arm.com/devices/gigadevice-gd32e230c6/processors/) 和 [E231](https://www.keil.arm.com/devices/gigadevice-gd32e231c6/processors/) 单安全域型号。核对 [DBG ID 和修订号](https://openocd.org/doc-release/doxygen/stm32f1x_8c_source.html)、[Flash 和 SRAM 配对](https://www.gd32mcu.com/data/documents/userManual/GD32E23x_User_Manual_Rev2.6.pdf#page=36) 以及 UID。M23 的 ID_PFR1 不能单独证明安全扩展缺失。校验活动 SP 与 CONTROL 选择的 MSP 或 PSP 一致，拒绝异常返回、跨域返回和 SRAM 断点冲突。保持硬件单步，不推测安全域或写入安全栈限制。
+- 只有算法从约定的 BKPT 返回超时码、身份和停核状态仍一致、控制器已经空闲且仅出现预期变化时，才清理编程或擦除状态、恢复等待周期寄存器或地址寄存器并重新上锁。返回原错误并保留日志。若仍忙、发生复位或返回位置不明，禁止尝试控制器写入。
+- **AT32** 的 378 条目录记录都没有可加载的内置 Bank，未计入下表。需先从 [ArteryTek 汇总包](cortex-m-dfp-inventory.md) 解析具体算法、确认再分发许可和工作区，再审核调试副作用。审核测试会检查这些记录是否出现新算法。
+
+## 审核口径
+
+TSV 中每行代表一个 Bank。地址、容量和编程页长分别见 `start`、`bytes`、`page`。编程页长与擦除单位分开。每行只记第一个匹配的分类，排除原因可能重叠。静态筛查仅用于选择进一步审查的对象，未证明所有被排除算法都存在副作用。
+
+| policy | Bank 数 | 判定依据或继续开放需要的证据 |
+| --- | ---: | --- |
+| debug-flm | 194 | 内置 ProbeX STM32F1 和 GD32F1 算法。校验代码摘要、全部扇区几何、范围检查方式和退出入口 |
+| gd-identity | 26 | 低容量 GD32F101 和 GD32F1x0 无法可靠区分 UID 地址 |
+| debug-f0 | 184 | TSV 的页长与摘要对应普通下载算法。断点专用算法单独固定代码摘要，并逐扇区与目录对照 |
+| debug-e23 | 15 | 单安全域 M23，核对内置算法摘要、物理容量、扇区和工作区 |
+| direct-nvmc | 4 | 已适配停核写入，无需调用目录中的 FLM |
+| capacity-or-xl | 22 | 16 KiB 型号的工作区条件或 XL 双 Bank 控制器尚未验证 |
+| processor-selection | 1,533 | 非 AP0 或具有明确处理器选择，需核对实际执行核、工作区和共享 Flash |
+| external-or-board | 344 | 外部或板级存储，需要证明时钟、引脚和 XIP 映射能恢复 |
+| fixed-work-area | 69 | 预设固定布局，需确认保留区、复位和辅助核操作 |
+| extended-context | 3,266 | 除单独审核的 M23 外，通用筛查覆盖 M0、M0+、M3。其他内核需单独检查缓存、浮点、TrustZone 和隐藏状态等实际能力 |
+| script-or-setup | 1,007 | 需审核脚本或初始化步骤，确认不依赖复位及不可逆配置 |
+| unreviewed-side-effects | 1,043 | 尚需逐算法确认控制器、时钟、看门狗及失败路径的副作用 |
+
+外部导入 DFP 没有获得软件断点权限。普通下载继续沿用原有流程。Armv8-M 和 Armv8.1-M 的执行上下文诊断与硬件单步策略保持不变。
+
+## 事务和恢复
+
+1. WebUI、Desktop 和 GDB 使用同一 Rust 规划器。FLM 和 NVMC 共用 `probe_step`，先确认内核和停核状态，再核对设备及容量，最后读取 UID。取整扇区原文后，检查断点对齐、重叠、跨扇区宽指令和已有 BKPT。FLM 路径再次从内置目录解析精确型号和 Bank，检查实际 CPUID、DBGMCU ID、容量及 96 位 UID。电子签名地址见 [ST RM0008](https://www.st.com/resource/en/reference_manual/rm0008-stm32f103xx-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=1077)。
+2. 只读预检覆盖停核、特权线程、异常、写保护、FPB 重映射、跟踪、MPU、DMA 时钟、RAM 和寄存器。执行前持久化原始扇区、地址、身份及校验和。实际写入阶段再次校验，复用 Flashloader 的布局、上传和调用逻辑。跳过常规连接、复位及下载脚本，禁止整片擦除。
+3. 主机验证每个完整扇区的边界。STM32F0 和 STM32F1 额外调用 ProbeXCheckRange。GD32F1 无此入口，要求 FMC_WP 全为 1，选项保护位清零。擦除前再次比对保护寄存器及原文，擦除后验空、按页编程并回读。STM32F0 和 STM32F1 每页 256 字节，GD32F1 和 GD32E23 每页 1024 字节。调试器保存工作 RAM 和寄存器，包括 MSP、PSP、xPSR、CONTROL 和屏蔽寄存器。返回后核对寄存器、RAM、控制器及关键调试状态。DFSR 的加载器陷阱由调试器清除，原停机原因由上层记录。
+4. 正常重连只恢复能与备份及预期补丁匹配的内容，已恢复扇区不会再次擦写。FLM 执行期间 WebUI 和 Desktop 保存 pending 标记，GDB 使用同目录的 .pending 文件。断线、目标复位、部分写入或恢复无法确认时，保留记录并阻止自动继续，避免用旧上下文覆盖新启动状态。此时应保留备份，核对设备、Flash 内容与固件，无法确认时用已知正确的完整固件重新建立调试现场。RAM 和寄存器快照只存在于本次连接，不能跨断电恢复。
+
+FLM 会临时运行内核。外设计时、看门狗、NMI 和运行期间产生的外部事件无法回滚。多扇区写入也不具备掉电原子性。需要严格保持时间或外设状态的场景应选择 Hardware。当前证据来自模拟探针、GNU GDB 回环和模拟执行，仍需真机验证。
+
+## 复现
+
+在仓库根目录运行。调试算法已经内置，第一行仅在重建 STM32F0 算法时运行，当前编译器为 arm-none-eabi-gcc 13.2.1。最后一项需要 Unicorn 2.1.4 以及 arm-none-eabi-nm 和 arm-none-eabi-objcopy。它在 Cortex-M0 和 Cortex-M3 模型执行原始 FLM，模拟同步完成的 Flash 控制器，覆盖 STM32F0 的 6 组、STM32F1 的 8 组容量和 GD32F1 的 36 组容量与 Bank 组合。另用 M0 模型执行 GD32E23 的 3 组算法指令，M23 现场保护由模拟探针测试覆盖。共 53 组，检查受保护时拒绝操作、最后一个扇区的补丁与还原、时钟状态和控制器重新上锁。
+
+```sh
+python3 -B src-tauri/vendor/probex-host-tools/desktop/tools/build_stm32f0_debug.py
+PROBEX_PATCH_AUDIT="$PWD/docs/cortex-debug-flash.tsv" cargo test --locked --manifest-path src-tauri/Cargo.toml --lib audit_debug_loaders
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib debug_flm
+npm run test:web
+python3 scripts/check-debug-flm.py
+```

@@ -1315,7 +1315,12 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
         return;
       }
       const cortexPoints = arch === 'ARM_CORTEX_M' && cortexPointProfile(state.selectedChipId);
-      const needsXpi = allowFlash || (!cortexPoints && pointMode !== 'HW');
+      if (arch === 'ARM_CORTEX_M' && pointMode === 'SW' && !cortexPoints) {
+        useUiStore.getState().setErrorBanner('Selected Cortex-M Flash bank has no approved debug loader');
+        return;
+      }
+      const hardwareOnly = arch === 'ARM_CORTEX_M' && !cortexPoints && pointMode === 'Auto';
+      const needsXpi = allowFlash || (!hardwareOnly && !cortexPoints && pointMode !== 'HW');
       if (needsXpi && overrides.enabled === 'none') {
         useUiStore.getState().setErrorBanner('请重新选择并保存 XPI Flash 地址窗口。');
         return;
@@ -1329,7 +1334,7 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
         return;
       }
       let pointPolicy;
-      if (pointMode !== 'HW') {
+      if (!hardwareOnly && pointMode !== 'HW') {
         try {
           const client = telemetryBus.probexClient;
           if (!client || client.targetId !== state.selectedChipId) throw Error('GDB target changed');

@@ -96,6 +96,8 @@ struct BoardBinding {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CortexCatalogBank {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug_patch: Option<crate::cortex_patch::DebugBinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     boards: Vec<BoardBinding>,
     name: String,
@@ -199,6 +201,11 @@ pub(crate) fn catalog_devices_response(
                         || (bank.size.is_some_and(|size| size > 0) && catalog.loader(bank).is_ok())
                 })
                 .map(|bank| CortexCatalogBank {
+                    debug_patch: if pack_id.is_none() {
+                        crate::cortex_patch::descriptor(catalog, device, bank)
+                    } else {
+                        None
+                    },
                     boards: boards
                         .get(device.vendor.as_str())
                         .into_iter()

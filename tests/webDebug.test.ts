@@ -409,6 +409,7 @@ test('Cortex Flash groups BKPTs, simulates Thumb-2, falls back and only recovers
       mock('__TAURI_INTERNALS__', {
         async invoke(command: string, args: Record<string, unknown>) {
           calls.push(command);
+          if (command === 'cortex_probe') return webStepPlan('cortex_probe', args.input);
           if (command === 'probex_gdb_flash_journal') return null;
           if (command === 'plan_thumb_step') return webStepPlan('thumb_step', args.input);
           assert.equal(command, 'plan_cortex_pages');
@@ -685,5 +686,185 @@ test('Armv8.1-M context matches across Web and Desktop and rejects changes betwe
     assert.equal(failed.sp, null);
     assert.equal(failed.vpr, null);
     assert.deepEqual(executionRows(failed), []);
+  }
+});
+
+test('Cortex-M0, M3 and M23 FLM transactions share sector checks and retain an interrupted backup', async (t) => {
+  const { CortexFlashRun } = await import('../src/engine/cortexFlashPoints');
+  const { webStepPlan } = await import('../src/engine/webStepPlan');
+  const { registerImportedCortexTarget, BUILTIN_CORTEX } = await import('../src/engine/cortexPackRegistry');
+  const { flashPointRange } = await import('../src/engine/flashBreakpoints');
+  const saved = new Map<string, string>();
+  function mock(key: string, value: unknown) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (old) Object.defineProperty(globalThis, key, old);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+  }
+  mock('localStorage', {
+    getItem: (k: string) => saved.get(k) ?? null,
+    setItem: (k: string, v: string) => saved.set(k, v),
+    removeItem: (k: string) => saved.delete(k),
+  });
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () => new Response(new Uint8Array(readFileSync('public/probex-debug.wasm'))),
+  );
+  const base = 0x08000000;
+  for (const link of ['webusb', 'tauri-usb']) {
+    if (link === 'tauri-usb')
+      mock('__TAURI_INTERNALS__', {
+        async invoke(command: string, args: unknown) {
+          if (command === 'cortex_probe') return webStepPlan('cortex_probe', (args as { input: unknown }).input);
+          assert.equal(command, 'plan_cortex_pages');
+          const plan = await webStepPlan<{ Ok?: unknown; Err?: string }>('cortex_pages', args);
+          if (!plan?.Ok) throw Error(plan?.Err);
+          return plan.Ok;
+        },
+      });
+    const targets = [
+      { name: 'GD32E230C8', core: 'Cortex-M23', cpuid: 0x410cd200, part: 0x3410, code: 0x19090410, density: 0x80040, uid: 0x1ffff7ac },
+      { name: 'STM32F103C8', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x410, code: 0x10010410, density: 0xffff0040, uid: 0x1ffff7e8 },
+      { name: 'GD32F130C8', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x2410, code: 0x13030410, density: 0x80040, uid: 0x1ffff7ac },
+      { name: 'STM32F030C8', core: 'Cortex-M0', cpuid: 0x410cc200, part: 0x440, code: 0x10010440, density: 0xffff0040, uid: 0x1ffff7ac },
+      { name: 'GD32F103ZG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x1430, code: 0x13090430, density: 0x600400, uid: 0x1ffff7e8 },
+    ];
+    for (const { name, core, cpuid, part, code, density, uid } of targets) {
+      const dual = (density & 0xffff) > 512;
+      const densityAddress = core === 'Cortex-M0' ? 0x1ffff7cc : 0x1ffff7e0;
+      const { id: targetId } = registerImportedCortexTarget(
+        BUILTIN_CORTEX,
+        {
+          name,
+          vendor: name.startsWith('GD') ? 'GigaDevice' : 'STMicroelectronics',
+          ap: 0,
+          core,
+          hasScript: true,
+          banks: [
+            {
+              name: 'Main Flash',
+              start: base,
+              size: dual ? 1048576 : 65536,
+              debugPatch: { part, regions: dual ? [[0, 2048], [524288, 4096]] : [[0, 1024]] },
+              securityStates: ['disabled'],
+            },
+          ],
+        } as Parameters<typeof registerImportedCortexTarget>[1],
+        'disabled',
+      );
+      assert.throws(() => flashPointRange(targetId, 0, 2, {}));
+      flashPointRange(targetId, base + 4, 2, {});
+      const activeTransport = { arch: 'ARM_CORTEX_M' };
+      const first = dual ? base + 0x7f800 : base;
+      const second = base + 0x80000;
+      const page = new Uint8Array(dual ? 2048 : 1024).fill(1);
+      const bank1 = new Uint8Array(4096).fill(1);
+      const regs = new Map([
+        [0xe000ed00, cpuid],
+        [0xe000edf0, 0x30001],
+        [core === 'Cortex-M3' ? 0xe0042000 : 0x40015800, code],
+        [densityAddress, density],
+        [uid, 123],
+        [0x40022010, 128],
+      ]);
+      const calls: string[] = [];
+      let fail = false;
+      const c = {
+        targetId,
+        getActiveCoreIndex: () => 0,
+        isConnected: () => true,
+        getSession: () => ({ activeTransport, link }),
+        async readPhysicalMemory(address: number, len: number) {
+          if (address === 0xe000edf0) {
+            const dhcsr = regs.get(address)!;
+            regs.set(address, dhcsr & ~(1 << 24));
+            return new Uint8Array(Uint32Array.of(dhcsr).buffer);
+          }
+          if (dual && address === second) {
+            assert.equal(len, 4096);
+            return bank1.slice();
+          }
+          if (address === first) {
+            assert.equal(len, page.length);
+            return page.slice();
+          }
+          assert.equal(len, 4);
+          return new Uint8Array(Uint32Array.of(regs.get(address) ?? 0).buffer);
+        },
+        async debugPatch({
+          device,
+          journal,
+          restore,
+          preflight,
+        }: import('../src/engine/webCortex').PatchRequest) {
+          assert.equal(device, name);
+          assert.deepEqual(journal.identity, [part, dual ? 1024 : 64, 123, 0, 0]);
+          assert.deepEqual(Object.keys(journal.original), dual ? [String(first), String(second)] : [String(first)]);
+          if (preflight) {
+            calls.push('check');
+            return;
+          }
+          assert.equal(JSON.parse(saved.get(link)!).pending, true);
+          calls.push(restore ? 'restore' : 'patch');
+          for (const [start, data] of [[first, page], [second, bank1]] as const) {
+            if (start === second && !dual) continue;
+            if (fail && (!dual || start === second)) throw Error('lost receipt');
+            data.set(journal.original[start]!);
+            if (!restore) {
+              for (const address of journal.addresses)
+                if (address >= start && address < start + data.length) data.set([0, 190], address - start);
+            }
+          }
+        },
+      } as unknown as ConstructorParameters<typeof CortexFlashRun>[0];
+      const run = new CortexFlashRun(c, link);
+      run.software.add(first + 4);
+      run.software.add(first + 6);
+      if (dual) {
+        run.software.add(second + 4);
+        run.software.add(second + 4094);
+      }
+      regs.set(densityAddress, core === 'Cortex-M0' ? 32 : 0x140040);
+      await assert.rejects(run.arm(), /Wrong or busy/);
+      assert.deepEqual(calls, []);
+      regs.set(densityAddress, density);
+      await run.arm();
+      assert.deepEqual([...page.slice(4, 8)], [0, 190, 0, 190]);
+      if (dual) {
+        assert.deepEqual([...bank1.slice(-2)], [0, 190]);
+        assert.deepEqual([...bank1.slice(4, 6)], [0, 190]);
+      }
+      const recovery = new CortexFlashRun(c, link);
+      const native = saved.get(link)!;
+      await assert.rejects(recovery.restore(true, native), /backup changed/);
+      assert.equal(saved.get(link), native);
+      regs.set(uid, 124);
+      await assert.rejects(recovery.restore(true), /Wrong device/);
+      regs.set(uid, 123);
+      (dual ? bank1 : page)[33] = 2;
+      await assert.rejects(recovery.restore(true), /Flash changed/);
+      (dual ? bank1 : page)[33] = 1;
+      regs.set(0xe000edf0, 0x01030001);
+      await recovery.restore(true);
+      assert.ok(bank1.every((b) => b === 1));
+      assert.ok(page.every((b) => b === 1));
+      assert.deepEqual(calls, ['check', 'patch', 'check', 'restore']);
+      assert.equal(saved.has(link), false);
+      fail = true;
+      await assert.rejects(run.arm(), /FLM interrupted/);
+      if (dual) {
+        assert.equal(page[5], 190);
+        assert.equal(bank1[5], 1);
+        const pending = JSON.parse(saved.get(link)!);
+        assert.equal(pending.journal.original[first].length, 2048);
+        assert.equal(pending.journal.original[second].length, 4096);
+      }
+      await assert.rejects(recovery.restore(true), /Interrupted debug FLM/);
+      assert.ok(saved.has(link));
+      saved.clear();
+    }
   }
 });

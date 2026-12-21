@@ -744,6 +744,7 @@ pub async fn cortex_debug_arm(
     link: Option<String>,
     action: String,
     programming: Option<bool>,
+    patch: Option<crate::cortex_patch::Request>,
     allow_sram: Option<bool>,
     selector: Option<u8>,
     value: Option<u32>,
@@ -782,14 +783,16 @@ pub async fn cortex_debug_arm(
                 | "write_register"
                 | "read_memory"
                 | "write_memory"
+                | "debug_patch"
         )
     {
         return Err("Invalid loader operation".into());
     }
-    let controls = matches!(
-        action.as_str(),
-        "halt" | "step" | "resume" | "reset_halt" | "select_ap"
-    );
+    let controls = (action == "debug_patch" && patch.as_ref().is_some_and(|p| !p.preflight))
+        || matches!(
+            action.as_str(),
+            "halt" | "step" | "resume" | "reset_halt" | "select_ap"
+        );
     let mutated = controls || matches!(action.as_str(), "write_register" | "write_memory");
     let (exchange, requests) = exchange_channel();
     let transport_app = app.clone();
@@ -811,6 +814,10 @@ pub async fn cortex_debug_arm(
                 let wire = Box::new(CortexWireBridge::new(exchange));
                 let mut arm = Arm::from_wire(wire, clock_hz, link, ap, None);
                 let value = match action.as_str() {
+                    "debug_patch" if programming && ap == 0 => {
+                        crate::cortex_patch::execute(&mut arm, patch.ok_or("Missing Flash journal")?)?;
+                        (serde_json::Value::Null, Some(Target::Halted))
+                    }
                     "halt" => {
                         arm.halt()?;
                         let pc = arm_pc(&mut arm)?;
@@ -1588,11 +1595,11 @@ pub async fn cortex_catalog_search_all(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     static QUERY_TEST_LOCK: Mutex<()> = Mutex::new(());
-    mod mock_hil;
+    pub(crate) mod mock_hil;
 
     #[test]
     fn bundled_catalog_contains_the_broad_cortex_catalog_and_stm32f1() {
