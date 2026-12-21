@@ -16,11 +16,11 @@ import type { ProbeXSessionClient } from '../src/engine/probexClient';
 
 const profile = targetProfile('stm32f103zet6').cortexM!;
 
-test('the flash panel exposes the STM32F1 loader on both SWD clients', () => {
-  for (const link of ['tauri-usb', 'webusb'] as const) {
+test('the flash panel exposes the STM32F1 loader on SWD and JTAG for both clients', () => {
+  for (const link of ['tauri-usb', 'webusb'] as const) for (const kind of [Link.ArmSwd, Link.ArmJtag]) {
     const session = {
       link, streaming: false, activeTransport: {
-        arch: 'ARM_CORTEX_M' as const, kind: Link.ArmSwd, clockHz: 1_000_000,
+        arch: 'ARM_CORTEX_M' as const, kind, clockHz: 1_000_000,
         idcodeOrDpidr: 0x2ba01477, name: 'SWD', generation: 1,
       },
     };
@@ -35,7 +35,7 @@ test('STM32F103ZET6 is a qualified SWD target, not a catalog-only ARM entry', ()
   assert.equal(supportedTarget('stm32f103zet6')?.arch, 'ARM_CORTEX_M');
   assert.equal(supportedTarget('stm32f407vg'), undefined);
   assert.equal(supportsTransport('stm32f103zet6', Link.ArmSwd), true);
-  assert.equal(supportsTransport('stm32f103zet6', Link.ArmJtag), false);
+  assert.equal(supportsTransport('stm32f103zet6', Link.ArmJtag), true);
   assert.equal(supportsFrame('stm32f103zet6', ProbeXTunnel.ArmCoreSight, 0, new Uint8Array()), true);
   assert.equal(supportsFrame('stm32f103zet6', ProbeXTunnel.RiscvDebug, 0, new Uint8Array()), false);
 });

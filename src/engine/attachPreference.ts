@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { mapChipDefaultTransport } from './chipDatabase';
+import { targetProfile } from './targetProfile';
 import { supportedTarget, supportsTransport } from './platform';
-import { PROBEX_TRANSPORT_KIND_META, type ProbeXDebugTransportRecord } from './probexProtocol';
+import { ProbeXDebugTransportKind as Link, PROBEX_TRANSPORT_KIND_META, type ProbeXDebugTransportRecord } from './probexProtocol';
 import type { WorkspaceView } from './workspaceCache';
 
 export type AttachPreference = NonNullable<WorkspaceView['attach']>;
@@ -64,7 +65,9 @@ export function resolveProbeLink(chip: string, transports: ProbeXDebugTransportR
   if (!target) return;
   const available = transports.filter(t => supportsTransport(chip, t.kind) && transportFrequenciesHz(t).length);
   const preferredKind = preference?.kind ?? mapChipDefaultTransport(target);
-  const record = available.find(t => t.kind === preferredKind) ?? available[0];
+  // Unknown JTAG wiring requires an explicit selection, even on JTAG-only probes.
+  const record = available.find(t => t.kind === preferredKind) ??
+    available.find(t => t.kind !== Link.ArmJtag || targetProfile(chip).cortexEngine?.jtag === true);
   if (!record) return;
   const clockHz = pickSupportedClockHz(transportFrequenciesHz(record), preference?.clockHz ?? target.defaultClockHz);
   if (clockHz !== undefined) return { kind: record.kind, clockHz };

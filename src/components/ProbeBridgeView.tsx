@@ -265,7 +265,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const [rawAux, setRawAux] = useState<string>('0x00');
   const [rawPayloadHex, setRawPayloadHex] = useState<string>('');
 
-  const { selectedKind, selectedFreqHz, choose, transports, freqChoices,
+  const { selectedKind, selectedFreqHz, choose, transports, freqChoices, needsChoice,
     activeTransportRecord, preselect, preference, connecting } = useLinkSettings();
 
   useEffect(() => {
@@ -361,10 +361,11 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                   {tr("调试接口")}
                   <Select
                     className="w-full min-w-0"
-                    value={selectedKind}
-                    aria-label={tr("调试接口")} disabled={connecting || isFlashing || transports.length < 2}
+                    value={needsChoice ? '' : selectedKind}
+                    aria-label={tr("调试接口")} disabled={connecting || isFlashing || (!needsChoice && transports.length < 2)}
                     onChange={e => choose(Number(e.target.value), selectedFreqHz)}
                   >
+                    {needsChoice && <option value="" disabled>{tr("调试接口")}</option>}
                     {!transports.length && <option>{tr("无可用接口")}</option>}
                     {transports.map((t) => (
                       <option key={t.kind} value={t.kind}>

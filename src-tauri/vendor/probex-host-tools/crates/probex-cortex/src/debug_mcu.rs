@@ -75,6 +75,8 @@ pub struct PageRules {
     pub clock_required: u32,
     #[serde(default)]
     pub check_window_watchdog: bool,
+    #[serde(default)]
+    pub f1_dma: bool,
     pub options_required: u32,
     pub options_forbidden: u32,
     pub protection: Protection,
@@ -674,6 +676,9 @@ impl PageRules {
     fn validate(&self) -> Result<(), String> {
         let hsi_and_watchdog = self.clock_required == 3 && self.check_window_watchdog;
         let options = (self.options_required, self.options_forbidden);
+        if self.f1_dma && self.protection != Protection::RangeCheck {
+            return Err("Incompatible DMA channel layout".into());
+        }
         if self.preserve_lpm && !self.check_slib {
             return Err("Invalid low-power control".into());
         }

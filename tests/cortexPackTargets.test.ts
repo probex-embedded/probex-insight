@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { BUILTIN_CORTEX, buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { resolveProbeLink } from '../src/engine/attachPreference';
+import { refreshCortexTransport, BUILTIN_CORTEX, buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { armStackLength, armUnwindContext } from '../src/engine/armFaultFrame';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
 import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
@@ -35,6 +36,25 @@ test('a selected DFP device participates in target lookup and engine routing', (
   assert.equal(targetProfile(target.id).cortexEngine?.deviceName, 'DEMO123');
   assert.equal(supportsTransport(target.id, Link.ArmSwd), true);
   assert.equal(supportsTransport(target.id, Link.ArmJtag), false);
+  const d = { ...target.device, packId: undefined, jtagDebug: null };
+  const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, {
+    ...d, banks: d.banks.map(b => ({ ...b, jtagBypassIrBits: 18 })),
+  }, 'disabled');
+  assert.equal(targetProfile(id).cortexEngine?.jtagBypassIrBits, 18);
+  const jtag = { kind: Link.ArmJtag, name: 'Arm JTAG', available: true, flags: 0, maxHz: 1000000,
+    supportedFrequenciesHz: [1000000], freqBitmap: [0, 0, 0, 0] as [number, number, number, number] };
+  const swd = { ...jtag, kind: Link.ArmSwd, name: 'Arm SWD' };
+  const pref = { serial: 'Lite', chip: id, kind: Link.ArmJtag, clockHz: 1000000 };
+  assert.equal(supportsTransport(id, Link.ArmJtag), true);
+  assert.equal(resolveProbeLink(id, [jtag]), undefined);
+  assert.equal(resolveProbeLink(id, [jtag, swd])?.kind, Link.ArmSwd);
+  assert.equal(resolveProbeLink(id, [jtag, swd], pref)?.kind, Link.ArmJtag);
+  assert.equal(resolveProbeLink(id, [swd], pref)?.kind, Link.ArmSwd);
+  assert.equal(refreshCortexTransport(id, [{ ...d, jtagDebug: true, jtagBypassIrBits: 5 }]), true);
+  assert.equal(targetProfile(id).cortexEngine?.jtagBypassIrBits, 5);
+  assert.equal(resolveProbeLink(id, [jtag])?.kind, Link.ArmJtag);
+  const multidrop = registerImportedCortexTarget(BUILTIN_CORTEX, d, 'disabled', { swdTargetSel: 1 });
+  assert.equal(supportsTransport(multidrop.id, Link.ArmJtag), false);
 });
 
 test('stale imported targets are pruned when a DFP pack is removed', () => {

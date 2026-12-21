@@ -1107,15 +1107,45 @@ impl Device {
         }
     }
 
+    // STM32 SWJ-DP is followed by the boundary-scan TAP on these families.
+    // See OpenOCD tcl/target/st/stm32*.cfg (cpu IR 4, bs IR 5).
+    pub fn jtag_bypass_ir_bits(&self) -> Option<u8> {
+        if self.vendor != "STMicroelectronics" || self.jtag_debug == Some(false) {
+            return None;
+        }
+        let part = self.name.strip_prefix("STM32")?;
+        [
+            "F1", "F2", "F3", "F4", "F7", "G4", "H5", "H7", "L1", "L4", "L5", "U3", "U5", "WB",
+            "WL",
+        ]
+        .iter()
+        .any(|prefix| part.starts_with(prefix))
+        .then_some(5)
+    }
+
+    /// None keeps manual JTAG selection available without advertising confirmed support.
+    pub fn jtag_capability(&self) -> Option<bool> {
+        if let Some(value) = self.jtag_debug {
+            return Some(value);
+        }
+        if self.jtag_bypass_ir_bits().is_some()
+            || (self.vendor == "Infineon" && self.family.to_ascii_uppercase().starts_with("PSOC 6"))
+        {
+            return Some(true);
+        }
+        if (self.vendor == "STMicroelectronics"
+            && ["STM32F0", "STM32C0", "STM32G0", "STM32L0", "STM32U0"]
+                .iter()
+                .any(|prefix| self.name.starts_with(prefix)))
+            || self.vendor == "Nordic Semiconductor" && self.name.starts_with("nRF")
+        {
+            return Some(false);
+        }
+        None
+    }
+
     pub fn supports_jtag_debug(&self) -> bool {
-        self.jtag_debug.unwrap_or_else(|| {
-            // Verified against vendor device documentation for the older bundled records.
-            (self.vendor == "Infineon" && self.family.to_ascii_uppercase().starts_with("PSOC 6"))
-                || (self.vendor == "STMicroelectronics"
-                    && ["STM32F303", "STM32F328", "STM32F358", "STM32F398"]
-                        .iter()
-                        .any(|prefix| self.name.starts_with(prefix)))
-        })
+        self.jtag_capability() == Some(true)
     }
 
     pub fn rtt_ram(&self) -> Option<Range> {
@@ -3039,7 +3069,9 @@ fn parse_pdsc(
             {
                 continue;
             }
-            let jtag_debug = if inherited("debugconfig", "default") == Some("jtag")
+            let jtag_debug = if inherited("debugconfig", "default")
+                .is_some_and(|s| s.eq_ignore_ascii_case("jtag"))
+                || inherited("debugconfig", "swj").is_some_and(|v| affirmative(Some(v)))
                 || entries()
                     .filter(|n| n.has_tag_name("debugport"))
                     .any(|port| {

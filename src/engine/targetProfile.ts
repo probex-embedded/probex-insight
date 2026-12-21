@@ -16,6 +16,7 @@ export type XpiBankConfig = {
 };
 export type CortexMProfile = {
   core: 'armv7-m';
+  jtagBypassIrBits?: number;
   flash: { base: number; size: number; pageSize: number };
   ram: { base: number; size: number };
   loader: 'stm32f1-512k-v1';
@@ -35,7 +36,8 @@ export type CortexEngineProfile = {
   vendor: string;
   core: string;
   processor?: string | null;
-  jtag: boolean;
+  jtag: boolean | null;
+  jtagBypassIrBits?: number;
   ap: number;
   securityState?: 'disabled' | 'secure' | 'non-secure';
   trustZone: 'no' | 'optional' | 'yes' | 'unknown';
@@ -79,6 +81,7 @@ const profiles: Record<string, TargetProfile> = {
   stm32f103zet6: {
     cortexM: {
       core: 'armv7-m',
+      jtagBypassIrBits: 5,
       flash: { base: 0x0800_0000, size: 512 * 1024, pageSize: 2048 },
       ram: { base: 0x2000_0000, size: 64 * 1024 },
       loader: 'stm32f1-512k-v1',
@@ -172,7 +175,8 @@ export function targetProfile(chip = ''): TargetProfile {
         vendor: device.vendor,
         core: device.core,
         processor: device.processor,
-        jtag: device.jtagDebug === true,
+        jtag: device.jtagDebug,
+        jtagBypassIrBits: imported.flashBank?.jtagBypassIrBits ?? device.jtagBypassIrBits,
         ap: device.ap,
         securityState: imported.securityState,
         trustZone: device.coreProfile.trustZone,

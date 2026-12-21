@@ -173,19 +173,26 @@ impl Arm<'_> {
         {
             return Err("Unsafe halt, trace, MPU or exception state for debug FLM".into());
         }
-        // FPB v1 code comparators cannot match the SRAM loader. Reject
-        // remapping and unreviewed FPB revisions.
         let fp = self.word(FP_CTRL)?;
-        if fp >> 28 != 0 && !(matches!(core, Core::M23 | Core::M7 | Core::M33) && fp >> 28 == 1)
-            || matches!(core, Core::M3 | Core::M4) && self.word(FP_CTRL + 4)? & 0x1fffffe0 != 0
-        {
-            return Err("FPB remap or unknown revision may interfere with debug FLM".into());
+        if fp >> 28 != 0 && !(matches!(core, Core::M23 | Core::M7 | Core::M33) && fp >> 28 == 1) {
+            return Err("Unknown FPB revision may interfere with debug FLM".into());
         }
-        if !matches!(core, Core::M3 | Core::M4) && fp & 1 != 0 {
-            // Baseline comparators can match SRAM. Never let a loader hit one.
-            for i in 0..(((fp >> 4) & 15) | ((fp >> 8) & 0x70)) {
-                let cmp = self.word(FP_CTRL + 8 + i * 4)?;
-                if cmp & 1 != 0 && cmp & 0xe0000000 == 0x20000000 {
+        if fp & 1 != 0 {
+            let code = ((fp >> 4) & 15) | ((fp >> 8) & 0x70);
+            let v1 = matches!(core, Core::M3 | Core::M4);
+            let literals = if v1 { (fp >> 8) & 15 } else { 0 };
+            let data = self.read(FP_CTRL + 8, (code + literals) as usize * 4)?;
+            for (i, bytes) in data.chunks_exact(4).enumerate() {
+                let cmp = u32::from_le_bytes(bytes.try_into().unwrap());
+                if cmp & 1 == 0 {
+                    continue;
+                }
+                // FP_REMAP is only a base address. Even offset zero is valid.
+                // FPB v1 remaps enabled literal comparators and code REPLACE=00.
+                if v1 && (i >= code as usize || cmp >> 30 == 0) {
+                    return Err("Active FPB remap".into());
+                }
+                if !v1 && cmp & 0xe0000000 == 0x20000000 {
                     return Err("Active SRAM breakpoint".into());
                 }
             }

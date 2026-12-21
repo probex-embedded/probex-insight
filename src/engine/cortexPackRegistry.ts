@@ -169,6 +169,25 @@ export function importedCortexTarget(id: string | undefined) {
   return targets.get(id);
 }
 
+// Older persisted selections collapsed missing JTAG metadata to false.
+// Refresh only transport fields, preserving the selected board, bank and AP.
+export function refreshCortexTransport(id: string, rows: CortexCatalogDevice[]) {
+  const target = importedCortexTarget(id);
+  if (target?.packId !== BUILTIN_CORTEX) return false;
+  const d = target.device;
+  const row = rows.find(r => r.vendor === d.vendor && r.name === d.name && r.core === d.core &&
+    r.processor === d.processor && r.ap === d.ap);
+  if (!row) return false;
+  const bank = target.flashBank;
+  const current = bank && row.banks.find(b => b.start === bank.start && b.name === bank.name);
+  if (d.jtagDebug === row.jtagDebug && d.jtagBypassIrBits === row.jtagBypassIrBits &&
+      (!current || bank?.jtagBypassIrBits === current.jtagBypassIrBits)) return false;
+  target.device = { ...d, jtagDebug: row.jtagDebug, jtagBypassIrBits: row.jtagBypassIrBits };
+  if (bank && current) target.flashBank = { ...bank, jtagBypassIrBits: current.jtagBypassIrBits };
+  persist();
+  return true;
+}
+
 export function importedCortexTargets() {
   load();
   return [...targets.values()];
