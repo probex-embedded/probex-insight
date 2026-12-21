@@ -769,6 +769,62 @@ mod tests {
     }
 
     #[test]
+    fn cortex_catalog_ram_coverage() {
+        let catalog = Catalog::bundled_shared();
+        let targets = bundled_targets(&catalog);
+        for target in &targets {
+            assert!(
+                !target.ram_regions.is_empty(),
+                "No SRAM for {}",
+                target.name
+            );
+        }
+        let mut missing = vec![];
+        for d in catalog
+            .devices
+            .iter()
+            .filter(|d| d.core.starts_with("Cortex-M"))
+        {
+            if d.ram_regions.is_empty() {
+                missing.push((d.vendor.as_str(), d.name.as_str()));
+            }
+            for r in &d.ram_regions {
+                assert!(
+                    Range::new(r.start, r.size).is_ok() && r.end() <= 0xe0000000,
+                    "{}",
+                    d.name
+                );
+                assert!(
+                    !d.flash_regions.iter().any(|f| f.overlaps(*r)),
+                    "RAM aliases Flash on {}",
+                    d.name
+                );
+            }
+        }
+        // This BLE coprocessor placeholder has no declared RAM or programming path.
+        assert!(
+            missing.iter().all(|k| *k == ("Holtek", "ARMCM0P")),
+            "{missing:?}"
+        );
+        let find = |name: &str, ap| {
+            catalog
+                .devices
+                .iter()
+                .find(|d| d.name == name && d.ap == ap)
+                .unwrap()
+        };
+        let f1 = find("STM32F103ZE", 0);
+        assert_eq!(f1.ram_regions, [Range::new(0x20000000, 65536).unwrap()]);
+        assert_eq!(f1.banks[0].ram.unwrap().size, 4096);
+        assert!(find("MCXL143", 2).ram_regions.iter().any(|r| r.start == 0));
+        assert!(find("MCXL143", 0)
+            .ram_regions
+            .iter()
+            .any(|r| r.start == 0x28000000));
+        println!("{} selectable, missing {missing:?}", targets.len());
+    }
+
+    #[test]
     fn flash_breakpoint_coverage() {
         let targets = bundled_targets(&Catalog::bundled_shared());
         let mut report = String::from("vendor\tdevice\tcore\tpath\tbank or reason\n");

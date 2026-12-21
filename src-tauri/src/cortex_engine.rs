@@ -40,6 +40,7 @@ use tauri::{AppHandle, Emitter, Manager};
 #[derive(Clone, Copy)]
 pub(crate) enum ArmBreakpoint {
     Fpb {
+        owns_enable: bool,
         address: u32,
         ap: u8,
         register: u32,
@@ -321,7 +322,7 @@ fn restore_arm_breakpoint(
             installed,
             ..
         } => {
-            // Leave FP_CTRL enabled so another active comparator is not disabled.
+            // Temporary removal for stepping keeps FP_CTRL enabled.
             let current = arm.word(register)?;
             if current == original {
                 return Ok(());
@@ -385,9 +386,23 @@ fn arm_breakpoint_install(
     let address = address & !1;
     match arm.prepare_breakpoint(address)? {
         Some((register, original, enabled, installed)) => {
+            // Every slot on the same AP inherits the original enable state so
+            // teardown works in any order, including after a failed install.
+            let owns_enable = enabled
+                || arm_points(session).iter().any(|(_, point)| {
+                    point.ap() == ap
+                        && matches!(
+                            point,
+                            ArmBreakpoint::Fpb {
+                                owns_enable: true,
+                                ..
+                            }
+                        )
+                });
             registry.lock().unwrap().insert(
                 key,
                 ArmBreakpoint::Fpb {
+                    owns_enable,
                     address,
                     ap,
                     register,
@@ -459,6 +474,18 @@ fn arm_breakpoint_install(
     }
 }
 
+pub(crate) fn release_fpb(session: u32, token: u32, point: ArmBreakpoint) -> bool {
+    matches!(
+        point,
+        ArmBreakpoint::Fpb {
+            owns_enable: true,
+            ..
+        }
+    ) && !arm_points(session).into_iter().any(|(id, other)| {
+        id != token && other.ap() == point.ap() && matches!(other, ArmBreakpoint::Fpb { .. })
+    })
+}
+
 fn arm_breakpoint_remove(
     arm: &mut probex_cortex::programmer::Arm<'_>,
     session: u32,
@@ -477,6 +504,13 @@ fn arm_breakpoint_remove(
             arm.select_ap(point.ap())?;
         }
         restore_arm_breakpoint(arm, point)?;
+        if release_fpb(session, token, point) {
+            use probex_cortex::programmer::FP_CTRL;
+            arm.write_word(FP_CTRL, 2)?;
+            if arm.word(FP_CTRL)? & 1 != 0 {
+                return Err("FP_CTRL restore failed".into());
+            }
+        }
         forget_arm_point(session, token);
         Ok(())
     })();

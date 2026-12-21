@@ -494,7 +494,9 @@ export function reflectExternalExecution(client: ProbeXSessionClient, state: Eng
     return;
   }
   useDebugStore.getState().setStatus(state.target);
-  if (state.target === 'halted') void syncHardwareSnapshotOnHalt(client, undefined, undefined, 'external');
+  // A stopped IDE still owns the probe. Resample on the ownership
+  // transition back to the workbench, even if the PC did not change.
+  if (!state.gdb && state.target === 'halted') void syncHardwareSnapshotOnHalt(client, undefined, undefined, 'external');
 }
 
 export function resumeHardware(client: ProbeXSessionClient, current: () => boolean, cursor = false) {
@@ -542,6 +544,7 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
   if (control) {
     const caps = deviceCapabilities(client.targetId, client.getSession());
     if (!(action === 'reset' ? caps.reset : caps.runControl)) return;
+    useUiStore.getState().setErrorBanner(null);
     telemetryBus.controlPending++;
     telemetryBus.controlEpoch++;
   }

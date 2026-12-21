@@ -511,6 +511,15 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
             loop {
                 let value = arm_read_u32(usb, DHCSR).await?;
                 if value & (3 << 16) == (3 << 16) && arm_read_u32(usb, DFSR).await? & 0x1f != 0 {
+                    if let Some(control) = probex_cortex::programmer::completed_step_control(value)
+                    {
+                        arm_write_u32(usb, DHCSR, control).await?;
+                        if arm_read_u32(usb, DHCSR).await? & 0x0203_000f
+                            != 0x0003_0000 | (control & 15)
+                        {
+                            return Err("Cortex-M step halt readback failed".into());
+                        }
+                    }
                     return Ok(true);
                 }
                 if std::time::Instant::now() >= deadline {
@@ -671,6 +680,7 @@ async fn arm_prepare_point(
     usb: &impl Target,
     (kind, addr, size): Point,
     trace_owned: &mut bool,
+    fpb_owned: &mut bool,
 ) -> Result<Option<ArmPoint>, String> {
     if kind <= 1 {
         if !matches!(size, 2 | 4) {
@@ -684,6 +694,7 @@ async fn arm_prepare_point(
                 let before = arm_read_u32(usb, reg).await?;
                 if before & 1 == 0 {
                     if ctrl & 1 == 0 {
+                        *fpb_owned = true;
                         arm_write_u32(usb, 0xe000_2000, 3).await?;
                     }
                     return Ok(Some(ArmPoint::Fpb {
@@ -858,13 +869,15 @@ struct ArmPointRecord {
 #[derive(Clone)]
 pub(crate) struct ArmRecovery {
     trace_owned: bool,
+    fpb_owned: bool,
     pub(crate) arm: ArmGdb,
     points: HashMap<Point, ArmPointRecord>,
 }
 
 impl ArmRecovery {
     pub(crate) fn count(&self) -> usize {
-        self.points.len() + usize::from(self.trace_owned && self.points.is_empty())
+        self.points.len()
+            + usize::from((self.trace_owned || self.fpb_owned) && self.points.is_empty())
     }
 
     pub(crate) fn ap(&self) -> u8 {
@@ -887,11 +900,13 @@ impl ArmRecovery {
         };
         let mut ctx = GdbSessionContext {
             trace_owned: self.trace_owned,
+            fpb_owned: self.fpb_owned,
             arm_points: std::mem::take(&mut self.points),
             ..Default::default()
         };
         ctx.clean_points(&target).await;
         self.trace_owned = ctx.trace_owned;
+        self.fpb_owned = ctx.fpb_owned;
         self.points = ctx.arm_points;
     }
 }
@@ -899,6 +914,7 @@ impl ArmRecovery {
 #[derive(Default)]
 struct GdbSessionContext {
     trace_owned: bool,
+    fpb_owned: bool,
     rv_points: HashMap<(u8, u32, u32), Vec<u8>>,
     arm_points: HashMap<Point, ArmPointRecord>,
     awaiting_stop: bool,
@@ -914,6 +930,14 @@ struct GdbSessionContext {
 }
 
 impl GdbSessionContext {
+    fn fpb_cleanup_pending(&self) -> bool {
+        self.fpb_owned
+            && !self
+                .arm_points
+                .values()
+                .any(|r| matches!(r.point, ArmPoint::Fpb { .. }))
+    }
+
     fn trace_cleanup_pending(&self) -> bool {
         self.trace_owned
             && !self
@@ -922,7 +946,14 @@ impl GdbSessionContext {
                 .any(|r| matches!(r.point, ArmPoint::Dwt { .. }))
     }
 
-    async fn release_trace(&mut self, usb: &impl Target) -> Result<(), String> {
+    async fn release_debug_units(&mut self, usb: &impl Target) -> Result<(), String> {
+        if self.fpb_cleanup_pending() {
+            arm_write_u32(usb, 0xe000_2000, 2).await?;
+            if arm_read_u32(usb, 0xe000_2000).await? & 1 != 0 {
+                return Err("FP_CTRL restore failed".into());
+            }
+            self.fpb_owned = false;
+        }
         if self.trace_cleanup_pending() {
             let demcr = arm_read_u32(usb, 0xe000_edfc).await?;
             arm_write_u32(usb, 0xe000_edfc, demcr & !(1 << 24)).await?;
@@ -935,7 +966,7 @@ impl GdbSessionContext {
     }
 
     fn arm_recovery_required(&self) -> bool {
-        if self.trace_cleanup_pending() {
+        if self.fpb_cleanup_pending() || self.trace_cleanup_pending() {
             return true;
         }
         self.arm_points.values().any(|point| !point.confirmed)
@@ -968,7 +999,10 @@ impl GdbSessionContext {
             record.confirmed = false;
         }
         self.rv_points.retain(|_, remove| !remove.is_empty());
-        if (self.trace_owned || !self.rv_points.is_empty() || !self.arm_points.is_empty())
+        if (self.fpb_owned
+            || self.trace_owned
+            || !self.rv_points.is_empty()
+            || !self.arm_points.is_empty())
             && (!usb.current().await
                 || (!matches!(usb.control(6).await, Ok(true))
                     && !matches!(usb.control(1).await, Ok(true))))
@@ -985,7 +1019,7 @@ impl GdbSessionContext {
                 self.rv_points.remove(&key);
             }
         }
-        self.release_trace(usb).await.is_ok()
+        self.release_debug_units(usb).await.is_ok()
             && self.arm_points.is_empty()
             && self.rv_points.is_empty()
     }
@@ -1372,6 +1406,7 @@ async fn handle_gdb_command(
         // A reset can discard comparator state or overwrite a RAM BKPT.
         // Never apply a pre-reset recovery record to the new image.
         if ctx.awaiting_stop
+            || ctx.fpb_owned
             || ctx.trace_owned
             || !ctx.arm_points.is_empty()
             || !ctx.cortex.points.is_empty()
@@ -1570,7 +1605,7 @@ async fn handle_gdb_command(
                 ctx.arm_points.remove(&key);
             }
             if !install {
-                return if ctx.release_trace(usb).await.is_ok() {
+                return if ctx.release_debug_units(usb).await.is_ok() {
                     "OK"
                 } else {
                     "E0E"
@@ -1598,7 +1633,7 @@ async fn handle_gdb_command(
             let prepared = if forced {
                 Ok(None)
             } else {
-                arm_prepare_point(usb, key, &mut ctx.trace_owned).await
+                arm_prepare_point(usb, key, &mut ctx.trace_owned, &mut ctx.fpb_owned).await
             };
             let point = match prepared {
                 Ok(Some(point)) => point,
@@ -1610,7 +1645,7 @@ async fn handle_gdb_command(
                     return "OK".into();
                 }
                 Ok(None) | Err(_) => {
-                    let _ = ctx.release_trace(usb).await;
+                    let _ = ctx.release_debug_units(usb).await;
                     return "E0E".into();
                 }
             };
@@ -1624,7 +1659,7 @@ async fn handle_gdb_command(
             if point.apply(usb, addr, true).await.is_err() {
                 if point.apply(usb, addr, false).await.is_ok() {
                     ctx.arm_points.remove(&key);
-                    let _ = ctx.release_trace(usb).await;
+                    let _ = ctx.release_debug_units(usb).await;
                 }
                 return "E0E".into();
             }
@@ -2049,10 +2084,11 @@ async fn serve_session(
         }
     }
     let clean = ctx.clean_points(usb).await;
-    if ctx.trace_owned || !ctx.arm_points.is_empty() {
+    if ctx.fpb_owned || ctx.trace_owned || !ctx.arm_points.is_empty() {
         if let Some(arm) = usb.arm_config() {
             usb.retain_arm_recovery(ArmRecovery {
                 trace_owned: ctx.trace_owned,
+                fpb_owned: ctx.fpb_owned,
                 arm,
                 points: ctx.arm_points,
             })

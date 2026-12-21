@@ -59,6 +59,13 @@ export function pickSupportedClockHz(supportedHz: readonly number[], desiredHz: 
   return bestBelow ?? lowest;
 }
 
+// Prefer the first supported ARM rate at or above the default. Explicit
+// requests retain the normal downward rounding policy.
+export function defaultArmClockHz(rates: number[], desired = 10_000_000) {
+  const fast = rates.filter(hz => hz >= desired);
+  return fast.length ? Math.min(...fast) : pickSupportedClockHz(rates, desired);
+}
+
 // Resolve the same interface and clock for preselection and for the live HELLO response.
 export function resolveProbeLink(chip: string, transports: ProbeXDebugTransportRecord[], preference?: AttachPreference) {
   const target = supportedTarget(chip);
@@ -69,6 +76,9 @@ export function resolveProbeLink(chip: string, transports: ProbeXDebugTransportR
   const record = available.find(t => t.kind === preferredKind) ??
     available.find(t => t.kind !== Link.ArmJtag || targetProfile(chip).cortexEngine?.jtag === true);
   if (!record) return;
-  const clockHz = pickSupportedClockHz(transportFrequenciesHz(record), preference?.clockHz ?? target.defaultClockHz);
+  const rates = transportFrequenciesHz(record);
+  const clockHz = target.arch === 'ARM_CORTEX_M' && preference?.kind !== record.kind
+    ? defaultArmClockHz(rates, target.defaultClockHz)
+    : pickSupportedClockHz(rates, preference?.clockHz ?? target.defaultClockHz);
   if (clockHz !== undefined) return { kind: record.kind, clockHz };
 }

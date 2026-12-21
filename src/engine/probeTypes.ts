@@ -43,6 +43,7 @@ export interface ProbeXDiscoveredSession {
     rv?: ReturnType<typeof rvCapabilities>;
   } | null;
   streaming: boolean;
+  sampleSource?: 'probe' | 'burst' | 'host';
   streamSamplesRx: number;
 }
 

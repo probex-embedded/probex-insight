@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ramPolicy } from '../src/engine/targetMemory';
 import { resolveProbeLink } from '../src/engine/attachPreference';
 import { refreshCortexTransport, BUILTIN_CORTEX, buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { armStackLength, armUnwindContext } from '../src/engine/armFaultFrame';
@@ -52,7 +53,23 @@ test('a selected DFP device participates in target lookup and engine routing', (
   assert.equal(resolveProbeLink(id, [swd], pref)?.kind, Link.ArmSwd);
   assert.equal(refreshCortexTransport(id, [{ ...d, jtagDebug: true, jtagBypassIrBits: 5 }]), true);
   assert.equal(targetProfile(id).cortexEngine?.jtagBypassIrBits, 5);
+  const updated = { ...d, jtagDebug: true, jtagBypassIrBits: 5,
+    ramRegions: [{ start: 0x20000000, size: 65536 }] };
+  assert.equal(refreshCortexTransport(id, [updated]), true);
+  assert.equal(refreshCortexTransport(id, [updated]), false);
+  assert.equal(ramPolicy(id, 0x20002248, 4)?.bus, 0x20002248);
+  assert.equal(ramPolicy(id, 0x2000ffff, 2), undefined);
+  assert.deepEqual(cortexGdbRamRanges(targetProfile(id), d.ap), [[0x20000000, 0x20010000]]);
+  assert.equal(refreshCortexTransport(target.id, [updated]), false);
   assert.equal(resolveProbeLink(id, [jtag])?.kind, Link.ArmJtag);
+  for (const link of [swd, jtag]) {
+    const fast = { ...link, maxHz: 20000000, supportedFrequenciesHz: [20000000, 1000000, 10000000] };
+    assert.equal(resolveProbeLink(id, [fast])?.clockHz, 10000000);
+    assert.equal(resolveProbeLink(id, [fast], { ...pref, kind: link.kind })?.clockHz, 1000000);
+    const sparse = { ...fast, supportedFrequenciesHz: [20000000, 8000000, 12000000] };
+    assert.equal(resolveProbeLink(id, [sparse])?.clockHz, 12000000);
+    assert.equal(resolveProbeLink(id, [{ ...sparse, maxHz: 9000000 }])?.clockHz, 8000000);
+  }
   const multidrop = registerImportedCortexTarget(BUILTIN_CORTEX, d, 'disabled', { swdTargetSel: 1 });
   assert.equal(supportsTransport(multidrop.id, Link.ArmJtag), false);
 });
@@ -200,6 +217,8 @@ test('imported DFP sibling processors are grouped into switchable AP cores', () 
   assert.equal(cortexDebugProfile(target.id, 3)?.name, "Cortex-M4");
   assert.equal(cortexTargetAp(profile), 3);
   assert.equal(cortexTargetAp(profile, 0), 0);
+  assert.ok(ramPolicy(target.id, 0x20000000, 4, 3));
+  assert.equal(ramPolicy(target.id, 0x20000000, 4, 0), undefined);
   assert.equal(cortexTargetAp(profile, 99), 3);
   assert.deepEqual(cortexGdbRamRanges(profile, 3), [[0x20000000, 0x20000020], [0x20000040, 0x20000080], [0x20000090, 0x20000100]]);
   assert.deepEqual(cortexGdbRamRanges(profile, 0), []);

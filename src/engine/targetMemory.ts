@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { findChipById } from './chipDatabase';
-import { targetProfile } from './targetProfile';
+import { cortexTargetAp, targetProfile } from './targetProfile';
 import { regionsFor } from './targetRegions';
 
 
@@ -14,11 +14,14 @@ function valid(address: number, length: number) {
   );
 }
 
-export function ramPolicy(chip: string, address: number, length: number, hart = 0) {
+export function ramPolicy(chip: string, address: number, length: number, hart?: number) {
   if (!valid(address, length)) return;
   const regions = regionsFor(chip);
   const end = address + length;
-  const flash = targetProfile(chip).cortexEngine?.flashRegions;
+  const profile = targetProfile(chip);
+  const engine = profile.cortexEngine;
+  if (engine && cortexTargetAp(profile, hart) !== engine.ap) return;
+  const flash = engine?.flashRegions;
   if (flash?.some((r) => address < r.start + r.size && r.start < end)) return;
   if (!regions) {
     const device = findChipById(chip);
@@ -26,6 +29,7 @@ export function ramPolicy(chip: string, address: number, length: number, hart = 
       return { name: 'RAM', start: device.ramBase, end: device.ramBase + device.ramSizeKB * 1024, bus: address, uncached: false };
     return;
   }
+  hart ??= 0;
   const region = regions.find((r) => address >= r.start && end <= r.end);
   if (!region || (region.bus && region.bus[hart] === undefined)) return;
   return {

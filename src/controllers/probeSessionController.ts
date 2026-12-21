@@ -247,6 +247,7 @@ export function requestWebUsbProbe(): void {
 export async function disconnectProbeX(): Promise<void> {
   const client = telemetryBus.probexClient;
   if (client && flashBusy(client)) return;
+  if (!client || !flashUncertain(client)) useUiStore.getState().setErrorBanner(null);
   if (client && hasFlashRun(client) && client.isConnected() && !flashUncertain(client)) {
     telemetryBus.controlEpoch++;
     try {
@@ -687,7 +688,7 @@ export function togglePeriodicStream(enable: boolean, periodUs: number, trace?: 
     telemetryBus.streamWatches = watches;
     setErrorBanner(null);
     void client
-      .startPeriodicSampling(regions, periodUs, 16)
+      .startPeriodicSampling(regions, periodUs, 16, true)
       .catch((err) => setErrorBanner(String(err)));
   } catch (err) {
     setErrorBanner(String(err));

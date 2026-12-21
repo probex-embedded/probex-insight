@@ -1238,6 +1238,13 @@ impl Catalog {
             .map(|(index, _)| index)
     }
 
+    /// Metadata only. Include processors even when the PDSC has no usable FLM.
+    /// These records are never installed as executable pack bindings.
+    pub fn pdsc_inventory(path: &Path) -> Result<Vec<Device>, String> {
+        let xml = read_file(path, MAX_DESCRIPTION)?;
+        parse_pdsc(&parse_xml(&xml)?, true, true)
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let kind = path
             .extension()
@@ -2231,6 +2238,7 @@ impl Catalog {
                 });
             }
         }
+        bundle::supply_ram(&mut catalog.devices).expect("bundled SRAM descriptions");
         catalog
     }
 

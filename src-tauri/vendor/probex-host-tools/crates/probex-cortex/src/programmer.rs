@@ -47,6 +47,12 @@ const DFSR: u32 = 0xe000_ed30;
 const CPUID: u32 = 0xe000_ed00;
 const VTOR: u32 = 0xe000_ed08;
 const AIRCR: u32 = 0xe000_ed0c;
+// C_STEP can remain set after a completed hardware step. Hold the core
+// halted, preserve C_MASKINTS and never consume DFSR or replay the step.
+pub fn completed_step_control(status: u32) -> Option<u32> {
+    (status & 0x027f_0005 == 0x0003_0005).then_some(0xa05f_0003 | (status & 8))
+}
+
 pub const FP_CTRL: u32 = 0xe000_2000;
 const FP_COMP0: u32 = FP_CTRL + 8;
 const PSOC6_CM0_BOOT_VECTOR: u32 = 0x4020_1120;
@@ -1528,6 +1534,24 @@ impl<'a> Arm<'a> {
             }
             return Ok(result);
         }
+        // High TCK relative to HCLK can fault the probe's pipelined BD1/BD0
+        // register window. Single reads use the paced DCRSR/DHCSR path and
+        // restore DCRDR independently. Never replay a failed batch.
+        if matches!(self.link, ArmLink::Jtag { .. })
+            && self.clock > 1_000_000
+            && ops.len() > 1
+            && ops.iter().all(|op| matches!(op, Reg::Read(_)))
+        {
+            let mut values = Vec::with_capacity(ops.len());
+            for op in ops {
+                values.extend(self.register_batch(std::slice::from_ref(op))?);
+            }
+            return Ok(values);
+        }
+        self.register_batch(ops)
+    }
+
+    fn register_batch(&mut self, ops: &[Reg]) -> Result<Vec<u32>, String> {
         let result = self
             .wire
             .arm_core_registers_batch(self.clock, self.ap, ops)
@@ -2609,19 +2633,28 @@ impl<'a> Arm<'a> {
 
     /// Return the stop cause from the same receipt as the completed step.
     pub fn step_with_dfsr(&mut self) -> Result<u32, String> {
-        if self.dfp_ports.apv2.is_some() {
+        let (status, cause) = if self.dfp_ports.apv2.is_some() {
             if !self.halted()? {
                 return Err("Cortex core must be halted before single-step".into());
             }
             self.write_word(DFSR, 0x1f)?;
             self.write_word(DHCSR, 0xa05f_0005)?;
             self.wait_core((1 << 17) | (1 << 16))?;
-            return Ok(self.word(DFSR).unwrap_or_default());
+            (self.word(DHCSR)?, self.word(DFSR)?)
+        } else {
+            let receipt = self
+                .wire
+                .arm_core_step(self.clock, self.ap, 1)
+                .map_err(error)?;
+            (receipt.dhcsr, receipt.dfsr)
+        };
+        if let Some(value) = completed_step_control(status) {
+            self.write_word(DHCSR, value)?;
+            if self.word(DHCSR)? & 0x0203_000f != 0x0003_0000 | (value & 15) {
+                return Err("Cortex-M step halt readback failed".into());
+            }
         }
-        self.wire
-            .arm_core_step(self.clock, self.ap, 1)
-            .map(|status| status.dfsr)
-            .map_err(error)
+        Ok(cause)
     }
 
     pub fn resume(&mut self) -> Result<(), String> {

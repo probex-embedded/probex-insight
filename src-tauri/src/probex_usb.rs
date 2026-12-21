@@ -1524,6 +1524,7 @@ async fn restore_arm_point(
     state: &ProbeXUsbState,
     handle: &mut ActiveUsbHandle,
     point: crate::cortex_engine::ArmBreakpoint,
+    release_fpb: bool,
 ) -> Result<(), String> {
     use crate::cortex_engine::ArmBreakpoint::*;
     let (ap, clock, address, mask, installed, original) = match point {
@@ -1562,6 +1563,20 @@ async fn restore_arm_point(
         }
         let word = u32::from_le_bytes(packet[8..].try_into().unwrap());
         if word & mask == original {
+            if release_fpb {
+                body[4..8].copy_from_slice(&probex_cortex::programmer::FP_CTRL.to_le_bytes());
+                let mut write = body.clone();
+                write.extend_from_slice(&2u32.to_le_bytes());
+                let reply = state.exchange_packet(handle, 3, 4, 0, &write, 3000).await?;
+                if reply.get(7) != Some(&0) || reply[1] & 4 != 0 {
+                    return Err("FP_CTRL restore write failed".into());
+                }
+                let packet = state.exchange_packet(handle, 3, 3, 0, &body, 3000).await?;
+                if packet.len() != 12 || packet[7] != 0 || packet[1] & 4 != 0 || packet[8] & 1 != 0
+                {
+                    return Err("FP_CTRL restore failed".into());
+                }
+            }
             return Ok(());
         }
         if word & mask != installed || attempt != 0 {
@@ -1584,7 +1599,8 @@ async fn restore_arm_points(
 ) -> Result<(), String> {
     let mut result = Ok(());
     for (token, point) in crate::cortex_engine::arm_points(session) {
-        match restore_arm_point(state, handle, point).await {
+        let release = crate::cortex_engine::release_fpb(session, token, point);
+        match restore_arm_point(state, handle, point, release).await {
             Ok(()) => crate::cortex_engine::forget_arm_point(session, token),
             Err(error) => result = result.and(Err(error)),
         }
