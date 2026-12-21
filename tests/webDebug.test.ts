@@ -726,6 +726,9 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
         },
       });
     const targets = [
+      { name: 'STM32F205RG', core: 'Cortex-M3', cpuid: 0x411fc231, part: 0x411, code: 0x10000411, density: 1024 << 16, uid: 0x1fff7a10 },
+      { name: 'STM32F407VG', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x413, code: 0x10000413, density: 1024 << 16, uid: 0x1fff7a10 },
+      { name: 'STM32F722ZE', core: 'Cortex-M7', cpuid: 0x410fc271, part: 0x452, code: 0x10000452, density: 512 << 16, uid: 0x1ff07a10 },
       { name: 'STM32F401CC', core: 'Cortex-M4', cpuid: 0x410fc241, part: 0x423, code: 0x10000423, density: 256 << 16, uid: 0x1fff7a10 },
       { name: 'STM32F746ZG', core: 'Cortex-M7', cpuid: 0x410fc271, part: 0x449, code: 0x10000449, density: 1024 << 16, uid: 0x1ff0f420 },
       { name: 'GD32E230C8', core: 'Cortex-M23', cpuid: 0x410cd200, part: 0x3410, code: 0x19090410, density: 0x80040, uid: 0x1ffff7ac },
@@ -736,10 +739,10 @@ test('Cortex-M0, M3, M4, M7 and M23 FLM transactions share sector checks and ret
     ];
     for (const { name, core, cpuid, part, code, density, uid } of targets) {
       const dual = (density & 0xffff) > 512;
-      const sector = core === 'Cortex-M4' || core === 'Cortex-M7';
-      const unit = core === 'Cortex-M7' ? 32768 : 16384;
+      const sector = (density & 0xffff) === 0;
+      const unit = part === 0x449 ? 32768 : 16384;
       const kib = sector ? density >>> 16 : density & 0xffff;
-      const densityAddress = sector ? (core === 'Cortex-M4' ? 0x1fff7a20 : 0x1ff0f440)
+      const densityAddress = sector ? (part === 0x449 ? 0x1ff0f440 : part === 0x452 ? 0x1ff07a20 : 0x1fff7a20)
         : core === 'Cortex-M0' ? 0x1ffff7cc : 0x1ffff7e0;
       const { id: targetId } = registerImportedCortexTarget(
         BUILTIN_CORTEX,

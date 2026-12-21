@@ -227,8 +227,8 @@ mod tests {
                 assert!(!target.accepts_loader(&changed));
             }
         }
-        assert_eq!(counts.len(), 10);
-        assert_eq!(counts.values().sum::<usize>(), 452);
+        assert_eq!(counts.len(), 12);
+        assert_eq!(counts.values().sum::<usize>(), 743);
     }
     #[test]
     fn audit_debug_loaders() {
@@ -448,5 +448,147 @@ mod tests {
         if let Some(path) = std::env::var_os("PROBEX_PATCH_AUDIT") {
             std::fs::write(path,format!("vendor\tdevice\tcore\tap\tbank\tstart\tbytes\tpage\tgeometry_regions\tcode_sha256\tpolicy\n{}\n",rows.join("\n"))).unwrap();
         }
+    }
+}
+
+#[test]
+fn sector_catalog_admission() {
+    use std::collections::BTreeSet;
+    let catalog = probex_cortex::catalog::Catalog::bundled_shared();
+    let mut rows = BTreeSet::new();
+    let mut admitted = 0;
+    let mut baseline = 0;
+    for d in &catalog.devices {
+        if !["STM32F2", "STM32F4", "STM32F7"]
+            .iter()
+            .any(|p| d.name.starts_with(p))
+        {
+            continue;
+        }
+        let banks: Vec<_> = d
+            .banks
+            .iter()
+            .filter(|b| catalog.loader(b).is_ok())
+            .collect();
+        if banks.is_empty() {
+            continue;
+        }
+        let bank = banks[0];
+        let kib = bank.size.unwrap() / 1024;
+        let name = d.name.as_str();
+        let mut parts = banks
+            .iter()
+            .filter_map(|b| DebugTarget::resolve(&catalog, d, b));
+        let (status, part) = if let Some(target) = parts.next() {
+            assert_eq!(banks.len(), 1, "{name}");
+            let id = u32::from(target.part());
+            let loader = target.loader();
+            let pages = loader.flash.size / loader.regions[0].1;
+            let policy = flash::mcu::policy(target.part()).unwrap();
+            let cpu = match d.core.as_str() {
+                "Cortex-M3" => 0x411fc231,
+                "Cortex-M4" => 0x410fc241,
+                "Cortex-M7" => 0x410fc271,
+                _ => panic!("Unexpected core {name}"),
+            };
+            // Step through the same staged probe that all three clients run.
+            let checks = [
+                cpu,
+                0x30001,
+                0,
+                0,
+                1 << 31,
+                0,
+                0x10000000 | id,
+                kib << 16,
+                1,
+                2,
+                3,
+            ];
+            let addresses = policy.probe_addresses();
+            for (n, end) in [(0, 1), (1, 2), (2, 7), (7, 8), (8, 11)] {
+                assert_eq!(
+                    probe_step(id, pages, Some(name), &checks[..n])
+                        .unwrap()
+                        .reads,
+                    addresses[n..end]
+                );
+            }
+            assert_eq!(
+                probe_step(id, pages, Some(name), &checks).unwrap().identity,
+                Some([id, kib, 1, 2, 3])
+            );
+            for (index, value, n) in [
+                (0, 0, 1),
+                (2, 1 << 16, 7),
+                (3, 1 << 16, 7),
+                (4, 0, 7),
+                (5, 0x200, 7),
+                (6, 0x10000fff, 7),
+                (6, id, 7),
+                (6, 0xffff0000 | id, 7),
+                (7, 0, 8),
+                (7, (kib + 1) << 16, 8),
+            ] {
+                let mut bad = checks;
+                bad[index] = value;
+                assert!(
+                    probe_step(id, pages, Some(name), &bad[..n]).is_none(),
+                    "{name}"
+                );
+            }
+            let mut start = STM_BASE;
+            while start < STM_BASE + loader.flash.size {
+                let range = loader.sector(start).unwrap();
+                let end = start + range.size;
+                for address in [start, end - 2] {
+                    assert_eq!(flash::sector_at(id, address), range.size);
+                    assert_eq!(loader.sector(address).unwrap(), range);
+                }
+                start = end;
+            }
+            assert_eq!(start, STM_BASE + kib * 1024);
+            if name.starts_with("STM32F401") || name.starts_with("STM32F746") {
+                baseline += 1;
+                continue;
+            }
+            admitted += 1;
+            ("admitted", format!("{id:#x}"))
+        } else {
+            let reason = if bank.source().starts_with("pyOCD") {
+                "alternate-source"
+            } else if name.starts_with("STM32F413") || name.starts_with("STM32F423") {
+                "extended-protection"
+            } else if name.starts_with("STM32F730") || name.starts_with("STM32F750") {
+                "value-line-axi"
+            } else if [
+                "STM32F42", "STM32F43", "STM32F46", "STM32F47", "STM32F76", "STM32F77",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p))
+            {
+                "bank-mode"
+            } else {
+                panic!("Missing sector binding {name}");
+            };
+            (reason, "-".to_string())
+        };
+        assert!(rows.insert(format!(
+            "{name}\t{}\t{kib}\t{}\t{part}\t{status}",
+            d.core,
+            banks.len()
+        )));
+    }
+    assert_eq!((baseline, rows.len(), admitted), (59, 602, 291));
+    let report = format!(
+        "device\tcore\tKiB\tbindings\tpart\tdecision\n{}\n",
+        rows.into_iter().collect::<Vec<_>>().join("\n")
+    );
+    if let Some(path) = std::env::var_os("PROBEX_SECTOR_AUDIT") {
+        std::fs::write(path, report).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../docs/stm32-sector-admission.tsv");
+        assert_eq!(report, std::fs::read_to_string(path).unwrap());
     }
 }

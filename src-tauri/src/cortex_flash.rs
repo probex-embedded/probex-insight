@@ -73,6 +73,23 @@ pub fn probe_step(
         if n >= 1 && !policy.algorithm.core.matches(values[0]) {
             return None;
         }
+        // Chips with the same CPUID may expose density at unrelated addresses.
+        if matches!(policy.controller, mcu::Controller::Sector(_)) {
+            if n == 2 {
+                return Some(ProbeStep {
+                    reads: policy.probe_addresses()[2..7].to_vec(),
+                    identity: None,
+                });
+            }
+            if n == 7 {
+                return (policy.matches_code(values[6]) && policy.ready_for_density(values)).then(
+                    || ProbeStep {
+                        reads: vec![policy.signature()[1]],
+                        identity: None,
+                    },
+                );
+            }
+        }
         if policy.algorithm.core == mcu::Core::M33 {
             if n == 2 {
                 return Some(ProbeStep {
@@ -413,6 +430,35 @@ mod tests {
             let mut data = baseline.clone();
             *data.pointer_mut(path).unwrap() = value;
             assert!(mcu::Registry::parse(&data.to_string()).is_err(), "{path}");
+        }
+        for (section, name, key, value) in [
+            ("controllers", "f4", "unitKiB", json!(32)),
+            ("controllers", "f72", "unitKiB", json!(32)),
+            ("algorithms", "f2-sector", "core", json!("M7")),
+            ("algorithms", "f2-sector", "core", json!("M4")),
+            (
+                "algorithms",
+                "f4-sector",
+                "workspace",
+                json!([1024, 3072, 512]),
+            ),
+            ("algorithms", "f4-sector", "loaderPrefix", json!("STM32")),
+            ("algorithms", "f4-sector", "controller", json!("f2")),
+            ("algorithms", "f72-sector", "regions", json!([[0, 32768]])),
+            ("identities", "f72", "uidAddress", json!("0x1ff0f420")),
+        ] {
+            let mut data = baseline.clone();
+            let row = data[section]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["name"] == name)
+                .unwrap();
+            row[key] = value;
+            assert!(
+                mcu::Registry::parse(&data.to_string()).is_err(),
+                "{name} {key}"
+            );
         }
         let mut odd = baseline.clone();
         odd["algorithms"][0]["regions"] = json!([[0, 4096], [8192, 1024]]);

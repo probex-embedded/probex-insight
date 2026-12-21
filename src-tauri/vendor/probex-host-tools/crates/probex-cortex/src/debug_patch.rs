@@ -62,8 +62,11 @@ impl Arm<'_> {
         }
         let [code_addr, size_addr] = policy.signature();
         let controller = Controller::new(policy.controller, loader);
-        let density_at_start = self.word(size_addr)?;
         let code_at_start = self.word(code_addr)?;
+        if !policy.matches_code(code_at_start) {
+            return Err("Unverified chip designer or identity".into());
+        }
+        let density_at_start = self.word(size_addr)?;
         let vendor_ok = |arm: &mut Self| -> Result<bool, String> {
             for (addr, mask, expected) in policy.designer_checks() {
                 if arm.word(addr)? & mask != expected {
@@ -98,12 +101,11 @@ impl Arm<'_> {
         let state = self.patch_guard(&reset, core, controller)?;
         controller.check(&state.flash, plan, loader.flash.start)?;
         let same_chip = |arm: &mut Self| -> Result<bool, String> {
-            let density = arm.word(size_addr)?;
             let base = policy.uid_base();
-            Ok(density == density_at_start
-                && arm.word(code_addr)? == code_at_start
+            Ok(arm.word(code_addr)? == code_at_start
+                && arm.word(size_addr)? == density_at_start
                 && vendor_ok(arm)?
-                && policy.capacity(density) * 1024 == loader.flash.size
+                && policy.capacity(density_at_start) * 1024 == loader.flash.size
                 && uid == [arm.word(base)?, arm.word(base + 4)?, arm.word(base + 8)?])
         };
         if !same_chip(self)? {

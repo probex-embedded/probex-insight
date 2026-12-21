@@ -1320,6 +1320,10 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
     for (name, part) in [
         ("STM32F103C8", 0x410),
         ("STM32F401CC", 0x423),
+        ("STM32F205RG", 0x411),
+        ("STM32F407VG", 0x413),
+        ("STM32F722ZE", 0x452),
+        ("STM32F745ZG", 0x449),
         ("STM32F746ZG", 0x449),
         ("GD32F130C8", 0x2410),
         ("GD32E230C8", 0x3410),
@@ -1351,8 +1355,10 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
             for (cmd, expected) in [
                 ("Z0,0,2", "E0E"),
                 (
-                    if dual || part == 0x449 {
+                    if dual || matches!(part, 0x411 | 0x413 | 0x449) {
                         "Z0,8100000,2"
+                    } else if part == 0x452 {
+                        "Z0,8080000,2"
                     } else if part == 0x423 {
                         "Z0,8040000,2"
                     } else {
@@ -1448,5 +1454,5 @@ fn rsp_accepts_exactly_the_advertised_flash_geometry() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 452);
+    assert_eq!(checked, 743);
 }

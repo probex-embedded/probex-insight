@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""Exercise the exact M4/M7 binaries against a synchronous sector controller."""
+"""Exercise the exact M3/M4/M7 binaries against a synchronous sector controller."""
+import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -11,29 +12,31 @@ ASSETS = Path(__file__).resolve().parents[1] / "src-tauri/vendor/probex-host-too
 FLASH, CTRL, RCC, LOCK = 0x08000000, 0x40023c00, 0x40023800, 1 << 31
 
 
-def check(part, kib):
-    f7 = part == 0x449
-    name = "ProbeX-STM32F7.FLM" if f7 else "ProbeX-STM32F4.FLM"
+def check(profile, part, kib):
+    core = profile["core"]
+    f7 = core == "M7"
+    small = profile["unitKiB"] * 1024
+    name = f"ProbeX-STM32{profile['name'].upper()}.FLM"
     image = ASSETS / name
     entries = {n: int(a, 16) for a, kind, n in (line.split() for line in
                subprocess.check_output(["arm-none-eabi-nm", image], text=True).splitlines()) if kind == "T"}
     assert set(entries) == {"Init", "UnInit", "EraseSector", "ProgramPage", "ProbeXCheckRange"}
     cpu = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB | uc.UC_MODE_MCLASS)
-    cpu.ctl_set_cpu_model(arm.UC_CPU_ARM_CORTEX_M7 if f7 else arm.UC_CPU_ARM_CORTEX_M4)
+    cpu.ctl_set_cpu_model(getattr(arm, "UC_CPU_ARM_CORTEX_" + core))
     ram = 0x20010000 if f7 else 0x20000000
-    density = 0x1ff0f440 if f7 else 0x1fff7a20
+    density = (0x1ff0f440 if small == 32768 else 0x1ff07a20) if f7 else 0x1fff7a20
     for base in (ram, density & ~4095, 0xe000e000, 0xe0042000):
         cpu.mem_map(base, 4096)
     cpu.mem_map(FLASH, kib * 1024)
     cpu.mem_write(density, (kib << 16).to_bytes(4, "little"))
-    cpu.mem_write(0xe000ed00, (0x410fc271 if f7 else 0x410fc241).to_bytes(4, "little"))
+    cpu.mem_write(0xe000ed00, {"M3": 0x411fc231, "M4": 0x410fc241, "M7": 0x410fc271}[core].to_bytes(4, "little"))
     cpu.mem_write(0xe0042000, (0x10000000 | part).to_bytes(4, "little"))
     sp, trap = ram + 0x800, ram + 0xc00
     with TemporaryDirectory() as folder:
         binary = Path(folder) / "code"
         subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", "-j", "PrgCode", image, binary], check=True)
         cpu.mem_write(trap + 4, binary.read_bytes())
-    regs = {RCC: 3, CTRL: 3, CTRL + 12: 0, CTRL + 16: LOCK, CTRL + 20: 0xffaa31}
+    regs = {RCC: 3, CTRL: 3, CTRL + 12: 0, CTRL + 16: LOCK, CTRL + 20: 0xfffaa31}
     keys, erases = [], []
     error = False
 
@@ -95,14 +98,41 @@ def check(part, kib):
         call("Init", FLASH, 0, 1, expected=expected)
         regs[reg] = old
     target = FLASH
-    small = 32768 if f7 else 16384
-    for index, unit in enumerate([small] * 4 + [small * 4] + [small * 8] * 3):
+    # Invalid identity must not attempt to read a sibling's density word.
+    density_reads = []
+    cpu.hook_add(uc.UC_HOOK_MEM_READ, lambda *args: density_reads.append(args[2]),
+                 begin=density, end=density + 3)
+    for address, bad in [(0xe000ed00, 0), (density, 0), (density, 2048 << 16),
+                         (0xe0042000, part), (0xe0042000, 0xffff0000 | part),
+                         (0xe0042000, 0x10000fff)]:
+        old = bytes(cpu.mem_read(address, 4))
+        cpu.mem_write(address, bad.to_bytes(4, "little"))
+        density_reads.clear()
+        call("Init", FLASH, 0, 1, expected=1)
+        call("EraseSector", FLASH, expected=1)
+        call("ProgramPage", FLASH, 1024, sp, expected=1)
+        call("UnInit", 1, expected=1)
+        if address != density:
+            assert not density_reads
+        cpu.mem_write(address, old)
+    for pointer in (0, sp - 4, sp + 4, FLASH, CTRL):
+        call("ProgramPage", FLASH, 1024, pointer, expected=1)
+    # Reject capacities valid for a sibling sharing the same controller but
+    # not listed for this ID. Exercise both destructive entry points directly.
+    allowed = set().union(*profile["devices"][hex(part)].values())
+    for wrong in {64, 128, 256, 384, 512, 768, 1024} - allowed:
+        cpu.mem_write(density, (wrong << 16).to_bytes(4, "little"))
+        call("EraseSector", target, expected=1)
+        call("ProgramPage", target, 1024, sp, expected=1)
+    cpu.mem_write(density, (kib << 16).to_bytes(4, "little"))
+    for index, unit in enumerate([small] * 4 + [small * 4] + [small * 8] * (3 if f7 else 7)):
         if target == FLASH + kib * 1024:
             break
         call("ProbeXCheckRange", target, unit)
         call("ProbeXCheckRange", target + 2, unit, expected=1)
         regs[CTRL + 20] ^= 1 << (16 + index)
         call("EraseSector", target, expected=4)
+        call("ProgramPage", target, 1024, sp, expected=4)
         regs[CTRL + 20] ^= 1 << (16 + index)
         call("Init", FLASH, 0, 1)
         call("EraseSector", target)
@@ -123,10 +153,11 @@ def check(part, kib):
     assert target == FLASH + kib * 1024
     call("EraseSector", target, expected=1)
     call("ProgramPage", target, 1024, sp, expected=1)
-    print(f"PASS {name} {kib} KiB")
+    print(f"PASS {name} {part:#x} {kib} KiB")
 
 
 if __name__ == "__main__":
-    for device, capacities in [(0x423, (128, 256)), (0x433, (384, 512)), (0x449, (512, 1024))]:
-        for capacity in capacities:
-            check(device, capacity)
+    for profile in json.loads((ASSETS.parents[1] / "tools/stm32-sector-debug/profiles.json").read_text()):
+        for part, models in profile["devices"].items():
+            for kib in sorted(set().union(*models.values())):
+                check(profile, int(part,16), kib)

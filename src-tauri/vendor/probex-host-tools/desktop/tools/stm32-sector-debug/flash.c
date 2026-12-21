@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* Debug-only single-bank sector driver (RM0368 / RM0385).
+/* Debug-only single-bank sector driver.
  * No clock, cache, option-byte, watchdog or interrupt configuration.
  * The host independently verifies the CPU, identity, RAM and register state. */
 #include <stdint.h>
@@ -11,7 +11,7 @@
 #define OPTIONS FLASH(20)
 
 enum {
-    BASE = 0x08000000, CHUNK = 1024, SMALL = F7 ? 32768 : 16384,
+    BASE = 0x08000000, CHUNK = 1024, SMALL = SMALL_BYTES,
     BUSY = 1 << 16, LOCK = 0x80000000u, PG = 1, SER = 2, START = 1 << 16,
     FLAGS = F7 ? 0xf3 : 0x1f3,
     INVALID = 1, TIMEOUT = 2, ERROR = 3, PROTECTED = 4,
@@ -19,16 +19,14 @@ enum {
 
 static uint32_t capacity(void)
 {
-    uint32_t id = REG(0xe0042000) & 0xfff;
-    uint32_t kib = REG(F7 ? 0x1ff0f440 : 0x1fff7a20) >> 16;
-    if ((REG(0xe000ed00) & 0xff0ffff0u) != (F7 ? 0x410fc270 : 0x410fc240))
+    if ((REG(0xe000ed00) & 0xff0ffff0u) != CPU_ID)
         return 0;
-    if (F7)
-        return id == 0x449 && (kib == 512 || kib == 1024) ? kib << 10 : 0;
-    if ((id == 0x423 && (kib == 128 || kib == 256)) ||
-        (id == 0x433 && (kib == 384 || kib == 512)))
-        return kib << 10;
-    return 0;
+    uint32_t code = REG(0xe0042000);
+    uint32_t id = code & 0xfff;
+    if ((code >> 16) == 0 || (code >> 16) == 0xffff || !KNOWN_ID)
+        return 0;
+    uint32_t kib = REG(DENSITY) >> 16;
+    return ACCEPTED ? kib << 10 : 0;
 }
 
 static uint32_t ready(void)
@@ -52,7 +50,7 @@ uint32_t Init(uint32_t base, uint32_t clock, uint32_t mode)
 uint32_t UnInit(uint32_t mode)
 {
     (void)mode;
-    return ready();
+    return capacity() ? ready() : INVALID;
 }
 
 static uint32_t sector(uint32_t offset)
@@ -69,9 +67,9 @@ static uint32_t check(uint32_t addr, uint32_t length, uint32_t erase)
     uint32_t unit = erase ? (n < 4 ? SMALL : n == 4 ? 4 * SMALL : 8 * SMALL) : CHUNK;
     if (length != unit || (offset & (unit - 1)))
         return INVALID;
-    if (!(OPTIONS & (1u << (16 + n))))
+    if (n >= SLOTS || !(OPTIONS & (1u << (16 + n))))
         return PROTECTED;
-    return ready();
+    return capacity() ? ready() : INVALID;
 }
 
 uint32_t ProbeXCheckRange(uint32_t addr, uint32_t length)
@@ -129,7 +127,7 @@ uint32_t EraseSector(uint32_t addr)
 uint32_t ProgramPage(uint32_t addr, uint32_t length, const uint8_t *data)
 {
     uint32_t status = check(addr, length, 0);
-    if (status || !data)
+    if (status || (uintptr_t)data != BUFFER)
         return status ? status : INVALID;
     if ((status = unlock()))
         return status;
@@ -153,6 +151,6 @@ __attribute__((section(".flash_device"))) const struct {
     uint32_t program_ms, erase_ms;
     struct { uint32_t size, offset; } sectors[4];
 } FlashDevice = {
-    0x0101, FLASH_NAME, 1, BASE, 32 * SMALL, CHUNK, 0, 0xff, 3000, 10000,
+    0x0101, FLASH_NAME, 1, BASE, (SLOTS - 4) * 8 * SMALL, CHUNK, 0, 0xff, 3000, 10000,
     {{SMALL, 0}, {4 * SMALL, 4 * SMALL}, {8 * SMALL, 8 * SMALL}, {UINT32_MAX, UINT32_MAX}},
 };

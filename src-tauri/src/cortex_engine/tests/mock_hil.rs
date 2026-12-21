@@ -2083,14 +2083,14 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     let m23 = name.starts_with("GD32E23");
     let gd = name.starts_with("GD");
     let (id, pages) = crate::cortex_patch::binding(name).unwrap();
-    let [debug_id, size] = crate::cortex_flash::mcu::policy(id as u16)
-        .unwrap()
-        .signature();
-    let uid = crate::cortex_flash::mcu::policy(id as u16)
-        .unwrap()
-        .uid_base();
+    let policy = crate::cortex_flash::mcu::policy(id as u16).unwrap();
+    let [debug_id, size] = policy.signature();
+    let uid = policy.uid_base();
     let dual = pages > 256;
-    let sector = matches!(id, 0x423 | 0x449);
+    let sector = matches!(
+        policy.controller,
+        crate::cortex_flash::mcu::Controller::Sector(_)
+    );
     let code = if sector {
         0x10000000 | id
     } else if m23 {
@@ -2118,17 +2118,7 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
         } else {
             "STMicroelectronics"
         },
-        if id == 0x423 {
-            "Cortex-M4"
-        } else if id == 0x449 {
-            "Cortex-M7"
-        } else if m23 {
-            "Cortex-M23"
-        } else if f0 {
-            "Cortex-M0"
-        } else {
-            "Cortex-M3"
-        },
+        policy.algorithm.core.name(),
         None,
         0,
     )
@@ -2148,9 +2138,9 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     }
     m.debug_enabled = true;
     m.halted = true;
-    m.cpuid = if id == 0x423 {
+    m.cpuid = if policy.algorithm.core.name() == "Cortex-M4" {
         CPUID_M4
-    } else if id == 0x449 {
+    } else if policy.algorithm.core.name() == "Cortex-M7" {
         0x410fc271
     } else if m23 {
         0x410cd200
@@ -2183,6 +2173,9 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     }
     if sector {
         sector_environment(&mut m);
+        if policy.algorithm.core.name() == "Cortex-M3" {
+            m.primask = 1;
+        }
     }
     m.fail_dfsr = fail && !dual;
     m
@@ -2194,7 +2187,13 @@ fn sector_guard_and_timeout_recovery_require_idle_hardware() {
         cortex_flash::Journal,
         cortex_patch::{binding, execute, Request},
     };
-    for name in ["STM32F401CC", "STM32F746ZG"] {
+    for name in [
+        "STM32F205RG",
+        "STM32F401CC",
+        "STM32F407VG",
+        "STM32F746ZG",
+        "STM32F722ZE",
+    ] {
         let (id, pages) = binding(name).unwrap();
         let size = crate::cortex_flash::sector(id);
         for (addr, value) in [
@@ -2246,7 +2245,7 @@ fn sector_environment(m: &mut MockState) {
     for (addr, value) in [
         (0x40023800, 3u32),
         (0x40023c10, 1 << 31),
-        (0x40023c14, 0x00ffaa31),
+        (0x40023c14, 0x0fffaa31),
         (0xe000ed88, 0xf00000),
         (0xe000ef34, 0xc0000000),
     ] {
@@ -2421,13 +2420,22 @@ fn physical_sector_protection_does_not_restart_at_a_region_boundary() {
         cortex_flash::Journal,
         cortex_patch::{binding, execute, Request},
     };
-    for name in ["STM32F401CC", "STM32F746ZG"] {
+    for name in [
+        "STM32F205RG",
+        "STM32F401CC",
+        "STM32F407VG",
+        "STM32F746ZG",
+        "STM32F722ZE",
+    ] {
         let (id, pages) = binding(name).unwrap();
         let small = crate::cortex_flash::sector(id);
-        for (offset, index) in [(4 * small, 4), (8 * small, 5)] {
+        let last = pages * small - 8 * small;
+        let last_index = 4 + last / (8 * small);
+        for (offset, index) in [(4 * small, 4), (8 * small, 5), (last, last_index)] {
             let start = FLASH_START + offset;
             let unit = crate::cortex_flash::sector_at(id, start);
             let mut m = flash_patch_state(false, name);
+            m.flash.resize((pages * small) as usize, 255);
             m.flash[offset as usize..offset as usize + 2].fill(1);
             let journal = Journal {
                 identity: [id, pages * small / 1024, 123, 0, 0],
@@ -2440,7 +2448,7 @@ fn physical_sector_protection_does_not_restart_at_a_region_boundary() {
             };
             let state = Arc::new(Mutex::new(m));
             for protected in [index, 0] {
-                let options = 0x00ffaa31u32 & !(1 << (16 + protected));
+                let options = 0x0fffaa31u32 & !(1 << (16 + protected));
                 state
                     .lock()
                     .unwrap()

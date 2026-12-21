@@ -25,7 +25,7 @@ impl Controller<'_> {
     // as the planner, even when the transaction starts in a later region.
     fn index(self, target: u32) -> Result<u32, String> {
         let mut start = self.loader.flash.start;
-        for index in 0..8 {
+        for index in 0..self.variant.slots() {
             let range = self.loader.sector(start)?;
             if start == target {
                 return Ok(index);

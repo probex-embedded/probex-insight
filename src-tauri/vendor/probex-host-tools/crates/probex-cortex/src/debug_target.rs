@@ -10,6 +10,8 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
+include!("debug_sector_assets.rs");
+
 // Imported packs never participate in capability matching.
 fn bank_source(bank: &Bank) -> Option<mcu::Source> {
     Some(match bank.origin {
@@ -128,12 +130,7 @@ impl DebugTarget {
         }
         if let Some(substitute) = algorithm.substitute {
             let raw: &[u8] = match substitute {
-                Substitute::F4 => {
-                    include_bytes!("../../../desktop/assets/stm32-sector-debug/ProbeX-STM32F4.FLM")
-                }
-                Substitute::F7 => {
-                    include_bytes!("../../../desktop/assets/stm32-sector-debug/ProbeX-STM32F7.FLM")
-                }
+                Substitute::Sector => sector_asset(&algorithm.name)?,
                 Substitute::F0Small => {
                     include_bytes!("../../../desktop/assets/stm32f0-debug/ProbeX-STM32F0-1K.FLM")
                 }
@@ -164,6 +161,11 @@ impl DebugTarget {
         loader.flash = flash;
         loader.regions.truncate(regions.len());
         let layout = Layout::new(&loader, ram, stack_bytes).ok()?;
+        if matches!(algorithm.substitute, Some(Substitute::Sector))
+            && (layout.buffer != algorithm.ram_base + 2048 || loader.page != 1024)
+        {
+            return None;
+        }
         if layout.ram.size > 4096 || layout.ram.overlaps(flash) {
             return None;
         }

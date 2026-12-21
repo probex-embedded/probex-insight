@@ -90,15 +90,13 @@ pub enum Substitute {
     F0Small,
     #[serde(rename = "f0-2048")]
     F0Large,
-    #[serde(rename = "f4")]
-    F4,
-    #[serde(rename = "f7")]
-    F7,
+    #[serde(rename = "sector")]
+    Sector,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Algorithm {
-    name: String,
+    pub name: String,
     controller: String,
     pub loader_prefix: Option<String>,
     pub core: Core,
@@ -226,8 +224,11 @@ impl Policy<'_> {
         self.identity.uid_address
     }
     pub fn valid_probe(&self, values: &[u32]) -> bool {
+        values.len() >= 8 && self.ready_for_density(values)
+    }
+    pub fn ready_for_density(&self, values: &[u32]) -> bool {
         let v8 = self.algorithm.core == Core::M33;
-        values.len() >= 8
+        values.len() >= 7
             && self.algorithm.core.matches(values[0])
             && values[2] & 0xb0000 == 0
             && !matches!(self.controller, Controller::Sector(c) if !v8 && values[5] & c.variant.accelerator_mask() != 0)
@@ -273,12 +274,15 @@ impl Policy<'_> {
                 ]
             })
     }
-    fn matches(&self, code: u32, density: u32) -> bool {
+    pub fn matches_code(&self, code: u32) -> bool {
         let revision = (code >> 16) as u16;
-        let ram = (density >> 16) as u16;
         code & self.device.mask == self.device.code
             && !self.identity.exclude_revisions.contains(&revision)
             && !(self.device.require_revision && matches!(revision, 0 | 0xffff))
+    }
+    fn matches(&self, code: u32, density: u32) -> bool {
+        let ram = (density >> 16) as u16;
+        self.matches_code(code)
             && self.device.variants.iter().any(|v| {
                 v.kib.iter().any(|&(f, r)| {
                     u32::from(f) == self.capacity(density)
@@ -314,6 +318,16 @@ impl SectorVariant {
 pub struct SectorRules {
     name: String,
     pub variant: SectorVariant,
+    #[serde(rename = "unitKiB")]
+    pub unit_kib: u32,
+}
+impl SectorVariant {
+    pub fn slots(self) -> u32 {
+        match self {
+            Self::F4 => 12,
+            Self::F7 => 8,
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(tag = "driver", rename_all = "camelCase")]
@@ -331,7 +345,15 @@ impl Controller {
     fn validate(&self) -> Result<(), String> {
         match self {
             Self::Page(c) => c.validate(),
-            Self::Sector(_) => Ok(()),
+            Self::Sector(s)
+                if matches!(
+                    (s.variant, s.unit_kib),
+                    (SectorVariant::F4, 16) | (SectorVariant::F7, 16 | 32)
+                ) =>
+            {
+                Ok(())
+            }
+            Self::Sector(_) => Err("Invalid sector geometry".into()),
         }
     }
     pub fn base(&self) -> u32 {
@@ -362,11 +384,14 @@ impl Controller {
                     && matches!(pair, (0x1ffff7cc | 0x1ffff7e0, 0x1ffff7ac | 0x1ffff7e8))
             }
             Self::Sector(c) => {
-                i.density == Density::Upper
+                i.name == c.name
+                    && i.vendor == "STMicroelectronics"
+                    && i.density == Density::Upper
                     && i.code_address == 0xe0042000
                     && pair
                         == match c.variant {
                             SectorVariant::F4 => (0x1fff7a20, 0x1fff7a10),
+                            SectorVariant::F7 if c.unit_kib == 16 => (0x1ff07a20, 0x1ff07a10),
                             SectorVariant::F7 => (0x1ff0f440, 0x1ff0f420),
                         }
             }
@@ -387,18 +412,28 @@ impl Controller {
                         None => true,
                     }
             }
-            Self::Sector(c) => match c.variant {
-                SectorVariant::F4 => {
-                    matches!(a.substitute, Some(Substitute::F4))
-                        && a.core == Core::M4
-                        && a.ram_base == default_ram()
-                }
-                SectorVariant::F7 => {
-                    matches!(a.substitute, Some(Substitute::F7))
-                        && a.core == Core::M7
-                        && a.ram_base == 0x20010000
-                }
-            },
+            Self::Sector(c) => {
+                let u = c.unit_kib * 1024;
+                // Pin the complete ABI. Altering the stack changes the buffer
+                // address compiled into ProgramPage and must fail before erase.
+                let (prefix, ram) = match (c.variant, a.core, c.unit_kib) {
+                    (SectorVariant::F4, Core::M3, 16) => {
+                        ("STM32F2xx_DFP/STM32F2xx_", default_ram())
+                    }
+                    (SectorVariant::F4, Core::M4, 16) => {
+                        ("STM32F4xx_DFP/STM32F4xx_", default_ram())
+                    }
+                    (SectorVariant::F7, Core::M7, 16) => ("STM32F7xx_DFP/STM32F7x2_", 0x20010000),
+                    (SectorVariant::F7, Core::M7, 32) => ("STM32F7xx_DFP/STM32F7x_", 0x20010000),
+                    _ => return false,
+                };
+                matches!(a.substitute, Some(Substitute::Sector))
+                    && a.name.strip_suffix("-sector") == Some(c.name.as_str())
+                    && a.loader_prefix.as_deref() == Some(prefix)
+                    && a.ram_base == ram
+                    && a.workspace == Some([1024, 3072, 1024])
+                    && a.regions == [(0, u), (4 * u, 4 * u), (8 * u, 8 * u)]
+            }
         }
     }
 }
@@ -442,11 +477,11 @@ impl Identity {
             || !matches!(self.code_address, 0xe0042000 | 0x40015800)
             || !matches!(
                 self.density_address,
-                0x1ffff7cc | 0x1ffff7e0 | 0x1fff7a20 | 0x1ff0f440
+                0x1ffff7cc | 0x1ffff7e0 | 0x1fff7a20 | 0x1ff0f440 | 0x1ff07a20
             )
             || !matches!(
                 self.uid_address,
-                0x1ffff7ac | 0x1ffff7e8 | 0x1fff7a10 | 0x1ff0f420
+                0x1ffff7ac | 0x1ffff7e8 | 0x1fff7a10 | 0x1ff0f420 | 0x1ff07a10
             )
         {
             return Err(format!("Invalid signature map {}", self.name));
@@ -612,6 +647,18 @@ impl Registry {
                 for &(flash, ram) in &v.kib {
                     let size = u32::from(flash) * 1024;
                     let unit = p.algorithm.regions_for(size).last().map(|r| r.1);
+                    if let Controller::Sector(s) = p.controller {
+                        let max = (s.variant.slots() - 4) * 8 * s.unit_kib;
+                        if d.source != Source::Stm32Expanded
+                            || !d.require_revision
+                            || u32::from(flash) < 4 * s.unit_kib
+                            || d.mask != 0xfff
+                            || d.code != u32::from(d.part)
+                            || u32::from(flash) > max
+                        {
+                            return Err("Invalid sector identity or protection map".into());
+                        }
+                    }
                     if !size.is_multiple_of(p.algorithm.regions[0].1)
                         || unit.is_none_or(|n| size % n != 0)
                         || (p.identity.density == Density::Pair) != (ram != 0)

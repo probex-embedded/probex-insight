@@ -95,9 +95,27 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   const debugBanks = catalog.flatMap((device) =>
     device.banks.filter((b) => b.debugPatch).map((flashBank) => ({ device, flashBank })),
   );
-  assert.equal(debugBanks.length, 452);
-  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M4").length, 33);
-  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M7").length, 26);
+  assert.equal(debugBanks.length, 743);
+  // Every admission and deferral must agree with the native catalog snapshot.
+  const byName = new Map(catalog.map(d => [d.name, d]));
+  const decisions = readFileSync('docs/stm32-sector-admission.tsv', 'utf8').trimEnd().split('\n').slice(1);
+  assert.equal(decisions.length, 602);
+  for (const line of decisions) {
+    const [name, core, kib, , part, decision] = line.split('\t');
+    const device = byName.get(name!);
+    assert.ok(device, name);
+    assert.equal(device.core, core);
+    const admitted = device.banks.filter(bank => bank.debugPatch);
+    if (decision === 'admitted') {
+      assert.equal(admitted.length, 1, name);
+      assert.equal(admitted[0]!.debugPatch!.part, Number(part), name);
+      assert.equal(admitted[0]!.size, Number(kib) * 1024, name);
+    } else {
+      assert.equal(admitted.length, 0, name);
+    }
+  }
+  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M4").length, 155);
+  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M7").length, 110);
   assert.equal(debugBanks.filter((d) => d.device.vendor === 'GigaDevice').length, 136);
   assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M23").length, 15);
   assert.equal(debugBanks.filter(({device}) => device.name.startsWith('STM32F0')).length, 184);
