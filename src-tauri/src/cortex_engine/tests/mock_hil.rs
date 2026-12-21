@@ -65,6 +65,7 @@ struct MockState {
     reset_st: bool,
     hold_reset: bool,
     fail_dfsr: bool,
+    register_batches: Vec<usize>,
     change_flash_on_read: Option<u32>,
     reset_on_init: bool,
     protect_on_init: bool,
@@ -112,6 +113,7 @@ impl Default for MockState {
             reset_st: false,
             hold_reset: false,
             fail_dfsr: false,
+            register_batches: Vec::new(),
             change_flash_on_read: None,
             reset_on_init: false,
             protect_on_init: false,
@@ -161,6 +163,7 @@ impl MockState {
             reset_st: false,
             hold_reset: false,
             fail_dfsr: false,
+            register_batches: Vec::new(),
             change_flash_on_read: None,
             reset_on_init: false,
             protect_on_init: false,
@@ -580,6 +583,7 @@ impl ArmExchange for MockFirmware {
                     let at = 6 + index * 6;
                     ops.push((body[at] != 0, body[at + 1], le32(body, at + 2)));
                 }
+                state.register_batches.push(count);
                 let values = state.core_registers(&ops);
                 out.push(values.len() as u8);
                 for (item_status, value) in values {
@@ -1177,6 +1181,11 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
     drop(state);
     arm_breakpoints_clear(&mut arm, 9, 0).unwrap();
     assert!(arm_points(9).is_empty());
+    assert_eq!(arm.word(0xe000_2000).unwrap() & 1, 0);
+    arm.write_word(0xe000_2000, 3).unwrap();
+    arm_breakpoint_install(&mut arm, 9, 0, 12, 0x0800_0100, 1_000_000, true).unwrap();
+    arm_breakpoints_clear(&mut arm, 9, 0).unwrap();
+    assert_eq!(arm.word(0xe000_2000).unwrap() & 1, 1);
 }
 
 #[test]
@@ -1805,6 +1814,16 @@ fn thumb_step_preserves_fpb_and_sram_and_never_replays_a_failed_commit() {
 }
 
 #[test]
+fn completed_step_does_not_resume_or_change_interrupt_mask() {
+    use probex_cortex::programmer::completed_step_control;
+    assert_eq!(completed_step_control(0x30007), Some(0xa05f0003));
+    assert_eq!(completed_step_control(0x3000f), Some(0xa05f000b));
+    for status in [0x30003, 0x2030007, 0xb0007, 0x10005] {
+        assert_eq!(completed_step_control(status), None);
+    }
+}
+
+#[test]
 fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
     use crate::{
         cortex_flash::Journal,
@@ -1859,6 +1878,11 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
             .unwrap();
         let (loader, _) = crate::cortex_patch::debug_loader(&profile, &mut settings, id).unwrap();
         let mut m = MockState::new(&loader);
+        m.dfsr = match name {
+            "STM32F103C8" => 4, // DWT
+            "STM32F103RC" => 8, // reset vector catch
+            _ => 0,
+        };
         m.loader.erase_size = n;
         m.debug_enabled = true;
         m.halted = true;
@@ -3322,5 +3346,31 @@ fn check_flash_roundtrip(
         let m = state.lock().unwrap();
         assert!(m.halted);
         assert_ne!(m.regs[15], saved[15]);
+    }
+}
+
+#[test]
+fn fast_jtag_avoids_banked_reads_without_lowering_tck() {
+    use probex_core::ArmCoreRegOp::Read;
+    let jtag = ArmLink::Jtag { bypass_ir_bits: 5 };
+    for (link, hz, expected) in [
+        (jtag, 10_000_000, vec![1, 1]),
+        (jtag, 20_000_000, vec![1, 1]),
+        (jtag, 1_000_000, vec![2]),
+        (ArmLink::Swd, 20_000_000, vec![2]),
+    ] {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        state.lock().unwrap().regs[1] = 42;
+        let mut arm = probex_cortex::programmer::Arm::from_wire(
+            Box::new(CortexWireBridge::new(MockFirmware {
+                state: state.clone(),
+            })),
+            hz,
+            link,
+            0,
+            None,
+        );
+        assert_eq!(arm.regs(&[Read(1), Read(1)]).unwrap(), vec![42, 42]);
+        assert_eq!(state.lock().unwrap().register_batches, expected);
     }
 }

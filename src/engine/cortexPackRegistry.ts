@@ -170,7 +170,8 @@ export function importedCortexTarget(id: string | undefined) {
 }
 
 // Older persisted selections collapsed missing JTAG metadata to false.
-// Refresh only transport fields, preserving the selected board, bank and AP.
+// Refresh transport and memory metadata, preserving the selected board,
+// Flash bank, AP, manual cores and imported pack settings.
 export function refreshCortexTransport(id: string, rows: CortexCatalogDevice[]) {
   const target = importedCortexTarget(id);
   if (target?.packId !== BUILTIN_CORTEX) return false;
@@ -180,9 +181,13 @@ export function refreshCortexTransport(id: string, rows: CortexCatalogDevice[]) 
   if (!row) return false;
   const bank = target.flashBank;
   const current = bank && row.banks.find(b => b.start === bank.start && b.name === bank.name);
-  if (d.jtagDebug === row.jtagDebug && d.jtagBypassIrBits === row.jtagBypassIrBits &&
+  const sameMap = (a = d.ramRegions ?? [], b = row.ramRegions ?? []) =>
+    a.length === b.length && a.every((r, i) => r.start === b[i]!.start && r.size === b[i]!.size);
+  if (sameMap() && sameMap(d.flashRegions ?? [], row.flashRegions ?? []) &&
+      d.jtagDebug === row.jtagDebug && d.jtagBypassIrBits === row.jtagBypassIrBits &&
       (!current || bank?.jtagBypassIrBits === current.jtagBypassIrBits)) return false;
-  target.device = { ...d, jtagDebug: row.jtagDebug, jtagBypassIrBits: row.jtagBypassIrBits };
+  target.device = { ...d, jtagDebug: row.jtagDebug, jtagBypassIrBits: row.jtagBypassIrBits,
+    ramRegions: row.ramRegions, flashRegions: row.flashRegions };
   if (bank && current) target.flashBank = { ...bank, jtagBypassIrBits: current.jtagBypassIrBits };
   persist();
   return true;

@@ -20,7 +20,7 @@ const library: ChipTargetProfile[] = [
     ramBase: 0x2000_0000,
     ramSizeKB: 64,
     defaultTransport: 'ArmSwd',
-    defaultClockHz: 4_000_000,
+    defaultClockHz: 10_000_000,
     svdHint: 'STM32F103xx.svd',
   },
   {
@@ -123,7 +123,7 @@ const library: ChipTargetProfile[] = [
     ramBase: 0x20000000,
     ramSizeKB: 256,
     defaultTransport: 'ArmSwd',
-    defaultClockHz: 4_000_000,
+    defaultClockHz: 10_000_000,
     svdHint: 'nrf52840.svd',
   },
   {

@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { syncBuiltinTransport } from '../engine/cortexEngine';
 import { targetProfile } from '../engine/targetProfile';
 import { supportedTarget, supportsTransport } from '../engine/platform';
-import { pickSupportedClockHz, preferredLink, rememberLink, resolveProbeLink, transportFrequenciesHz } from '../engine/attachPreference';
+import { defaultArmClockHz, pickSupportedClockHz, preferredLink, rememberLink, resolveProbeLink, transportFrequenciesHz } from '../engine/attachPreference';
 import { mapChipDefaultTransport } from '../engine/chipDatabase';
 import { PROBEX_TRANSPORT_KIND_META, formatHzShort, ProbeXDebugTransportKind } from '../engine/probexProtocol';
 import { useSessionStore } from '../stores/useSessionStore';
@@ -50,6 +50,10 @@ export function useLinkSettings() {
 
   const choose = (kind: ProbeXDebugTransportKind, clockHz: number) => {
     if (connecting) return;
+    if (kind !== selectedKind && selectedChip?.arch === 'ARM_CORTEX_M') {
+      const rates = transportFrequenciesHz(knownTransports?.find(t => t.kind === kind));
+      clockHz = defaultArmClockHz(rates, selectedChip.defaultClockHz) ?? selectedChip.defaultClockHz;
+    }
     if (preselect) {
       const savedAttach = { serial, chip: selectedChipId, kind, clockHz };
       rememberLink(savedAttach);

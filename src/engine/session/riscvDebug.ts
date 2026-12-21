@@ -60,11 +60,13 @@ export abstract class RiscvDebug extends SessionState {
   private thumbUncertain = false;
   private readonly webBreakpoints = new Map<number, Map<number, { token:number; address:number; slot?:number }>>();
   private readonly pendingArmRemovals = new Map<number, number>();
+  private readonly fpbOwned = new Set<number>();
   private readonly watchTraceEnabled = new Set<number>();
 
   protected forgetCortexPoints() {
     this.thumbUncertain = false;
     this.webBreakpoints.clear();
+    this.fpbOwned.clear();
     this.pendingArmRemovals.clear();
     this.armWatches.clear();
     this.watchTraceEnabled.clear();
@@ -130,6 +132,14 @@ export abstract class RiscvDebug extends SessionState {
     if (receipt.token !== token || ap !== this.armAp()) throw Error('Mismatched ARM command receipt');
     if (action < 7 && (!(receipt.flags & 4) || ((receipt.dhcsr & (1 << 17)) && !(receipt.flags & 8))))
       throw Error('Missing ARM core or PC evidence');
+    // Match programmer::completed_step_control. Keep DFSR and the receipt
+    // intact for stop classification. Never retry a completed step.
+    if (action === 4 && (receipt.dhcsr & 0x027f0005) === 0x30005) {
+      const control = 3 | (receipt.dhcsr & 8);
+      await this.armWriteWord(0xe000edf0, (0xa05f0000 | control) >>> 0);
+      if (((await this.armWord(0xe000edf0)) & 0x0203000f) !== (0x30000 | control))
+        throw Error('Cortex-M step halt readback failed');
+    }
     return receipt;
   }
 
@@ -142,6 +152,16 @@ export abstract class RiscvDebug extends SessionState {
     const bytes = new Uint8Array(4);
     new DataView(bytes.buffer).setUint32(0, value, true);
     await this.writeMemory(address, bytes);
+  }
+
+  private async releaseWebFpb(ap: number) {
+    if (this.armAp() !== ap || !this.fpbOwned.has(ap) || this.webBreakpoints.get(ap)?.size ||
+        [...this.pendingArmRemovals.values()].includes(ap)) return;
+    if (await this.armWord(0xe0002000) & 1) {
+      await this.armWriteWord(0xe0002000, 2);
+      if (await this.armWord(0xe0002000) & 1) throw Error('FP_CTRL restore failed');
+    }
+    this.fpbOwned.delete(ap);
   }
 
   protected async clearArmWatches() {
@@ -167,6 +187,7 @@ export abstract class RiscvDebug extends SessionState {
       }
       const tokens = this.webBreakpoints.get(this.armAp());
       if (tokens) for (const id of tokens.keys()) await this.removeBreakpoint(id);
+      await this.releaseWebFpb(this.armAp());
     }
     await this.releaseWatchTrace();
   }
@@ -1369,6 +1390,8 @@ export abstract class RiscvDebug extends SessionState {
       const ap = this.armAp();
       const tokens = this.webBreakpoints.get(ap) ?? new Map();
       if (tokens.has(id)) await this.removeBreakpoint(id);
+      if (!tokens.size && !((await this.armWord(0xe0002000)) & 1)) this.fpbOwned.add(ap);
+      if (ap !== this.armAp() || this.session?.activeTransport !== active) throw Error('Breakpoint target changed');
       const receipt = await this.webArmCommand(7, (addr & ~1) >>> 0);
       tokens.set(id, { token: receipt.token, address: (addr & ~1) >>> 0,
         slot: (receipt.detail & 255) === 1 ? (receipt.detail >>> 8) & 255 : undefined });
@@ -1436,11 +1459,13 @@ export abstract class RiscvDebug extends SessionState {
     if (active.arch === 'ARM_CORTEX_M') {
       const engine = this.desktopCortexDebug<Record<string, unknown>>('remove_breakpoint', { token: id });
       if (engine) { await engine; return; }
-      const tokens = this.webBreakpoints.get(this.armAp());
+      const ap = this.armAp();
+      const tokens = this.webBreakpoints.get(ap);
       const installed = tokens?.get(id);
       if (installed === undefined) return;
       await this.webArmCommand(8, installed.token);
       tokens!.delete(id);
+      await this.releaseWebFpb(ap);
       return;
     }
     await this.removeRvTrigger('bp:' + id);

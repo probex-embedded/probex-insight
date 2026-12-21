@@ -250,7 +250,9 @@ impl Arm<'_> {
             || matches!(core, Core::M23 | Core::M0 | Core::M0Plus) && saved[19] & !0x03000001 != 0
             || saved[16] & 0x0720fdff != 0x01000000
             || saved[19] >> 24 & 1 != 0
-            || !matches!(cause, 0 | 1 | 2 | 16)
+            // DFSR is sticky, including DWTTRAP and reset vector catch. The
+            // execution mode, fault state and trace controls are checked separately.
+            || cause & !0x1f != 0
             || [saved[13], saved[17], saved[18]]
                 .iter()
                 // An unused PSP is commonly zero, even with SRAM mapped at zero.

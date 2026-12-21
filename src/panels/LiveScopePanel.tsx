@@ -131,7 +131,8 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             </Button>
             {probexSession?.streaming && !telemetryBus.traceCapture && (
               <Badge tone="accent">
-                {telemetryBus.waveformRing.getCaptureCount()} 组 · {sampleHealth.rate} Hz · 断序{' '}
+                {probexSession.sampleSource === 'host' ? 'Host · ' : probexSession.sampleSource === 'burst' ? 'Probe bursts · ' : 'Probe · '}
+              {telemetryBus.waveformRing.getCaptureCount()} 组 · {sampleHealth.rate} Hz · 断序{' '}
                 {sampleHealth.gaps} · 迟到 {sampleHealth.late}
               </Badge>
             )}
@@ -213,7 +214,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             value={samplePeriod}
             onChange={(e) => setSamplePeriod(+e.target.value)}
           >
-            {[10000, 1000, 500, 200].map((n) => (
+            {[10000, 1000, 500, 200, 100].map((n) => (
               <option key={n} value={n}>
                 {1e6 / n} Hz
               </option>
@@ -242,6 +243,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
           </Button>
           {probexSession?.streaming && !telemetryBus.traceCapture && (
             <Badge tone="accent">
+              {probexSession.sampleSource === 'host' ? 'Host · ' : probexSession.sampleSource === 'burst' ? 'Probe bursts · ' : 'Probe · '}
               {telemetryBus.waveformRing.getCaptureCount()} 组 · {sampleHealth.rate} Hz · 断序{' '}
               {sampleHealth.gaps} · 迟到 {sampleHealth.late}
             </Badge>

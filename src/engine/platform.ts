@@ -53,7 +53,7 @@ export function supportedTarget(chip: string | undefined) {
       ramBase: 0,
       ramSizeKB: 0,
       defaultTransport: 'ArmSwd' as const,
-      defaultClockHz: 1_000_000,
+      defaultClockHz: 10_000_000,
       category: device.board ? 'board' as const : 'chip' as const,
       family: device.family,
       socId: imported.id,

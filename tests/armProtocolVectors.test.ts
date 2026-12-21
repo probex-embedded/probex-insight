@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { armScopeSource } from '../src/engine/session/capture';
 import { readFileSync } from 'node:fs';
 import { BUILTIN_CORTEX, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { ProbeXSessionClient, ProbeXTauriUsbTransport } from '../src/engine/probexClient';
@@ -212,6 +213,7 @@ test('WebUSB restores owned breakpoints before DP SELECT', async () => {
     ok.set(sent.at(-1)!.payload.slice(8, 12), 4);
     reply(sent.at(-1)!, ok);
   };
+  Object.assign(client, { armWord: async () => 0x21 });
   const install = client.installBreakpoint(0x8000100, 12);
   await Promise.resolve();
   receipt(7);
@@ -467,7 +469,9 @@ test('failed WebUSB installation retains the dirty point ID until firmware confi
     bytes[28] = detail;
     reply(sent.at(-1)!, bytes);
   };
+  Object.assign(client, { armWord: async () => 0x21 });
   const install = client.installBreakpoint(0x8000100, 42);
+  await Promise.resolve();
   receipt(7, 1, 1, 1);
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(sent[1]!.payload[0], 8);
@@ -758,4 +762,113 @@ test('MEM-AP snapshot reads IDR and CSW on the same AP and checks both receipts'
     assert.throws(() => parseArmApSnapshot(bad));
   }
   assert.throws(() => parseArmApSnapshot(data.slice(0,20)));
+});
+
+test('completed WebUSB step clears only C_STEP, retaining mask and halt evidence', async () => {
+  for (const status of [0x30007, 0x3000f, 0x30003, 0x2030007, 0xb0007]) {
+    const {client, sent, reply} = mockCortexSession();
+    const writes: number[][] = [];
+    Object.assign(client, {
+      armWord: async () => status & ~4,
+      armWriteWord: async (...args: number[]) => { writes.push(args); },
+    });
+    const pending = client.step();
+    const response = new Uint8Array(32);
+    response.set([4, 0, 0, 12, 1]);
+    new DataView(response.buffer).setUint32(16, status, true);
+    reply(sent[0]!, response);
+    await pending;
+    assert.equal(sent.length, 1);
+    assert.deepEqual(writes, status === 0x30007 || status === 0x3000f
+      ? [[0xe000edf0, 0xa05f0003 + (status & 8)]] : []);
+  }
+});
+
+test('WebUSB releases only the FPB enable it acquired after the last point', async () => {
+  for (const enabled of [0, 1]) {
+    const {client} = mockCortexSession();
+    let ctrl = 0x20 | enabled;
+    Object.assign(client, {
+      armWord: async () => ctrl,
+      armWriteWord: async (addr: number, value: number) => {
+        assert.equal(addr, 0xe0002000);
+        assert.equal(value, 2);
+        ctrl &= ~1;
+      },
+      webArmCommand: async () => { ctrl |= 1; return {token: 1, detail: 1}; },
+    });
+    await client.installBreakpoint(0x8000010, 1);
+    await client.installBreakpoint(0x8000012, 2);
+    await client.removeBreakpoint(1);
+    assert.equal(ctrl, 0x21);
+    await client.removeBreakpoint(2);
+    assert.equal(ctrl, 0x20 | enabled);
+  }
+});
+
+test('Scope chooses hardware capture by link, window and cadence', () => {
+  const one = [{addr: 0x20000000, bytes: 4}];
+  assert.equal(armScopeSource(Link.ArmSwd, 30000000, one, 100), 'probe');
+  assert.equal(armScopeSource(Link.ArmSwd, 10000000, one, 100), 'burst');
+  assert.equal(armScopeSource(Link.ArmJtag, 20000000, one, 100), 'probe');
+  assert.equal(armScopeSource(Link.ArmJtag, 20000000, [{addr: 0x2000000c, bytes: 8}], 100), 'host');
+});
+
+test('SWD bursts rotate tags and drain the last batch without a continuous STOP', async () => {
+  const {client, sent, batches} = mockCortexSession();
+  await client.startPeriodicSampling([{addr: 0x20000000, bytes: 4}], 1000, 16, true);
+  assert.equal(client.getSession()?.sampleSource, 'burst');
+  assert.equal(new DataView(sent[0]!.payload.slice().buffer).getUint16(5, true), 100);
+  const payload = new Uint8Array(32);
+  const data = new DataView(payload.buffer);
+  data.setUint32(0, 1000000, true);
+  data.setUint16(4, 4, true);
+  data.setUint16(8, 1, true);
+  data.setBigUint64(20, 100n, true);
+  const finish = (i: number) => client.receive({...sent[i]!, flags: ProbeXFlags.STREAM, payload});
+  finish(0);
+  assert.notEqual(sent[0]!.tag, sent[1]!.tag);
+  finish(0);
+  assert.equal(batches.length, 1);
+  const stopped = client.stopPeriodicSampling();
+  finish(1);
+  await stopped;
+  assert.equal(sent.length, 2);
+  assert.equal(batches.length, 2);
+  assert.equal(client.getSession()?.streaming, false);
+});
+
+test('Slow JTAG polls on host and drops outstanding reads on stop', async () => {
+  const {client, sent, batches} = mockCortexSession(Link.ArmJtag);
+  let complete!: (data: Uint8Array) => void;
+  client.readMemory = () => new Promise(resolve => { complete = resolve; });
+  await client.startPeriodicSampling([{addr: 0x20000000, bytes: 4}], 1000, 16, true);
+  assert.equal(client.getSession()?.sampleSource, 'host');
+  const stopped = client.stopPeriodicSampling();
+  complete(new Uint8Array(4));
+  await stopped;
+  assert.equal(sent.length + batches.length, 0);
+  assert.equal(client.getSession()?.streaming, false);
+});
+
+test('fast JTAG reads core registers individually, preserves selector order and stops on failure', async () => {
+  for (const hz of [10_000_000, 20_000_000]) {
+    const { client, sent, reply } = mockCortexSession(Link.ArmJtag);
+    client.getSession()!.activeTransport!.clockHz = hz;
+    const registers = client.readCoreRegisters();
+    for (const selector of [...Array.from({length: 19}, (_, i) => i), 20]) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const frame = sent.at(-1)!;
+      assert.equal(frame.opcode, ProbeXArmOp.CORE_REGISTER_BATCH);
+      assert.equal(new DataView(frame.payload.slice().buffer).getUint32(0, true), hz);
+      assert.deepEqual([...frame.payload.slice(5, 8)], [1, 0, selector]);
+      reply(frame, Uint8Array.of(1, 0, selector, 0, 0, 0));
+    }
+    assert.equal((await registers).PC, 15);
+    const failed = assert.rejects(client.readCoreRegisters(), /selector 0/);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    reply(sent.at(-1)!, Uint8Array.of(1, 1, 0, 0, 0, 0));
+    await failed;
+    assert.equal(sent.length, 21);
+  }
 });

@@ -160,6 +160,52 @@ pub(super) fn algorithm(source: Source, name: &str) -> Result<Vec<u8>, String> {
     pack_file(&mut archive, "", &algorithm_path(source, name), MAX_LOADER)
 }
 
+// Older inventories omitted device memory when retaining the Flash loader.
+// A loader's work buffer is not an application memory map. Match the complete
+// processor identity, including the AP, and never replace a pack's own map.
+pub(super) fn supply_ram(devices: &mut [Device]) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Group<'a> {
+        vendor: &'a str,
+        core: &'a str,
+        processor: &'a str,
+        ap: u8,
+        names: Vec<&'a str>,
+        ranges: Vec<(u32, u32)>,
+    }
+    let mut index = BTreeMap::new();
+    for line in include_str!("../../../desktop/assets/cortex-sram.jsonl")
+        .lines()
+        .chain(include_str!("../../../desktop/assets/cortex-sram-extra.jsonl").lines())
+    {
+        let group: Group<'_> = serde_json::from_str(line).map_err(show)?;
+        let ranges = group
+            .ranges
+            .into_iter()
+            .map(|(start, size)| super::Range::new(start, size))
+            .collect::<Result<Vec<_>, _>>()?;
+        for name in group.names {
+            let key = (group.vendor, name, group.core, group.processor, group.ap);
+            if index.insert(key, ranges.clone()).is_some() {
+                return Err(format!("Duplicate SRAM mapping for {name}"));
+            }
+        }
+    }
+    for d in devices.iter_mut().filter(|d| d.ram_regions.is_empty()) {
+        let key = (
+            d.vendor.as_str(),
+            d.name.as_str(),
+            d.core.as_str(),
+            d.processor.as_deref().unwrap_or(""),
+            d.ap,
+        );
+        if let Some(ranges) = index.remove(&key) {
+            d.ram_regions = ranges;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn devices() -> Result<&'static [Device], String> {
     static DEVICES: OnceLock<Result<Vec<Device>, String>> = OnceLock::new();
     DEVICES
