@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { syncBuiltinTransport } from '../engine/cortexEngine';
+import { targetProfile } from '../engine/targetProfile';
 import { supportedTarget, supportsTransport } from '../engine/platform';
 import { pickSupportedClockHz, preferredLink, rememberLink, resolveProbeLink, transportFrequenciesHz } from '../engine/attachPreference';
 import { mapChipDefaultTransport } from '../engine/chipDatabase';
@@ -17,7 +19,18 @@ export function useLinkSettings() {
   const serial = useSessionStore(s => s.selectedProbeSerial);
   const probedTransports = useSessionStore(s => s.probeTransportsBySerial[s.selectedProbeSerial]);
   const saved = useSessionStore(s => s.savedAttach);
-  const preference = useMemo(() => preferredLink(serial, selectedChipId, saved), [serial, selectedChipId, saved]);
+  const engine = targetProfile(selectedChipId).cortexEngine;
+  const [, refresh] = useState(0);
+  const refreshable = engine?.builtin && !probexSession && !connecting;
+  useEffect(() => {
+    if (!refreshable) return;
+    let current = true;
+    void syncBuiltinTransport(selectedChipId).then(() => {
+      if (current) refresh(n => n + 1);
+    }, () => { /* Keep the saved selection if the catalog is unavailable. */ });
+    return () => { current = false; };
+  }, [refreshable, selectedChipId]);
+  const preference = preferredLink(serial, selectedChipId, saved);
   const preselect = !probexSession && !!serial && !!selectedChip;
   const knownTransports = probexSession?.transports ?? probedTransports;
   // Only an attached session has unapplied edits. Disconnected selectors share
@@ -46,11 +59,14 @@ export function useLinkSettings() {
     }
   };
 
-  const transports = knownTransports?.filter(t => transportFrequenciesHz(t).length && supportsTransport(selectedChipId, t.kind)) ??
+  const choices = knownTransports?.filter(t => transportFrequenciesHz(t).length && supportsTransport(selectedChipId, t.kind)) ??
     Object.entries(PROBEX_TRANSPORT_KIND_META).filter(([kind]) => supportsTransport(selectedChipId, Number(kind)))
       .map(([kind, meta]) => ({ kind: Number(kind), name: meta.name }));
 
-  return { selectedKind, selectedFreqHz, choose, transports, freqChoices,
+  const transports = choices.map(t => t.kind === ProbeXDebugTransportKind.ArmJtag && engine?.jtag === null
+    ? { ...t, name: t.name + ' (?)' } : t);
+  const needsChoice = transports.length > 0 && !transports.some(t => t.kind === selectedKind);
+  return { selectedKind, selectedFreqHz, choose, transports, freqChoices, needsChoice,
     activeTransportRecord, preselect, preference, connecting };
 }
 
@@ -59,13 +75,14 @@ export function ConnectionSettings() {
   const target = useSessionStore(s => s.selectedChipId);
   const setTarget = useSessionStore(s => s.setSelectedChipId);
   const locked = useSessionStore(s => s.isFlashing || !!s.probexSession);
-  const { selectedKind, selectedFreqHz, choose, transports, freqChoices, preselect, connecting } = useLinkSettings();
+  const { selectedKind, selectedFreqHz, choose, transports, freqChoices, needsChoice, preselect, connecting } = useLinkSettings();
   const disabled = locked || connecting || !preselect;
   const hasFreqs = freqChoices.length > 0;
   return <>
     <TargetSelect value={target} onChange={setTarget} disabled={locked || connecting} />
-    <Select className="max-w-[128px]" aria-label={tr('调试接口')} value={selectedKind}
-      disabled={disabled || transports.length < 2} onChange={e => choose(Number(e.target.value), selectedFreqHz)}>
+    <Select className="max-w-[128px]" aria-label={tr('调试接口')} value={needsChoice ? '' : selectedKind}
+      disabled={disabled || (!needsChoice && transports.length < 2)} onChange={e => choose(Number(e.target.value), selectedFreqHz)}>
+      {needsChoice && <option value="" disabled>{tr('调试接口')}</option>}
       {!transports.length && <option>{tr('调试接口')}</option>}
       {transports.map(t => <option key={t.kind} value={t.kind}>{t.name}</option>)}
     </Select>

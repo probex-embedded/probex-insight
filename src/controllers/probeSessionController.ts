@@ -25,7 +25,7 @@ import {
   crc32Segments,
 } from '../engine/flashProgrammer';
 import { prepareWebCortex } from '../engine/webCortex';
-import { programWithCortexEngine } from '../engine/cortexEngine';
+import { programWithCortexEngine, syncBuiltinTransport } from '../engine/cortexEngine';
 import {
   listProbeXUsbDevices,
   requestProbeXUsbDevice,
@@ -323,9 +323,7 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): 
   const attempt = ++connectionAttempt;
   const { setProbe, setProbexSession, selectedChipId: chipId } = sessState;
   const preferredSn = sessState.selectedProbeSerial || undefined;
-  const preference = preferredLink(sessState.selectedProbeSerial, chipId, sessState.savedAttach);
   const cached = preferredSn && sessState.probeTransportsBySerial[preferredSn];
-  const displayed = cached && resolveProbeLink(chipId, cached, preference);
   const { setErrorBanner } = useUiStore.getState();
   setProbe(prev => ({ ...prev, status: 'connecting', errorMessage: undefined }));
   setErrorBanner(null);
@@ -474,7 +472,10 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): 
         `ProbeX V2.0 connected: ${sess.firmware.profileName} v${sess.firmware.version} (${sess.tunnels.length} tunnels)`
       );
 
+      if (targetProfile(chipId).cortexEngine?.builtin) await syncBuiltinTransport(chipId);
       if (telemetryBus.probexClient !== client) return;
+      const preference = preferredLink(sessState.selectedProbeSerial, chipId, sessState.savedAttach);
+      const displayed = cached && resolveProbeLink(chipId, cached, preference);
       // Never silently substitute a different link if the probe changed since preview.
       const attach = displayed || resolveProbeLink(chipId, sess.transports, preference);
       if (!attach || !supportsLink(sess.transports, attach)) {
@@ -949,7 +950,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
           processor: engine.processor,
           clockHz: active.clockHz,
           link,
-          bypassIrBits: link === 'jtag' ? engine.flashBank?.jtagBypassIrBits : undefined,
+          bypassIrBits: link === 'jtag' ? engine.jtagBypassIrBits : undefined,
           ap: engine.ap,
           packId: engine.builtin ? undefined : engine.packId,
           autoFlash: engine.autoBanks ? true : undefined,

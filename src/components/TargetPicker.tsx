@@ -351,6 +351,8 @@ export function TargetSelectorDialog({
                         <span className="truncate font-mono">{chip.name}</span>
                         <div className="flex items-center gap-1 shrink-0">
                           {chip.package && <Badge tone="neutral">{chip.package}</Badge>}
+                          {(chip.builtin || targetProfile(chip.id).cortexM) && <Badge tone="neutral">SWD</Badge>}
+                          {(chip.builtin ? chip.builtin.jtagDebug : targetProfile(chip.id).cortexM?.jtagBypassIrBits) && <Badge tone="neutral">JTAG</Badge>}
                           {chip.cjtag && <Badge tone="neutral">cJTAG</Badge>}
                         </div>
                       </button>

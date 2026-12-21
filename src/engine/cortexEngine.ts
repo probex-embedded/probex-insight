@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { refreshCortexTransport } from './cortexPackRegistry';
 import type { TauriInternalsLike } from './probeTypes';
 import { webCortex, cancelWebCortex, type WebCortexExchange } from './webCortex';
 import type { FlashProgress } from './flashProgrammer';
@@ -45,6 +46,7 @@ export interface CortexCatalogDevice {
   core: string;
   processor: string | null;
   jtagDebug: boolean | null;
+  jtagBypassIrBits?: number;
   ap: number;
   coreProfile: {
     name: string;
@@ -124,6 +126,13 @@ let builtins: Promise<CortexCatalogDevice[]> | undefined;
 export function bundledCortexTargets() {
   return builtins ??= (hasNativeCortex() ? invoke<CortexCatalogDevice[]>('cortex_bundled_targets', {}) : webCortex())
     .catch(error => { builtins = undefined; throw error; });
+}
+
+// The toolbar, hardware panel and reconnect path can race on the same persisted
+// target. Every caller must see the refreshed capability, even if another won.
+export async function syncBuiltinTransport(id: string) {
+  const rows = await bundledCortexTargets();
+  refreshCortexTransport(id, rows);
 }
 
 export function filterCortexTargets(devices: CortexCatalogDevice[], query: string) {

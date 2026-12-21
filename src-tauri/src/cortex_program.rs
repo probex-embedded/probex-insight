@@ -73,6 +73,8 @@ pub struct CortexCatalogDevice {
     core: String,
     processor: Option<String>,
     jtag_debug: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jtag_bypass_ir_bits: Option<u8>,
     banks: Vec<CortexCatalogBank>,
     has_script: bool,
     has_dfp_flash: bool,
@@ -223,11 +225,8 @@ pub(crate) fn catalog_devices_response(
             name: device.name.clone(),
             core: device.core.clone(),
             processor: device.processor.clone(),
-            jtag_debug: if programmable_only {
-                Some(device.supports_jtag_debug())
-            } else {
-                device.jtag_debug
-            },
+            jtag_debug: device.jtag_capability(),
+            jtag_bypass_ir_bits: device.jtag_bypass_ir_bits(),
             banks: device
                 .banks
                 .iter()
@@ -891,11 +890,14 @@ mod tests {
                         _ => unreachable!(),
                     });
                     let mut links = vec![("SWD", ArmLink::Swd)];
-                    if target.jtag_debug == Some(true) {
+                    if target.jtag_debug != Some(false) {
                         links.push((
                             "JTAG",
                             ArmLink::Jtag {
-                                bypass_ir_bits: bank.jtag_bypass_ir_bits.unwrap_or_default(),
+                                bypass_ir_bits: bank
+                                    .jtag_bypass_ir_bits
+                                    .or(target.jtag_bypass_ir_bits)
+                                    .unwrap_or_default(),
                             },
                         ));
                     }

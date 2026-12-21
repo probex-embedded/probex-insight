@@ -50,21 +50,22 @@ test('Cortex-M batches and debug receipts reject incomplete or unsuccessful oper
   assert.throws(() => parseArmNativeDebugResponse(reply, 3));
 });
 
-function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = false) {
+function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = false,
+  linkKind: 'webusb' | 'tauri-usb' = 'webusb') {
   const target = registerImportedCortexTarget(builtin ? BUILTIN_CORTEX : 'a'.repeat(64), {
     vendor: 'Example', family: 'Dual', name: 'STUB_DUAL', core: 'Cortex-M7', processor: 'CM7', ap: 0,
     coreProfile: {
       name: 'Cortex-M7', architecture: 'armv7-m', trustZone: 'no', fpu: 'yes',
       dsp: 'yes', helium: 'no', cache: 'yes', dataWatchpoints: 'full', cpuidPart: 0xc27,
     },
-    jtagDebug: true, banks: builtin ? [{ name: 'Main', start: 0, size: 4096, default: true, jtagBypassIrBits: 18 }] : [], hasScript: false, hasDfpFlash: false,
+    jtagDebug: true, jtagBypassIrBits: 5, banks: builtin ? [{ name: 'Main', start: 0, size: 4096, default: true, jtagBypassIrBits: 18 }] : [], hasScript: false, hasDfpFlash: false,
   }, builtin ? 'disabled' : undefined, { swdTargetSel }, [[0, 'CM7'], [3, 'CM4']]);
   const sent: ProbeXFrame[] = [];
   const streamDepth: boolean[] = [];
   const batches: ProbeXPeriodicSampleBatch[] = [];
   const errors: string[] = [];
   const transport: IProbeXFrameTransport = {
-    label: 'Mock ProbeX', linkKind: 'webusb', isOpen: () => true,
+    label: 'Mock ProbeX', linkKind, isOpen: () => true,
     async open() {}, async close() {},
     async sendFrame(bytes) { sent.push(decodeProbeXFrame(bytes)!); },
     setStreaming(value) { streamDepth.push(value); },
@@ -604,6 +605,23 @@ test('WebUSB Flash owns the detached link and preserves partial DAP receipts', a
   const ordinary = client.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
   reply(sent[1]!);
   await ordinary;
+});
+
+test('WebUSB and Desktop use the device TAP and reject invalid JTAG replies', async () => {
+  for (const link of ['webusb', 'tauri-usb'] as const) {
+    const { client, sent, reply } = mockCortexSession(Link.ArmJtag, undefined, false, link);
+    client.setDetached();
+    for (const raw of [[], [0, 0, 0, 0], [255, 255, 255, 255], [119, 4, 160, 59, 0]]) {
+      const attach = client.attachTransport(Link.ArmJtag, 1_000_000);
+      assert.equal(sent.at(-1)!.payload[4], 5);
+      reply(sent.at(-1)!, Uint8Array.from(raw));
+      await assert.rejects(attach, /Invalid JTAG IDCODE/);
+      assert.equal(client.getSession()?.activeTransport, null);
+    }
+    const attach = client.attachTransport(Link.ArmJtag, 1_000_000);
+    reply(sent.at(-1)!, Uint8Array.of(0x77, 4, 0xa0, 0x3b));
+    assert.equal((await attach).idcodeOrDpidr, 0x3ba00477);
+  }
 });
 
 test('built-in JTAG attach uses the selected Flash bank TAP configuration', async () => {

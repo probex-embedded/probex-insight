@@ -296,9 +296,18 @@ impl Profile {
         if clock_hz == 0 {
             return Err("Set a nonzero --clock-hz for Cortex-M GDB or Flash".into());
         }
-        if matches!(link, ArmLink::Jtag { .. }) && !device.supports_jtag_debug() {
+        if matches!(link, ArmLink::Jtag { .. }) && device.jtag_capability() == Some(false) {
             return Err(format!("{} uses --transport swd", device.name));
         }
+        let link = match link {
+            ArmLink::Jtag {
+                bypass_ir_bits: 29..,
+            } => return Err("Invalid JTAG bypass IR length".into()),
+            ArmLink::Jtag { bypass_ir_bits: 0 } => ArmLink::Jtag {
+                bypass_ir_bits: device.jtag_bypass_ir_bits().unwrap_or_default(),
+            },
+            other => other,
+        };
         Ok(Settings {
             security_state: None,
             debugger: probe,
@@ -622,6 +631,38 @@ mod tests {
     const HT32_PACK: &str = "https://www.holtek.com.tw/pack/Holtek.HT32_DFP.1.0.81.pack";
 
     const M23_PACK: &str = "https://github.com/OpenNuvoton/cmsis-packs/raw/master/Nuvoton_DFP/Nuvoton.NuMicroM23_DFP.1.0.9.pack";
+
+    #[test]
+    fn jtag_settings_follow_the_device_and_preserve_explicit_chains() {
+        for (name, core, expected) in [
+            ("STM32F103ZE", "Cortex-M3", Some(5)),
+            ("STM32F407VG", "Cortex-M4", Some(5)),
+            ("STM32F030C8", "Cortex-M0", None),
+        ] {
+            let p = Profile::bundled_debug(name, "STMicroelectronics", core, None, 0).unwrap();
+            let select = |bypass_ir_bits| {
+                p.settings(
+                    "test".into(),
+                    1_000_000,
+                    ArmLink::Jtag { bypass_ir_bits },
+                    None,
+                    None,
+                )
+            };
+            assert!(select(29).is_err());
+            if let Some(bits) = expected {
+                assert!(
+                    matches!(select(0).unwrap().link, ArmLink::Jtag { bypass_ir_bits } if bypass_ir_bits == bits)
+                );
+                assert!(matches!(
+                    select(7).unwrap().link,
+                    ArmLink::Jtag { bypass_ir_bits: 7 }
+                ));
+            } else {
+                assert!(select(0).is_err());
+            }
+        }
+    }
 
     #[test]
     fn alias_translation_agrees_with_every_byte_independent_of_declaration_order() {

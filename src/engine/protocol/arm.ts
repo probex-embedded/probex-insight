@@ -64,6 +64,8 @@ export function parseArmApSnapshot(bytes: Uint8Array): [number, number] {
 }
 
 export function buildArmAttachJtagPayload(clockHz: number, bypassIrBits = 0, flags = 0): Uint8Array {
+  if (!Number.isInteger(bypassIrBits) || bypassIrBits < 0 || bypassIrBits > 28)
+    throw Error('Invalid JTAG bypass IR length');
   const buf = new Uint8Array(8);
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, clockHz >>> 0, true);
@@ -74,7 +76,10 @@ export function buildArmAttachJtagPayload(clockHz: number, bypassIrBits = 0, fla
 
 export function parseArmAttachJtagResponse(payload: Uint8Array): { idcode: number } {
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  return { idcode: dv.getUint32(0, true) };
+  if (payload.length !== 4) throw Error('Invalid JTAG IDCODE response');
+  const idcode = dv.getUint32(0, true);
+  if (!(idcode & 1) || idcode === 0xffffffff) throw Error('Invalid JTAG IDCODE');
+  return { idcode };
 }
 
 // Raw DAP DP SELECT write, shared by the SWD and active JTAG paths.

@@ -84,7 +84,7 @@ export abstract class SessionState extends RequestQueue {
       clockHz, link: kind === ProbeXDebugTransportKind.ArmJtag ? 'jtag' : 'swd',
       // A Flash view belongs to the selected processor only.
       securityState: ap === device.ap ? selected.securityState : undefined,
-      bypassIrBits: flashBank?.jtagBypassIrBits, swdTargetSel, supportPath, imagePath,
+      bypassIrBits: flashBank?.jtagBypassIrBits ?? device.jtagBypassIrBits, swdTargetSel, supportPath, imagePath,
       packId: packId === BUILTIN_CORTEX ? undefined : packId,
     }}).then(id => {
       this.scriptTarget = selected.id;

@@ -67,9 +67,9 @@ export function supportsTransport(chip: string, kind: number) {
   const device = supportedTarget(chip);
   if (!device) return false;
   const profile = targetProfile(device.id);
-  if (profile.cortexM) return kind === Link.ArmSwd;
+  if (profile.cortexM) return kind === Link.ArmSwd || (kind === Link.ArmJtag && profile.cortexM.jtagBypassIrBits !== undefined);
   if (profile.cortexEngine) {
-    return kind === Link.ArmSwd || (kind === Link.ArmJtag && profile.cortexEngine.jtag);
+    return kind === Link.ArmSwd || (kind === Link.ArmJtag && profile.cortexEngine.jtag !== false && profile.cortexEngine.swdTargetSel === undefined);
   }
   return kind === Link.RiscvJtag || (kind === Link.RiscvCjtag && device.cjtag === true);
 }

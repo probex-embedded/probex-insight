@@ -107,6 +107,12 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   wasm.catalog();
   const catalog = result as CortexCatalogDevice[];
   assert.equal(catalog.length, 7192);
+  for (const name of ['STM32F103ZE', 'STM32F407VG']) {
+    const chip = catalog.find(d => d.name === name)!;
+    assert.equal(chip.jtagDebug, true);
+    assert.equal(chip.jtagBypassIrBits, 5);
+  }
+  assert.equal(catalog.find(d => d.name === 'STM32F030C8')?.jtagDebug, false);
   let downloads = 0;
   for (const device of catalog) {
     if (device.banks.some(b => b.debugPatch)) continue;

@@ -45,14 +45,17 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib \
 
 ### 1.2 ProbeX Lite 与 Cortex-M 单 DP、AP0 连接验证
 
-Linux 下使用探针的完整序列号。第一条只查询探针固件、SWD 时钟支持和 VTref。第二条需要接入已供电的目标板。
+将示例中的 `PXLITE-<serial>` 替换为探针完整序列号。第一条只检查探针、时钟和 VTref。后两条需要目标板已供电并接好相应接口。
 
 ```bash
 npm run hil:cortex -- --probe PXLITE-<serial> --probe-only
-npm run hil:cortex -- --probe PXLITE-<serial> --clock 1000000
+npm run hil:cortex -- --probe PXLITE-<serial> --target stm32f103zet6 --link swd --clock 1000000
+npm run hil:cortex -- --probe PXLITE-<serial> --target stm32f103zet6 --link jtag --clock 1000000
 ```
 
-将 `PXLITE-<serial>` 整体替换为设备序列号。VTref 超出探针声明的范围时，第二条命令会在 SWD 连接前退出。连接后检查 DPIDR、CPUID、非对齐读取和运行状态；目标已经暂停时，额外核对 PC、SP 和 xPSR。脚本不会主动暂停、运行、复位或写入 RAM 和 Flash。请将输出的 CPUID 与实际芯片核对。探针发现成功只说明 USB 通信正常。
+脚本默认选择 STM32F103ZET6 和 SWD。VTref 越界时会在连接前退出。连接后检查 SWD DPIDR 或 JTAG IDCODE、CPUID、非对齐读取、设备 ID、Flash 容量和运行状态。目标已暂停时额外核对 PC、SP 和 xPSR。脚本不会主动暂停、运行、复位或改写 RAM、Flash。
+
+两端的调试接口列表均以探针实际支持的接口和时钟为准。设备未声明 JTAG 能力时，`Arm JTAG (?)` 允许手动选择，使用前请核实封装和板上引脚。指定 SWD TARGETSEL 后只允许 SWD。STM32F103 的边界扫描 TAP 使用 5 位旁路，PSoC 6 的 IOSS TAP 使用 18 位旁路。
 
 ## 2. 实板验证前预检
 

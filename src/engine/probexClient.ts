@@ -187,10 +187,11 @@ export class ProbeXSessionClient extends RiscvDebug {
       if (!(idcodeOrDpidr & 1) || idcodeOrDpidr === 0xffff_ffff) throw Error('Invalid SWD DPIDR');
       await this.powerUpSwd(clockHz);
     } else if (kind === ProbeXDebugTransportKind.ArmJtag) {
+      const profile = targetProfile(this.targetId);
       const res = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.ATTACH_JTAG,
-        buildArmAttachJtagPayload(clockHz, targetProfile(this.targetId).cortexEngine?.flashBank?.jtagBypassIrBits)
+        buildArmAttachJtagPayload(clockHz, profile.cortexEngine?.jtagBypassIrBits ?? profile.cortexM?.jtagBypassIrBits)
       );
       const parsed = parseArmAttachJtagResponse(res.payload);
       idcodeOrDpidr = parsed.idcode;
