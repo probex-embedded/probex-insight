@@ -1,6 +1,6 @@
 # 支持的 SoC、能力矩阵与目标移植指南
 
-ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（涵盖 HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及对应官方 EVK 开发板）。所有 HPMicro 目标均使用统一的目标档案、能力协商模型与统一 XPI Flash 加载器。
+ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本正式支持 **HPMicro RISC-V（RV32）全系列** SoC（涵盖 HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及 12 款官方 EVK 开发板），并内置 **ARM Cortex-M** 调试与 Flash 烧录支持（7,192 条内置器件/处理器记录、543 款开发板与外部 CMSIS DFP 导入；当前为模型验证状态，待实板验证）。所有 HPMicro 目标均使用统一的目标档案、能力协商模型与统一 XPI Flash 加载器。
 
 ---
 
@@ -57,7 +57,7 @@ WebUSB 烧录的构建和浏览器要求见[双端验证说明](web-parity.md)�
 > - **固件下载**：所有 HPMicro 目录目标在探针固件支持复位事务（`resetTransaction`）与 `FENCE.I`、选中核 0 且未处于波形采样时，均支持 RAM 映像下载与统一 XPI Flash 烧录。
 > - **RTOS ABI**：所有 HPMicro 目录目标统一配置 `andes-rv32` RTOS ABI，可识别 FreeRTOS / ThreadX / µC/OS-III / RT-Thread 等已适配端口；具体功能仍取决于固件符号与目标能力位。
 > - 多款 HPMicro SoC（包括 HPM5100 与 HPM6700/6400 等系列）共用相同的 JTAG IDCODE（`0x1000563D`）；连接前请在顶栏或 **Hardware & Flash** 核对所选的具体目标型号。
-> - 协议与解析层（ELF/DWARF/SVD/FLM）在代码结构上保留了对 ARM Cortex-M 的复用能力，现阶段开放的目标支持范围为 HPMicro RV32 全系列，后续可按移植指南扩展其他架构。
+> - 协议与解析层（ELF/DWARF/SVD/FLM）同时支撑 HPMicro RV32 全系列与内置 ARM Cortex-M 路径（后者当前为模型验证状态，见上方「Cortex-M 支持」章节），并可按第 5 节移植指南扩展其他架构。
 > - **ISA 元数据与校验模式**：各系列的 `coreArch` 由 `hpm_socs.yaml` 同步写入 `hpm-catalog.json`，目标选择器展示该 ISA 并自动应用到 ELF Inspector。ISA 面板提供“自动（显示覆盖）”（合并 SoC、ELF 属性与已解码指令，不报超出）、“按所选 SoC 校验”（仅以目标 ISA 为基线标出超集指令）以及由目标目录动态生成的 HPMicro 家族预设（D25 / D45+B / D45，含 `XAndes` 开关）；HPM5100（D25）仅支持单精度 FPU（HPM SDK 禁止 double FPU），目标校验基线不启用 D。
 
 ### 1.1 统一内存映射与缓存策略
@@ -96,16 +96,16 @@ ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**Pr
 
 | 功能模块 | 启用前提条件 |
 | --- | --- |
-| **运行控制 / 单步** | 调试器支持 RV32 执行控制与 `STEP` 能力 |
-| **复位（Reset）** | 目标配置 `reset: 'ndm'` 时需固件支持复位事务（`resetTransaction`），其余目标只需运行控制 |
-| **Live Watch (20 Hz)** | 固件支持强制 SBA 读取（`MEMORY_SBA_ONLY`）；可缓存或未确认属性的 RAM 自动降级为停机 Program Buffer 读取 |
-| **SignalWave 波形采样** | 固件支持周期区域采样（`0x2D`），启动时目标处于运行态且至少勾选 1 个可采样标量通道 |
-| **SEGGER RTT 终端** | 固件支持通过 SBA 读取控制块描述符；上行轮询与下行发送按能力位分别判断 |
-| **SEGGER SystemView** | Desktop 原生 USB + 双向 RTT 能力 + 已声明目标内存映射 + 停止内置 GDB 服务 + 固件含 `SysView` RTT 通道 |
+| **运行控制 / 单步** | HPMicro：调试器支持 RV32 执行控制与 `STEP` 能力；Cortex-M：探针支持 Arm SWD / Arm JTAG CoreSight 访问 |
+| **复位（Reset）** | HPMicro 目标配置 `reset: 'ndm'` 时需固件支持复位事务（`resetTransaction`），其余目标只需运行控制；Cortex-M 经 CoreSight `AIRCR` / `nRESET` 复位暂停 |
+| **Live Watch (20 Hz)** | HPMicro：固件支持强制 SBA 读取（`MEMORY_SBA_ONLY`），可缓存或未确认属性的 RAM 自动降级为停机 Program Buffer 读取；Cortex-M：基于内置器件 SRAM 范围表（`cortex-sram.jsonl`）经 MEM-AP 读取 |
+| **SignalWave 波形采样** | HPMicro：固件支持周期区域采样（`0x2D`）；Cortex-M：探针支持 Arm 周期采样且地址位于器件 SRAM 范围；启动时目标处于运行态且至少勾选 1 个可采样标量通道 |
+| **SEGGER RTT 终端** | 固件支持通过 SBA（HPMicro）或 MEM-AP（Cortex-M）读取控制块描述符；上行轮询与下行发送按能力位分别判断 |
+| **SEGGER SystemView** | Desktop 原生 USB + 双向 RTT 能力 + 已声明目标内存映射 + 停止内置 GDB 服务 + 固件含 `SysView` RTT 通道（支持双向 SBA RTT 的 HPM WebUSB 亦可在浏览器实时采集） |
 | **RTOS Awareness** | 目标已连接且目标档案配置了 `rtosAbi`（HPMicro 全系列配置 `andes-rv32`） |
-| **内置 GDB RSP 服务** | Desktop 原生 USB + 运行控制 + 已声明目标内存映射，目标暂停后可启动 |
-| **固件下载（RAM）** | 目标属于受支持的 HPMicro 目标档案 + 真实硬件链路（非虚拟探针）+ 固件支持复位事务与 `FENCE.I` + 当前选中核 0 + 未处于波形采集中 |
-| **XPI Flash 烧录** | 在上述固件下载条件基础上，目标具备显式声明的 XPI Bank 配置参数（HPMicro 全系列目录目标共用统一加载器 `xpi-v1`，按目标参数初始化并自动探测 NOR Flash 容量与扇区信息） |
+| **内置 GDB RSP 服务** | Desktop 原生 USB + 运行控制 + 已声明目标内存映射，目标暂停后可启动；支持 `RISCV_RV32` 与 `ARM_CORTEX_M`，HPMicro 单核/双 XPI 板卡可显式勾选开启 `vFlash` 烧录与 XPI 软件断点（见 [gdb-vflash.md](gdb-vflash.md)） |
+| **固件下载（RAM）** | HPMicro：目标档案支持 + 真实硬件链路 + 固件支持复位事务与 `FENCE.I` + 当前选中核 0 + 未处于波形采集中；Cortex-M：支持纯 RAM 写入与回读校验 |
+| **Flash 烧录** | HPMicro：在上述条件基础上具备显式 XPI Bank 参数（统一加载器 `xpi-v1`，支持 HPM6300/6700 双 XPI 与 HPM5E00 混合窗口）；Cortex-M：通过内置 FLM 算法目录或外部 DFP 包按单/多区域规划擦写与校验 |
 | **多核切换** | 目标配置包含多核拓扑 + 未处于周期波形采集中 |
 
 ---

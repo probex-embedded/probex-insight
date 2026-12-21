@@ -28,19 +28,19 @@
 
 ---
 
-**ProbeX Insight** is a cross-platform (Windows, macOS, Linux) open-source embedded firmware debugger and analysis workbench powered by **Tauri v2**, **Rust**, and **React 19**. Designed around a native **ProbeX USB V2.0** engine, it combines a dockable multi-monitor instrument UI, low-latency native stepping, DWARF4/5 optimized-code reconstruction, 20 Hz Live Watch, 5 kHz SignalWave waveforms, RTOS & SystemView tracing, a thread-aware built-in GDB RSP server, and a security-hardened **MCP server for AI-assisted hardware debugging**. The current release supports the full **HPMicro RISC-V (RV32)** series (9 families, 69 package-qualified parts across 36 base parts, and 12 boards in the catalog, plus an HPM6400 compatibility profile); the protocol, parsing and UI layers remain extensible to other architectures. See [Supported Targets](docs/targets.md).
+**ProbeX Insight** is a cross-platform (Windows, macOS, Linux) open-source embedded firmware debugger and analysis workbench powered by **Tauri v2**, **Rust**, and **React 19**. Designed around a native **ProbeX USB V2.0** engine, it combines a dockable multi-monitor instrument UI, low-latency native stepping, DWARF4/5 optimized-code reconstruction, 20 Hz Live Watch, 5 kHz SignalWave waveforms, RTOS & SystemView tracing, a thread-aware built-in GDB RSP server, and a security-hardened **MCP server for AI-assisted hardware debugging**. The current release supports the full **HPMicro RISC-V (RV32)** series (9 families, 69 package-qualified parts across 36 base parts, and 12 boards in the catalog, plus an HPM6400 compatibility profile) and includes built-in **ARM Cortex-M** debugging and Flash programming support (7,192 bundled device/processor records, 543 board entries, and external CMSIS DFP import; model-verified, pending hardware validation). See [Supported Targets](docs/targets.md).
 
 ---
 
 ## Key Features
 
 ### 1. Dockable Instrument Workbench & Multi-Monitor Pop-Out
-- **Flexible Perspectives**: Powered by Dockview with four built-in perspectives (**Debug**, **Trace & Scope**, **Hardware & Flash**, **Diagnostics**) and multi-instance **Memory Viewers**.
+- **Flexible Perspectives**: Powered by Dockview with four built-in perspectives (**Debug**, **Scope & Trace**, **Diagnostics**, **Hardware & Flash**) and multi-instance **Memory Hex** and **Live Scope** panels.
 - **Detachable panels** – In WebUI and Desktop, detach a tab from its group or context menu. Windows share the main debug session. Dock a panel back individually or recover all detached panels together.
 - **Ergonomic Craft**: Five synchronized workbench/oscilloscope themes, Standard & Compact densities, Chinese/English UI toggle, and a global `Ctrl+K` Command & Symbol Palette.
 
 ### 2. Source, Mixed Disassembly & Optimized DWARF4/5 Debugging
-- **Synchronized Code Modes**: **Source**, **Mixed**, **Split**, and **Disassembly** with line/conditional/hit-count breakpoints, logpoints, Run to Cursor, live instruction coverage heatmap, and 256-entry PC trace backtrack.
+- **Synchronized Code Modes**: **Source**, **Mixed**, **Split**, and **Disassembly** with line/conditional/hit-count breakpoints, logpoints, Run to Cursor, live instruction coverage heatmap, and 256-entry PC trace backtrack; supports **HPM XPI Flash software breakpoints** and guarded **Cortex-M Flash breakpoints** (Hardware / Auto / Software policies).
 - **Lazy Local DWARF Source Loading**: Automatically resolves and loads local source files on demand from DWARF line tables with directory prefix mapping, MD5 byte-level verification, and automatic reload on disk rebuilds.
 - **Optimized-Code Reconstruction (`-Os` / `-O2` / `-O3`)**: Rust `gimli` engine evaluates DWARF4 and zlib-compressed DWARF5 expressions (`DW_OP_entry_value`, `DW_OP_piece`, inlined frames, lexical ranges), alongside 160 ms hover inspection and expandable local structs/arrays in **Locals**.
 
@@ -49,19 +49,19 @@
 - **RISC-V D-Cache Coherency Guard**: Automatically inspects target memory maps and ELF `.noncacheable*` sections so background SBA reads never return stale cached RAM; every Watch item supports one-click `SBA` / `On halt` override.
 - **SignalWave 5 kHz Oscilloscope**: Up to 8 channels, 65,536-sample ring buffer, edge & single-shot triggers, A/B delta-time cursors, and **CSV / VCD** export.
 
-### 4. RTOS Awareness, SystemView, CMSIS-SVD & Terminals
-- **RTOS Awareness (No RTT Required)**: Reads target RAM on halt to inspect **FreeRTOS**, **ThreadX**, **µC/OS-III**, and **RT-Thread** tasks, stack watermarks, sync objects, and saved call stacks.
-- **SEGGER SystemView Trace**: Auto-discovers `SysView` RTT channels while running to render task/ISR scheduling timelines and event logs.
+### 4. RTOS Awareness, SystemView, Diagnostics, CMSIS-SVD & Terminals
+- **RTOS Awareness (No RTT Required)**: Reads target RAM on halt to inspect **FreeRTOS**, **ThreadX**, **µC/OS-III**, **RT-Thread**, and **Zephyr** tasks, stack watermarks (with out-of-range SP and low-margin alerts), sync objects, and saved call stacks.
+- **SEGGER SystemView & Diagnostics**: Auto-discovers `SysView` RTT channels while running to render task/ISR scheduling timelines and event logs; includes **PC Profiling**, **Fault Inspector** (HardFault/Trap diagnostics and offline `.probex-dump` replay), and **ELF Inspector** (memory map and ISA validation).
 - **CMSIS-SVD Peripherals**: Load vendor `.svd` files with read/write access guards, bitfield/enum decoding, and register snapshot diffing.
-- **SEGGER RTT & Native UART**: Built-in multi-channel RTT console and native Rust `serialport` UART terminal (WebSerial in browser mode).
+- **SEGGER RTT, SWO/ITM & Native UART**: Built-in multi-channel RTT console, Cortex-M SWO/ITM and Semihosting decoding, and native Rust `serialport` UART terminal (WebSerial in browser mode).
 
-### 5. Native Hardware Link, Dual-Core & Built-In GDB RSP Server
-- **One-Stop Connection Bar**: Select probe, SoC/board, JTAG/cJTAG interface, and clock directly in the top toolbar; automatically distinguishes RAM vs. Flash XIP downloads from ELF `PT_LOAD` physical addresses.
-- **Dual-Core HPM6750**: Clean Hart 0 / Hart 1 switching with ROM-verified CPU1 wake and non-destructive park restore on disconnect.
-- **Built-In Thread-Aware GDB RSP Server**: Shares the live USB session and RV32 hardware trigger pool with the workbench, exposes RTOS threads to GNU GDB (`info threads` / `thread N`), and generates VS Code `launch.json` with one click.
+### 5. Native Hardware Link, Multi-Core & Built-In GDB RSP Server
+- **One-Stop Connection Bar & Multi-Format Downloads**: Select probe, SoC/board, JTAG/cJTAG/SWD interface, and clock directly in the top toolbar; supports **ELF** (distinguishing RAM vs. Flash from `PT_LOAD` physical addresses), **Intel HEX**, and **BIN** downloads, including HPM dual-XPI (XPI0 + XPI1), HPM5E00 Hybrid windows, and automatic multi-bank selection on Cortex-M.
+- **Multi-Core Debugging**: Hart 0 / Hart 1 switching on dual-core HPM6700/6400 (with ROM-verified CPU1 wake and non-destructive park restore on HPM6750) and HPM6E00 targets, plus Cortex-M AP selection and multi-core switching.
+- **Built-In Thread-Aware GDB RSP Server**: Shares the live USB session and hardware trigger pool for both **RV32** and **ARM Cortex-M**, exposes RTOS threads to GNU GDB (`info threads` / `thread N`), supports opt-in **HPM XPI `vFlash` downloads** and **GDB breakpoint policies (including XPI software breakpoints)**, and generates VS Code `launch.json` with one click.
 
 ### 6. Human-in-the-Loop AI Debugging (MCP)
-- Built-in **loopback-only Streamable HTTP** MCP server lets external AI coding/debugging agents inspect and step through real hardware inside the visible Desktop workbench without competing for USB ownership.
+- Built-in **loopback-only Streamable HTTP** MCP server (supporting RV32 and ARM Cortex-M sessions) lets external AI coding/debugging agents inspect and step through real hardware inside the visible Desktop workbench without competing for USB ownership.
 - **Fail-Closed Permission Model**: Read-only by default; stepping, hardware watchpoint runs, and SHA-256-approved RAM image reloads require explicit user opt-in. Arbitrary memory writes and Flash programming are never exposed to MCP.
 - **Full Visibility**: Live activity strip, expandable 24-step debug timeline, instant kill-switch, and a persistent **AI Investigation** dialog with cross-image stack/evidence comparisons. See [docs/desktop-mcp.md](docs/desktop-mcp.md).
 
@@ -72,9 +72,10 @@
 | Category | Scope |
 | --- | --- |
 | **Debug Probes** | ProbeX USB V2.0 family (**ProbeX OB**, **ProbeX Lite**, **ProbeX Plus**) via native `nusb` (Desktop) or WebUSB (WebUI) |
-| **Supported SoCs & Boards** | **Full HPMicro RISC-V series**: HPM5100, HPM5300, HPM5E00, HPM6200, HPM6300, HPM6700/6400, HPM6800, HPM6E00, and HPM6P00 series with their official EVK boards. All targets share the unified debug pipeline, RAM download, and unified HPM XPI Flash loader (passing per-target XPI config arguments to auto-probe NOR Flash capacity and sector info); dual-core **HPM6700/6400** and **HPM6E00** parts support Hart 0/1 switching |
+| **HPMicro RISC-V (RV32)** | **Full HPMicro RISC-V series**: HPM5100, HPM5300, HPM5E00, HPM6200, HPM6300, HPM6700/6400, HPM6800, HPM6E00, and HPM6P00 series with 12 official EVK boards. All targets share the unified debug pipeline, RAM download, and unified HPM XPI Flash loader (auto-probing NOR capacity and sectors, with dual-XPI support on HPM6300/HPM6700 and Hybrid window support on HPM5E00); dual-core **HPM6700/6400** and **HPM6E00** parts support Hart 0/1 switching |
+| **ARM Cortex-M (Model-Verified, Pending Board Validation)** | **7,192 built-in device/processor records** (8,085 Flash banks) and **543 board names** (560 choices across ST, NXP, GigaDevice, ArteryTek, and more) with SWD/JTAG debugging, multi-region Flash programming, TrustZone security state selection, and guarded Flash breakpoints; Desktop also supports importing external CMSIS DFP / J-Link packs. All Cortex-M entries remain model-verified pending hardware validation |
 
-See [docs/targets.md](docs/targets.md) for the supported SoC list, capability matrix, and porting guide.
+See [docs/targets.md](docs/targets.md) and [docs/cortex-catalog-coverage.md](docs/cortex-catalog-coverage.md) for the supported SoC list, capability matrix, and porting guide.
 
 ---
 
@@ -161,6 +162,9 @@ npm run build:web
 - [User Guide (Chinese)](docs/user-guide.md)
 - [AI Debugging with MCP](docs/desktop-mcp.md)
 - [Supported Targets & Porting Guide](docs/targets.md)
+- [Cortex-M Catalog Coverage](docs/cortex-catalog-coverage.md)
+- [GDB `vFlash` Downloads & HPM XPI Breakpoints](docs/gdb-vflash.md)
+- [WebUI Builds, Read-Only Bridge & Parity Tests (Chinese)](docs/web-parity.md)
 - [Hardware Verification Guide](docs/hardware-verification.md)
 - [System Architecture Overview](docs/architecture.md)
 - [Desktop Debug Command & State Machine Spec](docs/debug-command-order.md)
@@ -173,5 +177,5 @@ npm run build:web
 - ProbeX Insight source code is licensed under the [BSD 3-Clause License](LICENSE). Bundled resources have separate notices.
   - [ProbeX Catalog Data Notice](docs/PROBEX-SOLUTION-NOTICE.txt)
   - [Bundled XPI Flash Loader License](public/loaders/LICENSE.txt)
-  - [Cortex-M Flash algorithm licenses and sources for batches 05–08](public/dfp-flash-NOTICE.txt)
+  - [Cortex-M Flash algorithm licenses and sources for batches 05–09](public/dfp-flash-NOTICE.txt)
 - Issues, target ports, and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).

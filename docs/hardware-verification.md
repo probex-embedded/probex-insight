@@ -38,7 +38,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --lib \
 `cargo test` 与 `npm test` 覆盖以下 Cortex-M 行为，结果仅标记为**模型/Mock HIL 验证**：
 
 - Rust `probex-cortex`：AP 安全视图映射与恢复（AHB/APB/APv2）、Secure Flash 归属与 TrustZone 双视图、DFP 动态算法序列与查询（多项并发/取消/超时/断开）、FLM/DFP 编程取消后状态还原、FPU/Helium 与 MSPLIM/PSPLIM 上下文恢复、M7 缓存维护调用、CPUID 身份（含 M42/STAR 系列）。
-- 统一调试路径：`cortex_debug_arm`/桥接层的 Halt/Resume/Step/Reset-Halt、寄存器/内存、FPB 断点、DWT 观察点、AP/核状态更新；GDB ARM 寄存器包、目标描述 XML、RTOS saved-thread 布局与恢复测试；ARM 回调/异常帧与完整栈回溯共享向量；MCP ARM 多点硬件目标/超时与事件验证。
+- 统一调试路径：`cortex_debug_arm`/桥接层的 Halt/Resume/Step/Reset-Halt、寄存器/内存、FPB 断点（含补丁前的 FPB remap 与 STM32F1 DMA 通道及恢复期时钟检查）、DWT 观察点、AP/核状态更新；高速 Arm JTAG 寄存器读取、单步恢复与基于内置器件 SRAM 范围表（`cortex-sram.jsonl`）的 WebUI/Desktop Live Watch 与 SignalWave 实时采样；GDB ARM 寄存器包、目标描述 XML、RTOS saved-thread 布局与恢复测试；ARM 回调/异常帧与完整栈回溯共享向量；MCP ARM 多点硬件目标/超时与事件验证。
 - TS/Rust 协议向量一致（`tests/fixtures/arm-protocol-vectors.json`）、ARM 异常帧共享向量（`tests/fixtures/arm-unwind-vectors.json`）、Secure Fault/TrustZone 解码、SWO/ITM 与 Semihosting 解码、DFP 包管理与目标注册支持级别标记。
 
 **上述结果不等同于实板通过**。真实 ProbeX 固件、真实 Cortex-M 板卡与厂商 DFP 包上的 SWO 硬件线采集、TrustZone 安全调试解锁与 Secure Flash 烧录仍需按第 3 节手工回归并在 `docs/targets.md` 记录为“已验证”。
@@ -110,7 +110,7 @@ npm run hil:ob -- --probe PXOB-8B645F04
 11. 若目标为 HPM6750 双核并释放了 CPU1，先完成切核/单步/暂停检查，再断开并重连，确认 CPU1 恢复停驻且配置一致。
 
 ### 3.4 外部接口
-12. 启动内置 GDB 服务（默认 `127.0.0.1:3333`），用 GNU GDB 执行 `target remote`、`info registers`、`info threads`、单步/继续；确认 `vFlash` 不被支持且服务释放触发器。
+12. 启动内置 GDB 服务（默认 `127.0.0.1:3333`），用 GNU GDB 执行 `target remote`、`info registers`、`info threads`、单步/继续；确认默认未勾选下载选项时 `vFlash` 被拒绝且服务退出时释放触发器（如需验证可选 HPM XPI `vFlash` 下载或 XPI 软件断点，按 [docs/gdb-vflash.md](gdb-vflash.md) 单独执行）。
 13. 打开 MCP 服务（仅循环回执地址），调用 `insight_session` / `insight_capabilities` 检查只读能力；确认未授权时不提供单步/写观察点/重新下载工具；完成后关闭服务。
 14. 若测试了 Flash XPI 烧录，必须先在可恢复板上备份受影响扇区并按目标文档准备恢复路径；默认 HIL 流程不烧写 Flash。
 
