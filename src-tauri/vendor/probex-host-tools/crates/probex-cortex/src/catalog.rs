@@ -1277,7 +1277,9 @@ impl Catalog {
                     catalog.devices.extend(devices);
                 }
                 if catalog.devices.is_empty() {
-                    return Err("No Cortex-M devices with Flash algorithms or DFP programming geometry were found".into());
+                    return Err(
+                        "No Cortex-M devices with debug scripts or Flash support were found".into(),
+                    );
                 }
                 return Ok(catalog);
             }
@@ -1298,8 +1300,7 @@ impl Catalog {
         };
         if devices.is_empty() {
             return Err(
-                "No Cortex-M devices with Flash algorithms or DFP programming geometry were found"
-                    .into(),
+                "No Cortex-M devices with debug scripts or Flash support were found".into(),
             );
         }
         Ok(Self {
@@ -3224,7 +3225,14 @@ fn parse_pdsc(
                 Ok(regions) => (regions, None),
                 Err(error) => (Vec::new(), Some(error)),
             };
-            if inventory || !banks.is_empty() || !dfp_flash.is_empty() {
+            // Secondary processors may provide only debug sequences. Keep them
+            // available for explicit debug selection without inventing a bank.
+            let script = super::dfp::convert(&levels, processor);
+            if inventory
+                || !banks.is_empty()
+                || !dfp_flash.is_empty()
+                || (core.starts_with("Cortex-M") && matches!(&script, Ok(Some(_))))
+            {
                 let mut banks: Vec<_> = banks.into_values().collect();
                 banks.sort_by_key(|bank| (!bank.default, bank.start, bank.name.clone()));
                 // NuMicroM23 1.0.9 lists IROM2 without an alias attribute.
@@ -3257,7 +3265,7 @@ fn parse_pdsc(
                     clock_hz: inherited("processor", "Dclock").and_then(|clock| number(clock).ok()),
                     jtag_debug,
                     script_file: None,
-                    script: match super::dfp::convert(&levels, processor) {
+                    script: match script {
                         Ok(source) => source.map(|source| {
                             let provenance = levels.iter().find_map(|level| {
                                 Some((

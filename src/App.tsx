@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { deviceCapabilities } from './engine/deviceCapabilities';
 import { targetProfile } from './engine/targetProfile';
 import { asyncCallback } from './engine/asyncCallback';
 import { McpActivity } from './components/Mcp';
@@ -76,6 +77,7 @@ export default function App() {
     setOfflineCrashDump: s.setOfflineCrashDump,
   })));
   const sess = useSessionStore(useShallow(s => ({
+    activeCoreIndex: s.activeCoreIndex,
     xpiOverrides: s.xpiFlashOverrides[s.selectedChipId],
     selectedChipId: s.selectedChipId, probexSession: s.probexSession, isFlashing: s.isFlashing,
     hostEnvironment: s.probe.hostEnvironment, connectionStatus: s.probe.status,
@@ -110,7 +112,10 @@ export default function App() {
 
   const offline = !!sess.selectedProbeSerial && !sess.probexSession &&
     !sess.discoveredProbes.some(d => d.serialNumber === sess.selectedProbeSerial);
-  const canDownload = Boolean(downloadPlan?.segments && !fw.diskElfPending && !sess.isFlashing && !fw.isParsingElf);
+  const caps = deviceCapabilities(sess.selectedChipId, sess.probexSession, sess.activeCoreIndex);
+  const canTransfer = (kind: string | undefined) => !targetProfile(sess.selectedChipId).cortexEngine ||
+    (kind === 'ram' ? caps.canLoadRam : caps.canDownload);
+  const canDownload = Boolean(canTransfer(downloadPlan?.kind) && downloadPlan?.segments && !fw.diskElfPending && !sess.isFlashing && !fw.isParsingElf);
   const destination = fw.isParsingElf
     ? tr("解析中")
     : fw.importFailed
@@ -305,7 +310,7 @@ export default function App() {
               <Button
                 variant="warning"
                 size="xs"
-                disabled={confirmation.elf !== fw.elf || !hardwareAttachedNow ||
+                disabled={confirmation.elf !== fw.elf || !hardwareAttachedNow || !canTransfer(confirmation.kind) ||
                   (external ? fw.diskElfPending || fw.isParsingElf || sess.isFlashing : !canDownload)}
                 onClick={() => flashCurrentElf(true, true, true)}
               >

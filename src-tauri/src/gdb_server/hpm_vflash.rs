@@ -14,7 +14,7 @@ const STACK: u32 = 0x5090;
 const ILM: usize = 0x50a0;
 const ERASE_BLOCK: u32 = 4096;
 
-#[derive(Clone, Copy, serde::Deserialize)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Options {
     header: u32,
     opt0: u32,
@@ -27,7 +27,7 @@ impl Options {
     }
 }
 
-#[derive(Clone, Copy, Default, serde::Deserialize, PartialEq)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Enabled {
     #[default]
@@ -51,11 +51,22 @@ pub struct Request {
 
 #[derive(Clone, Copy)]
 pub(super) struct Config {
+    andes_perf: bool,
     enabled: Enabled,
     primary: Controller,
     secondary: Option<Controller>,
 }
 impl Config {
+    fn enabled_banks(self) -> Vec<Controller> {
+        self.banks()
+            .filter(|b| match self.enabled {
+                Enabled::Auto => b.controller == self.primary.controller,
+                Enabled::Xpi0 => b.onboard,
+                Enabled::Xpi1 | Enabled::Hybrid => !b.onboard,
+                Enabled::Both => true,
+            })
+            .collect()
+    }
     fn banks(self) -> impl Iterator<Item = Controller> {
         std::iter::once(self.primary).chain(self.secondary)
     }
@@ -74,6 +85,8 @@ struct Controller {
 
 #[derive(serde::Deserialize)]
 struct Part {
+    #[serde(rename = "coreArch")]
+    core_arch: String,
     cores: u32,
     boards: Vec<Board>,
 }
@@ -173,6 +186,10 @@ pub(super) fn resolve(memory: &str, request: Request) -> Result<Config, String> 
         return Err("XPI1 is not available on this target".into());
     }
     Ok(Config {
+        andes_perf: parts[memory]
+            .core_arch
+            .split('_')
+            .any(|s| s.eq_ignore_ascii_case("xandesperf")),
         enabled: request.enabled,
         primary: Controller {
             onboard: true,
@@ -265,6 +282,7 @@ fn with_cleanup<T>(result: Result<T, String>, cleanup: Result<(), String>) -> Re
 struct Invocation<'a, T> {
     usb: &'a T,
     uncertain: bool,
+    expected_contents: Option<&'a vflash::Sectors>,
 }
 impl<T: Target> Invocation<'_, T> {
     async fn call(&mut self, entry: u32, args: &[u32]) -> Result<(), String> {
@@ -375,7 +393,14 @@ impl<T: Target> Invocation<'_, T> {
             let offset = addr - config.region.base;
             self.call(18, &[config.region.base, WORK, offset, sector])
                 .await?;
-            if read(self.usb, rv32::READ_CPU, WORK, data.len()).await? == *data {
+            let current = read(self.usb, rv32::READ_CPU, WORK, data.len()).await?;
+            if self
+                .expected_contents
+                .is_some_and(|expected| expected.get(&addr) != Some(&current))
+            {
+                return Err(format!("XPI sector changed before erase at {addr:#x}"));
+            }
+            if current == *data {
                 continue;
             }
             self.call(6, &[config.region.base, offset, sector]).await?;
@@ -398,22 +423,24 @@ impl<T: Target> Invocation<'_, T> {
     }
 }
 
-pub(super) async fn program(
+#[cfg(test)]
+async fn program(
     usb: &impl Target,
     config: Config,
     sectors: &vflash::Sectors,
 ) -> Result<(), String> {
+    program_checked(usb, config, sectors, None).await
+}
+
+pub(super) async fn program_checked(
+    usb: &impl Target,
+    config: Config,
+    sectors: &vflash::Sectors,
+    expected_contents: Option<&vflash::Sectors>,
+) -> Result<(), String> {
     // Advertise all NOR as Flash so GDB never treats a disabled window as RAM.
     // Plan against the enabled controllers only, before any target operations.
-    let banks: Vec<_> = config
-        .banks()
-        .filter(|b| match config.enabled {
-            Enabled::Auto => b.controller == config.primary.controller,
-            Enabled::Xpi0 => b.onboard,
-            Enabled::Xpi1 | Enabled::Hybrid => !b.onboard,
-            Enabled::Both => true,
-        })
-        .collect();
+    let banks = config.enabled_banks();
     let windows: Vec<_> = banks
         .iter()
         .map(|b| {
@@ -451,6 +478,7 @@ pub(super) async fn program(
     let mut invocation = Invocation {
         usb,
         uncertain: false,
+        expected_contents,
     };
     let result = async {
         write(usb, 0, LOADER).await?;
@@ -521,6 +549,9 @@ pub(super) async fn program(
     Ok(())
 }
 
+#[path = "hpm_points.rs"]
+pub(super) mod points;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,8 +612,10 @@ mod tests {
         ilm: Vec<u8>,
         flash: Vec<u8>,
         calls: Vec<u32>,
+        trigger: bool,
         corrupt: bool,
         lose: Option<u32>,
+        lose_step: bool,
         bad_erase_block: bool,
         secondary_size: u32,
     }
@@ -598,25 +631,31 @@ mod tests {
                 ilm: vec![BEFORE; ILM],
                 flash: vec![0x00; 2 * SIZE as usize],
                 calls: Vec::new(),
+                trigger: false,
                 corrupt: false,
                 lose: None,
+                lose_step: false,
                 bad_erase_block: false,
                 secondary_size: SIZE,
             }
         }
     }
 
-    struct Probe(Mutex<FakeNor>);
+    struct Probe(Mutex<FakeNor>, Option<points::Options>);
     impl Target for Probe {
+        fn point_options(&self) -> Option<&points::Options> {
+            self.1.as_ref()
+        }
         fn flash_regions(&self) -> Vec<vflash::Region> {
             self.0.lock().unwrap().config.regions()
         }
         async fn program_flash(
             &self,
             sectors: &vflash::Sectors,
+            expected: Option<&vflash::Sectors>,
         ) -> Result<(), crate::gdb_server::FlashFailure> {
             let config = self.0.lock().unwrap().config;
-            program(self, config, sectors)
+            program_checked(self, config, sectors, expected)
                 .await
                 .map_err(crate::gdb_server::FlashFailure::EnteredLoader)
         }
@@ -629,17 +668,50 @@ mod tests {
         async fn writable(&self, _: u32, _: usize) -> bool {
             false
         }
-        async fn trigger(&self, _: bool, _: &[u8]) -> Result<Vec<u8>, String> {
-            panic!("unexpected trigger")
+        async fn trigger(&self, install: bool, args: &[u8]) -> Result<Vec<u8>, String> {
+            assert!(self.1.is_some());
+            let mut n = self.0.lock().unwrap();
+            if install && args[10] == 0x44 {
+                return Err("timeout".into());
+            }
+            if install && n.trigger {
+                return Err(crate::probex_usb::TRIGGER_BANK_FULL.into());
+            }
+            assert_ne!(install, n.trigger);
+            n.trigger = install;
+            Ok(vec![1])
         }
         async fn publish(&self, _: Vec<Point>) {}
         async fn control(&self, action: u8) -> Result<bool, String> {
             if action == 6 {
                 return Ok(true);
             }
-            assert_eq!(action, 2);
             let mut n = self.0.lock().unwrap();
             let pc = n.regs[32];
+            if pc >= BASE && self.1.is_some() {
+                if action == 3 {
+                    if n.lose_step {
+                        return Err("step receipt lost".into());
+                    }
+                    let offset = (pc - BASE) as usize;
+                    if n.flash[offset] == 1 {
+                        n.regs[32] += 2;
+                    } else {
+                        assert_eq!(n.flash[offset..offset + 4], 0x0020a1afu32.to_le_bytes());
+                        n.regs[32] += 4;
+                    }
+                    n.regs[41] = (n.regs[41] & !0x1c0) | 0x100;
+                    return Ok(true);
+                }
+                assert_eq!(action, 2);
+                if pc == BASE + 0x4000 && n.flash[16..18] == [2, 0x90] {
+                    n.regs[32] = BASE + 16;
+                    n.regs[41] = (n.regs[41] & !0x1c0) | 0x40;
+                }
+                return Ok(false);
+            }
+            assert_eq!(action, 2);
+            assert!(!n.trigger);
             n.calls.push(pc);
             if n.lose == Some(pc) {
                 return Err("lost loader receipt".into());
@@ -716,7 +788,11 @@ mod tests {
                             n.ilm[addr..addr + len].copy_from_slice(&req[12..]);
                             Ok(Vec::new())
                         }
-                        rv32::READ_CPU => Ok(n.ilm[addr..addr + len].to_vec()),
+                        rv32::READ_CPU if addr < BASE as usize => n
+                            .ilm
+                            .get(addr..addr + len)
+                            .map(|s| s.to_vec())
+                            .ok_or("Missing RAM".into()),
                         _ => {
                             let offset = if let Some(bank) = n
                                 .config
@@ -727,14 +803,18 @@ mod tests {
                             } else {
                                 addr - BASE as usize
                             };
-                            Ok(n.flash[offset..offset + len].to_vec())
+                            n.flash
+                                .get(offset..offset + len)
+                                .map(|s| s.to_vec())
+                                .ok_or("Missing Flash".into())
                         }
                     }
                 }
                 rv32::REG_BATCH => {
-                    assert_eq!(req, rv32::batch(rv32::STOP));
+                    let count = u16::from_le_bytes([req[0], req[1]]) as usize;
+                    assert_eq!(req, rv32::batch(count));
                     let mut ret = req[..2].to_vec();
-                    for reg in n.regs {
+                    for reg in &n.regs[..count] {
                         ret.extend([0, 4]);
                         ret.extend(reg.to_le_bytes());
                     }
@@ -750,6 +830,9 @@ mod tests {
                             .map(|item| item.1)
                             .unwrap_or_else(|| (reg - 0x1000) as usize);
                         n.regs[idx] = u32::from_le_bytes(item[3..7].try_into().unwrap());
+                        if n.lose_step && idx == 1 {
+                            return Err("lost step receipt".into());
+                        }
                     }
                     let mut ret = req[..2].to_vec();
                     ret.resize(2 + (req.len() - 2) / 7, 0);
@@ -768,7 +851,7 @@ mod tests {
         sectors.insert(BASE + SECTOR, data);
         sectors.insert(BASE + 3 * SECTOR, vec![0xff; SECTOR as usize]);
         (
-            Probe(Mutex::new(FakeNor::new(hpm5100()))),
+            Probe(Mutex::new(FakeNor::new(hpm5100())), None),
             hpm5100(),
             sectors,
         )
@@ -815,7 +898,7 @@ mod tests {
             "options":{"header":0xfcf90001u32, "opt0":4, "opt1":0}});
         let config = resolve("hpm5e31xgnx", serde_json::from_value(request).unwrap()).unwrap();
         assert_eq!(config.secondary.unwrap().options.opt0, 4);
-        let probe = Probe(Mutex::new(FakeNor::new(config)));
+        let probe = Probe(Mutex::new(FakeNor::new(config)), None);
         let mut sectors = vflash::Sectors::new();
         sectors.insert(0xb0001000, vec![1; 4096]);
         sectors.insert(0x80002000, vec![2; 4096]);
@@ -857,7 +940,7 @@ mod tests {
                 request["enabled"] = name.into();
             }
             let config = resolve("hpm6750xvmx", serde_json::from_value(request).unwrap()).unwrap();
-            let probe = Probe(Mutex::new(FakeNor::new(config)));
+            let probe = Probe(Mutex::new(FakeNor::new(config)), None);
             let mut sectors = vflash::Sectors::new();
             sectors.insert(allowed, vec![1; 4096]);
             sectors.insert(disabled, vec![2; 4096]);
@@ -889,7 +972,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.secondary.unwrap().controller, 0xf304_4000);
-        let probe = Probe(Mutex::new(FakeNor::new(config)));
+        let probe = Probe(Mutex::new(FakeNor::new(config)), None);
         let map = probe.flash_memory_map().unwrap();
         assert!(map.contains("0x80000000") && map.contains("0x90000000"));
         let mut stage = vflash::Stage::default();
@@ -952,7 +1035,7 @@ mod tests {
             },
         )
         .unwrap();
-        let probe = Probe(Mutex::new(FakeNor::new(config)));
+        let probe = Probe(Mutex::new(FakeNor::new(config)), None);
         let (_, _, sectors) = fixture();
         program(&probe, config, &sectors).await.unwrap();
         let nor = probe.0.lock().unwrap();
@@ -1095,5 +1178,365 @@ mod tests {
         assert!(clean);
         assert_eq!(probe.0.lock().unwrap().calls, [0, 24, 18, 6, 18, 12, 36]);
         assert_eq!(probe.0.lock().unwrap().flash[0x2000], 0);
+    }
+
+    use crate::gdb_server::{handle_gdb_command, GdbSessionContext};
+    async fn rsp(p: &Probe, c: &mut GdbSessionContext, cmd: &str) -> String {
+        handle_gdb_command(cmd, cmd.as_bytes(), p, c).await
+    }
+    fn point_fixture(auto: bool) -> (Probe, GdbSessionContext, std::path::PathBuf) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "probex-hpm-{}-{}-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let (mut p, c, _) = fixture();
+        p.1 = Some(points::Options::mock(c, path.clone(), auto));
+        p.0.lock().unwrap().flash[0x10..0x18].copy_from_slice(&[1, 0, 1, 0, 0x13, 0, 0, 0]);
+        (p, Default::default(), path)
+    }
+    #[tokio::test]
+    async fn gdb_auto_exhaustion_suspends_and_reinstalls_hardware_around_xpi() {
+        let (p, mut c, path) = point_fixture(true);
+        assert_eq!(rsp(&p, &mut c, "Z0,80000008,2").await, "OK");
+        assert_eq!(rsp(&p, &mut c, "Z1,80000010,2").await, "E0E");
+        assert_eq!(rsp(&p, &mut c, "Z0,80000044,2").await, "E0E");
+        for cmd in ["Z0,80000010,2", "Z0,80000010,2", "Z0,80000014,4"] {
+            assert_eq!(rsp(&p, &mut c, cmd).await, "OK");
+        }
+        assert!(!path.exists());
+        assert_eq!(rsp(&p, &mut c, "c").await, "");
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            record["addresses"],
+            serde_json::json!([BASE + 16, BASE + 20])
+        );
+        assert_eq!(record["sectors"].as_array().unwrap().len(), 1);
+        {
+            let mut n = p.0.lock().unwrap();
+            assert!(n.trigger);
+            assert_eq!(&n.flash[16..24], &[2, 0x90, 1, 0, 0x73, 0, 0x10, 0]);
+            assert_eq!(n.calls.iter().filter(|&&e| e == 6).count(), 1);
+            n.regs[32] = BASE + 16;
+            n.regs[41] = (n.regs[41] & !0x1c0) | 0x40;
+        }
+        assert_eq!(rsp(&p, &mut c, "?").await, "S05");
+        assert!(!path.exists());
+        {
+            let n = p.0.lock().unwrap();
+            assert!(n.trigger);
+            assert_eq!(&n.flash[16..24], &[1, 0, 1, 0, 0x13, 0, 0, 0]);
+            assert_eq!(n.regs[41] & 0xb000, 0);
+        }
+        assert_eq!(rsp(&p, &mut c, "c").await, "");
+        assert_eq!(p.0.lock().unwrap().regs[32], BASE + 18);
+        assert!(c.clean_points(&p).await);
+        assert!(!p.0.lock().unwrap().trigger);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn gdb_software_xpi_rejects_drift_and_preserves_journal() {
+        let (p, mut c, path) = point_fixture(false);
+        assert_eq!(rsp(&p, &mut c, "Z0,80000010,4").await, "OK");
+        assert_eq!(rsp(&p, &mut c, "c").await, "E0E");
+        assert!(p.0.lock().unwrap().calls.is_empty());
+        assert_eq!(rsp(&p, &mut c, "z0,80000010,4").await, "OK");
+        assert_eq!(rsp(&p, &mut c, "Z0,80000010,2").await, "OK");
+        assert_eq!(rsp(&p, &mut c, "c").await, "");
+        assert!(!p.0.lock().unwrap().trigger);
+        p.0.lock().unwrap().flash[27] = 42;
+        assert_eq!(rsp(&p, &mut c, "?").await, "E0E");
+        assert_eq!(rsp(&p, &mut c, "c").await, "E01");
+        assert!(!c.clean_points(&p).await);
+        assert_eq!(p.0.lock().unwrap().flash[27], 42);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[tokio::test]
+    async fn gdb_xpi_rejects_stale_sector_before_erase() {
+        let (p, c, sectors) = fixture();
+        let mut expected = sectors.clone();
+        expected.values_mut().for_each(|v| v.fill(0));
+        expected.get_mut(&(BASE + SECTOR)).unwrap()[10] = 1;
+        let err = program_checked(&p, c, &sectors, Some(&expected))
+            .await
+            .unwrap_err();
+        assert!(err.contains("changed before erase"));
+        assert!(!p.0.lock().unwrap().calls.contains(&6));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires GNU GDB with RV32 support and loopback access"]
+    async fn live_gnu_xpi_breakpoints() {
+        use crate::gdb_server::{serve_session, GdbServerState, Ordering};
+        let (p, _, path) = point_fixture(false);
+        enable_step(&p);
+        let server = GdbServerState::default();
+        server.running.store(true, Ordering::Relaxed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gdb = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(
+                std::env::var("RISCV_GDB").unwrap_or_else(|_| "gdb-multiarch".into()),
+            );
+            cmd.env("LC_ALL", "C")
+                .args(["-nx", "-batch", "-iex", "set auto-load off"]);
+            if let Ok(file) = std::env::var("RSP_LOG") {
+                cmd.args(["-ex", &format!("set remotelogfile {file}")]);
+            }
+            for line in [
+                "set architecture riscv:rv32",
+                "set remotetimeout 3",
+                &format!("target remote {addr}"),
+                "break *0x80000010",
+                "break *0x80000014",
+                "continue",
+                r#"printf "STOP %x\n", $pc"#,
+                "stepi",
+                r#"printf "STEP %x\n", $pc"#,
+                "detach",
+            ] {
+                cmd.args(["-ex", line]);
+            }
+            cmd.output().unwrap()
+        });
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            assert!(serve_session(stream, &p, &server).await);
+        };
+        let ((), out) =
+            tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(serve, gdb) })
+                .await
+                .unwrap();
+        let out = out.unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && log.contains("STOP 80000010") && log.contains("STEP 80000012"),
+            "{log}"
+        );
+        assert!(!path.exists());
+        let n = p.0.lock().unwrap();
+        assert_eq!(n.calls.iter().filter(|&&e| e == 6).count(), 2);
+        assert_eq!(&n.flash[16..24], &[1, 0, 1, 0, 0x13, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn gdb_point_mode_only_patches_enabled_windows_and_restores_cross_sector_instructions() {
+        let (p, mut c, path) = point_fixture(false);
+        assert!(!rsp(&p, &mut c, "qSupported").await.contains("memory-map"));
+        for cmd in [
+            "qXfer:memory-map:read::0,400",
+            "vFlashErase:80000000,1000",
+            "vFlashDone",
+        ] {
+            assert_eq!(rsp(&p, &mut c, cmd).await, "");
+        }
+        assert_eq!(rsp(&p, &mut c, "M80000000,2:0290").await, "E0E");
+        assert_eq!(rsp(&p, &mut c, "Z0,90000010,2").await, "E0E");
+        let a = SECTOR as usize - 2;
+        p.0.lock().unwrap().flash[a..a + 4].copy_from_slice(&[0x13, 0, 0, 0]);
+        assert_eq!(rsp(&p, &mut c, "Z0,80000ffe,4").await, "OK");
+        assert_eq!(rsp(&p, &mut c, "c").await, "");
+        assert_eq!(&p.0.lock().unwrap().flash[a..a + 4], &[0x73, 0, 0x10, 0]);
+        assert_eq!(rsp(&p, &mut c, "D").await, "OK");
+        assert_eq!(&p.0.lock().unwrap().flash[a..a + 4], &[0x13, 0, 0, 0]);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn gdb_point_loader_loss_retains_unverified_backup_and_blocks_execution() {
+        let (p, mut c, path) = point_fixture(false);
+        p.0.lock().unwrap().lose = Some(6);
+        assert_eq!(rsp(&p, &mut c, "Z0,80000010,2").await, "OK");
+        assert_eq!(rsp(&p, &mut c, "c").await, "E0E");
+        let calls = p.0.lock().unwrap().calls.clone();
+        assert_eq!(calls.last(), Some(&6));
+        assert_eq!(rsp(&p, &mut c, "c").await, "E01");
+        assert!(!c.clean_points(&p).await);
+        assert_eq!(p.0.lock().unwrap().calls, calls);
+        assert!(!path.exists());
+        std::fs::remove_file(path.with_extension("pending")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gdb_point_multi_xpi_routes_distinct_controllers_and_refuses_hybrid_aliases() {
+        for (board, part, alias) in [
+            ("hpm6750evk", "hpm6750xvmx", false),
+            ("hpm5e00evk", "hpm5e31xgnx", true),
+        ] {
+            let (_, mut c, path) = point_fixture(false);
+            let config = resolve(
+                part,
+                serde_json::from_value(serde_json::json!({"board":board,"enabled":"both"}))
+                    .unwrap(),
+            )
+            .unwrap();
+            let p = Probe(
+                Mutex::new(FakeNor::new(config)),
+                Some(points::Options::mock(config, path.clone(), false)),
+            );
+            let secondary = config.secondary.unwrap().region.base;
+            assert_eq!(rsp(&p, &mut c, "Z0,80000020,2").await, "OK");
+            assert_eq!(
+                rsp(&p, &mut c, &format!("Z0,{:x},2", secondary + 32)).await,
+                "OK"
+            );
+            if alias {
+                assert_eq!(rsp(&p, &mut c, "c").await, "E0E");
+                assert!(p.0.lock().unwrap().calls.is_empty());
+                assert_eq!(rsp(&p, &mut c, "z0,80000020,2").await, "OK");
+            }
+            assert_eq!(rsp(&p, &mut c, "c").await, "");
+            let offset = SIZE as usize + 32;
+            assert_eq!(&p.0.lock().unwrap().flash[offset..offset + 2], &[2, 0x90]);
+            assert_eq!(rsp(&p, &mut c, "D").await, "OK");
+            assert!(p.0.lock().unwrap().flash.iter().all(|&b| b == 0));
+            assert!(!path.exists());
+        }
+    }
+
+    fn enable_step(p: &Probe) {
+        let mut n = p.0.lock().unwrap();
+        n.regs[0] = 0;
+        n.regs[1] = 6;
+        n.regs[33] = 0;
+        n.regs[34] = 0x4000112d;
+        n.regs[35] = 0;
+        n.regs[40] = 0;
+    }
+
+    async fn parked_fixture() -> (Probe, GdbSessionContext, std::path::PathBuf) {
+        let (p, mut c, path) = point_fixture(false);
+        enable_step(&p);
+        p.0.lock().unwrap().flash[16] = 0x85;
+        assert_eq!(rsp(&p, &mut c, "Z0,80000010,2").await, "OK");
+        assert_eq!(rsp(&p, &mut c, "c").await, "");
+        assert_eq!(rsp(&p, &mut c, "?").await, "S05");
+        assert!(c.xpi.parked());
+        (p, c, path)
+    }
+    #[tokio::test]
+    async fn xpi_repeated_hits_share_one_patch() {
+        let (p, mut c, path) = parked_fixture().await;
+        assert_eq!(rsp(&p, &mut c, "m80000010,2").await, "8500");
+        assert_eq!(rsp(&p, &mut c, "z0,80000010,2").await, "OK");
+        assert_eq!(rsp(&p, &mut c, "s").await, "S05");
+        assert_eq!(rsp(&p, &mut c, "Z0,80000010,2").await, "OK");
+        assert_eq!(rsp(&p, &mut c, "c").await, "");
+        for i in 0..100 {
+            {
+                let mut n = p.0.lock().unwrap();
+                assert_eq!((n.regs[1], n.regs[32]), (7 + i, BASE + 18));
+                assert_eq!(&n.flash[16..18], &[2, 0x90]);
+                n.regs[32] = BASE + 16;
+            }
+            assert_eq!(rsp(&p, &mut c, "?").await, "S05");
+            assert_eq!(rsp(&p, &mut c, "c").await, "");
+        }
+        assert_eq!(
+            p.0.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|&&e| e == 6)
+                .count(),
+            1
+        );
+        assert_eq!(rsp(&p, &mut c, "D").await, "OK");
+        assert!(!path.exists());
+        let n = p.0.lock().unwrap();
+        assert_eq!(n.calls.iter().filter(|&&e| e == 6).count(), 2);
+        assert_eq!(n.flash[16], 0x85);
+    }
+    #[tokio::test]
+    async fn xpi_changed_flash_or_lost_step_never_replays() {
+        for drift in [false, true] {
+            let (p, mut c, path) = parked_fixture().await;
+            if drift {
+                p.0.lock().unwrap().flash[42] = 42;
+            } else {
+                p.0.lock().unwrap().lose_step = true;
+            }
+            assert_eq!(rsp(&p, &mut c, "c").await, "E0E");
+            assert!(c.flash_failed);
+            assert_eq!(rsp(&p, &mut c, "s").await, "E01");
+            let n = p.0.lock().unwrap();
+            assert_eq!(n.regs[1], if drift { 6 } else { 7 });
+            assert_eq!(n.regs[32], BASE + 16);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn xpi_atomic_restores_original_before_hardware_step() {
+        let (p, mut c, path) = point_fixture(false);
+        enable_step(&p);
+        p.0.lock().unwrap().flash[20..24].copy_from_slice(&0x0020a1afu32.to_le_bytes());
+        assert_eq!(rsp(&p, &mut c, "Z0,80000014,4").await, "OK");
+        assert_eq!(rsp(&p, &mut c, "c").await, "");
+        {
+            let mut n = p.0.lock().unwrap();
+            n.regs[32] = BASE + 20;
+            n.regs[41] = (n.regs[41] & !0x1c0) | 0x40;
+        }
+        assert_eq!(rsp(&p, &mut c, "?").await, "S05");
+        assert!(!path.exists());
+        assert!(!c.xpi.parked());
+        assert_eq!(rsp(&p, &mut c, "s").await, "S05");
+        let n = p.0.lock().unwrap();
+        assert_eq!(n.regs[32], BASE + 24);
+        assert_eq!((n.regs[41] >> 6) & 7, 4);
+    }
+
+    #[tokio::test]
+    async fn xpi_lost_hardware_step_receipt_blocks_replay() {
+        for cmd in ["c", "s"] {
+            let (p, mut c, path) = point_fixture(false);
+            assert_eq!(rsp(&p, &mut c, "Z0,80000010,2").await, "OK");
+            assert_eq!(rsp(&p, &mut c, "c").await, "");
+            assert_eq!(rsp(&p, &mut c, "?").await, "S05");
+            assert!(!path.exists());
+            p.0.lock().unwrap().lose_step = true;
+            assert!(rsp(&p, &mut c, cmd).await.starts_with('E'));
+            assert!(c.flash_failed);
+            assert_eq!(rsp(&p, &mut c, "c").await, "E01");
+        }
+    }
+
+    #[tokio::test]
+    async fn xpi_changed_journal_blocks_displacement() {
+        let (p, mut c, path) = parked_fixture().await;
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(rsp(&p, &mut c, "c").await, "E0E");
+        assert!(c.flash_failed);
+        assert_eq!(p.0.lock().unwrap().regs[1], 6);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn xpi_never_resumes_inside_a_wide_patch() {
+        let (p, mut c, path) = point_fixture(false);
+        enable_step(&p);
+        for cmd in ["Z0,80000010,2", "Z0,80000014,4"] {
+            assert_eq!(rsp(&p, &mut c, cmd).await, "OK");
+        }
+        assert_eq!(rsp(&p, &mut c, "c").await, "");
+        assert_eq!(rsp(&p, &mut c, "?").await, "S05");
+        assert_eq!(rsp(&p, &mut c, "s").await, "S05");
+        p.0.lock().unwrap().regs[32] = BASE + 22;
+        assert_eq!(rsp(&p, &mut c, "c").await, "E0E");
+        assert!(!path.exists());
+        assert_eq!(p.0.lock().unwrap().flash[20], 0x13);
     }
 }

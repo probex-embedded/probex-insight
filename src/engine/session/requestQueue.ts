@@ -49,15 +49,40 @@ export abstract class RequestQueue {
   protected callbacks: ProbeXClientCallbacks;
   private nextTag = 1;
   private webProgramming = false;
+  private scriptBusy = false;
+
+  protected assertScriptIdle() {
+    if (this.scriptBusy) throw Error('Cortex-M script in progress');
+  }
+
+  protected async withScriptWire<T>(run: (exchange: import('../webCortex').WebCortexExchange) => Promise<T>) {
+    if (this.webProgramming || this.scriptBusy || this.pending.size || this.session?.streaming ||
+        !this.session || this.session.reconnectRequired) throw Error('Cortex-M session busy or disconnected');
+    const session = this.session;
+    this.scriptBusy = true;
+    try {
+      const result = await run(({ tunnel, opcode, body, timeout }) => {
+        if (!this.scriptBusy || this.session !== session) throw Error('Cortex-M session changed');
+        return this.exchangeArm(tunnel, opcode, body, timeout);
+      });
+      if (session !== this.session) throw Error('Cortex-M session changed');
+      return result;
+    } finally { this.scriptBusy = false; }
+  }
 
   protected setWebProgramming(active: boolean) {
-    if (active && (this.webProgramming || this.pending.size || this.session?.activeTransport || this.session?.streaming))
+    if (active && (this.scriptBusy || this.webProgramming || this.pending.size || this.session?.activeTransport || this.session?.streaming))
       throw Error('WebUSB is busy');
     this.webProgramming = active;
   }
 
   async cortexExchange(tunnel: number, opcode: number, body: Uint8Array, timeout: number) {
-    if (!this.webProgramming || this.transport.linkKind !== 'webusb' || this.pending.size ||
+    if (!this.webProgramming) throw Error('Cortex-M programming lease required');
+    return this.exchangeArm(tunnel, opcode, body, timeout);
+  }
+
+  private async exchangeArm(tunnel: number, opcode: number, body: Uint8Array, timeout: number) {
+    if (this.transport.linkKind !== 'webusb' || this.pending.size ||
         (tunnel !== ProbeXTunnel.ArmCoreSight && !(tunnel === ProbeXTunnel.Control && opcode === ProbeXControlOp.RELEASE)))
       throw Error('Cortex-M programming lease required');
     try {
@@ -117,6 +142,7 @@ export abstract class RequestQueue {
     aux = 0,
     timeoutMs = 3500
   ): Promise<ProbeXFrame> {
+    this.assertScriptIdle();
     if (this.webProgramming) throw Error('Cortex-M programming in progress');
     return this.sendRequest(tunnelId, opcode, payload, aux, timeoutMs);
   }

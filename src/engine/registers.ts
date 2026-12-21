@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { RadixFormat, RegisterBitField, RegisterInfo } from '../types/debugger';
 import type { ProbeXSessionClient } from './probexClient';
-import { targetProfile } from './targetProfile';
-import { readTrustZoneSnapshotRows } from './trustZoneSnapshot';
 
 export function decodeMstatus(val: number): RegisterBitField[] {
   return [
@@ -89,8 +87,6 @@ export async function readStopRegisters(client: ProbeXSessionClient, previous: R
     add('MSP', 'special');
     add('PSP', 'special');
     add('PRIMASK', 'special');
-    const engine = targetProfile(client.targetId).cortexEngine;
-    if (engine) rows.push(...await readTrustZoneSnapshotRows(client, engine));
     return {
       core: { ...core, pc: ((core.PC ?? 0) & ~1) >>> 0 },
       view: { rows },

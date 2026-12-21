@@ -6,7 +6,87 @@ import type { CortexCatalogDevice, CortexProgramRequest } from '../src/engine/co
 import { automaticBanks, BUILTIN_CORTEX, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { planFlash } from '../src/engine/flashMap';
 import { pickerCatalog, pickerGroups } from '../src/engine/targetPickerCatalog';
-import { targetProfile } from '../src/engine/targetProfile';
+import { supportedTarget } from '../src/engine/platform';
+import { cortexPointProfile, inCortexCode, cortexSectorSize, targetProfile } from '../src/engine/targetProfile';
+
+function checkBoardSelections(catalog: CortexCatalogDevice[], rows: ReturnType<typeof pickerCatalog>) {
+  const boards = pickerGroups(rows, '', 'board').vendors;
+  assert.deepEqual(Object.fromEntries([...boards].map(([vendor, list]) => [vendor, list.length])), {
+    HPMicro: 12, STMicroelectronics: 242, NXP: 112, GigaDevice: 23,
+    ArteryTek: 4, Microchip: 5, NSING: 63, Nuvoton: 1, Renesas: 64, XHSC: 10,
+    "Nordic Semiconductor": 19, "Infineon (Cypress)": 13, "Texas Instruments": 1, "Silicon Labs": 3,
+  });
+  const all = [...boards.values()].flat().filter(b => b.builtin);
+  assert.equal(new Set(all.map(b => b.name)).size, 543);
+  assert.equal(new Set(all.map(b => [b.name,b.package].join(':'))).size, 546);
+  assert.equal(pickerGroups(rows, 'EVK-MIMXRT1060', 'chip').category, 'board');
+  assert.equal(pickerGroups(rows, 'GD32450Z_EVAL', 'chip').counts.board, 1);
+  assert.equal(pickerGroups(rows, 'AT32F437', 'chip').counts.chip, 24);
+  assert.equal(all.filter(b => b.name === 'NUCLEO-F401RE').length, 1);
+  assert.deepEqual(all.filter(b => b.name === 'LPCXpresso55S06CP').map(b => b.package),
+    ['LPC5502JHI48', 'LPC5504JHI48', 'LPC5506JHI48']);
+  assert.deepEqual(all.filter(b => b.name === 'STM32H747I-DISCO').map(b => b.builtin!.ap), [3, 0]);
+  const expectedPatch = new Map([
+    ['Blue Pill F103C8', true], ['WeAct Black Pill F411CE', true],
+    ['GD32103B-EVAL', true], ['GD32E230C-EVAL', true],
+    ['AT-START-F415', true], ['FRDM-KL25Z', true], ['AT-START-F437', false],
+    ['FRDM-K32L2B', true], ['FRDM-KL27Z', false],
+    ['AT-START-F403A', false], ['AT-START-F421', true],
+  ]);
+  const boardIds = new Set<string>();
+  for (const row of all) {
+    const device = row.builtin!;
+    assert.ok(device.banks.length);
+    for (const bank of device.banks) {
+      assert.ok(bank.boards?.some(b => b.name === row.name && b.part === row.package));
+      const state = bank.securityStates![0]!;
+      assert.ok(state === 'disabled' || state === 'secure' || state === 'non-secure');
+      const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, state, { flashBank: bank });
+      assert.ok(!boardIds.has(id));
+      boardIds.add(id);
+      if (expectedPatch.has(row.name)) {
+        const selected = cortexPointProfile(id);
+        assert.equal(!!selected && !selected.generic, expectedPatch.get(row.name), row.name);
+        expectedPatch.delete(row.name);
+      }
+      assert.equal(supportedTarget(id)?.category, 'board');
+      assert.equal(targetProfile(id).cortexEngine?.deviceName, device.name);
+      assert.equal(targetProfile(id).cortexEngine?.flashBank?.name, bank.name);
+    }
+  }
+  assert.equal(expectedPatch.size, 0);
+  assert.equal(boardIds.size, 608);
+  // KE15Z exposes Data Flash by chip, but its board only qualifies Program Flash.
+  const ke15 = all.find(b => b.name === 'FRDM-KE15Z')!.builtin!;
+  assert.equal(automaticBanks(catalog.find(d => d.name === ke15.name)!, 'disabled').length, 2);
+  assert.deepEqual(ke15.banks.map(b => b.name), ['MKE1x_P256_2KB_SEC.FLM']);
+  assert.throws(() => registerImportedCortexTarget(BUILTIN_CORTEX,
+    ke15, 'disabled', { autoFlash: true }), /Automatic Flash routing/);
+  const mcxe = all.find(b => b.name === 'FRDM-MCXE31B')!.builtin!;
+  const multiBoard = registerImportedCortexTarget(BUILTIN_CORTEX, mcxe, 'disabled', { autoFlash: true });
+  assert.deepEqual(targetProfile(multiBoard.id).cortexEngine?.autoBanks?.map(b => b.name),
+    ['Code Flash', 'Data Flash']);
+  assert.equal(pickerGroups(rows, 'MKE14Z128VLH7', 'board').category, 'chip');
+  const revB = all.find(b => b.name === 'MIMXRT1060-EVKB')!.builtin!;
+  const revC = all.find(b => b.name === 'MIMXRT1060-EVKC')!.builtin!;
+  assert.deepEqual([revB.banks.length, revC.banks.length], [1, 1]);
+  const profiles = [revB,revC].map(board => {
+    const {id} = registerImportedCortexTarget(BUILTIN_CORTEX,board,'disabled');
+    const selected = cortexPointProfile(id);
+    assert.ok(selected?.generic);
+    return selected;
+  });
+  assert.notEqual(profiles[0]!.part, profiles[1]!.part);
+  assert.equal(inCortexCode(profiles[0]!, 0x60800000),false);
+  assert.equal(inCortexCode(profiles[1]!, 0x60800000),true);
+  assert.deepEqual([revB.banks[0]!.size, revC.banks[0]!.size], [8 << 20, 16 << 20]);
+  assert.throws(() => registerImportedCortexTarget(BUILTIN_CORTEX,
+    { ...revB, banks: revC.banks }, 'disabled'), /does not match/);
+  for (const banks of [[], [{ ...revB.banks[0]!, size: 0 }], [{ ...revB.banks[0]!, securityStates: [] }]]) {
+    const hidden = pickerCatalog([{ ...revB, board: undefined, banks }]);
+    assert.ok(!hidden.some(row => row.target.builtin));
+  }
+}
 
 test('the shipped Wasm catalog round-trips every target and rejects invalid writes before WebUSB', () => {
   const module = new WebAssembly.Module(readFileSync(new URL('../public/probex-cortex.wasm', import.meta.url)));
@@ -22,24 +102,186 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     },
   } });
   const wasm = instance.exports as unknown as {
-    memory: WebAssembly.Memory; reserve_input(size: number): number; catalog(): void; program(): void;
+    memory: WebAssembly.Memory; reserve_input(size: number): number; catalog(): void; program(): void; patch(): void;
   };
   wasm.catalog();
   const catalog = result as CortexCatalogDevice[];
-  assert.equal(catalog.length, 6814);
+  assert.equal(catalog.length, 7192);
+  let downloads = 0;
+  for (const device of catalog) {
+    if (device.banks.some(b => b.debugPatch)) continue;
+    const flashBank = device.banks.find(b => b.flashloader && 'Ok' in b.flashloader);
+    if (!flashBank) continue;
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', { flashBank });
+    const p = cortexPointProfile(id);
+    assert.ok(p?.generic, device.name);
+    assert.equal(p.generic.ap, device.ap);
+    assert.ok(inCortexCode(p, p.codeStart!));
+    assert.ok(!inCortexCode(p, p.generic.base + p.generic.size));
+    downloads++;
+  }
+  assert.equal(downloads, 6034);
+  const single = catalog.filter(d => d.banks.some(b => b.flashloader && 'Err' in b.flashloader && b.flashloader.Err.includes('Single erase sector')));
+  assert.equal(single.length, 16);
+  for (const device of single) {
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled');
+    assert.equal(cortexPointProfile(id), undefined, device.name);
+  }
+  const selected = catalog.filter(d => /^(CY8C624ABZI-S2D44|MIMXRT105[12]|N32H76[025]xIx7)$/.test(d.name));
+  assert.equal(selected.length, 7);
+  for (const device of selected) {
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled');
+    const generic = cortexPointProfile(id)?.generic;
+    assert.ok(generic);
+    assert.equal(generic.ap, device.ap);
+    // An older catalog may still advertise a single sector at a nonzero base.
+    const flashBank = { ...device.banks[0]!, flashloader: { Ok: { ...generic, size: generic.regions[0]![1] } } };
+    const cached = registerImportedCortexTarget(BUILTIN_CORTEX, { ...device, banks: [flashBank] }, 'disabled');
+    assert.equal(cortexPointProfile(cached.id), undefined);
+  }
+  const nrf = catalog.filter(d=>d.name.startsWith('nRF528')).flatMap(d=>{
+    const {id}=registerImportedCortexTarget(BUILTIN_CORTEX,d,'disabled');
+    const profile=cortexPointProfile(id);
+    if (!profile || profile.generic) return [];
+    assert.equal(profile.pages*4096,d.banks[0]!.size);
+    assert.equal(d.banks[0]!.start,0);
+    return [d.name];
+  });
+  assert.deepEqual(nrf.sort(),['nRF52832_xxAA','nRF52832_xxAB','nRF52833_xxAA','nRF52840_xxAA']);
+  const debugBanks = catalog.flatMap((device) =>
+    device.banks.filter((b) => b.debugPatch).map((flashBank) => ({ device, flashBank })),
+  );
+  const approved = new Map<string, number>();
+  for (const row of readFileSync('docs/flm-audit/page-debug-review.tsv', 'utf8').trim().split('\n').slice(1)) {
+    const [name, driver, part] = row.split('\t');
+    if (driver !== '-') approved.set(name!, Number(part));
+  }
+  assert.equal(debugBanks.length, 1012 + approved.size);
+  // Every admission and deferral must agree with the native catalog snapshot.
+  const byName = new Map(catalog.map(d => [d.name, d]));
+  assert.equal(byName.get('MKL25Z128xxx4')?.hasScript, true);
+  for (const [name, part] of approved) {
+    assert.equal(byName.get(name)?.banks[0]?.debugPatch?.part, part, name);
+  }
+  const at32 = catalog.filter(d => d.vendor === 'ArteryTek');
+  assert.equal(at32.length, 378);
+  assert.equal(new Set(at32.map(d => d.family)).size, 30);
+  for (const d of at32) {
+    assert.equal(d.banks.length, 1);
+    assert.ok(d.ramRegions && d.ramRegions.length);
+    assert.equal(new Set(d.ramRegions.map(r => JSON.stringify(r))).size, d.ramRegions.length);
+    assert.equal(!!d.banks[0]!.debugPatch, approved.has(d.name), d.name);
+  }
+  for (const [prefix, kib, count] of [
+    ['K32L2A31', 256, 3], ['K32L2B11', 64, 5], ['K32L2B21', 128, 5], ['K32L2B31', 256, 5],
+    ['MKL26Z256xxx4', 256, 1], ['MKL27Z256xxx4', 256, 1], ['MKL27Z64VLH4', 64, 1],
+  ] as const) {
+    const matches = catalog.filter(d => d.name.startsWith(prefix) && d.banks.length);
+    assert.equal(matches.length, count, prefix);
+    for (const d of matches) {
+      assert.equal(d.banks[0]?.size, kib * 1024, d.name);
+      assert.equal(!!d.banks[0]?.debugPatch, approved.has(d.name), d.name);
+    }
+  }
+  const corrected = byName.get('AT32F437ZDT7')!.banks[0]!;
+  assert.equal(corrected.name, 'AT32F437_448.FLM');
+  assert.equal(corrected.size, 448 * 1024);
+  const decisions = readFileSync('docs/stm32-sector-admission.tsv', 'utf8').trimEnd().split('\n').slice(1);
+  assert.equal(decisions.length, 602);
+  for (const line of decisions) {
+    const [name, core, kib, , part, decision] = line.split('\t');
+    const device = byName.get(name!);
+    assert.ok(device, name);
+    assert.equal(device.core, core);
+    const admitted = device.banks.filter(bank => bank.debugPatch);
+    if (decision === 'admitted') {
+      assert.equal(admitted.length, 1, name);
+      assert.equal(admitted[0]!.debugPatch!.part, Number(part), name);
+      assert.equal(admitted[0]!.size, Number(kib) * 1024, name);
+    } else {
+      assert.equal(admitted.length, 0, name);
+    }
+  }
+  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M4").length, 324 + [...approved.keys()].filter(n => n.startsWith("AT32")).length);
+  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M7").length, 198);
+  assert.equal(debugBanks.filter((d) => d.device.vendor === 'GigaDevice').length, 136);
+  assert.equal(debugBanks.filter(d => d.device.core === "Cortex-M23").length, 15);
+  assert.equal(debugBanks.filter(({device}) => device.name.startsWith('STM32F0')).length, 184);
+  const sample = debugBanks.find(({ device }) => device.name === 'GD32F103ZG')!;
+  for (const debugPatch of [
+    0x1430, // cached pre-descriptor catalog
+    { part: 0x1430, regions: [null] },
+    { part: 0x1430, regions: [[0, 2048], [1024, 1024]] },
+    { part: 0x1430, regions: [[0, 2048], [2048, 4096]] },
+    { part: 0x1430, regions: [[0, 2048], [0, 4096]] },
+    { part: 0x52840, regions: [[0, 4096]] },
+  ]) {
+    const bank = { ...sample.flashBank, debugPatch } as typeof sample.flashBank;
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, { ...sample.device, banks: [bank] }, 'disabled');
+    assert.equal(cortexPointProfile(id), undefined);
+  }
+  for (const { device, flashBank } of debugBanks) {
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', { flashBank });
+    const policy = cortexPointProfile(id);
+    assert.ok(policy, device.name);
+    assert.equal(policy.device, device.name);
+    assert.equal(cortexSectorSize(policy) * policy.pages, flashBank.size);
+    const end = flashBank.start + flashBank.size!;
+    if (device.vendor === 'GigaDevice' && end > 0x08080000) {
+      assert.equal(cortexSectorSize(policy, 0x0807fffe), 2048);
+      assert.equal(cortexSectorSize(policy, 0x08080000), 4096);
+      assert.equal(cortexSectorSize(policy, end - 2), 4096);
+    }
+    const first = flashBank.start || 2048;
+    if (!flashBank.start) {
+      assert.ok(approved.has(device.name));
+      for (const a of [0, 1024, 2046]) assert.equal(inCortexCode(policy, a), false);
+    }
+    assert.ok(inCortexCode(policy, first) && inCortexCode(policy, end - 2));
+    for (const addr of [0, flashBank.start - 2, end - 1, end])
+      assert.equal(inCortexCode(policy, addr), false);
+  }
+  for (const device of [
+    'GD32F130C6',
+    'GD32F103ZG',
+    'GD32F107VC',
+    'GD32E230C8',
+    'STM32F030C8',
+    'AT32F403ACCT7',
+    'STM32F103C4',
+    'STM32F103ZG',
+    'STM32F407VG',
+    'STM32F103C8',
+  ]) {
+    const input = new TextEncoder().encode(
+      JSON.stringify({
+        clockHz: 1000000,
+        jtag: false,
+        patch: {
+          device,
+          journal: { identity: [0x410, 128, 1, 2, 3], original: {}, addresses: [] },
+          restore: false,
+          preflight: true,
+        },
+      }),
+    );
+    new Uint8Array(wasm.memory.buffer, wasm.reserve_input(input.length), input.length).set(input);
+    wasm.patch();
+    assert.ok((result as { error: string }).error);
+  }
   const rows = pickerCatalog(catalog);
   assert.equal(new Set(rows.map(r => r.target.id)).size, rows.length);
   const chips = pickerGroups(rows, '', 'chip');
-  assert.equal(chips.vendors.size, 21);
-  assert.deepEqual(chips.counts, {chip: 6884, board: 12});
+  assert.equal(chips.vendors.size, 22);
+  assert.deepEqual(chips.counts, {chip: 7262, board: 572});
   assert.equal(chips.vendors.get('HPMicro')?.length, 69);
-  const cm4 = pickerGroups(rows, ' STM32H747XIHx  cm4 ', 'board');
+  const cm4 = pickerGroups(rows, ' STM32H747XIHx  cm4 ', 'chip');
   assert.equal(cm4.category, 'chip');
   assert.equal(cm4.counts.chip, 1);
   assert.equal(cm4.vendors.get('STMicroelectronics')?.[0]?.builtin?.ap, 3);
   assert.equal(pickerGroups(rows, 'NXP MKE14Z128VLH7', 'chip').counts.chip, 1);
   assert.equal(pickerGroups(rows, 'HPM5100EVK', 'chip').category, 'board');
-  assert.equal(pickerGroups(rows, '', 'board').vendors.size, 1);
+  checkBoardSelections(catalog, rows);
   const ids = new Set<string>();
   for (const device of catalog) {
     const flashBank = device.banks.find(b => b.size && b.securityStates?.length);

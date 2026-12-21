@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import capabilities from '../../src-tauri/vendor/probex-host-tools/crates/probex-cortex/debug-capabilities.json';
 import catalog from '../../src-tauri/src/hpm-catalog.json';
 import { findChipById, LEGACY_CHIP_ALIASES } from './chipDatabase';
 import { automaticBanks, BUILTIN_CORTEX, importedCortexTarget } from './cortexPackRegistry';
@@ -27,6 +28,7 @@ export type CortexMProfile = {
 export type CortexEngineProfile = {
   packId: string;
   builtin: boolean;
+  flashAvailable: boolean;
   autoBanks?: ReturnType<typeof automaticBanks>;
   flashBank?: { name: string; start: number; size: number | null; jtagBypassIrBits?: number };
   deviceName: string;
@@ -39,6 +41,7 @@ export type CortexEngineProfile = {
   trustZone: 'no' | 'optional' | 'yes' | 'unknown';
   architecture: string;
   dataWatchpoints: 'none' | 'limited' | 'full' | 'unknown';
+  flashWindows?: Array<[number, number, number]>;
   flashRegions?: Array<{ start: number; size: number }>;
   ramRegions?: Array<{ start: number; size: number }>;
   supportPath?: string;
@@ -162,6 +165,7 @@ export function targetProfile(chip = ''): TargetProfile {
       cortexEngine: {
         packId,
         builtin: packId === BUILTIN_CORTEX,
+        flashAvailable: device.hasDfpFlash || device.banks.some(bank => bank.size && bank.size > 0),
         flashBank: imported.flashBank,
         autoBanks: imported.autoFlash ? automaticBanks(device, imported.securityState) : undefined,
         deviceName: device.name,
@@ -174,8 +178,12 @@ export function targetProfile(chip = ''): TargetProfile {
         trustZone: device.coreProfile.trustZone,
         architecture: device.coreProfile.architecture,
         dataWatchpoints: device.coreProfile.dataWatchpoints,
+        flashWindows: device.banks.flatMap(({ start, size, physicalStart }) =>
+          size ? [[start, size, physicalStart ?? start] as [number, number, number]] : []),
         flashRegions: [...(device.flashRegions ?? []),
-          ...device.banks.flatMap(({ start, size }) => size ? [{ start, size }] : [])],
+          ...device.banks.flatMap(({ start, size, physicalStart }) => size
+            ? [{ start, size }, ...(physicalStart != null && physicalStart !== start ? [{ start: physicalStart, size }] : [])]
+            : [])],
         ramRegions: device.ramRegions,
         supportPath: imported.supportPath,
         imagePath: imported.imagePath,
@@ -190,6 +198,15 @@ export function targetProfile(chip = ''): TargetProfile {
   const id = chip.toLowerCase();
   if (Object.hasOwn(profiles, id)) return profiles[id]!;
   return /^hpm(?:67|64)[a-z0-9]{2}$/.test(id) ? familyMemory : generic;
+}
+
+/** Processor-specific debug features must follow the active MEM-AP.
+ * Flash ownership and RAM write ranges remain bound to the original selection. */
+export function cortexDebugProfile(chip: string, ap: number) {
+  const target = importedCortexTarget(chip)?.device;
+  if (!target) return;
+  if (target.ap === ap) return target.coreProfile;
+  return target.debugCores?.find(core => core.ap === ap)?.coreProfile;
 }
 
 /** Resolve the CoreSight AP for the active core slot or imported device. */
@@ -232,4 +249,103 @@ export function supportsSwo(chip: string, connectedArch?: string) {
     findChipById(chip)?.arch === 'ARM_CORTEX_M' &&
     (connectedArch === undefined || connectedArch === 'ARM_CORTEX_M')
   );
+}
+
+// Selected internal code bank only. The native runner resolves the FLM again.
+const nrfCodeFlash = new Map(
+  capabilities.nvmc.map(({ name, part, pages }) => [name, { part, pages }] as const),
+);
+type CortexPointProfile = {
+  generic?: import('./cortexEngine').GenericFlashloader;
+  part: number;
+  pages: number;
+  device?: string;
+  regions?: [number, number][];
+  base?: number;
+  codeStart?: number;
+};
+
+// Cached catalog data can predate region descriptors. Validate the entire
+// layout before using any entry to size a physical memory read.
+function validRegions(regions: [number, number][], size: number, generic = false) {
+  if (!Array.isArray(regions) || regions[0]?.[0] !== 0) return false;
+  let previous = -1;
+  let unit = 1;
+  for (const entry of regions) {
+    if (!Array.isArray(entry) || entry.length !== 2) return false;
+    const [offset, next] = entry;
+    if (!Number.isInteger(offset) || offset <= previous || offset >= size || (offset - Math.max(0, previous)) % unit ||
+        !Number.isInteger(next) || next > size || (generic ? next < 2 || next > 0x100000 || next % 2 : next < 1024 || (next & (next - 1)) || offset % next))
+      return false;
+    previous = offset;
+    unit = next;
+  }
+  return regions[0]![1] < size && (size - previous) % unit === 0;
+}
+
+export function cortexSectorSize(profile: CortexPointProfile, address = profile.base ?? 0x08000000) {
+  if (!profile.regions) return 4096;
+  let size = profile.regions[0]![1];
+  for (const [offset, unit] of profile.regions) {
+    if (address < (profile.base ?? 0x08000000) + offset) break;
+    size = unit;
+  }
+  return size;
+}
+export function inCortexCode(profile: CortexPointProfile, address: number) {
+  const start = profile.base ?? (profile.device ? 0x08000000 : 0);
+  return (
+    Number.isInteger(address) &&
+    !(address & 1) &&
+    address >= (profile.codeStart ?? start) &&
+    address + 2 <= start + profile.pages * cortexSectorSize(profile)
+  );
+}
+export function cortexPointProfile(chip: string): CortexPointProfile | undefined {
+  const target = importedCortexTarget(chip);
+  if (
+    !target ||
+    target.packId !== BUILTIN_CORTEX ||
+    target.securityState !== 'disabled' ||
+    !target.flashBank
+  )
+    return;
+  const { device, flashBank: bank } = target;
+  const patch = bank.debugPatch;
+  if ((bank.physicalStart ?? bank.start) !== bank.start) return;
+  if (patch) {
+    if (device.processor || device.ap !== 0) return;
+    const codeStart = patch.codeStart ?? 0x08000000;
+    if (![0, 0x08000000].includes(bank.start) || !bank.size || !Number.isSafeInteger(bank.size) || bank.size > 0xffff * 1024 ||
+        !Number.isInteger(patch.part) || patch.part <= 0 || patch.part > 0xffff ||
+        !validRegions(patch.regions, bank.size) || !Number.isInteger(codeStart) ||
+        codeStart < bank.start || codeStart >= bank.start + bank.size ||
+        (bank.start === 0 && codeStart < 2048) || (codeStart - bank.start) % patch.regions[0]![1]) return;
+    const pages = bank.size / patch.regions[0]![1];
+    if (Number.isInteger(pages)) return { device: device.name, part: patch.part, pages, regions: patch.regions, base: bank.start, codeStart };
+    return;
+  }
+  if (bank.flashloader && 'Ok' in bank.flashloader) {
+    const g = bank.flashloader.Ok;
+    if (!g || ![0, 255].includes(g.erased) || !Number.isInteger(g.part) || g.part < 0x40000000 || g.part >= 0x80000000 ||
+        g.ap !== device.ap || g.device !== device.name || g.core !== device.core || g.base !== bank.start || !bank.size || g.size > bank.size ||
+        !Number.isInteger(g.base) || g.base < 0 || !Number.isInteger(g.size) || g.base + g.size > 0xffffffff ||
+        g.base % 2 || !validRegions(g.regions, g.size, true)) return;
+    const unit = g.regions[0]![1];
+    const codeStart = g.base || Math.max(unit, 2048);
+    const pages = g.size / unit;
+    if (codeStart >= g.base + g.size || !Number.isInteger(pages)) return;
+    return { generic: g, device: g.device, part: g.part, pages, regions: g.regions, base: g.base, codeStart };
+  }
+  if (device.processor || device.ap !== 0 || device.vendor !== capabilities.nvmcVendor || device.hasScript || bank.start !== 0) return;
+  const profile = nrfCodeFlash.get(target.device.name);
+  if (profile && target.flashBank.size === profile.pages * 4096) return profile;
+}
+
+export function cortexPointFailure(chip: string) {
+  const target = importedCortexTarget(chip);
+  if (!target) return;
+  const loader = target.flashBank?.flashloader;
+  if (loader && 'Err' in loader) return loader.Err;
+  return 'Flashloader requires a selected built-in physical code bank and a single security domain';
 }

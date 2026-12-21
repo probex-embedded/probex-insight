@@ -414,3 +414,22 @@ XHSC	HC32F448-XHSC-EV	HC32F448MCTI	HC32F448MCTI	0	HC32F448xC		https://github.com
 XHSC	HC32F472-XHSC-EV	HC32F472PETI	HC32F472PETI	0	HC32F472xE		https://github.com/hdscmcu/sdk-bsp-hc32f472-xhsc-ev/blob/a21ae3f162e48a00c1c94e598da7c6b3b2a192fd/project_0/project.uvprojx
 XHSC	HC32F4A2-XHSC-EV	HC32F4A2SITB	HC32F4A2SITB	0		EV_F4A2 LQ176	https://github.com/hdscmcu/sdk-bsp-hc32f4a2-xhsc-ev/blob/0d8f87ddd0118f2a77d236910fd0a5b91885c92e/project_0/project.uvprojx
 XHSC	SK_F467_LQ100_Rev1.1	HC32F467PGTI	HC32F467PGTI	0			https://www.xhsc.com.cn/product/1219.html
+Microchip	SAM C21 Xplained Pro	ATSAMC21J18A	ATSAMC21J18A	0		ATSAMC21-XPRO;Atmel	https://www.microchip.com/en-us/development-tool/ATSAMC21-XPRO
+Microchip	SAM D21 Xplained Pro	ATSAMD21J18A	ATSAMD21J18A	0		ATSAMD21-XPRO;Atmel	https://ww1.microchip.com/downloads/en/DeviceDoc/Atmel-42220-SAMD21-Xplained-Pro_User-Guide.pdf
+Microchip	SAM E54 Xplained Pro	ATSAME54P20A	ATSAME54P20A	0		ATSAME54-XPRO;Atmel	https://www.microchip.com/en-us/development-tool/atsame54-xpro
+Microchip	SAM L21 Xplained Pro	ATSAML21J18B	ATSAML21J18B	0		ATSAML21-XPRO;Atmel	https://ww1.microchip.com/downloads/en/DeviceDoc/Atmel-42405-SAML21-Xplained-Pro_User-Guide.pdf
+Microchip	SAM R21 Xplained Pro	ATSAMR21G18A	ATSAMR21G18A	0		ATSAMR21-XPRO;Atmel	https://www.microchip.com/en-us/development-tool/ATSAMR21-XPRO
+Nordic Semiconductor	BBC micro:bit v2.0	nRF52833_xxAA	nRF52833_xxAA	0		microbit v2;micro:bit v2	https://tech.microbit.org/hardware/2-0-revision/
+Nuvoton	NuMaker-PFM-M467	M467HJHAE	M467HJHAE	0		NuMaker PFM M467	https://docs.zephyrproject.org/latest/boards/nuvoton/numaker_pfm_m467/doc/index.html
+STMicroelectronics	Blue Pill F103C8	STM32F103C8T6	STM32F103C8	8000000		BluePill;bluepill_f103c8	https://docs.platformio.org/en/stable/boards/ststm32/bluepill_f103c8.html
+STMicroelectronics	WeAct Black Pill F401CC	STM32F401CCU6	STM32F401CCUx	8000000		BlackPill;MiniF4;WeActStudio	https://github.com/WeActStudio/WeActStudio.MiniSTM32F4x1
+STMicroelectronics	WeAct Black Pill F401CE	STM32F401CEU6	STM32F401CEUx	8000000		BlackPill;MiniF4;WeActStudio	https://github.com/WeActStudio/WeActStudio.MiniSTM32F4x1
+STMicroelectronics	WeAct Black Pill F411CE	STM32F411CEU6	STM32F411CEUx	8000000		BlackPill;MiniF4;WeActStudio	https://github.com/WeActStudio/WeActStudio.MiniSTM32F4x1
+Silicon Labs	EFM32TG-STK3300	EFM32TG840F32	EFM32TG840F32	0		Tiny Gecko	https://www.silabs.com/documents/public/user-guides/ug420-efm32tg-stk3300.pdf
+Silicon Labs	EFM32ZG-STK3200	EFM32ZG222F32	EFM32ZG222F32	0		Zero Gecko	https://www.silabs.com/documents/public/user-guides/efm32zg-stk3200-ug.pdf
+Silicon Labs	SLSTK3402A	EFM32PG12B500F1024GL125	EFM32PG12B500F1024GL125	0		Pearl Gecko PG12	https://www.silabs.com/development-tools/mcu/32-bit/efm32pg12-starter-kit
+Texas Instruments	EK-TM4C123GXL	TM4C123GH6PM	TM4C123GH6PM	0		Tiva C LaunchPad;TI LaunchPad	https://www.ti.com/tool/EK-TM4C123GXL
+ArteryTek	AT-START-F437	AT32F437ZMT7	AT32F437ZMT7	8000000			https://www.arterychip.com/download/APNOTE/AN0081_AT32F435_437_Security_Library_Application_Note_EN_V2.0.0.pdf#page=15
+ArteryTek	AT-START-F421	AT32F421C8T7	AT32F421C8T7	8000000			https://www.arterychip.com/download/APNOTE/AN0071_AT32F421_Security_Library_Application_Note_EN_V2.0.1.pdf#page=16
+ArteryTek	AT-START-F403A	AT32F403AVGT7	AT32F403AVGT7	8000000			https://www.arterychip.com/download/APNOTE/AN0040_AT32F403A_407_Security_Library_Application_Note_EN_V2.0.2.pdf#page=14
+ArteryTek	AT-START-F415	AT32F415RCT7-7	AT32F415RCT7-7	8000000			https://ptelectronics.ru/wp-content/uploads/AT_START_F415_User_Manual.pdf#page=17

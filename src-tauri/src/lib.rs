@@ -1,25 +1,32 @@
 // SPDX-License-Identifier: BSD-3-Clause
+mod arm_context;
 mod cortex_bridge;
 mod cortex_core;
 mod cortex_engine;
+mod cortex_flash;
+pub(crate) use probex_cortex::debug_mcu;
+mod cortex_lifecycle;
+mod cortex_patch;
 mod cortex_program;
 mod cortex_security;
 mod debug_engine;
 mod debug_eval;
 mod debug_image;
 mod gdb_server;
+mod hpm_step;
 mod mcp;
 mod probex_usb;
 mod rv32;
 mod serial;
 mod step_ipc;
+mod thumb_step;
 mod trace;
 mod usb_bulk;
 mod workspace_files;
 
 use gdb_server::{
-    probex_gdb_server_start, probex_gdb_server_status, probex_gdb_server_stop,
-    probex_gdb_update_threads, GdbServerState,
+    probex_gdb_flash_journal, probex_gdb_server_start, probex_gdb_server_status,
+    probex_gdb_server_stop, probex_gdb_update_threads, GdbServerState,
 };
 use probex_usb::{
     probex_v2_close, probex_v2_list_devices, probex_v2_open, probex_v2_send, ProbeXUsbState,
@@ -33,6 +40,41 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+#[tauri::command]
+fn arm_context_plan(input: arm_context::Input) -> arm_context::Report {
+    input.plan()
+}
+
+#[tauri::command]
+fn plan_thumb_step(input: thumb_step::Stop) -> Option<thumb_step::Step> {
+    input.plan()
+}
+
+#[tauri::command]
+fn cortex_probe(input: cortex_flash::ProbeInput) -> Option<cortex_flash::ProbeStep> {
+    input.step()
+}
+
+#[tauri::command]
+fn plan_cortex_pages(
+    journal: cortex_flash::Journal,
+    checks: [u32; 11],
+    live: cortex_flash::Pages,
+    restore: bool,
+) -> Result<cortex_flash::Plan, String> {
+    journal.plan(checks, &live, restore)
+}
+
+#[tauri::command]
+fn plan_hpm_step(
+    pc: u32,
+    original: Vec<u8>,
+    regs: Vec<u32>,
+    andes: bool,
+) -> Option<Vec<(u16, u32)>> {
+    hpm_step::plan(pc, &original, &regs, andes)
+}
 
 #[tauri::command]
 fn plan_flash(
@@ -359,6 +401,11 @@ pub fn run() {
         })
         .manage(SerialState::default())
         .invoke_handler(tauri::generate_handler![
+            plan_hpm_step,
+            arm_context_plan,
+            plan_thumb_step,
+            plan_cortex_pages,
+            cortex_probe,
             mcp::mcp_start,
             mcp::mcp_stats,
             mcp::mcp_stop,
@@ -396,6 +443,7 @@ pub fn run() {
             cortex_engine::cortex_query_answer,
             cortex_engine::cortex_security_snapshot,
             cortex_engine::cortex_debug_arm,
+            cortex_engine::cortex_lifecycle,
             cortex_engine::cortex_pick_support_directory,
             cortex_engine::cortex_pick_image_file,
             probex_usb::probex_cancel_monitor,
@@ -403,6 +451,7 @@ pub fn run() {
             probex_v2_open,
             probex_v2_send,
             probex_v2_close,
+            probex_gdb_flash_journal,
             probex_gdb_server_start,
             probex_gdb_server_stop,
             probex_gdb_server_status,

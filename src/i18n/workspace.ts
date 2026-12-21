@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 export const workspaceEnglish = {
+  '仅调试': 'Debug only',
+  '烧录请切换至 AP': 'To program, switch to AP',
   '可用功能': 'Available features',
   '复位': 'Reset',
   '单步': 'Step',
@@ -260,6 +262,8 @@ export const workspaceEnglish = {
   'GDB 已接管调试，请断开客户端后再编辑断点和观察点': 'Disconnect the GDB client before editing breakpoints or watchpoints.',
   '本机 GDB 服务。请先连接目标并暂停。': 'Local GDB server. Connect and halt the target first.',
   '实验性功能：此开发板尚未通过 GDB Flash 实机验证。': 'Experimental. GDB Flash downloads have not been tested on this board in hardware.',
+  'GDB 断点策略': 'GDB breakpoint policy',
+  'GDB Z0 断点可能擦写 Flash，暂停时可能保留补丁。请正常断开调试后再断电。': 'GDB Z0 may leave Flash patched while halted. Detach successfully before removing power.',
   '允许 GDB 下载 Flash（会擦除镜像涉及的扇区）': 'Allow GDB Flash downloads (erases sectors covered by the image).',
   '内置 GDB RSP Server': 'Built-in GDB RSP server',
   '实验性本机 GDB 服务。请先连接目标并暂停。仅支持调试，Flash 下载请使用工作台。':
@@ -393,8 +397,9 @@ export const workspaceEnglish = {
   '编辑条件表达式 / 命中计数门控 / 非停机 Logpoint': 'Edit condition, hit count or logpoint',
   新断点策略: 'New breakpoints',
   '硬件资源用尽时使用 Flash 软件断点。': 'Use Flash when hardware slots run out. ',
-  '仅支持 HPM XPI Flash。': 'HPM XPI Flash only. ',
-  '继续运行会擦写 Flash，停机后恢复。请勿断电。': 'Run rewrites Flash. Halt restores it. Keep power connected.',
+  'Auto 仅使用硬件断点。': 'Auto uses hardware breakpoints only.',
+  '通用 Flashloader 可能改变时钟和看门狗状态，请确认芯片和 Flash 区域。': 'The download Flashloader may change clock and watchdog state. Check the chip and Flash region. ',
+  '继续运行会擦写 Flash，暂停时可能保留补丁。请正常断开调试后再断电。': 'Run may leave Flash patched while halted. Disconnect successfully before removing power.',
   删除断点: 'Delete breakpoint',
   '非停机日志: #{hit} r0={R0}': 'Logpoint: #{hit} r0={R0}',
   存: 'Save',

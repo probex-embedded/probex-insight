@@ -116,3 +116,129 @@ pub extern "C" fn evaluate() -> usize {
         s.output.len()
     })
 }
+
+#[path = "../../src-tauri/src/hpm_step.rs"]
+mod hpm_step;
+
+#[no_mangle]
+pub extern "C" fn hpm_step() -> usize {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        pc: u32,
+        original: Vec<u8>,
+        regs: Vec<u32>,
+        andes: bool,
+    }
+    SESSION.with_borrow_mut(|s| {
+        let Ok(r) = serde_json::from_slice::<Request>(&s.input) else {
+            return 0;
+        };
+        let effect = hpm_step::plan(r.pc, &r.original, &r.regs, r.andes);
+        s.output = serde_json::to_vec(&effect).unwrap_or_default();
+        s.output.len()
+    })
+}
+
+#[path = "../../src-tauri/src/arm_context.rs"]
+mod arm_context;
+#[path = "../../src-tauri/src/thumb_step.rs"]
+mod thumb_step;
+
+#[no_mangle]
+pub extern "C" fn arm_context_plan() -> usize {
+    SESSION.with_borrow_mut(|s| {
+        let Ok(input) = serde_json::from_slice::<arm_context::Input>(&s.input) else {
+            return 0;
+        };
+        s.output = serde_json::to_vec(&input.plan()).unwrap_or_default();
+        s.output.len()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn thumb_access() -> usize {
+    #[derive(serde::Deserialize)]
+    struct Fetch {
+        core: thumb_step::Core,
+        dhcsr: u32,
+        ccr: u32,
+    }
+    SESSION.with_borrow_mut(|s| {
+        let Ok(Fetch { core, dhcsr, ccr }) = serde_json::from_slice::<Fetch>(&s.input) else {
+            return 0;
+        };
+        let mut access = core.access();
+        if access != thumb_step::Access::ReadPfr1 && core.fetch_barrier(dhcsr, ccr).is_some() {
+            access = thumb_step::Access::Hardware;
+        }
+        s.output = serde_json::to_vec(&access).unwrap_or_default();
+        s.output.len()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn thumb_step() -> usize {
+    SESSION.with_borrow_mut(|s| {
+        let Ok(stop) = serde_json::from_slice::<thumb_step::Stop>(&s.input) else {
+            return 0;
+        };
+        s.output = serde_json::to_vec(&stop.plan()).unwrap_or_default();
+        s.output.len()
+    })
+}
+
+#[path = "../../src-tauri/src/cortex_flash.rs"]
+mod cortex_flash;
+// The planner receives a layout per synchronous request. Only the transport
+// can execute an FLM, after resolving the bank against its own catalog.
+mod cortex_patch {
+    use super::cortex_flash::Generic;
+    thread_local! {static LAYOUT: std::cell::RefCell<Option<Generic>>=const {std::cell::RefCell::new(None)};}
+    pub fn generic(id: u32) -> Option<Generic> {
+        LAYOUT.with_borrow(|p| p.as_ref().filter(|p| p.part == id).cloned())
+    }
+    pub fn set(p: Option<Generic>) {
+        LAYOUT.set(p);
+    }
+}
+#[derive(serde::Deserialize)]
+struct Probe {
+    #[serde(flatten)]
+    input: cortex_flash::ProbeInput,
+    generic: Option<cortex_flash::Generic>,
+}
+// Keep the step planner independent of the DFP parser and bundled catalog.
+#[allow(dead_code)]
+#[path = "../../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs"]
+pub(crate) mod debug_mcu;
+#[derive(serde::Deserialize)]
+struct FlashInput {
+    generic: Option<cortex_flash::Generic>,
+    journal: cortex_flash::Journal,
+    checks: [u32; 11],
+    live: cortex_flash::Pages,
+    restore: bool,
+}
+#[no_mangle]
+pub extern "C" fn cortex_probe() -> usize {
+    SESSION.with_borrow_mut(|s| {
+        let Ok(input) = serde_json::from_slice::<Probe>(&s.input) else {
+            return 0;
+        };
+        cortex_patch::set(input.generic);
+        s.output = serde_json::to_vec(&input.input.step()).unwrap_or_default();
+        s.output.len()
+    })
+}
+#[no_mangle]
+pub extern "C" fn cortex_pages() -> usize {
+    SESSION.with_borrow_mut(|s| {
+        let Ok(req) = serde_json::from_slice::<FlashInput>(&s.input) else {
+            return 0;
+        };
+        cortex_patch::set(req.generic);
+        let result = req.journal.plan(req.checks, &req.live, req.restore);
+        s.output = serde_json::to_vec(&result).unwrap_or_default();
+        s.output.len()
+    })
+}

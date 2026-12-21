@@ -14,6 +14,9 @@
 | 06 | Keil 多系列及 NXP 已有算法 | 867 | 6,600 | 10,278 | 177 包，2,473 条 |
 | 07 | Silicon Labs 同摘要复用 | 213 | 6,813 | 10,065 | 148 包，2,260 条 |
 | 08 | Analog Devices ADuCM410 | 1 | 6,814 | 10,064 | 147 包，2,259 条 |
+| 09 | ArteryTek AT32，21 包 | 378 | 7,192 | 9,686 | 147 包，2,259 条 |
+
+第 09 批处理原 ZIP 汇总项，覆盖 30 个系列。使用 [ArteryTek 发布的 Pack](https://github.com/ArteryTek/Open-CMSIS-Pack/tree/b7fafe9d2b195d2e56656a102638d1c2d483ed41) 和仓库内的 Apache-2.0 许可，保留[算法来源和许可](../public/dfp-flash-NOTICE.txt)。仅绑定默认主 Flash。去除 6 条路径末尾的空格，按[厂商数据手册](https://www.arterychip.com/download/DS/DS_AT32F435_437_V2.12_EN.pdf#page=2)将 AT32F437ZDT7 从 256 KiB 算法改为 448 KiB。下方原始盘点表保留批处理前的数据。
 
 [第 05 至 08 批审核报告](dfp-229-review.md)和[逐包清单](dfp-229-packs.csv)覆盖 229 包、3,084 条目标记录。本轮新增 1,514 条，暂缓 1,570 条。加上第 03、04 批待授权的 689 条，原优先队列仍有 2,259 条待处理。剩余包数包含部分内置的版本。
 

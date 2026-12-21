@@ -251,7 +251,7 @@ impl Bank {
         }
     }
 
-    pub(crate) fn stm32f1_device_id(&self) -> Option<u16> {
+    pub fn stm32f1_device_id(&self) -> Option<u16> {
         match self.origin {
             Origin::Stm32F1(id) => Some(id),
             _ => None,

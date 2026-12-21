@@ -4,6 +4,7 @@
 use crate::cortex_bridge::{
     exchange_channel, ChannelExchange, CortexWireBridge, ExchangeReply, FrameRequest,
 };
+use crate::cortex_lifecycle::{arm_pc, arm_reset_halt, Command, Lifecycle};
 #[cfg(test)]
 use crate::cortex_program::validate_security_state;
 use crate::cortex_program::{
@@ -32,13 +33,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Clone, Copy)]
 pub(crate) enum ArmBreakpoint {
     Fpb {
+        address: u32,
         ap: u8,
         register: u32,
         installed: u32,
@@ -126,6 +128,161 @@ pub async fn cortex_security_snapshot(
     done_rx
         .await
         .map_err(|_| "Cortex security snapshot stopped without a result".to_string())?
+}
+
+pub(crate) struct ScriptJob {
+    pub command: Command,
+    pub pack: Option<PathBuf>,
+    pub owner: Option<Weak<()>>,
+    pub reply: tokio::sync::oneshot::Sender<Result<u32, String>>,
+}
+
+// Only the interpreter thread changes the owner, between commands. The
+// transport verifies the weak lease on every frame, including cleanup.
+struct ScriptExchange(AppHandle, u32, Arc<Mutex<Option<Weak<()>>>>);
+impl crate::cortex_bridge::ArmExchange for ScriptExchange {
+    fn exchange(
+        &mut self,
+        tunnel: u8,
+        opcode: u8,
+        body: &[u8],
+        timeout_ms: u64,
+    ) -> Result<ExchangeReply, String> {
+        let usb = self.0.state::<ProbeXUsbState>();
+        let owner = self
+            .2
+            .lock()
+            .map_err(|_| "Script owner unavailable")?
+            .clone();
+        let (status, body) = tauri::async_runtime::block_on(usb.cortex_owned_exchange(
+            self.1,
+            owner.as_ref(),
+            tunnel,
+            opcode,
+            body,
+            timeout_ms,
+        ))?;
+        Ok(ExchangeReply { status, body })
+    }
+}
+
+// Arm owns a non-Send script context. Keep it on one thread until the USB
+// handle drops, and only hold cortex_operation during individual commands.
+pub(crate) fn script_worker(app: AppHandle, session: u32) -> Result<Sender<ScriptJob>, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<ScriptJob>();
+    std::thread::Builder::new()
+        .name("cortex-script".into())
+        .spawn(move || {
+            let mut state = None;
+            let current = Arc::new(Mutex::new(None));
+            for ScriptJob {
+                command,
+                pack,
+                owner,
+                reply,
+            } in rx
+            {
+                // GDB has no interactive query dialog. Unanswered requests
+                // must fail immediately without choosing a default.
+                let interactive = owner.is_none();
+                *current.lock().unwrap() = owner;
+                let result = Lifecycle::execute(
+                    &mut state,
+                    command,
+                    pack.as_deref(),
+                    || ScriptExchange(app.clone(), session, current.clone()),
+                    |q| {
+                        if interactive {
+                            report_progress(&app, Progress::Query(q))
+                        }
+                    },
+                );
+                if reply.send(result).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(tx)
+}
+
+#[tauri::command]
+pub async fn cortex_lifecycle(
+    app: AppHandle,
+    session_id: u32,
+    request: Command,
+) -> Result<u32, String> {
+    let usb = app.state::<ProbeXUsbState>();
+    let _operation = usb.cortex_operation.lock().await;
+    let pack = match &request {
+        Command::Attach { target } => target
+            .pack_id
+            .as_deref()
+            .map(|id| installed_pack_path(&app, id))
+            .transpose()?,
+        _ => None,
+    };
+    let reset = matches!(request, Command::ResetHalt);
+    let ap = match &request {
+        Command::Attach { target } => Some(u32::from(target.ap)),
+        _ => None,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    usb.send_script(
+        &app,
+        session_id,
+        ScriptJob {
+            command: request,
+            pack,
+            owner: None,
+            reply: tx,
+        },
+    )
+    .await?;
+    let result = rx.await.map_err(|_| "Cortex script worker terminated")?;
+    if ap.is_some() && result.is_err() {
+        usb.discard_script(session_id).await;
+    }
+    if reset || ap.is_some() {
+        use crate::debug_engine::Target;
+        let target = if reset && result.is_ok() {
+            Target::Halted
+        } else {
+            Target::Uncertain
+        };
+        usb.cortex_debug_update_state(
+            session_id,
+            false,
+            Some(target),
+            ap.filter(|_| result.is_ok()),
+            true,
+        )
+        .await?;
+    }
+    result
+}
+
+pub(crate) async fn generic_gdb_reset(
+    app: AppHandle,
+    session: u32,
+    owner: Weak<()>,
+    clock: u32,
+    ap: u8,
+) -> Result<u32, String> {
+    tokio::task::spawn_blocking(move || {
+        let exchange = ScriptExchange(app, session, Arc::new(Mutex::new(Some(owner))));
+        // Only MEM-AP and register operations. Never renegotiate the live link.
+        let mut arm = probex_cortex::programmer::Arm::from_wire(
+            Box::new(CortexWireBridge::new(exchange)),
+            clock,
+            ArmLink::Swd,
+            ap,
+            None,
+        );
+        arm_reset_halt(&mut arm, std::time::Duration::from_secs(3))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn pump_debug(
@@ -220,6 +377,7 @@ fn arm_breakpoint_install(
     token: u32,
     address: u32,
     clock_hz: u32,
+    allow_sram: bool,
 ) -> Result<serde_json::Value, String> {
     let key = (session, token);
     let registry = ARM_BREAKPOINTS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -230,6 +388,7 @@ fn arm_breakpoint_install(
             registry.lock().unwrap().insert(
                 key,
                 ArmBreakpoint::Fpb {
+                    address,
                     ap,
                     register,
                     installed,
@@ -247,8 +406,13 @@ fn arm_breakpoint_install(
             }))
         }
         None => {
-            if !(0x2000_0000..0x4000_0000).contains(&address) {
-                return Err("No FPB comparator and address is outside Cortex-M SRAM".into());
+            if !allow_sram || !(0x2000_0000..0x4000_0000).contains(&address) {
+                return Err(
+                    "No FPB comparator and address is outside verified Cortex-M SRAM".into(),
+                );
+            }
+            if !thumb_core(arm)?.supported() || arm.word(0xe000_edf0)? & (1 << 20) != 0 {
+                return Err("SRAM BKPT requires a known single-domain core".into());
             }
             require_uncached_code_patch(arm)?;
             let aligned = address & !3;
@@ -339,45 +503,215 @@ fn arm_breakpoints_clear(
     result
 }
 
-fn arm_pc(arm: &mut probex_cortex::programmer::Arm<'_>) -> Result<u32, String> {
-    arm.regs(&[probex_core::ArmCoreRegOp::Read(15)])?
-        .first()
-        .map(|pc| pc & !1)
-        .ok_or_else(|| "Missing Cortex-M PC".into())
+// A failed multi-register write can leave flags or a GPR changed with the old
+// PC. A later Run must not silently execute the instruction a second time.
+static INCOMPLETE_STEPS: OnceLock<Mutex<HashSet<(u32, u8)>>> = OnceLock::new();
+
+fn thumb_registers(arm: &mut probex_cortex::programmer::Arm<'_>) -> Result<[u32; 17], String> {
+    let ops: Vec<_> = (0..17).map(probex_core::ArmCoreRegOp::Read).collect();
+    arm.regs(&ops)?
+        .try_into()
+        .map_err(|_| "Incomplete Thumb snapshot".to_owned())
 }
 
-fn step_over_software(
+fn thumb_core(
+    arm: &mut probex_cortex::programmer::Arm<'_>,
+) -> Result<crate::thumb_step::Core, String> {
+    let mut core = crate::thumb_step::Core {
+        cpuid: arm.word(0xe000_ed00)?,
+        pfr1: None,
+    };
+    if core.access() == crate::thumb_step::Access::ReadPfr1 {
+        core.pfr1 = Some(arm.word(0xe000_ed44)?);
+    }
+    Ok(core)
+}
+
+fn simulate_breakpoint(
     arm: &mut probex_cortex::programmer::Arm<'_>,
     session: u32,
     ap: u8,
-) -> Result<Option<u32>, String> {
-    let points = arm_points(session);
-    if !points
-        .iter()
-        .any(|(_, p)| matches!(p, ArmBreakpoint::Software { ap: owner, .. } if *owner == ap))
+    pc: u32,
+    point: ArmBreakpoint,
+) -> Result<bool, String> {
+    if arm.word(0xe000_ed30)? & 31 != 2 {
+        return Ok(false);
+    }
+    if let ArmBreakpoint::Fpb {
+        register,
+        installed,
+        ..
+    } = point
     {
+        let ctrl = arm.word(0xe000_2000)?;
+        if ctrl & 1 == 0
+            || probex_cortex::programmer::fpb_encoding(ctrl, pc) != Some(installed)
+            || arm.word(register)? != installed
+        {
+            return Err("FPB comparator ownership changed".into());
+        }
+    }
+    let core = thumb_core(arm)?;
+    if pc >= 0x4000_0000 || !core.supported() {
+        return Ok(false);
+    }
+    let ccr = arm.word(0xe000_ed14)?;
+    if core.fetch_barrier(arm.word(0xe000_edf0)?, ccr).is_some() {
+        return Ok(false);
+    }
+    let instruction = match point {
+        ArmBreakpoint::Fpb { .. } => (arm.word(pc & !3)? >> ((pc & 2) * 8)) as u16,
+        ArmBreakpoint::Software { original, .. } => {
+            if (arm.word(pc & !3)? >> ((pc & 2) * 8)) as u16 != 0xbe00 {
+                return Err("Software breakpoint instruction changed".into());
+            }
+            original
+        }
+    };
+    let wide = if core.access() == crate::thumb_step::Access::Wide
+        && crate::thumb_step::needs_suffix(instruction)
+        && pc < 0x3fff_fffe
+    {
+        Some((arm.word((pc + 2) & !3)? >> (((pc + 2) & 2) * 8)) as u16)
+    } else {
+        None
+    };
+    let stop = crate::thumb_step::Stop {
+        core,
+        wide,
+        pc,
+        instruction,
+        ccr,
+        regs: thumb_registers(arm)?,
+        dhcsr: arm.word(0xe000_edf0)?,
+        dfsr: arm.word(0xe000_ed30)?,
+        icsr: arm.word(0xe000_ed04)?,
+    };
+    let Some(plan) = stop.plan() else {
+        return Ok(false);
+    };
+    // A script, another debugger or a bus master can change code without
+    // altering the halted register set. Recheck ownership and both halfwords.
+    let live = match point {
+        ArmBreakpoint::Fpb {
+            register,
+            installed,
+            ..
+        } => {
+            let ctrl = arm.word(0xe000_2000)?;
+            if ctrl & 1 == 0
+                || probex_cortex::programmer::fpb_encoding(ctrl, pc) != Some(installed)
+                || arm.word(register)? != installed
+            {
+                return Err("FPB comparator ownership changed".into());
+            }
+            instruction
+        }
+        ArmBreakpoint::Software { .. } => 0xbe00,
+    };
+    if thumb_core(arm)? != core
+        || (arm.word(pc & !3)? >> ((pc & 2) * 8)) as u16 != live
+        || (wide.is_some()
+            && Some((arm.word((pc + 2) & !3)? >> (((pc + 2) & 2) * 8)) as u16) != wide)
+        || thumb_registers(arm)? != stop.regs
+        || arm.word(0xe000_ed30)? != 2
+        || arm.word(0xe000_ed04)? != stop.icsr
+        || arm.word(0xe000_ed14)? != ccr
+        || arm.word(0xe000_edf0)? & 0x037f0005 != 0x30001
+    {
+        return Err("Thumb stop changed before writeback".into());
+    }
+    let ops: Vec<_> = plan
+        .writes
+        .iter()
+        .map(|&(i, v)| probex_core::ArmCoreRegOp::Write(i, v))
+        .collect();
+    let incomplete = INCOMPLETE_STEPS.get_or_init(Default::default);
+    incomplete.lock().unwrap().insert((session, ap));
+    arm.regs(&ops)?;
+    if thumb_registers(arm)? != plan.after || arm.word(0xe000_edf0)? & 0x037f_0005 != 0x30001 {
+        return Err("Unconfirmed Thumb register step. Reconnect and inspect registers".into());
+    }
+    arm.write_word(0xe000_ed30, 2)?;
+    if arm.word(0xe000_ed30)? & 31 != 0 {
+        return Err("Unexpected Thumb stop event".into());
+    }
+    incomplete.lock().unwrap().remove(&(session, ap));
+    Ok(true)
+}
+
+pub(crate) fn forget_thumb_steps(session: u32) {
+    if let Some(pending) = INCOMPLETE_STEPS.get() {
+        pending
+            .lock()
+            .unwrap()
+            .retain(|(owner, _)| *owner != session);
+    }
+}
+
+fn step_over_breakpoint(
+    arm: &mut probex_cortex::programmer::Arm<'_>,
+    session: u32,
+    ap: u8,
+    explicit_step: bool,
+) -> Result<Option<u32>, String> {
+    if INCOMPLETE_STEPS
+        .get()
+        .is_some_and(|pending| pending.lock().unwrap().contains(&(session, ap)))
+    {
+        return Err("Unconfirmed Thumb step. Reconnect and inspect registers".into());
+    }
+    let points = arm_points(session);
+    if !points.iter().any(|(_, p)| p.ap() == ap) {
         return Ok(None);
     }
-    require_uncached_code_patch(arm)?;
+    if points
+        .iter()
+        .any(|(_, p)| matches!(p,ArmBreakpoint::Software{ap:owner,..} if *owner==ap))
+    {
+        require_uncached_code_patch(arm)?;
+    }
     let pc = arm_pc(arm)?;
     for (_, point) in points {
-        let ArmBreakpoint::Software {
-            ap: owner,
-            address,
-            original,
-            ..
-        } = point
-        else {
-            continue;
+        let address = match point {
+            ArmBreakpoint::Software { address, .. } | ArmBreakpoint::Fpb { address, .. } => address,
         };
-        if owner != ap || address != pc {
+        if point.ap() != ap || address != pc {
             continue;
         }
+        if simulate_breakpoint(arm, session, ap, pc, point)? {
+            return Ok(Some(1));
+        }
+        if !explicit_step
+            && matches!(point, ArmBreakpoint::Fpb { .. })
+            && arm.word(0xe000_ed30)? & 31 != 2
+        {
+            return Ok(None);
+        }
+        let pending = INCOMPLETE_STEPS.get_or_init(Default::default);
+        pending.lock().unwrap().insert((session, ap));
         restore_arm_breakpoint(arm, point)?;
         let step = arm.step_with_dfsr();
         if step.is_err() {
             arm.halt()?;
         }
+        let original = match point {
+            ArmBreakpoint::Fpb {
+                register,
+                installed,
+                original,
+                ..
+            } => {
+                if arm.word(register)? != original {
+                    return Err("FPB slot changed during step".into());
+                }
+                arm.configure_breakpoint(register, installed, false)?;
+                let cause = step?;
+                pending.lock().unwrap().remove(&(session, ap));
+                return Ok(Some(cause));
+            }
+            ArmBreakpoint::Software { original, .. } => original,
+        };
         let aligned = address & !3;
         let offset = (address - aligned) as usize;
         let mut bytes = [0; 4];
@@ -392,60 +726,11 @@ fn step_over_software(
             return Err("Failed to rearm BKPT".into());
         }
         let _ = arm.write_word(0xe000_ef50, 0);
-        return step.map(Some);
+        let cause = step?;
+        pending.lock().unwrap().remove(&(session, ap));
+        return Ok(Some(cause));
     }
     Ok(None)
-}
-
-/// Reset the Cortex-M core via SYSRESETREQ, require S_RESET_ST evidence and
-/// halt at the reset vector. The DEMCR bit is restored on both paths.
-fn arm_reset_halt(
-    arm: &mut probex_cortex::programmer::Arm<'_>,
-    timeout: std::time::Duration,
-) -> Result<u32, String> {
-    let demcr = arm.word(0xe000_edfc)?;
-    let reset = (|| -> Result<(), String> {
-        arm.write_word(0xe000_edfc, demcr | 1)?; // VC_CORERESET
-        arm.write_word(0xe000_ed30, 0x1f)?; // clear DFSR
-        let _ = arm.word(0xe000_edf0); // read clears sticky S_RESET_ST
-        let reset_write = arm.write_word(0xe000_ed0c, 0x05fa_0004); // AIRCR SYSRESETREQ
-        let deadline = std::time::Instant::now() + timeout;
-        let mut saw_reset = false;
-        let mut reset_error = None;
-        loop {
-            match arm.word(0xe000_edf0) {
-                Ok(dhcsr) => {
-                    if dhcsr & (1 << 25) != 0 {
-                        saw_reset = true;
-                        break;
-                    }
-                }
-                Err(error) => reset_error = Some(error),
-            }
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        if !saw_reset {
-            let detail = reset_write
-                .err()
-                .or(reset_error)
-                .unwrap_or_else(|| "DHCSR.S_RESET_ST did not assert".into());
-            return Err(format!("Cortex reset did not complete: {detail}"));
-        }
-        Ok(())
-    })();
-    let restore = arm.write_word(0xe000_edfc, demcr);
-    match (reset, restore) {
-        (Err(primary), Err(cleanup)) => {
-            return Err(format!("{primary}; DEMCR restore failed: {cleanup}"))
-        }
-        (Err(error), _) | (_, Err(error)) => return Err(error),
-        _ => {}
-    }
-    arm.halt()?;
-    arm_pc(arm)
 }
 
 /// Execute one Cortex-M debug operation through the Rust host-tools engine.
@@ -459,6 +744,8 @@ pub async fn cortex_debug_arm(
     link: Option<String>,
     action: String,
     programming: Option<bool>,
+    patch: Option<crate::cortex_patch::Request>,
+    allow_sram: Option<bool>,
     selector: Option<u8>,
     value: Option<u32>,
     address: Option<u32>,
@@ -496,14 +783,16 @@ pub async fn cortex_debug_arm(
                 | "write_register"
                 | "read_memory"
                 | "write_memory"
+                | "debug_patch"
         )
     {
         return Err("Invalid loader operation".into());
     }
-    let controls = matches!(
-        action.as_str(),
-        "halt" | "step" | "resume" | "reset_halt" | "select_ap"
-    );
+    let controls = (action == "debug_patch" && patch.as_ref().is_some_and(|p| !p.preflight))
+        || matches!(
+            action.as_str(),
+            "halt" | "step" | "resume" | "reset_halt" | "select_ap"
+        );
     let mutated = controls || matches!(action.as_str(), "write_register" | "write_memory");
     let (exchange, requests) = exchange_channel();
     let transport_app = app.clone();
@@ -525,13 +814,17 @@ pub async fn cortex_debug_arm(
                 let wire = Box::new(CortexWireBridge::new(exchange));
                 let mut arm = Arm::from_wire(wire, clock_hz, link, ap, None);
                 let value = match action.as_str() {
+                    "debug_patch" if programming => {
+                        crate::cortex_patch::execute(&mut arm, patch.ok_or("Missing Flash journal")?)?;
+                        (serde_json::Value::Null, Some(Target::Halted))
+                    }
                     "halt" => {
                         arm.halt()?;
                         let pc = arm_pc(&mut arm)?;
                         (serde_json::json!({ "pc": pc }), Some(Target::Halted))
                     }
                     "resume" => {
-                        let interrupted = step_over_software(&mut arm, session_id, ap)?
+                        let interrupted = step_over_breakpoint(&mut arm, session_id, ap,false)?
                             .is_some_and(|cause| cause != 1);
                         let halted = if interrupted {
                             true
@@ -546,7 +839,7 @@ pub async fn cortex_debug_arm(
                         (serde_json::json!({ "halted": halted }), Some(target))
                     }
                     "step" => {
-                        let dfsr = match step_over_software(&mut arm, session_id, ap)? {
+                        let dfsr = match step_over_breakpoint(&mut arm, session_id, ap,true)? {
                             Some(cause) => cause,
                             None => arm.step_with_dfsr()?,
                         };
@@ -570,9 +863,9 @@ pub async fn cortex_debug_arm(
                         let ops: Vec<_> = selectors.iter().map(|selector| ArmCoreRegOp::Read(*selector)).collect();
                         (serde_json::json!(arm.regs(&ops)?), None)
                     }
-                    "read_stack" => {
-                        let selector = selector.filter(|s| (0x18..=0x1b).contains(s)).ok_or("Invalid stack bank")?;
-                        let sp = arm.regs(&[ArmCoreRegOp::Read(selector)])?.first().copied().ok_or("Missing stack register")?;
+                    "read_context_register" => {
+                        let selector = selector.filter(|s| matches!(*s, 13..=18 | 20 | 0x18..=0x1f | 0x21 | 0x24)).ok_or("Invalid ARM context register")?;
+                        let sp = arm.regs(&[ArmCoreRegOp::Read(selector)])?.first().copied().ok_or("Missing ARM context register")?;
                         (serde_json::json!(sp), None)
                     }
                     "write_register" => {
@@ -612,6 +905,7 @@ pub async fn cortex_debug_arm(
                                 token,
                                 address,
                                 clock_hz,
+                                allow_sram.unwrap_or(false),
                             )?,
                             None,
                         )
@@ -1301,11 +1595,11 @@ pub async fn cortex_catalog_search_all(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     static QUERY_TEST_LOCK: Mutex<()> = Mutex::new(());
-    mod mock_hil;
+    pub(crate) mod mock_hil;
 
     #[test]
     fn bundled_catalog_contains_the_broad_cortex_catalog_and_stm32f1() {

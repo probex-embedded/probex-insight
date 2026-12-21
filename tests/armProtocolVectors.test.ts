@@ -326,18 +326,58 @@ test('connect under reset releases the physical pin after a failed attach', asyn
 
 test('WebUSB reset checks SYSRESETREQ evidence and restores DEMCR without stepping', async () => {
   const { client } = mockCortexSession();
-  const words = new Map([[0xe000edfc, 0x1000002]]);
+  const reset = 1 << 25;
+  const halted = 1 << 17;
+  const demcr = 0x1000002;
+  let value = demcr;
+  let requests = 0;
+  let stops = 0;
+  let reads: (number | Error)[] = [];
+  let ignoreRestore = false;
   Object.assign(client, {
-    armWord: async (addr: number) => words.get(addr) ?? 0,
-    armWriteWord: async (addr: number, value: number) => {
-      if (addr === 0xe000ed0c) words.set(0xe000edf0, 1 << 25);
-      words.set(addr, value);
+    armWord: async (addr: number) => {
+      if (addr === 0xe000edfc) return value;
+      assert.equal(addr, 0xe000edf0);
+      const next = reads.shift();
+      if (next instanceof Error) throw next;
+      return next ?? 0;
     },
-    halt: async () => ({ pc: 0x8000020 }),
+    armWriteWord: async (addr: number, data: number) => {
+      if (addr === 0xe000edfc && !(ignoreRestore && data === demcr)) value = data;
+      if (addr === 0xe000ed0c) {
+        requests++;
+        assert.equal(data, 0x05fa0004);
+        throw Error('lost reset ACK');
+      }
+    },
+    halt: async () => { stops++; return { pc: 0x8000020 }; },
   });
+  reads = [reset, reset];
+  await assert.rejects(client.resetHalt(), /already active/);
+  assert.equal(requests, 0);
+  assert.equal(stops, 0);
+  assert.equal(value, demcr);
+  reads = [reset, 0, new Error('temporary WAIT'), 0, reset, reset, 0, halted];
   assert.equal((await client.resetHalt()).pc, 0x8000020);
-  assert.equal(words.get(0xe000ed0c), 0x05fa0004);
-  assert.equal(words.get(0xe000edfc), 0x1000002);
+  assert.equal(requests, 1);
+  assert.equal(stops, 1);
+  assert.equal(reads.length, 0);
+  assert.equal(value, demcr);
+  for (const status of [0, reset | halted]) {
+    reads = [0, reset, 0, status];
+    await assert.rejects(client.resetHalt(), /halt unconfirmed/);
+    assert.equal(value, demcr);
+  }
+  ignoreRestore = true;
+  reads = [0, reset, 0, halted];
+  await assert.rejects(client.resetHalt(), /restore failed/);
+  const writes: number[] = [];
+  Object.assign(client, {
+    armWord: async () => { client.setAttachedArm(); return demcr; },
+    armWriteWord: async (address: number) => { writes.push(address); },
+  });
+  await assert.rejects(client.resetHalt(), /session changed/);
+  assert.deepEqual(writes, []);
 });
 
 test('ARM RTT rejects channel wrap, truncated reads and partial writes without retry', async () => {
@@ -574,4 +614,130 @@ test('built-in JTAG attach uses the selected Flash bank TAP configuration', asyn
   assert.equal(sent[0]!.payload[4], 18);
   reply(sent[0]!, Uint8Array.of(0x77, 0x14, 0xa0, 0x2b));
   assert.equal((await attaching).kind, Link.ArmJtag);
+});
+
+test('Desktop and WebUSB use the same Cortex script transitions and roll back a closed secondary AP', async t => {
+  const { deviceCapabilities } = await import('../src/engine/deviceCapabilities');
+  const { buildImportedCores } = await import('../src/engine/cortexPackRegistry');
+  const device = {
+    vendor: 'NXP', family: 'LPC55', name: 'LPC55S69JBD100', core: 'Cortex-M33', processor: 'cm33_core0', ap: 0,
+    coreProfile: {
+      name: 'Cortex-M33', architecture: 'armv8-m', trustZone: 'optional', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xd21,
+    },
+    jtagDebug: false, banks: [{ name: 'LPC55XX_640.FLM', start: 0, size: 622592, default: true }],
+    hasScript: true, hasDfpFlash: false,
+    debugCores: [{ core: 'Cortex-M33', processor: 'cm33_core1', ap: 1, hasScript: true }],
+  } satisfies import('../src/engine/cortexEngine').CortexCatalogDevice;
+  const target = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', {}, buildImportedCores(device, []));
+  const override = (where: object, name: string, value: unknown) => {
+    const original = Object.getOwnPropertyDescriptor(where, name);
+    Object.defineProperty(where, name, { configurable: true, value });
+    t.after(() => {
+      if (original) Object.defineProperty(where, name, original);
+      else Reflect.deleteProperty(where, name);
+    });
+  };
+  const log: string[] = [];
+  let denied = true;
+  type Request = import('../src/engine/webCortex').ScriptRequest;
+  function execute(request: Request) {
+    if (request.action === 'attach') {
+      log.push(request.target.processor!);
+      assert.equal(request.target.securityState, request.target.ap === 0 ? 'disabled' : undefined);
+      assert.equal(request.target.processor, 'cm33_core' + request.target.ap);
+      if (denied && request.target.ap) throw Error('CPU1 closed');
+      return 0x2ba01477;
+    }
+    log.push(request.action);
+    return request.action === 'resetHalt' ? 256 : 0;
+  }
+  override(globalThis, '__TAURI_INTERNALS__', {
+    invoke(command: string, args: { request: Request; action: string }) {
+      if (command === 'cortex_lifecycle') return execute(args.request);
+      assert.equal(command, 'cortex_debug_arm');
+      return Promise.resolve({ pc: 256, halted: true });
+    },
+  });
+  override(globalThis, 'fetch', async () => new Response(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)));
+  if (!Reflect.has(WebAssembly, 'Suspending')) override(WebAssembly, 'Suspending', class {});
+  if (!Reflect.has(WebAssembly, 'promising')) override(WebAssembly, 'promising', () => {});
+  override(globalThis, 'Worker', class {
+    onmessage!: (event: {data: unknown}) => void;
+    postMessage({request}: {request: Request}) {
+      try { this.onmessage({data: {kind: 'done', value: execute(request)}}); }
+      catch (error) { this.onmessage({data: {kind: 'done', error: String(error)}}); }
+    }
+    terminate() {}
+  });
+  for (const link of ['webusb', 'tauri-usb'] as const) {
+    denied = true;
+    log.length = 0;
+    const transport: IProbeXFrameTransport = link === 'webusb' ? {
+      label: 'Mock', linkKind: link, isOpen: () => true, async open() {}, async close() {},
+      async sendFrame() { assert.fail('Unexpected generic attach or release'); },
+    } : new ProbeXTauriUsbTransport();
+    Object.defineProperty(transport, 'usbSessionId', {value: 42});
+    const client = new ProbeXSessionClient(transport, {
+      targetChipId: () => target.id, onSessionUpdate() {}, onWireLog() {}, onPeriodicBatch() {},
+      onMetricsDelta() {}, onDisconnected() {},
+    });
+    Object.assign(client, {
+      session: { link, activeTransport: null, streaming: false, transports: [
+        { kind: Link.ArmSwd, available: true, supportedFrequenciesHz: [1_000_000] },
+      ] },
+      webArmCommand: async (action: number) => ({ pc: 256, dhcsr: action === 3 ? 0 : 1 << 17 }),
+    });
+    const pending = client.attachTransport(Link.ArmSwd, 1_000_000);
+    await Promise.all([
+      pending,
+      assert.rejects(client.attachTransport(Link.ArmSwd, 1_000_000), /script in progress/),
+      assert.rejects(client.releaseTransport(), /script in progress/),
+    ]);
+    assert.equal(deviceCapabilities(target.id, client.getSession(), 0).canDownload, true);
+    await client.halt();
+    await client.pollTargetHalted();
+    await client.resume();
+    assert.equal(log.at(-1), link === 'tauri-usb' ? 'afterHalt' : 'beforeGo');
+    await client.halt();
+    await client.step();
+    assert.equal((await client.resetHalt()).pc, 256);
+    await assert.rejects(client.selectTargetCore(1), /CPU1 closed/);
+    assert.equal(client.getActiveCoreIndex(), 0);
+    denied = false;
+    await client.selectTargetCore(1);
+    assert.equal(client.getActiveCoreIndex(), 1);
+    const caps = deviceCapabilities(target.id, client.getSession(), 1);
+    assert.equal(caps.runControl, true);
+    assert.equal(caps.loader, undefined);
+    assert.equal(caps.canLoadRam, false);
+    assert.equal(caps.canDownload, false);
+    await client.releaseTransport();
+    await client.attachTransport(Link.ArmSwd, 1_000_000);
+    await client.releaseTransport();
+    assert.deepEqual(log, ['cm33_core0', 'afterHalt', 'beforeGo', 'afterHalt', 'beforeGo', 'afterHalt',
+      'resetHalt', 'disconnect', 'cm33_core1', 'cm33_core0', 'disconnect', 'cm33_core1', 'disconnect',
+      'cm33_core0', 'disconnect']);
+  }
+});
+
+test('MEM-AP snapshot reads IDR and CSW on the same AP and checks both receipts', async () => {
+  const { buildArmApSnapshot, parseArmApSnapshot } = await import('../src/engine/protocol/arm');
+  for (const link of [Link.ArmSwd, Link.ArmJtag]) {
+    const body = buildArmApSnapshot(1000000, link, 3);
+    assert.deepEqual([...body.slice(4)], [link,0,2,0,6,8,3,3,0xfc,0,0,0,0,0,6,8,3,3,0,0,0,0,0,0]);
+  }
+  assert.throws(() => buildArmApSnapshot(1000000, Link.ArmSwd, 256));
+  const data = new Uint8Array(32);
+  data.set([2, 0, 255, 255]);
+  data[8] = data[20] = 1;
+  new DataView(data.buffer).setUint32(12, 0x24770011, true);
+  new DataView(data.buffer).setUint32(24, 0x40800042, true);
+  assert.deepEqual(parseArmApSnapshot(data), [0x24770011, 0x40800042]);
+  for (const offset of [0, 2, 8, 9, 16, 20, 21, 28]) {
+    const bad = data.slice();
+    bad[offset] = bad[offset]! ^ 1;
+    assert.throws(() => parseArmApSnapshot(bad));
+  }
+  assert.throws(() => parseArmApSnapshot(data.slice(0,20)));
 });

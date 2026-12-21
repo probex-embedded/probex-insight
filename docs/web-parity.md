@@ -18,7 +18,7 @@ npm run test:web
 
 WebUI 打开器件选择器时按需加载同源的 `probex-cortex.wasm`。使用 `npm run dev:web` 或 `npm run build:web` 生成该文件。烧录需要安全上下文、WebUSB 授权和支持 WebAssembly JSPI 的浏览器。缺少 JSPI 时仍可查阅目录，烧录请求会在释放调试接口前停止。Desktop 直接使用原生 Rust 引擎。外部 DFP 文件的安装和烧录保留在 Desktop。
 
-两端共用[选型和下载流程](targets.md#内置-cortex-m-烧录流程)。`npm run test:web` 检查发布版 Wasm 的 6,814 条记录以及错误 AP、算法、地址、取消等路径。Rust 单测按每个 Flash 区域和支持的安全状态生成写入计划。
+两端共用[选型和下载流程](targets.md#内置-cortex-m-烧录流程)。`npm run test:web` 检查发布版 Wasm 的 7,192 条记录以及错误 AP、算法、地址、取消等路径。Rust 单测按每个 Flash 区域和支持的安全状态生成写入计划。
 
 `npm run test:cortex` 使用下方 Dockview 双端回归相同的独立环境、已构建的 `dist` 和 Desktop 二进制。保持探针断开。脚本核对多核选择、MKE14Z128VLH7 程序区与数据区的自动选择和重载恢复、外部 Flash 算法、TrustZone 选择和完整目录，再用 Chrome Worker 重放原生模拟探针的 GD32F303RC 和 STM32F407VG 烧录请求，逐次比较通道、操作码、载荷和超时。该测试不写入真实设备。
 

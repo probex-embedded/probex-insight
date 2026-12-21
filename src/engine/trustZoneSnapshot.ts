@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { RegisterInfo } from '../types/debugger';
 import type { RegisterBitField } from '../types/debugger';
-import type { ProbeXSessionClient } from './probexClient';
-import type { CortexEngineProfile } from './targetProfile';
+import type { ArmExecutionContext } from './armExecutionContext';
 import type { CortexSecurityViewSnapshot } from './cortexEngine';
 
 export interface TrustZoneReads {
@@ -111,28 +110,40 @@ export function decodeTrustZoneSnapshot(reads: TrustZoneReads): RegisterInfo[] {
   return rows;
 }
 
-export async function readTrustZoneSnapshotRows(
-  client: Pick<ProbeXSessionClient, 'readMemory'>,
-  profile: CortexEngineProfile,
-): Promise<RegisterInfo[]> {
-  if (profile.trustZone !== 'optional' && profile.trustZone !== 'yes') return [];
-  const read = (address: number, length: number) =>
-    client.readMemory(address, length).then(
-      (value) => ({ ok: true as const, value }),
-      () => ({ ok: false as const }),
-    );
-  const [dauth, aircr, block, dscsr] = await Promise.all([
-    read(0xe000_efb8, 4),
-    read(0xe000_ed0c, 4),
-    read(0xe000_edd0, 28),
-    read(0xe000_ee08, 4),
-  ]);
-  return decodeTrustZoneSnapshot({
-    dauthstatus: dauth.ok ? dauth.value : undefined,
-    aircr: aircr.ok ? aircr.value : undefined,
-    block: block.ok ? block.value : undefined,
-    dscsr: dscsr.ok ? dscsr.value : undefined,
+/** Only expose data validated against the same halt as the core registers. */
+export function executionRows(ctx: ArmExecutionContext): RegisterInfo[] {
+  if (ctx.status !== 'ok') return [];
+  const bytes = (...words: (number | null)[]) => {
+    if (words.includes(null)) return;
+    const data = new Uint8Array(words.length * 4);
+    const view = new DataView(data.buffer);
+    words.forEach((word, i) => view.setUint32(4 * i, word!, true));
+    return data;
+  };
+  const rows = decodeTrustZoneSnapshot({
+    dauthstatus: bytes(ctx.auth), dscsr: bytes(ctx.dscsr), aircr: bytes(ctx.aircr),
+    block: ctx.secureBlock ? bytes(...ctx.secureBlock) : undefined,
   });
+  if (ctx.stack && ctx.limit !== null) rows.push(row(ctx.stack.replace('SP', 'SPLIM'), ctx.limit));
+  if (ctx.memAp) rows.push(row('MEM_AP.NS', Number(ctx.memAp === 'non-secure')));
+  if (ctx.mve !== null) rows.push(row('MVFR1.MVE', ctx.mve));
+  if (ctx.loopEnabled !== null) rows.push(row('CCR.LOB', Number(ctx.loopEnabled)));
+  if (ctx.physicalPc !== null) rows.push(row('FLASH_PHYSICAL_PC', ctx.physicalPc));
+  if (ctx.ltpSize !== null) rows.push(row('FPSCR.LTPSIZE', ctx.ltpSize));
+  if (ctx.btiPending !== null) rows.push(row('xPSR.B', Number(ctx.btiPending)));
+  if (ctx.itIciEci !== null) rows.push(row('xPSR.IT_ICI_ECI', ctx.itIciEci));
+  if (ctx.pacBtiControl !== null) {
+    const flags = ctx.pacBtiControl;
+    rows.push(row('CONTROL.PAC_BTI', flags, ['BTI_EN', 'UBTI_EN', 'PAC_EN', 'UPAC_EN'].map((name, i) =>
+      ({ name, bitRange: String(i), value: bit(flags, i), description: 'CONTROL[' + (4 + i) + ']' }))));
+  }
+  const vpr = ctx.vpr;
+  if (vpr !== null) rows.push(row('VPR', vpr, [
+    { name: 'P0', bitRange: '15:0', value: vpr & 0xffff, description: 'Vector predicate' },
+    { name: 'MASK01', bitRange: '19:16', value: (vpr >>> 16) & 15, description: 'VPT mask for beats 0 and 1' },
+    { name: 'MASK23', bitRange: '23:20', value: (vpr >>> 20) & 15, description: 'VPT mask for beats 2 and 3' },
+  ]));
+  return rows;
 }
 
 /** Decode both banked debug views captured through the halted core's AP. */

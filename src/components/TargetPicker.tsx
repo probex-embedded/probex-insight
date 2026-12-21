@@ -17,6 +17,7 @@ import { useI18n, useWorkspaceText } from '../i18n';
 
 type Category = CatalogTarget['category'];
 
+const flashSize = (kib: number) => kib % 1024 === 0 ? (kib / 1024) + ' MiB' : kib + ' KiB';
 const hex32 = (n: number) => '0x' + (n >>> 0).toString(16).toUpperCase().padStart(8, '0');
 const hexShort = (n: number) => '0x' + (n >>> 0).toString(16).toUpperCase();
 
@@ -107,6 +108,7 @@ export function TargetSelectorDialog({
     for (const button of selected) button.scrollIntoView({ block: 'nearest' });
   }, [activeVendor, activeFamily, activeTarget?.id, devices]);
 
+  const selectedBoard = activeTarget?.builtin?.board ? activeTarget.builtin : undefined;
   const banks = activeTarget?.vendor === 'HPMicro' ? targetProfile(activeTarget.id).xpiBanks : undefined;
   const primary = banks?.find(b => b.name === 'xpi0');
   const hybrid = banks?.find(b => b.name === 'xpi0_hybrid');
@@ -141,7 +143,7 @@ export function TargetSelectorDialog({
         onDismiss();
         return;
       }
-      if (device.coreProfile.trustZone === 'optional' || device.banks.length !== 1 || device.banks[0]?.autoSelect === false) {
+      if (device.coreProfile.trustZone === 'optional' || device.banks.length !== 1 || (!device.board && device.banks[0]?.autoSelect === false)) {
         setConfigure(device);
         setShowPacks(true);
         return;
@@ -371,7 +373,7 @@ export function TargetSelectorDialog({
                   const active = activeTarget?.id === board.id;
                   return (
                     <button
-                      key={board.id} aria-pressed={active}
+                      key={board.id} aria-pressed={active} data-target-board={board.name} data-board-core={board.builtin?.processor} data-board-part={board.package}
                       type="button"
                       onClick={() => setSelectedId(board.id)}
                       onDoubleClick={() => confirm(board)}
@@ -383,13 +385,18 @@ export function TargetSelectorDialog({
                     >
                       <div className="min-w-0">
                         <div className="truncate font-mono">{board.name}</div>
-                        <div className="truncate text-[10px] opacity-75">
-                          {board.family} · Flash {board.flashSizeKB >= 1024 ? `${board.flashSizeKB / 1024} MB` : `${board.flashSizeKB} KB`}
+                        <div className="truncate text-[11px] opacity-75">
+                          {board.builtin ? board.package : board.family + ' · Flash ' + flashSize(board.flashSizeKB)}
                         </div>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
+                        {board.builtin && <>
+                          {board.flashSizeKB > 0 && <span className="mr-2 text-[11px] font-mono opacity-75">{flashSize(board.flashSizeKB)}</span>}
+                          <Badge tone="neutral">{board.coreArch}</Badge>
+                          <Badge tone="neutral">SWD</Badge>
+                        </>}
                         {board.cjtag && <Badge tone="neutral">cJTAG</Badge>}
-                        <Badge tone="neutral">JTAG</Badge>
+                        {(!board.builtin || board.builtin.jtagDebug) && <Badge tone="neutral">JTAG</Badge>}
                       </div>
                     </button>
                   );
@@ -461,6 +468,21 @@ export function TargetSelectorDialog({
               </div>
             )}
           />
+        )}
+
+        {selectedBoard && (
+          <div data-board-details className="rounded border border-oz-border bg-oz-panel px-3 py-2 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono font-medium">{selectedBoard.name} · {selectedBoard.processor ?? selectedBoard.core} · AP{selectedBoard.ap}</span>
+              <span className="text-[11px] text-oz-muted">{en ? 'Built-in Flash' : '内置 Flash 算法'}</span>
+            </div>
+            {selectedBoard.banks.map(b => (
+              <div key={b.name + b.start} className="flex justify-between gap-2 font-mono text-[11px] text-oz-secondary">
+                <span className="truncate" title={b.name}>{b.name}</span>
+                <span className="shrink-0">{hex32(b.start)} · {flashSize(b.size! / 1024)}</span>
+              </div>
+            ))}
+          </div>
         )}
 
         {/* Board summary strip */}

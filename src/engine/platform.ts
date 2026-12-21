@@ -10,7 +10,8 @@ import type { ParsedElfImage } from '../types/debugger';
 // generated memory profile; Cortex-M parts require an explicit qualified profile.
 export const supportedTargets = CHIP_DATABASE.filter((c) => {
   const profile = targetProfile(c.id);
-  return profile.memory !== undefined || profile.cortexM !== undefined;
+  return (profile.memory !== undefined && profile.loader === 'xpi-v1' && !!profile.xpiBanks?.length)
+    || profile.cortexM?.loader === 'stm32f1-512k-v1';
 });
 export const vendors = [...new Set(supportedTargets.map((c) => c.vendor))];
 export function chipFamilies(vendor: string) {
@@ -44,7 +45,7 @@ export function supportedTarget(chip: string | undefined) {
     return {
       id: imported.id,
       vendor: device.vendor,
-      name: device.name,
+      name: device.board ? [device.board.name, device.processor || device.board.part].join(' · ') : device.name,
       core: device.core,
       arch: 'ARM_CORTEX_M' as const,
       flashBase: bank?.start ?? 0,
@@ -53,7 +54,7 @@ export function supportedTarget(chip: string | undefined) {
       ramSizeKB: 0,
       defaultTransport: 'ArmSwd' as const,
       defaultClockHz: 1_000_000,
-      category: 'chip' as const,
+      category: device.board ? 'board' as const : 'chip' as const,
       family: device.family,
       socId: imported.id,
     };

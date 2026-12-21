@@ -3,7 +3,7 @@ import { asyncCallback } from '../engine/asyncCallback';
 import { TargetPicker } from './TargetPicker';
 import { supportedTarget } from '../engine/platform';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
-import { targetProfile } from '../engine/targetProfile';
+import { cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { useDebugStore } from '../stores/useDebugStore';
 import { useWorkspaceText } from '../i18n';
 import { useLinkSettings } from './ConnectionSettings';
@@ -95,7 +95,7 @@ interface ProbeBridgeViewProps {
     packetsHandled: number;
     threadCount?: number;
   };
-  onToggleGdbServer: (port: number, allowFlash?: boolean) => void;
+  onToggleGdbServer: (port: number, allowFlash?: boolean, pointMode?: 'Auto' | 'SW' | 'HW') => void;
   onRunInitScript: (script: string) => Promise<InitScriptLineResult[]>;
   gpioPins: GpioPinState[];
   onToggleGpioPin: (pin: number) => void;
@@ -173,7 +173,8 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const caps = deviceCapabilities(selectedChipId, probexSession, activeCoreIndex);
   const engineProfile = targetProfile(selectedChipId).cortexEngine;
   const halted = useDebugStore(s => s.status === 'halted');
-  const managedDownload = !!selectedChip && (!!caps.loader || !!targetProfile(selectedChipId).memory);
+  const debugOnly = engineProfile && (!engineProfile.flashAvailable || (caps.attached && activeCoreIndex !== engineProfile.ap));
+  const managedDownload = !!selectedChip && !debugOnly && (!!engineProfile || !!caps.loader || !!targetProfile(selectedChipId).memory);
   const downloadMethod = engineProfile ? (engineProfile.builtin ? 'FLM' : 'DFP') : selectedChip?.arch === 'ARM_CORTEX_M' ? 'Flash' : caps.loader ? 'XPI' : 'RAM';
   const downloadRequirement = engineProfile
     ? (engineProfile.builtin ? tr('请连接 USB，停止采样并选择 AP') : tr('DFP 下载需要桌面端 USB 连接，请停止采样并选择 AP')) + engineProfile.ap
@@ -194,8 +195,11 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const flashFileInputRef = useRef<HTMLInputElement | null>(null);
   const [gdbPortDraft, setGdbPortDraft] = useState<string>(String(gdbServerStatus.port || 3333));
   const [allowGdbFlash, setAllowGdbFlash] = useState(false);
+  const [pointMode, setPointMode] = useState<'Auto' | 'SW' | 'HW'>('HW');
   const canGdbFlash = caps.gdbFlash;
   const arch = probexSession?.activeTransport?.arch;
+  const cortexPoints = arch === 'ARM_CORTEX_M' && cortexPointProfile(selectedChipId);
+  const canFlashPoints = canGdbFlash || !!cortexPoints;
   const presets = useMemo(() => initPresets(selectedChipId,arch), [selectedChipId, arch]);
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [scriptDraft, setScriptDraft] = useState('');
@@ -204,6 +208,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
 
   useEffect(() => {
     setAllowGdbFlash(false);
+    setPointMode('HW');
     setSelectedPresetId('');
     setScriptDraft('');
     setScriptResults([]);
@@ -397,7 +402,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                     >
                       {coreSlots.map((slot) => (
                         <option key={slot.index} value={slot.apOrHart}>
-                          {slot.label}
+                          {slot.label.replace('Debug only', tr('仅调试'))}
                         </option>
                       ))}
                     </Select>
@@ -419,13 +424,15 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
           </div>
           {selectedChip && (
             <div className="text-[11px] font-mono text-oz-muted break-words">
-              {selectedChip.family} · Flash {engineProfile?.autoBanks
+              {selectedChip.family} · {debugOnly ? <>{tr('仅调试')} · AP{activeCoreIndex}
+                {engineProfile.flashAvailable && <> · {tr('烧录请切换至 AP')}{engineProfile.ap}</>}</> :
+                <>Flash {engineProfile?.autoBanks
                 ? engineProfile.autoBanks.map(bank =>
                   `${bank.name} · ${(bank.size ?? 0) / 1024} KiB @ 0x${bank.start.toString(16).padStart(8, '0')}`
                 ).join(' + ')
                 : <>{selectedChip.flashSizeKB ? `${selectedChip.flashSizeKB} KB` : tr("外置")} · 0x{selectedChip.flashBase.toString(16).padStart(8, '0')}</>}
               {selectedChip.connectUnderResetRecommended && ' ' + tr("· 建议在高级设置中使用复位下连接")}
-              {engineProfile?.flashBank && ' · ' + engineProfile.flashBank.name}
+              {engineProfile?.flashBank && ' · ' + engineProfile.flashBank.name}</>}
               {engineProfile && ' · ' + tr(engineProfile.supportLevel === 'model' ? '模型验证 · 待实板' : '仅目录 · 待实板')}
             </div>
           )}
@@ -767,24 +774,45 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                         variant={gdbServerStatus.running || gdbServerStatus.recoveryRequired ? 'danger' : 'primary'}
                         disabled={!gdbServerStatus.running && !gdbServerStatus.recoveryRequired && (!caps.gdb || !halted || isFlashing)}
                         onClick={() => {
-                          onToggleGdbServer(Number.parseInt(gdbPortDraft, 10) || 3333, canGdbFlash && allowGdbFlash);
+                          onToggleGdbServer(Number.parseInt(gdbPortDraft, 10) || 3333,
+                            canGdbFlash && allowGdbFlash, canFlashPoints ? pointMode : 'HW');
+                          setPointMode('HW');
                           setAllowGdbFlash(false);
                         }}
                       >
                         {gdbServerStatus.recoveryRequired ? tr("重试清理断点") : gdbServerStatus.running ? tr("停止服务") : tr("启动 GDB Server")}
                       </Button>
                     </div>
-                    {canGdbFlash && !gdbServerStatus.running && (
-                      <label className="flex items-start gap-2 text-[11px] text-oz-muted">
-                        <input type="checkbox" checked={allowGdbFlash}
-                          onChange={(event) => setAllowGdbFlash(event.target.checked)} />
-                        <span>
+                    {!canFlashPoints && arch === 'ARM_CORTEX_M' && !gdbServerStatus.running && (
+                      <span className="text-xs text-oz-muted">{cortexPointFailure(selectedChipId)}</span>
+                    )}
+                    {canFlashPoints && !gdbServerStatus.running && (
+                      <div className="flex flex-col gap-1.5 text-[11px] text-oz-muted">
+                        {canGdbFlash && <label className="flex items-start gap-2">
+                          <input type="checkbox" checked={allowGdbFlash}
+                            onChange={(event) => { setAllowGdbFlash(event.target.checked); setPointMode('HW'); }} />
                           {tr("允许 GDB 下载 Flash（会擦除镜像涉及的扇区）")}
-                          {caps.gdbFlashExperimental && (
-                            <strong className="block text-oz-warning-text">{tr("实验性功能：此开发板尚未通过 GDB Flash 实机验证。")}</strong>
-                          )}
-                        </span>
-                      </label>
+                        </label>}
+                        <label className="flex items-center justify-between gap-2">
+                          {tr('GDB 断点策略')}
+                          <select aria-label="GDB breakpoint policy" value={pointMode} disabled={allowGdbFlash}
+                            className="bg-oz-canvas border border-oz-border rounded p-1"
+                            onChange={e => setPointMode(e.target.value as typeof pointMode)}>
+                            <option value="HW">Hardware</option>
+                            <option value="Auto">Auto</option>
+                            <option value="SW">Software</option>
+                          </select>
+                        </label>
+                        {cortexPoints && cortexPoints.generic && pointMode === 'SW' && (
+                          <strong className="text-oz-warning-text">{tr('通用 Flashloader 可能改变时钟和看门狗状态，请确认芯片和 Flash 区域。')}</strong>
+                        )}
+                        {pointMode !== 'HW' && !(cortexPoints && cortexPoints.generic && pointMode === 'Auto') && (
+                          <strong className="text-oz-warning-text">{tr('GDB Z0 断点可能擦写 Flash，暂停时可能保留补丁。请正常断开调试后再断电。')}</strong>
+                        )}
+                        {caps.gdbFlashExperimental && (
+                          <strong className="text-oz-warning-text">{tr("实验性功能：此开发板尚未通过 GDB Flash 实机验证。")}</strong>
+                        )}
+                      </div>
                     )}
                     <div className="text-[11px] font-mono text-oz-muted tabular-nums">
                       {tr("状态:")} {gdbServerStatus.clientConnected ? tr("IDE 已附着") : tr("等待 IDE 连接")} {tr("· 已处理")}{' '}

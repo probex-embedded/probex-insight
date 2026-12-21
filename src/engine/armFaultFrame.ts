@@ -1,57 +1,77 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import type { ArmExecutionContext } from './armExecutionContext';
 import type { ArmFaultRegisters } from '../types/debugger';
 import type { ProbeXSessionClient } from './probexClient';
 import { armExceptionFrameLayout, classifyArmExceptionReturn } from './stackUnwinder';
 import { ramPolicy } from './targetMemory';
-import { targetProfile } from './targetProfile';
+import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, targetProfile } from './targetProfile';
 
-export function armUnwindContext(chip: string) {
-  const profile = targetProfile(chip).cortexEngine;
+export function armUnwindContext(chip: string, core?: number) {
+  const target = targetProfile(chip);
+  const ap = cortexTargetAp(target, core);
+  const profile = cortexDebugProfile(chip, ap) ?? target.cortexEngine;
   return profile && {
     armv8m: profile.architecture.replaceAll('-', '').startsWith('armv8'),
     trustZone: profile.trustZone === 'optional' || profile.trustZone === 'yes',
   };
 }
 
+// Imported RAM belongs to one AP. Clip a stack near the top of RAM or
+// immediately before a Flash alias instead of falling back to a raw read.
+export function armStackLength(chip: string, core: number, sp: number, maximum = 256) {
+  if (!sp || (sp & 3)) return 0;
+  const profile = targetProfile(chip);
+  const range = cortexGdbRamRanges(profile, cortexTargetAp(profile, core))
+    .find(([start, end]) => sp >= start && sp < end);
+  if (!range) return 0;
+  const length = Math.min(maximum, range[1] - sp) & ~3;
+  return ramPolicy(chip, sp, length, core) ? length : 0;
+}
+
 export async function armFrameStack(
-  client: Pick<ProbeXSessionClient, 'armStackBank'>, regs: Record<string, number>, context: ReturnType<typeof armUnwindContext>,
+  client: Pick<ProbeXSessionClient, 'armExecutionContext'>, regs: Record<string, number>, context: ReturnType<typeof armUnwindContext>,
+  snapshot?: ArmExecutionContext | null,
 ) {
   const sp = (regs.SP ?? regs.sp ?? 0) >>> 0;
   const excReturn = (regs.LR ?? regs.lr ?? 0) >>> 0;
+  if (context?.armv8m) {
+    const live = snapshot === undefined ? await client.armExecutionContext().catch(() => null) : snapshot;
+    if (!live || live.status !== 'ok' || !live.stackViewMatches || live.liveSp !== sp || live.lr !== excReturn ||
+        live.pc !== (regs.PC ?? regs.pc) || live.xpsr !== (regs.xPSR ?? regs.xpsr)) return 0;
+    return live.sp ?? 0;
+  }
   const frame = classifyArmExceptionReturn(excReturn, context);
   if (frame !== 'basic' && frame !== 'extended-fpu') return sp;
   const process = !!(excReturn & 4);
-  if (context?.armv8m && context.trustZone) {
-    return client.armStackBank(!!(excReturn & 0x40), process).catch(() => 0);
-  }
   return process ? regs.PSP ?? 0 : regs.MSP ?? sp;
 }
 
 // A handler's live PC/LR are not the interrupted PC/LR. Keep SCB evidence
 // even when the handler has already changed stacks or overwritten EXC_RETURN.
 export async function readArmFaultFrame(
-  client: Pick<ProbeXSessionClient, 'armStackBank' | 'readMemory' | 'targetId' | 'getActiveCoreIndex'>,
+  client: Pick<ProbeXSessionClient, 'armExecutionContext' | 'readMemory' | 'targetId' | 'getActiveCoreIndex'>,
   regs: Record<string, number>,
   fault: Pick<ArmFaultRegisters, 'cfsr' | 'sfsr'>,
 ): Promise<Pick<ArmFaultRegisters, 'excReturn' | 'stackedFrame'>> {
   const chip = client.targetId;
-  const context = armUnwindContext(chip) ?? { armv8m: false, trustZone: false };
+  const core = client.getActiveCoreIndex();
+  const context = armUnwindContext(chip, core) ?? { armv8m: false, trustZone: false };
   const lr = regs.LR;
   const kind = classifyArmExceptionReturn(lr ?? 0, context);
   if (lr === undefined || (kind !== 'basic' && kind !== 'extended-fpu') ||
       !((regs.xPSR ?? 0) & 0x1ff)) return { excReturn: null, stackedFrame: null };
   const unknown = { excReturn: lr, stackedFrame: null };
   // Stacking/unstacking failed or the lazy FP state is unreliable.
-  if ((fault.cfsr & 0x3838) || ((fault.sfsr ?? 0) & 0xa0)) return unknown;
-  const core = client.getActiveCoreIndex();
+  if ((fault.cfsr & 0x103838) || ((fault.sfsr ?? 0) & 0xa0)) return unknown;
   const sp = await armFrameStack(client, regs, context);
-  if (!sp || (sp & 3) || client.getActiveCoreIndex() !== core) return unknown;
+  if (!sp || (sp & 3) || client.targetId !== chip || client.getActiveCoreIndex() !== core) return unknown;
   const region = ramPolicy(chip, sp, 32, core);
   if (!region) return unknown;
-  const length = Math.min(region.end - sp, 0x28 + 0x68 + 4);
-  if (!ramPolicy(chip, sp, length, core)) return unknown;
+  const maxFrame = 0x28 + 0x68 + 4;
+  const length = context.armv8m ? armStackLength(chip, core, sp, maxFrame) : Math.min(region.end - sp, maxFrame);
+  if (length < 32 || !ramPolicy(chip, sp, length, core)) return unknown;
   const bytes = await client.readMemory(sp, length).catch(() => null);
-  if (!bytes || client.getActiveCoreIndex() !== core) return unknown;
+  if (!bytes || client.targetId !== chip || client.getActiveCoreIndex() !== core) return unknown;
   const layout = armExceptionFrameLayout(lr, context, bytes);
   if (!layout) return unknown;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

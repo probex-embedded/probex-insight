@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
-import { cortexGdbRamRanges, cortexTargetAp, supportsSwo, targetProfile } from '../engine/targetProfile';
+import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { memoryProfile } from '../engine/targetRegions';
 import { ramPolicy } from '../engine/targetMemory';
 import { dispatchPopoutRpc } from '../services/windowSync';
 import { ramRange } from '../engine/inspection';
 import { isLiveScalarSymbol, stoppedWatches, scopeLayout, watchSpan, widthOf, readScalar } from '../engine/watchTypes';
 import { bindWebUsbSelection } from '../stores/useSessionStore';
-import { finishFlashRun, flashUncertain, forgetFlashStop, flashBusy, hasFlashRun, recoverFlashRun } from './flashPointController';
+import { parkedFlash, releaseParked, gdbPointPolicy, finishFlashRun, flashUncertain, forgetFlashStop, flashBusy, hasFlashRun, recoverFlashRun } from './flashPointController';
 import { persistentSerial, preferredLink, resolveProbeLink, supportsLink } from '../engine/attachPreference';
 import { TraceArchive } from '../engine/traceArchive';
 import { WaveformSample } from '../types/debugger';
@@ -390,6 +390,8 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): 
           }));
         }
       },
+      onCortexQuery: query => new Promise(resolve => useSessionStore.getState().setCortexQuery({ query, resolve })),
+      onCortexQueryEnd: () => useSessionStore.getState().answerCortexQueryDialog(null),
       onSamplingError: (msg) => useUiStore.getState().setErrorBanner(msg),
       onPeriodicBatch: batch => {
         if (client === telemetryBus.probexClient && client.getSession()?.streaming) handlePeriodicProbeBatch(batch);
@@ -508,8 +510,19 @@ export function connectProbeX(link: ProbeXConnectionLink, resumeCore?: number): 
   })();
 }
 
+function waitForFlashRecovery(retry: () => void) {
+  const client = telemetryBus.probexClient;
+  if (!client || !hasFlashRun(client)) return false;
+  if (parkedFlash(client)) {
+    void releaseParked(client).then(retry).catch(error => useUiStore.getState().setErrorBanner(String(error)));
+  } else {
+    useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+  }
+  return true;
+}
+
 export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number): void {
-  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+  if (waitForFlashRecovery(() => attachTransport(kind, clockHz))) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   if (!supportsTransport(useSessionStore.getState().selectedChipId, kind)) {
@@ -546,7 +559,7 @@ export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number)
 }
 
 export function releaseTransport(): void {
-  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+  if (waitForFlashRecovery(() => releaseTransport())) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   clearTarget();
@@ -559,12 +572,14 @@ export function releaseTransport(): void {
 }
 
 export function connectUnderReset(kind: ProbeXDebugTransportKind, clockHz: number): void {
-  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+  if (waitForFlashRecovery(() => connectUnderReset(kind, clockHz))) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   void client
     .connectUnderReset(kind, clockHz)
     .then(async (res) => {
+      if (client !== telemetryBus.probexClient) return;
+      useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
       await restoreHardwareDebugResources(client);
       useSessionStore.getState().setProbe((prev) => ({ ...prev, errorMessage: undefined }));
       useDebugStore.getState().setStatus('halted');
@@ -593,7 +608,7 @@ export function setVoltagePreset(preset: ProbeXVoltagePreset): void {
 }
 
 export function togglePeriodicStream(enable: boolean, periodUs: number, trace?: boolean): void {
-  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+  if (waitForFlashRecovery(() => togglePeriodicStream(enable, periodUs, trace))) return;
   if (dispatchPopoutRpc({ op: 'togglePeriodicStream', enable, periodUs, trace })) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
@@ -717,6 +732,10 @@ async function withProgrammingLease<T>(
 ) {
   const session = useSessionStore.getState();
   const ui = useUiStore.getState();
+  if (parkedFlash(client)) {
+    try { await releaseParked(client); }
+    catch (error) { ui.setErrorBanner(String(error)); return; }
+  }
   if (hasFlashRun(client) || session.isFlashing || telemetryBus.executingStep || telemetryBus.controlPending) {
     ui.setErrorBanner('调试操作尚未结束');
     return;
@@ -803,6 +822,11 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   if (engine) {
     const core = client.getActiveCoreIndex();
     const usbSession = client.getDesktopSessionId();
+    if (downloadPlan.kind === 'flash' && !engine.flashAvailable) {
+      ui.setConfirmDownload(null);
+      ui.setErrorBanner('No Flash algorithm for this debug core');
+      return;
+    }
     if (core !== engine.ap) {
       ui.setErrorBanner(`请先切换到所选 Cortex-M 目标的内核 AP${engine.ap}`);
       return;
@@ -987,6 +1011,8 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       checkTarget(true);
       await client.releaseTransport();
       checkTarget(false);
+      // Only a verified halt on the reattached target can restore debug state.
+      useDebugStore.getState().setStatus('uncertain');
     });
   }
   if (
@@ -1152,6 +1178,7 @@ export function unlockChipRdp(): void {
 async function switchCore(client: ProbeXSessionClient, index: number) {
   const session = useSessionStore.getState();
   if (client.getSession()?.streaming) throw Error('切换内核前请先停止周期采样');
+  if (parkedFlash(client)) await releaseParked(client);
   if (hasFlashRun(client) || telemetryBus.switchingCore || telemetryBus.backgroundPaused || session.isFlashing || session.gdbServerStatus.running)
     throw Error('调试操作进行中，请稍后切换内核');
   telemetryBus.switchingCore = true;
@@ -1171,8 +1198,11 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
         await client.selectTargetCore(index);
       } catch (error) {
         if (client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch) {
-          if (client.getSession()?.reconnectRequired) dbg.setStatus('uncertain');
-          else {
+          dbg.setStatus('uncertain');
+          if (!client.getSession()?.reconnectRequired && client.getSession()?.activeTransport) {
+            // A rollback reattaches the previous AP, which can be running.
+            await client.halt(false);
+            if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
             dbg.setStatus('halted');
             await restoreHardwareDebugResources(client);
             await syncHardwareSnapshotOnHalt(client);
@@ -1182,12 +1212,10 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
       }
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
       session.setActiveCoreIndex(client.getActiveCoreIndex());
+      dbg.setStatus('uncertain');
       state = await client.halt(false).then(
         () => ({ halted: true }),
-        async () => {
-          try { return { halted: (await client.pollTargetHalted()).halted }; }
-          catch { return { halted: false }; }
-        },
+        async () => ({ halted: (await client.pollTargetHalted()).halted }),
       );
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
       if (state.halted) await restoreHardwareDebugResources(client);
@@ -1236,8 +1264,8 @@ function desktopGdb() {
   }).__TAURI_INTERNALS__;
 }
 
-export function toggleGdbServer(port: number, allowFlash = false): void {
-  if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt to restore Flash breakpoints first');
+export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Auto' | 'SW' | 'HW' = 'HW'): void {
+  if (waitForFlashRecovery(() => toggleGdbServer(port, allowFlash, pointMode))) return;
   const tauriInternals = desktopGdb();
 
   const { gdbServerStatus, setGdbServerStatus } = useSessionStore.getState();
@@ -1282,17 +1310,40 @@ export function toggleGdbServer(port: number, allowFlash = false): void {
     } else {
       const currentCore = telemetryBus.probexClient?.getActiveCoreIndex() ?? -1;
       const overrides = state.xpiFlashOverrides[state.selectedChipId] ?? {};
-      if (allowFlash && overrides.enabled === 'none') {
+      if (allowFlash && pointMode !== 'HW') {
+        useUiStore.getState().setErrorBanner('Select either GDB Flash download or Flash breakpoints');
+        return;
+      }
+      const cortexPoints = arch === 'ARM_CORTEX_M' && cortexPointProfile(state.selectedChipId);
+      if (arch === 'ARM_CORTEX_M' && pointMode === 'SW' && !cortexPoints) {
+        useUiStore.getState().setErrorBanner(cortexPointFailure(state.selectedChipId) ?? 'Selected Cortex-M Flash bank has no approved debug loader');
+        return;
+      }
+      const hardwareOnly = arch === 'ARM_CORTEX_M' && (!cortexPoints || !!cortexPoints.generic) && pointMode === 'Auto';
+      const needsXpi = allowFlash || (!hardwareOnly && !cortexPoints && pointMode !== 'HW');
+      if (needsXpi && overrides.enabled === 'none') {
         useUiStore.getState().setErrorBanner('请重新选择并保存 XPI Flash 地址窗口。');
         return;
       }
-      const flash = allowFlash && arch === 'RISCV_RV32' &&
+      const flash = needsXpi && arch === 'RISCV_RV32' &&
         deviceCapabilities(state.selectedChipId, state.probexSession, currentCore).gdbFlash
         ? { board: state.selectedChipId, options: overrides.xpi0, secondaryOptions: overrides.xpi1, enabled: overrides.enabled }
         : undefined;
-      if (allowFlash && !flash) {
+      if (needsXpi && !flash) {
         useUiStore.getState().setErrorBanner('GDB Flash requires a supported HPM board with SBA, Program Buffer and FENCE.I.');
         return;
+      }
+      let pointPolicy;
+      if (!hardwareOnly && pointMode !== 'HW') {
+        try {
+          const client = telemetryBus.probexClient;
+          if (!client || client.targetId !== state.selectedChipId) throw Error('GDB target changed');
+          pointPolicy = gdbPointPolicy(client, pointMode);
+        }
+        catch (error) {
+          useUiStore.getState().setErrorBanner(String(error));
+          return;
+        }
       }
       void invoke<{
         running: boolean;
@@ -1303,11 +1354,14 @@ export function toggleGdbServer(port: number, allowFlash = false): void {
       }>('probex_gdb_server_start', {
         port,
         flash,
+        pointPolicy,
         arch,
         memory,
         ap,
+        armJtag: activeTransport?.kind === ProbeXDebugTransportKind.ArmJtag,
+        armFlash: arch === 'ARM_CORTEX_M' && profile.cortexEngine?.ap === ap ? profile.cortexEngine.flashWindows : undefined,
         armRam: arch === 'ARM_CORTEX_M' ? cortexGdbRamRanges(profile, ap) : undefined,
-        dwtV2: profile.cortexEngine?.architecture.replaceAll('-', '').startsWith('armv8') ?? false,
+        dwtV2: cortexDebugProfile(state.selectedChipId, ap)?.architecture.replaceAll('-', '').startsWith('armv8') ?? false,
         clockHz: activeTransport?.clockHz ?? 1_000_000,
       })
         .then((st) => {

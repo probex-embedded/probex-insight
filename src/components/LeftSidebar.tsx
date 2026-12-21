@@ -11,6 +11,8 @@ import {
 import { pickSourceDirectory } from '../engine/workspaceFiles';
 import { useFirmwareStore } from '../stores/useFirmwareStore';
 import { entryArguments } from '../engine/sourceInspection';
+import { useSessionStore } from '../stores/useSessionStore';
+import { cortexPointFailure, cortexPointProfile } from '../engine/targetProfile';
 import { useDebugStore } from '../stores/useDebugStore';
 import { useWorkspaceText } from '../i18n';
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -240,6 +242,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 }) => {
   const tr = useWorkspaceText();
   const policy = useDebugStore(s => s.breakpointPolicy);
+  const chipId = useSessionStore(s => s.selectedChipId);
+  const cortexPoints = cortexPointProfile(chipId);
+  const unavailable = !cortexPoints && cortexPointFailure(chipId);
   const remote = useDebugStore(s => s.gdbPoints);
   const sharedCode = new Set<string>();
   const sharedData = new Map<string, number>();
@@ -940,8 +945,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             </select>
           </label>
           {policy !== 'HW' && <div className="px-2 pb-1 text-xs text-oz-warning-text">
-            {policy === 'Auto' ? tr('硬件资源用尽时使用 Flash 软件断点。') : tr('仅支持 HPM XPI Flash。')}
-            {tr('继续运行会擦写 Flash，停机后恢复。请勿断电。')}
+            {policy === 'Auto' && (unavailable || cortexPoints?.generic)
+              ? tr('Auto 仅使用硬件断点。')
+              : unavailable || <>
+                {policy === 'Auto' && tr('硬件资源用尽时使用 Flash 软件断点。')}
+                {cortexPoints?.generic && tr('通用 Flashloader 可能改变时钟和看门狗状态，请确认芯片和 Flash 区域。')}
+                {tr('继续运行会擦写 Flash，暂停时可能保留补丁。请正常断开调试后再断电。')}
+              </>}
           </div>}
           <form
             onSubmit={handleAddBp}

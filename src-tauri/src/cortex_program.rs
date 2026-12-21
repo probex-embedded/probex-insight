@@ -54,7 +54,19 @@ pub struct CortexProgramRequest {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct DebugCore {
+    core_profile: CortexCoreProfile,
+    core: String,
+    processor: Option<String>,
+    ap: u8,
+    has_script: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CortexCatalogDevice {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    debug_cores: Vec<DebugCore>,
     vendor: String,
     family: String,
     name: String,
@@ -75,7 +87,21 @@ pub struct CortexCatalogDevice {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct BoardBinding {
+    name: &'static str,
+    part: &'static str,
+    aliases: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CortexCatalogBank {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug_patch: Option<crate::cortex_patch::DebugBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flashloader: Option<Result<crate::cortex_flash::Generic, String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    boards: Vec<BoardBinding>,
     name: String,
     start: u32,
     size: Option<u32>,
@@ -100,6 +126,31 @@ pub(crate) fn bundled_targets(catalog: &Catalog) -> Vec<CortexCatalogDevice> {
     catalog_devices_response(catalog, "", usize::MAX, None, true)
 }
 
+// Batch 09 qualifies exactly one internal main bank per device. Resolve the
+// work area just as the programmer does before advertising the entire family.
+fn usable_main_flash(catalog: &Catalog, device: &probex_cortex::catalog::Device) -> bool {
+    use probex_cortex::programmer::{default_stack, flash_ownership_matches, Layout};
+    let [bank] = device.banks.as_slice() else {
+        return false;
+    };
+    let Some(ram) = bank.ram else { return false };
+    bank.default
+        && bank.start == 0x0800_0000
+        && bank.setup.is_none()
+        && device.ram_regions.contains(&ram)
+        && flash_ownership_matches(
+            bank.ownership,
+            Some(CortexSecurityState::Disabled),
+            Some(&device.core),
+        )
+        && catalog.loader(bank).is_ok_and(|loader| {
+            loader.flash.start == bank.start
+                && Some(loader.flash.size) == bank.size
+                && device.flash_regions.contains(&loader.flash)
+                && Layout::new(&loader, ram, default_stack(&loader, Some(ram))).is_ok()
+        })
+}
+
 pub(crate) fn catalog_devices_response(
     catalog: &Catalog,
     query: &str,
@@ -108,18 +159,65 @@ pub(crate) fn catalog_devices_response(
     programmable_only: bool,
 ) -> Vec<CortexCatalogDevice> {
     let needle = query.trim().to_ascii_lowercase();
+    // Use the reviewed board bindings for every vendor. Device, programming
+    // core and loader checks below still apply to each individual bank.
+    let mut boards = std::collections::BTreeMap::<_, Vec<_>>::new();
+    if programmable_only && pack_id.is_none() {
+        for board in probex_cortex::development_boards::supported() {
+            boards.entry(board.vendor).or_default().push(board);
+        }
+    }
+    // Index independently of the Flash and search filters. Only advertise
+    // additional APs when their processor identity is unambiguous.
+    let mut cores =
+        std::collections::BTreeMap::<_, std::collections::BTreeMap<_, Option<_>>>::new();
+    // A partial AT32 family can leave closely named boards selectable with
+    // the wrong density. Check the whole family before search and pagination.
+    let mut hidden = std::collections::BTreeSet::new();
+    for d in &catalog.devices {
+        if programmable_only
+            && pack_id.is_none()
+            && d.vendor == "ArteryTek"
+            && !usable_main_flash(catalog, d)
+        {
+            hidden.insert((&d.vendor, &d.family));
+        }
+        if d.core.starts_with("Cortex-M")
+            && (!d.banks.is_empty() || matches!(d.script, Some(Ok(_))))
+        {
+            cores
+                .entry((&d.vendor, &d.name))
+                .or_default()
+                .entry(d.ap)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(d));
+        }
+    }
     catalog
         .devices
         .iter()
         .filter(|device| !programmable_only || !device.banks.is_empty())
+        .filter(|d| !hidden.contains(&(&d.vendor, &d.family)))
         .filter(|device| {
             needle.is_empty()
                 || device.name.to_ascii_lowercase().contains(&needle)
                 || device.family.to_ascii_lowercase().contains(&needle)
                 || device.vendor.to_ascii_lowercase().contains(&needle)
         })
-        .take(limit)
         .map(|device| CortexCatalogDevice {
+            debug_cores: cores
+                .get(&(&device.vendor, &device.name))
+                .into_iter()
+                .flat_map(|group| group.values().flatten())
+                .filter(|d| d.ap != device.ap)
+                .map(|d| DebugCore {
+                    core_profile: core_profile(&d.core),
+                    core: d.core.clone(),
+                    processor: d.processor.clone(),
+                    ap: d.ap,
+                    has_script: d.script.is_some(),
+                })
+                .collect(),
             vendor: device.vendor.clone(),
             family: device.family.clone(),
             name: device.name.clone(),
@@ -133,7 +231,32 @@ pub(crate) fn catalog_devices_response(
             banks: device
                 .banks
                 .iter()
+                .filter(|bank| {
+                    !programmable_only
+                        || (bank.size.is_some_and(|size| size > 0) && catalog.loader(bank).is_ok())
+                })
                 .map(|bank| CortexCatalogBank {
+                    flashloader: pack_id
+                        .is_none()
+                        .then(|| crate::cortex_patch::download_binding(catalog, device, bank)),
+                    debug_patch: if pack_id.is_none() {
+                        crate::cortex_patch::descriptor(catalog, device, bank)
+                    } else {
+                        None
+                    },
+                    boards: boards
+                        .get(device.vendor.as_str())
+                        .into_iter()
+                        .flatten()
+                        .filter(|board| {
+                            board.matches(device) && board.programs_on(device) && board.allows(bank)
+                        })
+                        .map(|board| BoardBinding {
+                            name: board.name,
+                            part: board.part,
+                            aliases: board.aliases,
+                        })
+                        .collect(),
                     name: bank.name.clone(),
                     start: bank.start,
                     size: bank.size,
@@ -166,6 +289,7 @@ pub(crate) fn catalog_devices_response(
                     })
                     .collect(),
                 })
+                .filter(|bank| !programmable_only || !bank.security_states.is_empty())
                 .collect(),
             flash_regions: device
                 .flash_regions
@@ -184,7 +308,15 @@ pub(crate) fn catalog_devices_response(
                 })
                 .collect(),
             has_script: device.script.is_some(),
-            has_dfp_flash: !device.dfp_flash.is_empty(),
+            // flashinfo describes geometry. Only an executable erase/program
+            // sequence also qualifies as a DFP programming method.
+            has_dfp_flash: !device.dfp_flash.is_empty()
+                && device.default_script().is_ok_and(|script| {
+                    script.as_ref().is_some_and(|s| {
+                        s.has("DfpFlashEraseSetup") || s.has("DfpFlashProgramSetup")
+                    }) && probex_cortex::programmer::dfp_flash::check_script(script.as_ref())
+                        .is_ok()
+                }),
             ap: device.ap,
             core_profile: core_profile(&device.core),
             support_level: if pack_id.is_some() {
@@ -194,6 +326,8 @@ pub(crate) fn catalog_devices_response(
             },
             pack_id: pack_id.clone(),
         })
+        .filter(|device| !programmable_only || !device.banks.is_empty())
+        .take(limit)
         .collect()
 }
 
@@ -228,6 +362,37 @@ pub(crate) fn validate_security_state(
             ))
         }
     }
+    Ok(())
+}
+
+pub(crate) fn configure_script_inputs(
+    settings: &mut probex_cortex::programmer::Settings,
+    swd_targetsel: Option<u32>,
+    image_path: Option<PathBuf>,
+    support_path: Option<PathBuf>,
+) -> Result<(), String> {
+    if let Some(targetsel) = swd_targetsel {
+        if !matches!(settings.link, ArmLink::Swd) || targetsel & 1 == 0 || targetsel == u32::MAX {
+            return Err("SWD TARGETSEL must have bit 0 set and cannot be 0xffffffff".into());
+        }
+        settings.dfp_inputs.swd_targets.insert(0, targetsel);
+    }
+    if let Some(path) = image_path {
+        if !path.is_file() {
+            return Err(format!("Firmware image is unavailable: {}", path.display()));
+        }
+        settings.dfp_inputs.image = Some(path);
+    }
+    if let Some(path) = support_path {
+        if !path.is_dir() {
+            return Err(format!(
+                "DFP support directory is unavailable: {}",
+                path.display()
+            ));
+        }
+        settings.dfp_inputs.support = Some(path);
+    }
+
     Ok(())
 }
 
@@ -325,12 +490,12 @@ pub(crate) fn run_program(
         Some("non-secure") => Some(CortexSecurityState::NonSecure),
         _ => None,
     };
-    if let Some(targetsel) = request.swd_targetsel {
-        if targetsel & 1 == 0 || targetsel == u32::MAX {
-            return Err("SWD TARGETSEL must have bit 0 set and cannot be 0xffffffff".into());
-        }
-        settings.dfp_inputs.swd_targets.insert(0, targetsel);
-    }
+    configure_script_inputs(
+        &mut settings,
+        request.swd_targetsel,
+        request.image_path.map(PathBuf::from),
+        request.support_path.map(PathBuf::from),
+    )?;
     if let Some(timeout_ms) = request.query_timeout_ms {
         if !(100..=600_000).contains(&timeout_ms) {
             return Err("DFP query timeout must be between 100 ms and 600000 ms".into());
@@ -343,25 +508,6 @@ pub(crate) fn run_program(
         }
         settings.cpu_hz = cpu_hz;
     }
-    settings.dfp_inputs.device = device.name.clone();
-    if let Some(image) = request.image_path {
-        let path = PathBuf::from(image);
-        if !path.is_file() {
-            return Err(format!("Firmware image is unavailable: {}", path.display()));
-        }
-        settings.dfp_inputs.image = Some(path);
-    }
-    if let Some(support) = request.support_path {
-        let path = PathBuf::from(support);
-        if !path.is_dir() {
-            return Err(format!(
-                "DFP support directory is unavailable: {}",
-                path.display()
-            ));
-        }
-        settings.dfp_inputs.support = Some(path);
-    }
-
     if request.auto_flash && (request.flash_bank.is_some() || request.pack_bank.is_some()) {
         return Err("Choose automatic routing or a single Flash algorithm".into());
     }
@@ -437,6 +583,79 @@ mod tests {
     use super::*;
     use probex_cortex::programmer::ArmLink;
     use std::collections::HashSet;
+
+    #[test]
+    fn incomplete_at32_family_is_hidden_before_search() {
+        let mut catalog = Catalog::bundled();
+        catalog.devices.retain(|d| d.vendor == "ArteryTek");
+        let family = catalog
+            .devices
+            .iter()
+            .find(|d| d.name == "AT32F437ZMT7")
+            .unwrap()
+            .family
+            .clone();
+        let index = catalog
+            .devices
+            .iter()
+            .position(|d| d.family == family && d.name != "AT32F437ZMT7")
+            .unwrap();
+        let original = catalog.devices[index].banks[0].clone();
+        assert_eq!(
+            catalog_devices_response(&catalog, "AT32F437ZMT7", 1, None, true).len(),
+            1
+        );
+        for fault in 0..5 {
+            let mut bank = original.clone();
+            match fault {
+                0 => bank.ram = None,
+                1 => bank.size = Some(1),
+                2 => bank.ownership = probex_cortex::FlashOwnership::Secure,
+                3 => bank.default = false,
+                _ => {
+                    let ram = Range::new(0x2000_0000, 16).unwrap();
+                    catalog.devices[index].ram_regions = vec![ram];
+                    bank.ram = Some(ram);
+                }
+            }
+            catalog.devices[index].banks = vec![bank];
+            assert!(
+                catalog_devices_response(&catalog, "AT32F437ZMT7", 1, None, true).is_empty(),
+                "fault {fault}"
+            );
+        }
+        catalog.devices[index].banks.clear();
+        let visible = bundled_targets(&catalog);
+        assert!(visible.iter().all(|d| d.family != family));
+        assert!(visible.iter().any(|d| d.name == "AT32F421C8T7"));
+    }
+
+    #[test]
+    fn boards_require_a_loadable_matching_bank() {
+        let mut catalog = Catalog::bundled();
+        catalog.devices.retain(|d| d.name == "MIMXRT1062DVL6B");
+        assert_eq!(catalog.devices.len(), 1);
+        let targets = bundled_targets(&catalog);
+        let banks = &targets[0].banks;
+        assert_eq!(banks.len(), 2);
+        for (board, size) in [("MIMXRT1060-EVKB", 8), ("MIMXRT1060-EVKC", 16)] {
+            let bank = banks.iter().find(|b| b.size == Some(size << 20)).unwrap();
+            assert_eq!(bank.boards.len(), 1);
+            assert_eq!(bank.boards[0].name, board);
+        }
+        catalog.devices[0].banks[0].size = None;
+        assert_eq!(bundled_targets(&catalog)[0].banks.len(), 1);
+        catalog.devices[0].banks.clear();
+        assert!(bundled_targets(&catalog).is_empty());
+
+        // A well-formed range alone must not make a broken loader visible.
+        let mut catalog = Catalog::bundled();
+        catalog.devices.retain(|d| d.name == "STM32F103ZE");
+        let bank = &mut catalog.devices[0].banks[0];
+        bank.size = Some(u32::MAX);
+        assert!(catalog.loader(&catalog.devices[0].banks[0]).is_err());
+        assert!(bundled_targets(&catalog).is_empty());
+    }
 
     #[test]
     fn available_automatic_bank_pairs_pass_the_real_planner() {
@@ -551,9 +770,57 @@ mod tests {
     }
 
     #[test]
+    fn flash_breakpoint_coverage() {
+        let targets = bundled_targets(&Catalog::bundled_shared());
+        let mut report = String::from("vendor\tdevice\tcore\tpath\tbank or reason\n");
+        let mut counts = [0; 3];
+        for t in targets {
+            let mut route = 2;
+            let mut detail = String::new();
+            for b in t.banks {
+                match b.flashloader.unwrap() {
+                    Err(_)
+                        if b.debug_patch.is_some()
+                            || crate::debug_mcu::nvmc_device(&t.vendor, &t.name) =>
+                    {
+                        route = 0;
+                        detail = b.name;
+                        break;
+                    }
+                    Ok(g) => {
+                        assert_eq!(g.device, t.name);
+                        assert!(g.size <= b.size.unwrap());
+                        crate::cortex_patch::check_download(&g)
+                            .unwrap_or_else(|e| panic!("{} {e}", t.name));
+                        route = 1;
+                        detail = b.name;
+                    }
+                    Err(reason) if route == 2 => detail = reason,
+                    _ => {}
+                }
+            }
+            assert!(!detail.is_empty());
+            counts[route] += 1;
+            report += &format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                t.vendor,
+                t.name,
+                t.core,
+                ["dedicated", "download", "blocked"][route],
+                detail
+            );
+        }
+        if let Some(path) = std::env::var_os("PROBEX_GENERIC_AUDIT") {
+            std::fs::write(path, report).unwrap();
+        }
+        println!("{counts:?}");
+        assert_eq!(counts, [1110, 6034, 48]);
+    }
+
+    #[test]
     fn every_bundled_target_resolves_and_plans_a_flash_write() {
         let targets = bundled_targets(&Catalog::bundled_shared());
-        assert_eq!(targets.len(), 6814);
+        assert_eq!(targets.len(), 7192);
         let mut seen = HashSet::new();
         let mut failed = Vec::new();
         for target in &targets {
@@ -577,6 +844,28 @@ mod tests {
                 .settings("probe".into(), 1_000_000, ArmLink::Swd, None, None)
                 .unwrap();
             assert_eq!(settings.script.is_some(), target.has_script);
+            for (core, processor, ap, scripted) in std::iter::once((
+                &target.core,
+                &target.processor,
+                target.ap,
+                target.has_script,
+            ))
+            .chain(
+                target
+                    .debug_cores
+                    .iter()
+                    .map(|d| (&d.core, &d.processor, d.ap, d.has_script)),
+            ) {
+                let debug = Profile::bundled_debug(
+                    &target.name,
+                    &target.vendor,
+                    core,
+                    processor.as_deref(),
+                    ap,
+                )
+                .unwrap_or_else(|e| panic!("{} AP{ap}: {e}", target.name));
+                assert_eq!(debug.device().default_script().unwrap().is_some(), scripted);
+            }
             let mut banks = HashSet::new();
             for bank in &target.banks {
                 assert!(banks.insert((&bank.name, bank.start)));

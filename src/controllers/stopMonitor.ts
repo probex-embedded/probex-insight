@@ -106,7 +106,7 @@ function observeSession() {
       if (st.halted) {
         let stop;
         if (hasFlashRun(client)) {
-          try { stop = await finishFlashRun(client); }
+          try { stop = await finishFlashRun(client, false, true); }
           catch (error) {
             if (current()) {
               useDebugStore.getState().setStatus('uncertain');
@@ -169,7 +169,7 @@ function observeSession() {
 
         useDebugStore.setState({
           focusAddress: haltedPc, followPc: true, selectedFrame: null,
-          stopLabel: stop?.software ? 'Flash SW · EBREAK' : capture ? useDebugStore.getState().stopLabel : stopLabel(st.cause, !!matchedBp),
+          stopLabel: stop?.software ? (st.dfsr === undefined ? 'Flash SW · EBREAK' : 'Flash SW · BKPT') : capture ? useDebugStore.getState().stopLabel : stopLabel(st.cause, !!matchedBp),
         });
         clearTemporaryBreakpoints();
 

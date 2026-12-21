@@ -102,6 +102,9 @@ def write_bundle(records, additions):
                 data = src.read(entry)
                 if entry.filename == "devices.json":
                     data = json.dumps(records, ensure_ascii=False, separators=(",", ":")).encode()
+                elif (entry.filename == "licenses/dfp-review/NOTICE.txt" and entry.filename in additions
+                      and hashlib.sha256(data).hexdigest() == "947b641e40bc61913794f31a0bd4d902401553913ae022174be97789c9fdd417"):
+                    data = additions.pop(entry.filename)
                 elif entry.filename in additions and additions.pop(entry.filename) != data:
                     raise ValueError(f"Conflicting asset {entry.filename}")
                 dst.writestr(entry, data)
@@ -136,10 +139,30 @@ def bind_pack(reader, folder, pack, loaders, records, src, additions):
     devices = json.loads(subprocess.check_output([
         reader, path.resolve(), *(Path(f).name for f in loaders),
     ]))
-    targets = {key(r["device"]): r for r in records if r["device"].get("pack_url") == url}
+    urls = {url}
+    if pack["batch"] == "09":
+        urls.add("https://www.arterychip.com/download/PACK/Keil5_AT32MCU_AddOn_V2.5.6.zip")
+    targets = {key(r["device"]): r for r in records if r["device"].get("pack_url") in urls}
     bindings = []
     with ZipFile(path) as archive:
         for device in devices:
+            if pack["batch"] == "09":
+                # Exclude user system data, boot, and external memory loaders.
+                bank, = (b for b in device["banks"] if b["default"] and b["start"] == 0x08000000)
+                loader = bank["loader"].strip()
+                # PDSC 2.2.9 points this 448 KiB part at the 256 KiB FLM.
+                if device["name"] == "AT32F437ZDT7" and loader == "Flash/AT32F437_256.FLM":
+                    loader = "Flash/AT32F437_448.FLM"
+                if (device["vendor"] != "ArteryTek" or device["ap"] != 0
+                        or bank["ram"] not in device["ram_regions"]
+                        or {"start": bank["start"], "size": bank["size"]} not in device["flash_regions"]
+                        or not loader.endswith(f"_{bank['size'] // 1024}.FLM")):
+                    raise ValueError(f"Unexpected internal Flash layout for {key(device)}")
+                # The same RAM is declared at both family and device level.
+                regions = device["ram_regions"]
+                device["ram_regions"] = [r for i, r in enumerate(regions) if r not in regions[:i]]
+                bank.update(loader=loader, name=Path(loader).name)
+                device["banks"] = [bank]
             banks = [b for b in device["banks"] if b["loader"] in loaders]
             if not banks or key(device) not in targets:
                 continue
@@ -178,7 +201,7 @@ def bind_pack(reader, folder, pack, loaders, records, src, additions):
 
 def validate_notice(notice, algorithms):
     # Pin the complete terms, not just the list of algorithm digests.
-    if hashlib.sha256(notice).hexdigest() != "947b641e40bc61913794f31a0bd4d902401553913ae022174be97789c9fdd417":
+    if hashlib.sha256(notice).hexdigest() != "e5c47671c8d983a3ce4a2cb393a7013c29042ec95d439f2a19d378f0974dcbb0":
         raise ValueError("Review the Flash algorithm licenses before changing NOTICE")
     lines = set(notice.splitlines())
     if any("\t".join(row.values()).encode() not in lines for row in algorithms):
@@ -206,7 +229,7 @@ def install_reviewed(folder, batch):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, help="single ST pack or directory of reviewed packs")
-    parser.add_argument("--batch", choices=["05", "06", "07", "08", "all"])
+    parser.add_argument("--batch", choices=["05", "06", "07", "08", "09", "all"])
     args = parser.parse_args()
     if args.batch:
         install_reviewed(args.path, args.batch)

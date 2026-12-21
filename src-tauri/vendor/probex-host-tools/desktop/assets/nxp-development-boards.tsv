@@ -16,7 +16,8 @@ FRDM-KE15Z	MKE15Z256VLL7	MKE1x_P256_2KB_SEC.FLM			https://mcuxpresso.nxp.com/mcu
 FRDM-KE16Z	MKE16Z64VLF4	MKE1x_P64_1KB_SEC.FLM			https://mcuxpresso.nxp.com/mcuxsdk/26.09.00/boards/Kinetis/frdmke16z/releaseNotes/rnindex.html
 FRDM-KE17Z	MKE17Z256VLL7	MKE1x_P256_2KB_SEC.FLM			https://mcuxpresso.nxp.com/mcuxsdk/26.09.00/boards/Kinetis/frdmke17z/releaseNotes/rnindex.html
 FRDM-KE17Z512	MKE17Z512VLL9	MKE1x_P512_2KB_SEC.FLM			https://mcuxpresso.nxp.com/mcuxsdk/26.09.00/boards/Kinetis/frdmke17z512/releaseNotes/rnindex.html
-FRDM-KL27Z	MKL27Z64VLH4	pyOCD	MKL27Z256xxx4		https://www.nxp.com/design/design-center/development-boards-and-designs/general-purpose-mcus/frdm-development-platform-for-kinetis-kl17-and-kl27-mcus:FRDM-KL27Z
+FRDM-KL25Z	MKL25Z128xxx4	pyOCD	MKL25Z128xxx4	MKL25Z128VLK4;Freedom KL25Z	https://www.nxp.com/design/design-center/development-boards-and-designs/general-purpose-mcus/frdm-development-platform-for-kinetis-kl14-kl15-kl24-kl25-mcus%3AFRDM-KL25Z
+FRDM-KL27Z	MKL27Z64VLH4	pyOCD	MKL27Z64VLH4		https://www.nxp.com/design/design-center/development-boards-and-designs/general-purpose-mcus/frdm-development-platform-for-kinetis-kl17-and-kl27-mcus:FRDM-KL27Z
 FRDM-KV11Z	MKV11Z128VLH7	pyOCD	MKV11Z128xxx7		https://github.com/nxp-mcuxpresso/legacy-mcux-sdk-examples/releases
 FRDM-KV31F	MKV31F512VLL12	MK_P512.FLM			https://www.nxp.com/design/design-center/development-boards-and-designs/FRDM-KV31F
 FRDM-KW43	KW43B43ZC7MFT	ProbeX-KW43-MCXW70-FLW.FLM			https://mcuxpresso.nxp.com/mcuxsdk/26.09.00/boards/Wireless/frdmkw43/releaseNotes/rnindex.html

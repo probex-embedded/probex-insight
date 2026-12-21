@@ -2,7 +2,7 @@
 /// <reference lib="webworker" />
 import type { WorkerCommand, WorkerEvent } from './webCortex';
 
-// JSPI suspends the synchronous Rust flash engine at each asynchronous USB
+// JSPI suspends the synchronous Rust engine at each asynchronous USB
 // exchange. Exactly one call is outstanding, including while a query is open.
 const jsp = WebAssembly as typeof WebAssembly & {
   Suspending: new (fn: (...args: number[]) => Promise<number | void>) => CallableFunction;
@@ -15,13 +15,14 @@ let seq = 0;
 const post = (data: WorkerEvent) => self.postMessage(data);
 const decoder = new TextDecoder();
 
+let instance: WebAssembly.Instance | undefined;
+let memory: WebAssembly.Memory;
 async function start(module: WebAssembly.Module, request?: Extract<WorkerCommand, {kind: 'start'}>['request']) {
-  let memory: WebAssembly.Memory;
   const bytes = (p: number, n: number) => new Uint8Array(memory.buffer, p, n);
   const read = (p: number, n: number) => JSON.parse(decoder.decode(bytes(p, n)));
   const suspending = (fn: (...args: number[]) => Promise<number | void>) =>
     request ? new jsp.Suspending(fn) : () => { throw Error('Unexpected call during catalog load'); };
-  const instance = new WebAssembly.Instance(module, { env: {
+  instance ??= new WebAssembly.Instance(module, { env: {
     now_ms: () => performance.now(),
     cancelled: () => Number(cancelled),
     wait_ms: suspending(ms => new Promise<void>(resolve => setTimeout(resolve, Math.ceil(ms)))),
@@ -44,18 +45,18 @@ async function start(module: WebAssembly.Module, request?: Extract<WorkerCommand
     notify(p: number, n: number) {
       const value = read(p, n);
       if (!request) post({kind: 'catalog', devices: value});
-      else if (value.complete) post({kind: 'done', error: value.error});
+      else if (value.complete) post({kind: 'done', error: value.error, value: value.value});
       else post({kind: 'progress', value});
     },
   }});
   const wasm = instance.exports as unknown as {
-    memory: WebAssembly.Memory; reserve_input(n: number): number; program(): void; catalog(): void;
+    memory: WebAssembly.Memory; reserve_input(n: number): number; program(): void; patch(): void; lifecycle(): void; catalog(): void;
   };
   memory = wasm.memory;
   if (!request) return wasm.catalog();
   const input = new TextEncoder().encode(JSON.stringify(request));
   bytes(wasm.reserve_input(input.length), input.length).set(input);
-  await jsp.promising(wasm.program)();
+  await jsp.promising('patch' in request ? wasm.patch : 'action' in request ? wasm.lifecycle : wasm.program)();
 }
 
 self.onmessage = ({data}: MessageEvent<WorkerCommand>) => {

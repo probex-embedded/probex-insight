@@ -181,6 +181,33 @@ impl Profile {
         })
     }
 
+    /// Debug selection includes secondary cores without a Flash loader.
+    #[cfg(feature = "bundled-catalog")]
+    pub fn bundled_debug(
+        part: &str,
+        vendor: &str,
+        core: &str,
+        processor: Option<&str>,
+        ap: u8,
+    ) -> Result<Self, String> {
+        let catalog = Catalog::bundled_shared();
+        let mut matches = catalog.devices.iter().enumerate().filter(|(_, d)| {
+            d.name == part
+                && d.vendor == vendor
+                && d.core == core
+                && d.processor.as_deref() == processor
+                && d.ap == ap
+                && (d.script.is_some() || !d.banks.is_empty())
+        });
+        let (index, _) = matches
+            .next()
+            .ok_or("Unknown built-in Cortex-M debug target")?;
+        if matches.next().is_some() {
+            return Err("Ambiguous built-in Cortex-M debug target".into());
+        }
+        Ok(Self { catalog, index })
+    }
+
     /// Resolve the exact processor selected from the built-in Flash catalog.
     /// Inventory-only aliases can share the same part and AP with a loader.
     #[cfg(feature = "bundled-catalog")]

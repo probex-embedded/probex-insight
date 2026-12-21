@@ -53,9 +53,9 @@ export function classifyArmExceptionReturn(
     // FNC_RETURN is the secure-to-non-secure call return marker. Its stack
     // contract is not the exception frame layout, so report it explicitly and
     // stop rather than scan it as a normal LR.
-    if (value === 0xfefefefd || value === 0xfefefffd) return 'fnc-return';
+    if (value === 0xfefffffe || value === 0xfeffffff || value === 0xfefefefd || value === 0xfefefffd) return 'fnc-return';
     if ((value >>> 24) !== 0xff) return 'not-exception';
-    if (((value & 0xffff_ff82) >>> 0) !== 0xffff_ff80 || (value & 0xc) === 4) return 'unsupported';
+    if (((value & 0xffff_ff82) >>> 0) !== 0xffff_ff80 || (value & 0xc) === 4 || !(value & 0x21)) return 'unsupported';
     if (!(value & 0x20) && (!context.trustZone || !(value & 0x40))) return 'unsupported';
     return ((value >>> 4) & 1) === 1 ? 'basic' : 'extended-fpu';
   }

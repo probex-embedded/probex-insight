@@ -60,6 +60,7 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   public async setVoltagePreset(preset: ProbeXVoltagePreset): Promise<ProbeXElectricalStatus | null> {
+    if (this.scriptTarget) await this.releaseTransport();
     const res = await this.request(
       ProbeXTunnel.Control,
       ProbeXControlOp.ELECTRICAL,
@@ -155,6 +156,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     kind: ProbeXDebugTransportKind,
     clockHz: number
   ): Promise<NonNullable<ProbeXDiscoveredSession['activeTransport']>> {
+    this.assertScriptIdle();
     this.validateLink(kind, clockHz);
     const meta = PROBEX_TRANSPORT_KIND_META[kind];
     if (!this.session?.transports.some((transport) => transport.kind === kind && transport.available)) {
@@ -166,7 +168,10 @@ export class ProbeXSessionClient extends RiscvDebug {
     let generation = 0;
     let idcodeOrDpidr: number;
 
-    if (kind === ProbeXDebugTransportKind.ArmSwd) {
+    const scripted = meta.arch === 'ARM_CORTEX_M' && this.scriptAttach(kind, clockHz, this.activeCoreIndex);
+    if (scripted) {
+      idcodeOrDpidr = await scripted;
+    } else if (kind === ProbeXDebugTransportKind.ArmSwd) {
       const target = targetProfile(this.targetId).cortexEngine?.swdTargetSel;
       if (target !== undefined) {
         const res = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.EXECUTE_DAP_BATCH,
@@ -257,21 +262,31 @@ export class ProbeXSessionClient extends RiscvDebug {
         if (payload.length !== 1 || payload[0] !== Number(asserted))
           throw Error('Unexpected nRST state');
       };
-      let demcr: number | undefined;
       try {
-        let active;
+        let demcr: number | undefined;
         try {
-          await resetPin(true);
-          active = await this.attachTransport(kind, safeClockHz);
-          demcr = await this.armWord(0xe000edfc);
-          await this.armWriteWord(0xe000edfc, demcr | 1);
+          let active;
+          try {
+            await resetPin(true);
+            active = await this.attachTransport(kind, safeClockHz);
+            demcr = await this.armWord(0xe000edfc);
+            await this.armWriteWord(0xe000edfc, demcr | 1);
+          } finally {
+            await resetPin(false);
+          }
+          await this.halt();
+          return active;
         } finally {
-          await resetPin(false);
+          if (demcr !== undefined) await this.armWriteWord(0xe000edfc, demcr);
         }
-        await this.halt();
-        return active;
-      } finally {
-        if (demcr !== undefined) await this.armWriteWord(0xe000edfc, demcr);
+      } catch (error) {
+        if (this.session?.activeTransport) {
+          try { await this.releaseTransport(); }
+          catch (cleanup) {
+            throw this.requireReconnect(new AggregateError([error, cleanup], 'Connect under reset cleanup failed'));
+          }
+        }
+        throw error;
       }
     }
 
@@ -281,6 +296,7 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   public async releaseTransport(): Promise<void> {
+    this.assertScriptIdle();
     if (this.transport instanceof ProbeXTauriUsbTransport) await this.transport.drainTemporaryRuns();
     if (this.session?.streaming) {
       await this.stopPeriodicSampling();
@@ -295,7 +311,8 @@ export class ProbeXSessionClient extends RiscvDebug {
     }
     await this.clearCortexDebugPoints();
     for (const key of this.rvTriggers.keys()) await this.removeRvTrigger(key);
-    await this.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
+    if (this.scriptTarget) await this.scriptDisconnect();
+    else await this.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
     if (this.session) {
       this.session = { ...this.session, activeTransport: null, streaming: false };
       this.callbacks.onSessionUpdate(this.session);
@@ -424,6 +441,7 @@ export class ProbeXSessionClient extends RiscvDebug {
    * or RISC-V Debug Module Hart index (dmcontrol.hartsel).
    */
   public async selectTargetCore(apOrHartIndex: number) {
+    this.assertScriptIdle();
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     const profile = targetProfile(this.targetId);
@@ -439,24 +457,47 @@ export class ProbeXSessionClient extends RiscvDebug {
       if (this.session?.streaming) throw Error('切换内核前请先停止周期采样');
       const previous = this.armAp();
       if (idx !== previous) await this.clearCortexDebugPoints();
-      const engine = this.desktopCortexDebug<Record<string, unknown>>('select_ap', { ap: idx });
-      if (engine) {
+      if (this.scriptTarget) {
+        if (idx === previous) return;
+        if (this.scriptTarget !== this.targetId) throw Error('Cortex-M target changed. Reattach first.');
+        const attach = async (ap: number) => {
+          const result = this.scriptAttach(active.kind, active.clockHz, ap);
+          if (!result) throw Error('Missing Cortex-M script profile');
+          const id = await result;
+          if (id !== active.idcodeOrDpidr) throw Error('Cortex-M debug port changed');
+        };
+        await this.scriptDisconnect();
         try {
-          await engine;
-          await this.desktopCortexDebug('status', { ap: idx });
+          await attach(idx);
         } catch (error) {
           try {
-            await this.desktopCortexDebug('select_ap', { ap: previous });
-            await this.desktopCortexDebug('status', { ap: previous });
+            if (this.scriptTarget) await this.scriptDisconnect();
+            await attach(previous);
           } catch (rollback) {
             throw this.requireReconnect(new AggregateError([error, rollback], 'Core selection rollback failed'));
           }
           throw error;
         }
       } else {
-        const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD,
-          buildArmDpSelectPayload(active.clockHz, idx));
-        checkArmDpWriteReceipt(reply.payload);
+        const engine = this.desktopCortexDebug<Record<string, unknown>>('select_ap', { ap: idx });
+        if (engine) {
+          try {
+            await engine;
+            await this.desktopCortexDebug('status', { ap: idx });
+          } catch (error) {
+            try {
+              await this.desktopCortexDebug('select_ap', { ap: previous });
+              await this.desktopCortexDebug('status', { ap: previous });
+            } catch (rollback) {
+              throw this.requireReconnect(new AggregateError([error, rollback], 'Core selection rollback failed'));
+            }
+            throw error;
+          }
+        } else {
+          const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD,
+            buildArmDpSelectPayload(active.clockHz, idx));
+          checkArmDpWriteReceipt(reply.payload);
+        }
       }
     } else {
       if (this.session?.streaming) throw new Error('切换 hart 前请先停止周期采样');

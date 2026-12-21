@@ -32,6 +32,7 @@ export function inspectSegments(segments: FlashSegment[], chip: string, xpiOverr
     }
     kind = segments.length && segments.every(({ address, data }) =>
       ramPolicy(chip, address, data.byteLength)) ? 'ram' : 'flash';
+    if (kind === 'flash' && !profile.cortexEngine.flashAvailable) throw Error('No Flash algorithm for this debug core');
     const bank = profile.cortexEngine.flashBank;
     const bankEnd = bank?.size ? bank.start + bank.size : 0;
     const auto = profile.cortexEngine.autoBanks;

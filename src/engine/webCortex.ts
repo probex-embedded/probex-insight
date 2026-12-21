@@ -8,18 +8,26 @@ export type WorkerEvent =
   | { kind: 'progress'; value: CortexProgramProgress }
   | { kind: 'query'; question: CortexPendingQuery }
   | { kind: 'exchange'; frame: WireRequest }
-  | { kind: 'done'; error?: string };
+  | { kind: 'done'; error?: string; value?: number };
 export type WorkerCommand =
-  | { kind: 'start'; module: WebAssembly.Module; request?: CortexProgramRequest }
+  | { kind: 'start'; module: WebAssembly.Module; request?: CortexProgramRequest | ScriptRequest }
   | { kind: 'cancel' }
   | { kind: 'reply'; value: Uint8Array | number; id?: number };
+
+export type PatchRequest = { device: string; journal: import('./cortexFlashPoints').Journal; restore: boolean; preflight: boolean };
+export type ScriptRequest =
+  | { action: 'debugPatch'; ap: number; patch: PatchRequest; clockHz: number; jtag: boolean }
+  | { action: 'attach'; target: { vendor: string; deviceName: string; core: string; processor: string | null;
+      ap: number; clockHz: number; link: string; packId?: string; securityState?: string; bypassIrBits?: number; swdTargetSel?: number;
+      supportPath?: string; imagePath?: string } }
+  | { action: 'disconnect' | 'resetHalt' | 'afterHalt' | 'beforeGo' };
 
 let compiled: Promise<WebAssembly.Module> | undefined;
 let active: Worker | undefined;
 
 export function prepareWebCortex(program: boolean) {
   if (program && (typeof Reflect.get(WebAssembly, 'Suspending') !== 'function' || typeof Reflect.get(WebAssembly, 'promising') !== 'function')) {
-    throw Error('Cortex-M Flash requires WebAssembly JSPI. Use a current WebUSB browser or Desktop.');
+    throw Error('Cortex-M scripts and Flash require WebAssembly JSPI. Use a current WebUSB browser or Desktop.');
   }
   return compiled ??= fetch((import.meta.env?.BASE_URL ?? '/') + 'probex-cortex.wasm', { signal: AbortSignal.timeout(30000) })
     .then(async response => {
@@ -44,46 +52,77 @@ export async function webCortex(options?: {
   if (options && active) throw Error('A Cortex-M download is already active');
   const worker = new Worker(new URL('./webCortexWorker.ts', import.meta.url), { type: 'module' });
   if (options) active = worker;
-  let failure: unknown;
   try {
-    return await new Promise<CortexCatalogDevice[]>((resolve, reject) => {
-      worker.onerror = e => reject(Error(e.message || 'Cortex-M worker failed'));
-      worker.onmessageerror = () => reject(Error('Invalid Cortex-M worker response'));
-      const send = (message: WorkerCommand) => worker.postMessage(message);
-      worker.onmessage = async ({ data }: MessageEvent<WorkerEvent>) => {
-        switch (data.kind) {
-          case 'catalog': resolve(data.devices); break;
-          case 'done':
-            if (failure || data.error) reject(failure ?? Error(data.error));
-            else resolve([]);
-            break;
-          case 'progress': options?.progress(data.value); break;
-          case 'query': {
-            const value = await options?.query(data.question).catch(() => null);
-            send({ kind: 'reply', id: data.question.id, value: value ?? -1 });
-            break;
-          }
-          case 'exchange': {
-            try {
-              if (failure || !options) throw failure ?? Error('Unexpected USB exchange');
-              const { status, body } = await options.exchange(data.frame);
-              const value = new Uint8Array(body.length + 1);
-              value[0] = status;
-              value.set(body, 1);
-              send({kind: 'reply', value});
-            } catch (error) {
-              // A lost reply is not evidence that a write can safely be retried.
-              failure = error;
-              send({kind: 'reply', value: new Uint8Array()});
-            }
-            break;
-          }
-        }
-      };
-      send({ kind: 'start', module, request: options?.request });
-    });
+    const result = await runWorker(worker, module, options?.request, options);
+    if (!Array.isArray(result)) throw Error('Unexpected Cortex-M response');
+    return result;
   } finally {
     worker.terminate();
     if (active === worker) active = undefined;
   }
+}
+
+export class WebScript {
+  private worker?: Worker;
+  private cancel?: () => void;
+  async run(request: ScriptRequest, exchange: WebCortexExchange,
+    query?: (q: CortexPendingQuery) => Promise<number | null>): Promise<number> {
+    const cancelled = new Promise<never>((_, reject) => {
+      this.cancel = () => reject(Error('Cortex-M script session closed'));
+    });
+    const module = await Promise.race([prepareWebCortex(true), cancelled]);
+    this.worker ??= new Worker(new URL('./webCortexWorker.ts', import.meta.url), { type: 'module' });
+    const result = await Promise.race([runWorker(this.worker, module, request, { exchange, query }), cancelled]);
+    this.cancel = undefined;
+    if (typeof result !== 'number') throw Error('Missing Cortex-M script response');
+    return result;
+  }
+  close() {
+    this.cancel?.();
+    this.cancel = undefined;
+    this.worker?.terminate();
+    this.worker = undefined;
+  }
+}
+
+function runWorker(worker: Worker, module: WebAssembly.Module, request?: CortexProgramRequest | ScriptRequest,
+  options?: { exchange: WebCortexExchange; progress?: (value: CortexProgramProgress) => void;
+    query?: (question: CortexPendingQuery) => Promise<number | null> }) {
+  let failure: unknown;
+  return new Promise<CortexCatalogDevice[] | number>((resolve, reject) => {
+    worker.onerror = e => reject(Error(e.message || 'Cortex-M worker failed'));
+    worker.onmessageerror = () => reject(Error('Invalid Cortex-M worker response'));
+    const send = (message: WorkerCommand) => worker.postMessage(message);
+    worker.onmessage = async ({ data }: MessageEvent<WorkerEvent>) => {
+      switch (data.kind) {
+        case 'catalog': resolve(data.devices); break;
+        case 'done':
+          if (failure || data.error) reject(failure ?? Error(data.error));
+          else resolve(data.value ?? []);
+          break;
+        case 'progress': options?.progress?.(data.value); break;
+        case 'query': {
+          const value = await options?.query?.(data.question).catch(() => null);
+          send({ kind: 'reply', id: data.question.id, value: value ?? -1 });
+          break;
+        }
+        case 'exchange': {
+          try {
+            if (failure || !options) throw failure ?? Error('Unexpected USB exchange');
+            const { status, body } = await options.exchange(data.frame);
+            const value = new Uint8Array(body.length + 1);
+            value[0] = status;
+            value.set(body, 1);
+            send({kind: 'reply', value});
+          } catch (error) {
+            // A lost reply is not evidence that a write can safely be retried.
+            failure = error;
+            send({kind: 'reply', value: new Uint8Array()});
+          }
+          break;
+        }
+      }
+    };
+    send({ kind: 'start', module, request });
+  });
 }

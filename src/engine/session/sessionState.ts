@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { pollCortexQueries } from '../cortexEngine';
+import { WebScript, type ScriptRequest } from '../webCortex';
+import { BUILTIN_CORTEX, importedCortexTarget } from '../cortexPackRegistry';
 import { memoryProfile } from '../targetRegions';
 import { targetProfile } from '../targetProfile';
 import { rvCapabilities } from '../rvCapabilities';
@@ -14,6 +17,7 @@ import {
   parseNativeDebugCapsResponse,
   PROBEX_PROTOCOL_MAJOR,
   ProbeXControlOp,
+  ProbeXDebugTransportKind,
   ProbeXDebugTransportRecord,
   ProbeXElectricalCaps,
   ProbeXElectricalStatus,
@@ -44,6 +48,79 @@ export abstract class SessionState extends RequestQueue {
   protected abstract supportsPast(): boolean;
 
   protected activeCoreIndex = 0;
+  private readonly webScript = new WebScript();
+  protected scriptTarget?: string;
+  private scriptHalted = false;
+
+  private scriptCommand(request: ScriptRequest) {
+    // A rejected concurrent command must not dismiss the active query or
+    // terminate the worker owned by another attach.
+    this.assertScriptIdle();
+    return this.withScriptWire(async exchange => {
+      if (this.transport instanceof ProbeXTauriUsbTransport) {
+        const sessionId = this.transport.usbSessionId;
+        const native = (globalThis as { __TAURI_INTERNALS__?: import('../probeTypes').TauriInternalsLike }).__TAURI_INTERNALS__;
+        if (!sessionId || !native?.invoke) throw Error('Desktop Cortex-M session unavailable');
+        const stopQueries = pollCortexQueries(this.callbacks.onCortexQuery);
+        try {
+          return await native.invoke<number>('cortex_lifecycle', { sessionId, request });
+        } finally { stopQueries(); }
+      }
+      if (this.transport.linkKind !== 'webusb') throw Error('Cortex-M scripts require USB');
+      return this.webScript.run(request, exchange, this.callbacks.onCortexQuery);
+    }).finally(() => this.callbacks.onCortexQueryEnd?.());
+  }
+
+  protected scriptAttach(kind: ProbeXDebugTransportKind, clockHz: number, ap: number) {
+    const selected = importedCortexTarget(this.targetId);
+    if (!selected) return;
+    const explicitView = selected.securityState === 'secure' || selected.securityState === 'non-secure';
+    if (!explicitView && !selected.device.hasScript && !selected.device.debugCores?.some(d => d.hasScript)) return;
+    const { device, packId, flashBank, swdTargetSel, supportPath, imagePath } = selected;
+    const core = ap === device.ap ? device : device.debugCores?.find(d => d.ap === ap);
+    if (!core) throw Error('No matching Cortex-M script profile for AP' + ap);
+    return this.scriptCommand({ action: 'attach', target: {
+      vendor: device.vendor, deviceName: device.name, core: core.core, processor: core.processor, ap,
+      clockHz, link: kind === ProbeXDebugTransportKind.ArmJtag ? 'jtag' : 'swd',
+      // A Flash view belongs to the selected processor only.
+      securityState: ap === device.ap ? selected.securityState : undefined,
+      bypassIrBits: flashBank?.jtagBypassIrBits, swdTargetSel, supportPath, imagePath,
+      packId: packId === BUILTIN_CORTEX ? undefined : packId,
+    }}).then(id => {
+      this.scriptTarget = selected.id;
+      this.scriptHalted = false;
+      return id;
+    }, error => { this.webScript.close(); throw error; });
+  }
+
+  protected async scriptDisconnect() {
+    this.assertScriptIdle();
+    try {
+      await this.scriptCommand({ action: 'disconnect' });
+    } catch (error) {
+      throw this.requireReconnect(new AggregateError([error], 'Cortex-M disconnect failed: ' + String(error)));
+    } finally {
+      this.scriptTarget = undefined;
+      this.webScript.close();
+    }
+  }
+
+  protected async scriptControl(action: 'beforeGo' | 'afterHalt' | 'resetHalt') {
+    if (this.scriptTarget !== this.targetId) throw Error('Cortex-M target changed. Reattach first.');
+    if (action === 'afterHalt' && this.scriptHalted) return;
+    this.scriptHalted = false;
+    const value = await this.scriptCommand({ action });
+    this.scriptHalted = action !== 'beforeGo';
+    return value;
+  }
+
+  protected async observeArmStop<T extends { halted: boolean }>(stop: T): Promise<T> {
+    if (this.scriptTarget) {
+      if (stop.halted) await this.scriptControl('afterHalt');
+      else this.scriptHalted = false;
+    }
+    return stop;
+  }
   // Compatibility operations, native workbench and GDB use disjoint ranges.
   // The latter two reserve their tokens inside the USB critical section.
   protected operationId = 0;
@@ -134,13 +211,13 @@ export abstract class SessionState extends RequestQueue {
 
   protected programmingLoader = false;
 
-  async programming(active: boolean) {
+  async programming(active: boolean, haltedAccess = false) {
     if (active) await this.readySession();
     if (this.transport instanceof ProbeXTauriUsbTransport) {
       await this.transport.programming(active);
       // The built-in STM32 loader drives the halted core via individual
       // engine commands. Imported DFP programming owns a separate Rust pump.
-      this.programmingLoader = active && !!targetProfile(this.targetId).cortexM;
+      this.programmingLoader = active && (haltedAccess || !!targetProfile(this.targetId).cortexM);
     } else if (this.getLinkKind() === 'webusb' && (!active || targetProfile(this.targetId).cortexEngine?.builtin)) {
       this.setWebProgramming(active);
     }
@@ -178,6 +255,8 @@ export abstract class SessionState extends RequestQueue {
         this.rejectAllPending(new Error(reason || 'Transport disconnected'));
         this.resetPeriodicStream();
         this.forgetCortexPoints();
+        this.scriptTarget = undefined;
+        this.webScript.close();
         this.session = null;
         this.callbacks.onSessionUpdate(null);
         this.callbacks.onDisconnected(reason);
@@ -266,6 +345,8 @@ export abstract class SessionState extends RequestQueue {
     try {
       if (this.session?.activeTransport && !this.session.reconnectRequired) await this.releaseTransport();
     } finally {
+      this.scriptTarget = undefined;
+      this.webScript.close();
       this.rejectAllPending(new Error('Client closed'));
       this.resetPeriodicStream();
       this.session = null;

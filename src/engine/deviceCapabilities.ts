@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { ProbeXDiscoveredSession } from './probexClient';
 import { supportedTarget, supportsTransport } from './platform';
-import { supportsSwo, targetProfile } from './targetProfile';
+import { cortexDebugProfile, cortexGdbRamRanges, supportsSwo, targetProfile } from './targetProfile';
 import { findChipById } from './chipDatabase';
 import hpmCatalog from '../../src-tauri/src/hpm-catalog.json';
 
@@ -34,12 +34,15 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
   const engine = profile.cortexEngine;
   const runControl = cortexM || (engine && attached) ? true : !!rv?.step;
   const legacyCore = findChipById(id)?.core ?? '';
-  const dataWatchpoints = engine?.dataWatchpoints
+  const dataWatchpoints = cortexDebugProfile(id, core)?.dataWatchpoints
     ?? (target?.arch === 'ARM_CORTEX_M' && /Cortex-M0(?:\+|plus)?\b/i.test(legacyCore) ? 'none' : 'full');
   const watchpointSlots = dataWatchpoints === 'none' ? 0 : dataWatchpoints === 'limited' ? 2 : 4;
-  const loader = target ? (profile.loader ?? profile.cortexM?.loader ?? (engine ? 'cortex-engine' : undefined)) : undefined;
+  const cortexFlash = engine?.flashAvailable && core === engine.ap;
+  const loader = target ? (profile.loader ?? profile.cortexM?.loader ?? (cortexFlash ? 'cortex-engine' : undefined)) : undefined;
+  const cortexWrite = !!engine && core === engine.ap && attached && !session?.streaming &&
+    (session?.link === 'tauri-usb' || (engine.builtin && session?.link === 'webusb'));
   const canDownload = engine
-    ? attached && (session?.link === 'tauri-usb' || (engine.builtin && session?.link === 'webusb')) && core === engine.ap && !session?.streaming
+    ? !!cortexFlash && cortexWrite
     : cortexM
     ? !!profile.cortexM?.loader && core === 0 && !session?.streaming
     : !!target &&
@@ -55,6 +58,7 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     attached,
     loader,
     canDownload,
+    canLoadRam: engine ? cortexWrite && cortexGdbRamRanges(profile, core).length > 0 : canDownload,
     runControl,
     dataWatchpoints,
     watchpointSlots,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Cortex-M catalog, image, and flash programming engine.
 
+pub mod debug_mcu;
 pub mod image;
 pub mod programmer;
 pub mod types;

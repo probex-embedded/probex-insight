@@ -22,8 +22,16 @@ use super::{
     Range,
 };
 
+#[cfg(feature = "bundled-catalog")]
+#[path = "debug_target.rs"]
+mod debug_target;
+#[cfg(feature = "bundled-catalog")]
+pub use debug_target::{fingerprint as debug_fingerprint, DebugTarget};
 #[path = "batch.rs"]
 pub mod batch;
+#[cfg(feature = "bundled-catalog")]
+#[path = "debug_patch.rs"]
+mod debug_patch;
 #[path = "dfp_flash.rs"]
 pub mod dfp_flash;
 #[path = "dfp_runtime.rs"]
@@ -210,7 +218,9 @@ impl ArmLink {
     }
 }
 
-struct Layout {
+/// Resolved RAM footprint and call addresses, also used for offline FLM analysis.
+#[derive(serde::Serialize)]
+pub struct Layout {
     ram: Range,
     code: u32,
     buffer: u32,
@@ -218,7 +228,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(loader: &Loader, ram: Range, stack_bytes: u32) -> Result<Self, String> {
+    pub fn new(loader: &Loader, ram: Range, stack_bytes: u32) -> Result<Self, String> {
         loader.validate()?;
         Range::new(ram.start, ram.size)?;
         if let Some(pinned) = loader.pinned {
@@ -1054,6 +1064,9 @@ impl<'a> Arm<'a> {
         self.hook(script, "InitEMU", globals, report)?;
         self.hook(script, "ConfigTargetSettings", globals, report)?;
         let dpidr = if custom_setup {
+            // DebugPortSetup may drive the link directly, without connect().
+            // Even a failed setup must release the physical transport.
+            self.swj_used = true;
             self.dfp_ports.setup = true;
             let setup = self.hook(script, "DfpDebugPortSetup", globals, report);
             self.dfp_ports.setup = false;
@@ -1432,6 +1445,10 @@ impl<'a> Arm<'a> {
     }
 
     fn reset(&mut self, op: ArmNresetOp) -> Result<bool, String> {
+        if op == ArmNresetOp::Assert {
+            // The pin may be low even if the receipt is lost.
+            self.reset_asserted = true;
+        }
         let asserted = self.wire.arm_nreset(op).map_err(error)?;
         self.reset_asserted = asserted;
         Ok(asserted)
@@ -1743,6 +1760,18 @@ impl<'a> Arm<'a> {
 
     /// Map the selected security state onto the AP's transaction view.
     /// The original CSW is restored when the session disconnects or on failure.
+    /// Validate the requested debug domain on entry and after a reset.
+    /// Reset can invalidate CSW without changing the selected AP. Preserve
+    /// the original CSW for disconnect but never trust a cached selection.
+    pub fn configure_debug_view(
+        &mut self,
+        state: Option<CortexSecurityState>,
+    ) -> Result<(), String> {
+        self.check_debug_authentication(state)?;
+        self.ap_view_applied = None;
+        self.apply_security_view(state)
+    }
+
     fn apply_security_view(&mut self, state: Option<CortexSecurityState>) -> Result<(), String> {
         let Some(view) = state.and_then(CortexSecurityState::security_view) else {
             return Ok(());
@@ -1751,11 +1780,11 @@ impl<'a> Arm<'a> {
         if self.ap_view_applied == Some((port, view)) && self.ap_view_saved.is_some() {
             return Ok(());
         }
-        let original = if let Some((saved_port, csw)) = self.ap_view_saved {
+        let (original, current) = if let Some((saved_port, csw)) = self.ap_view_saved {
             if saved_port != port {
                 return Err("Cannot switch AP ports while a security view is active".into());
             }
-            csw
+            (csw, self.ap_register(port, AP_CSW, ADIV6_AP_CSW, None)?)
         } else {
             let idr = self
                 .ap_register(port, AP_IDR, ADIV6_AP_IDR, None)
@@ -1771,13 +1800,13 @@ impl<'a> Arm<'a> {
                 })?;
             self.ap_view_saved = Some((port, csw));
             self.ap_view_control = Some(control);
-            csw
+            (csw, csw)
         };
         let control = self
             .ap_view_control
             .ok_or("AP security view mapping is unavailable")?;
-        let desired = control.select(original, view);
-        if desired != original {
+        let desired = control.select(current, view);
+        if desired != current {
             if let Err(error) = self.ap_register(port, AP_CSW, ADIV6_AP_CSW, Some(desired)) {
                 let restore = self.ap_register(port, AP_CSW, ADIV6_AP_CSW, Some(original));
                 self.ap_view_saved = None;
@@ -1865,6 +1894,18 @@ impl<'a> Arm<'a> {
         args: [u32; 3],
         ms: u32,
     ) -> Result<u32, String> {
+        self.call_entry(loader, layout, entry, args, ms, None)
+    }
+
+    fn call_entry(
+        &mut self,
+        loader: &Loader,
+        layout: &Layout,
+        entry: u32,
+        args: [u32; 3],
+        ms: u32,
+        reset: Option<&std::cell::Cell<bool>>,
+    ) -> Result<u32, String> {
         let code = layout.code + 4;
         self.write(DFSR, &0x1fu32.to_le_bytes())?;
         self.regs(&[
@@ -1883,13 +1924,32 @@ impl<'a> Arm<'a> {
             Reg::Write(16, 0x0100_0000),
             Reg::Write(15, code + entry),
         ])?;
-        self.wire
+        #[cfg(feature = "bundled-catalog")]
+        if let Some(flag) = reset {
+            if !self.patch_halt(flag)? {
+                return Err("Lost halt before debug FLM resume".into());
+            }
+        }
+        let resumed = self
+            .wire
             .arm_core_resume(self.clock, self.ap)
             .map_err(error)?;
         let until = Instant::now() + Duration::from_millis(u64::from(ms.clamp(50, 120_000)));
+        if let Some(flag) = reset.filter(|_| resumed.reset_sticky) {
+            flag.set(true);
+            return Err("Reset on debug FLM resume".into());
+        }
         loop {
             let dhcsr = self.word(DHCSR)?;
+            if let Some(flag) = reset.filter(|_| dhcsr & (1 << 25) != 0) {
+                flag.set(true);
+                return Err("Reset during debug FLM call".into());
+            }
             if dhcsr & (1 << 19) != 0 {
+                if reset.is_some() {
+                    // Recovery owns the halt receipt, including its reset flag.
+                    return Err("Lockup during debug FLM".into());
+                }
                 let context = self
                     .halt()
                     .and_then(|()| self.regs(&[Reg::Read(15), Reg::Read(16), Reg::Read(17)]));
@@ -2093,7 +2153,7 @@ impl<'a> Arm<'a> {
         combine(result, restore, "Restoring FLM work RAM and core registers")
     }
 
-    fn upload_loader(&mut self, loader: &Loader, layout: &Layout) -> Result<(), String> {
+    fn upload_loader(&mut self, loader: &Loader, layout: &Layout) -> Result<Vec<u8>, String> {
         let mut code = if let Some(pinned) = loader.pinned {
             pinned.header.to_vec()
         } else if loader.fixed.is_some() {
@@ -2102,7 +2162,8 @@ impl<'a> Arm<'a> {
             vec![0, 0xbe, 0xfd, 0xe7]
         };
         code.extend_from_slice(&loader.code);
-        self.write(layout.code, &code)
+        self.write(layout.code, &code)?;
+        Ok(code)
     }
 
     fn run_loader(
@@ -2572,6 +2633,10 @@ impl<'a> Arm<'a> {
             .arm_core_resume(self.clock, self.ap)
             .map(|_| ())
             .map_err(error)
+    }
+
+    pub fn active_ap(&self) -> u8 {
+        self.ap
     }
 
     /// Select a CoreSight AP for subsequent engine-native operations.
