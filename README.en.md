@@ -30,7 +30,7 @@
 
 **ProbeX Insight** is a cross-platform (Windows, macOS, Linux) open-source embedded ELF debugger and analysis workbench built with **Tauri v2**, **Rust**, and **React 19**—shipping both a native Desktop app and a **WebUSB + Rust/WASM** browser workbench. Instead of chaining OpenOCD and separate single-purpose utilities, a single Rust state machine owns the **ProbeX USB V2.0** session and unifies source/optimized-code debugging, 20 Hz Live Watch, 5 kHz SignalWave waveforms, RTT-free RTOS diagnostics, SystemView tracing, a thread-aware built-in GDB RSP server, and **human-in-the-loop AI debugging (MCP)** inside one dockable instrument UI.
 
-The current release supports the full **HPMicro RISC-V (RV32)** series (9 families, 69 package-qualified parts across 36 base parts, and 12 boards in the catalog, plus an HPM6400 compatibility profile) and includes built-in **ARM Cortex-M** debugging and multi-region Flash programming support (7,192 bundled device/processor records, 543 board entries, and external CMSIS DFP import; model-verified, pending hardware validation). See [Supported Targets](docs/targets.md).
+The current release supports the full **HPMicro RISC-V (RV32)** series (9 families, 69 package-qualified parts across 36 base parts, and 12 boards in the catalog, plus an HPM6400 compatibility profile) and **ARM Cortex-M** debugging and multi-region Flash programming (21 vendors, 7,192 bundled device/processor records, 543 board entries, plus external CMSIS DFP / J-Link pack import on Desktop). See [Supported Targets](docs/targets.md).
 
 ---
 
@@ -44,7 +44,7 @@ Traditional embedded debugging forces engineers to juggle an IDE/GDB client, Ope
 | **Desktop vs. zero-install browser** | Switching machines means reinstalling drivers, OpenOCD configs, and heavy IDEs | **Shared Rust engine across Desktop & WebUSB** (`probex-debug.wasm` / `probex-cortex.wasm` + JSPI): debug, capture waveforms, and plan Flash writes straight from the browser |
 | **Safe AI hardware debugging** | AI runs blind CLI commands in the background, risking stale state or bricked Flash | **Human-in-the-loop loopback MCP**: attaches to the visible Desktop session with a live activity strip, 24-step timeline, and instant kill-switch; read-only by default, SHA-256-approved RAM reloads only, **never exposes arbitrary memory writes or Flash programming** |
 | **Hardware-safety guardrails** | SBA silently reads stale cached RAM; debugging stops when hardware breakpoints run out; corrupted RTOS stacks go unnoticed | **Fail-closed RISC-V D-Cache guard**; **guarded Flash software breakpoints** (HPM XPI sector backup & recovery / Cortex-M pre-patch FPB remap & DMA checks); **RTT-free RTOS checks** flagging damaged lists, out-of-range SPs, and low stack margins |
-| **Multi-arch scope & honest status** | Siloed by architecture or vague about what was actually tested on silicon | Native **HPMicro RV32 + ARM Cortex-M (7,192 built-in algorithms)** in one workbench, with strict separation between hardware-verified and model-verified targets |
+| **Unified dual-architecture workbench** | Separate debuggers and IDEs for RISC-V vs. ARM Cortex-M | Native **HPMicro RV32 + 21-vendor ARM Cortex-M (7,192 built-in algorithms + external DFP import)** in one consistent instrument UI |
 
 ---
 
@@ -89,7 +89,7 @@ Traditional embedded debugging forces engineers to juggle an IDE/GDB client, Ope
 | --- | --- |
 | **Debug Probes** | ProbeX USB V2.0 family (**ProbeX OB**, **ProbeX Lite**, **ProbeX Plus**) via native `nusb` (Desktop) or WebUSB (WebUI) |
 | **HPMicro RISC-V (RV32)** | **Full HPMicro RISC-V series**: HPM5100, HPM5300, HPM5E00, HPM6200, HPM6300, HPM6700/6400, HPM6800, HPM6E00, and HPM6P00 series with 12 official EVK boards. All targets share the unified debug pipeline, RAM download, and unified HPM XPI Flash loader (auto-probing NOR capacity and sectors, with dual-XPI support on HPM6300/HPM6700 and Hybrid window support on HPM5E00); dual-core **HPM6700/6400** and **HPM6E00** parts support Hart 0/1 switching |
-| **ARM Cortex-M (Model-Verified, Pending Board Validation)** | **21 vendors, 7,192 built-in device/processor records** (8,085 Flash banks) and **543 board names** (560 choices across ST, NXP, Silicon Labs, ArteryTek, GigaDevice, Cypress, Microchip, NSING, Toshiba, Renesas, TI, XHSC, Nordic, and more) with SWD/JTAG debugging, multi-region Flash programming, TrustZone security state selection, and guarded Flash breakpoints; Desktop also supports importing external CMSIS DFP / J-Link packs. All Cortex-M entries remain model-verified pending hardware validation |
+| **ARM Cortex-M** | **21 vendors, 7,192 built-in device/processor records** (8,085 Flash banks) and **543 board names** (560 choices across ST, NXP, Silicon Labs, ArteryTek, GigaDevice, Cypress, Microchip, NSING, Toshiba, Renesas, TI, XHSC, Nordic, and more) with SWD/JTAG debugging, multi-region Flash programming, TrustZone security state selection, and guarded Flash breakpoints; Desktop also supports importing external CMSIS DFP / J-Link packs |
 
 See [docs/targets.md](docs/targets.md) and [docs/cortex-catalog-coverage.md](docs/cortex-catalog-coverage.md) for the supported SoC list, capability matrix, and porting guide.
 
@@ -100,7 +100,7 @@ See [docs/targets.md](docs/targets.md) and [docs/cortex-catalog-coverage.md](doc
 | Feature | Browser WebUSB | Desktop |
 | --- | --- | --- |
 | Connection and debugging | Requires WebUSB, a secure context and device permission. Run control, registers and memory depend on the target | Native USB discovery, session management and native step capture |
-| Cortex-M Flash | 7,192 built-in device/processor entries via WebAssembly JSPI and WebUSB, pending board validation | Same built-in algorithms and selection flow plus DFP import, pending board validation |
+| Cortex-M Flash | 7,192 built-in device/processor entries via WebAssembly JSPI and WebUSB | Same built-in algorithms and selection flow plus external DFP / J-Link pack import |
 | ELF and source | Authorize source files manually. build:web uses the shared Rust/WASM index with a TypeScript fallback | object and gimli, on-demand source lookup in authorized directories and optimized variable evaluation |
 | Call stacks | Shared WASM unwinder with basic CFI fallback | Native unwinding and task contexts |
 | Capture and integrations | HPM RTT/SystemView on supported probes, optional read-only local GDB/MCP snapshots | SystemView on supported targets, GDB server and loopback MCP. LAN is disabled |

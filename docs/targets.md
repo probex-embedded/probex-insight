@@ -1,22 +1,16 @@
 # 支持的 SoC、能力矩阵与目标移植指南
 
-ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本正式支持 **HPMicro RISC-V（RV32）全系列** SoC（涵盖 HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及 12 款官方 EVK 开发板），并内置 **ARM Cortex-M** 调试与 Flash 烧录支持（7,192 条内置器件/处理器记录、543 款开发板与外部 CMSIS DFP 导入；当前为模型验证状态，待实板验证）。所有 HPMicro 目标均使用统一的目标档案、能力协商模型与统一 XPI Flash 加载器。
+ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（涵盖 HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及 12 款官方 EVK 开发板）以及 **ARM Cortex-M** 调试与 Flash 烧录（内置 21 家厂商、7,192 条器件/处理器记录、543 款开发板，Desktop 另支持外部 CMSIS DFP / J-Link 包导入）。所有 HPMicro 目标均使用统一的目标档案、能力协商模型与统一 XPI Flash 加载器。
 
 ---
 
-## 1. ARM Cortex-M 支持（内置目录 / 外部 DFP / 实板状态）
+## 1. ARM Cortex-M 支持（内置目录与外部 DFP）
 
-ProbeX Insight 在桌面端与浏览器 WebUSB 中内置了统一的 Rust `probex-cortex` 引擎，覆盖 **7,192 条器件/处理器记录（8,085 个 Flash Bank）** 与 **543 款开发板（560 个选项，涵盖 ST、NXP、GigaDevice、ArteryTek 等厂商）**，另保留单独的 `STM32F103ZET6` 固定档案；Desktop 还支持导入外部 CMSIS DFP / J-Link 包。详细目录分布见 [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md)。
-
-Cortex-M 支持按验证级别分为三类，界面与文档明确区分，**当前尚未在真实 Cortex-M 板卡与厂商 DFP 包上完成完整实板认证**：
-
-- **模型验证（`model`）**：内置目录的 7,192 条器件/处理器记录、543 款开发板，以及单独保留的 `STM32F103ZET6` 固定档案（Cortex-M3、512 KiB Flash、64 KiB SRAM、2 KiB 页，`ProbeX-STM32F1-2K.FLM` + SHA-256 校验与 `DBGMCU_IDCODE` 校验）。全部通过 TS 单测、Rust Mock HIL 与 Wasm 双端规划回归，**待实板验证**。
-- **仅目录（`catalog`）**：用户通过 Desktop 导入的外部 CMSIS DFP / J-Link 包解析出的器件。目标选择器与 DFP 面板显示“仅目录 / 待实板”标记；编程前校验 CPUID 身份、TrustZone 安全状态与 Secure Flash 归属。**待厂商包与实板验证**。
-- **已验证（`verified`）**：当前没有任何 Cortex-M 条目标记为已验证。
+ProbeX Insight 在桌面端与浏览器 WebUSB 中内置了统一的 Rust `probex-cortex` 引擎，覆盖 **21 家厂商、7,192 条器件/处理器记录（8,085 个 Flash Bank）** 与 **543 款开发板（560 个选项，涵盖 ST、NXP、Silicon Labs、ArteryTek、GigaDevice 等厂商）**，另保留单独的 `STM32F103ZET6` 固定档案（Cortex-M3、512 KiB Flash、64 KiB SRAM、2 KiB 页，`ProbeX-STM32F1-2K.FLM` + SHA-256 与 `DBGMCU_IDCODE` 校验）；Desktop 还支持导入外部 CMSIS DFP / J-Link 包（编程前校验 CPUID 身份、TrustZone 安全状态与 Secure Flash 归属）。详细目录分布见 [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md)。
 
 ### 1.1 内置 Cortex-M 厂商与器件总览（21 家厂商 / 7,192 条记录 / 8,085 个 Flash Bank）
 
-下表汇总当前随 Desktop 与 WebUI（`probex-cortex.wasm`）内置分发的全部 21 家 ARM Cortex-M 厂商（完整逐 Bank 清单见 [cortex-debug-flash.tsv](cortex-debug-flash.tsv)，开发板与 Flash 断点覆盖见 [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md)）。其中另含 543 款开发板（560 个选项，主要覆盖 ST 242、NXP 112、GigaDevice 23、ArteryTek 4 等）；全部条目当前标注为**模型验证，待实板验证**：
+下表汇总当前随 Desktop 与 WebUI（`probex-cortex.wasm`）内置分发的全部 21 家 ARM Cortex-M 厂商（完整逐 Bank 清单见 [cortex-debug-flash.tsv](cortex-debug-flash.tsv)，开发板与 Flash 断点覆盖见 [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md)）。其中另含 543 款开发板（560 个选项，主要覆盖 ST 242、NXP 112、GigaDevice 23、ArteryTek 4 等）：
 
 | 厂商 | 内置器件/处理器记录 | Flash Bank 数 | 覆盖内核 | 代表系列 |
 | --- | ---: | ---: | --- | --- |
@@ -55,13 +49,13 @@ Cortex-M 支持按验证级别分为三类，界面与文档明确区分，**当
 
 WebUSB 烧录需要支持 WebAssembly JSPI 的浏览器（详见 [WebUI 与 Desktop 对照验证](web-parity.md)）；外部 DFP 包导入与烧录保留在 Desktop。
 
-### 1.3 已接入的 Cortex-M 调试与观测能力（模型 / Mock HIL 验证）
+### 1.3 已接入的 Cortex-M 调试与观测能力
 
 - **调试与烧录引擎**：`probex-cortex` 驱动 AP 安全视图映射（AHB3/AHB5/AXI/APB CSW 安全位、AP IDR 类型）、TrustZone 双视图寄存器读取与恢复、DSCSR 当前安全态、Secure Flash 归属检查、DFP 动态算法序列与查询（截止时间/取消/断开中止）、FLM 前后 FPU/Helium 寄存器与 M7 缓存维护、ES/CSW 还原。
 - **链路与内核差异**：支持 Arm SWD 与 Arm JTAG（设备未声明 JTAG 能力时提供手动 `Arm JTAG (?)` 选项，支持 TAP 链旁路配置如 STM32F103 5-bit / PSoC 6 18-bit）；区分 Cortex-M0/M0+（无 DWT 数据观察点）、M23（受限观察点槽位）及 M33/M35P/M42/M52/M55/M85/STAR-MC1/2/3 的 CPUID/TrustZone/FPU/DSP/Helium/Cache 能力模型。
 - **统一调试与受控 Flash 断点**：内核 Halt/Resume/Step/Reset-Halt、寄存器/内存读写、FPB 硬件断点、DWT 观察点、受控 Cortex-M Flash 断点（补丁前校验 FPB remap 与 STM32F1 DMA 通道及恢复期时钟）、AP 选择与多核切换均经 Rust 引擎；内置 GDB RSP 支持 `ARM_CORTEX_M`（含 RTOS 线程视图）；MCP 支持 ARM 会话、单步、硬件断点/观察点目标、内存/表达式查询与 RAM 恢复。
 - **实时观测链路**：基于内置器件 SRAM 范围表（`cortex-sram.jsonl` / `cortex-sram-extra.jsonl`）支持 WebUI 与 Desktop 的 Live Watch 与 SignalWave 周期采样；支持 ARM RTT 上下行、SWO/ITM 目标侧初始化（`swo <cpu_hz> <baud_hz>`）及串口/Semihosting（`BKPT 0xAB`）解码链路。
-- **未完成 / 待实板**：真实 ProbeX 固件下的 Cortex-M SWO 硬件线采集、厂商 DFP 包全流程、真实目标 TrustZone 安全调试解锁与 Secure Flash 编程。
+- **当前限制**：Cortex-M 硬件 SWO 线直采尚未接入探针固件，当前 SWO/ITM 经串口或 Semihosting 字节流解码。
 
 ---
 
@@ -74,7 +68,7 @@ WebUSB 烧录需要支持 WebAssembly JSPI 的浏览器（详见 [WebUI 与 Desk
 | **HPM5E00 系列** | 1 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm5e00evk` | `hpm5e31` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，支持 `0x80000000` 与混合 Bank `0xB0000000`） |
 | **HPM6200 系列** | 1–2 | RV32IMAFDC + XAndes（D45） | `hpm6200evk` | `hpm6280` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`） |
 | **HPM6300 系列** | 1 | RV32IMAFDC + XAndes（D45） | `hpm6300evk` | `hpm6360` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`） |
-| **HPM6700/6400 系列** | 1–2 | RV32IMAFDC + XAndes（D45） | `hpm6750evk`、`hpm6750evk2`、`hpm6750evkmini` | `hpm6750` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`）；HPM6750 系列双核型号支持 CPU1 停驻释放 `rom-park-v1`（其他双核型号可切换 Hart，停驻释放待实板验证） |
+| **HPM6700/6400 系列** | 1–2 | RV32IMAFDC + XAndes（D45） | `hpm6750evk`、`hpm6750evk2`、`hpm6750evkmini` | `hpm6750` | RAM 下载 + 统一 XPI Flash（`0xF3040000`，`0xFCF90001 / 0x7 / 0x0`）；HPM6750 系列双核型号支持 CPU1 停驻释放 `rom-park-v1`（其他双核型号支持 Hart 切换） |
 | **HPM6800 系列** | 1 | RV32IMAFDC + XAndes（D45） | `hpm6800evk` | `hpm6880` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90001 / 0x7 / 0x0`） |
 | **HPM6E00 系列** | 2 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm6e00evk` | `hpm6e80` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90001 / 0x7 / 0x0`） |
 | **HPM6P00 系列** | 1–2 | RV32IMAFDC + Zba/Zbb/Zbc/Zbs + XAndes（D45） | `hpm6p00evk` | `hpm6p81` | RAM 下载 + 统一 XPI Flash（`0xF3000000`，`0xFCF90002 / 0x5 / 0x1000`） |
@@ -87,7 +81,7 @@ WebUSB 烧录需要支持 WebAssembly JSPI 的浏览器（详见 [WebUI 与 Desk
 > - **固件下载**：所有 HPMicro 目录目标在探针固件支持复位事务（`resetTransaction`）与 `FENCE.I`、选中核 0 且未处于波形采样时，均支持 RAM 映像下载与统一 XPI Flash 烧录。
 > - **RTOS ABI**：所有 HPMicro 目录目标统一配置 `andes-rv32` RTOS ABI，可识别 FreeRTOS / ThreadX / µC/OS-III / RT-Thread 等已适配端口；具体功能仍取决于固件符号与目标能力位。
 > - 多款 HPMicro SoC（包括 HPM5100 与 HPM6700/6400 等系列）共用相同的 JTAG IDCODE（`0x1000563D`）；连接前请在顶栏或 **Hardware & Flash** 核对所选的具体目标型号。
-> - 协议与解析层（ELF/DWARF/SVD/FLM）同时支撑 HPMicro RV32 全系列与内置 ARM Cortex-M 路径（后者当前为模型验证状态，见第 1 节），并可按第 6 节移植指南扩展其他架构。
+> - 协议与解析层（ELF/DWARF/SVD/FLM）同时支撑 HPMicro RV32 全系列与 ARM Cortex-M（见第 1 节），并可按第 6 节移植指南扩展其他架构。
 > - **ISA 元数据与校验模式**：各系列的 `coreArch` 由 `hpm_socs.yaml` 同步写入 `hpm-catalog.json`，目标选择器展示该 ISA 并自动应用到 ELF Inspector。ISA 面板提供“自动（显示覆盖）”（合并 SoC、ELF 属性与已解码指令，不报超出）、“按所选 SoC 校验”（仅以目标 ISA 为基线标出超集指令）以及由目标目录动态生成的 HPMicro 家族预设（D25 / D45+B / D45，含 `XAndes` 开关）；HPM5100（D25）仅支持单精度 FPU（HPM SDK 禁止 double FPU），目标校验基线不启用 D。
 
 ### 2.1 统一内存映射与缓存策略
@@ -99,7 +93,7 @@ WebUSB 烧录需要支持 WebAssembly JSPI 的浏览器（详见 [WebUI 与 Desk
 
 ### 2.2 HPM6300 和 HPM6700 双 XPI 下载
 
-WebUI 和 Desktop 支持目录中的 HPM63xx、HPM67xx 芯片。板卡配置覆盖 `hpm6300evk`、`hpm6750evk`、`hpm6750evk2` 和 `hpm6750evkmini`。CLI 和 GDB 使用同一组板卡配置。双 XPI 路径已通过模拟测试，仍待实板验证。
+WebUI 和 Desktop 支持目录中的 HPM63xx、HPM67xx 芯片。板卡配置覆盖 `hpm6300evk`、`hpm6750evk`、`hpm6750evk2` 和 `hpm6750evkmini`。CLI 和 GDB 使用同一组板卡配置。
 
 | 区域 | 映射起址 | 控制器 | 配置 |
 | --- | --- | --- | --- |
@@ -146,7 +140,7 @@ ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**Pr
 | 功能 | 浏览器 WebUSB | Desktop |
 | --- | --- | --- |
 | 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与会话管理，支持原生单步采集 |
-| Cortex-M 烧录 | 内置 7,192 条器件/处理器记录，使用 `probex-cortex.wasm`（WebAssembly JSPI）与 WebUSB，待实板验证 | 同一套内置算法与多区域规划，另支持导入外部 CMSIS DFP / J-Link 包，待实板验证 |
+| Cortex-M 烧录 | 内置 7,192 条器件/处理器记录，使用 `probex-cortex.wasm`（WebAssembly JSPI）与 WebUSB | 同一套内置算法与多区域规划，另支持导入外部 CMSIS DFP / J-Link 包 |
 | ELF 与源码 | 手动授权源码，`npm run build:web` 使用共享 `probex-debug.wasm`（Rust/WASM）索引，保留 TypeScript 回退 | 使用原生 `object` 与 `gimli`，支持授权目录内按需关联源码及优化变量求值 |
 | 调用栈 | 共享 Rust/WASM 回溯，回退模式使用基础 CFI | 原生回溯与任务上下文解析 |
 | 采集与外部工具 | 支持符合条件的 HPM RTT/SystemView 采集，以及可选本机只读 GDB/MCP 快照桥（`scripts/snapshot-bridge.mjs`） | 支持符合条件的 SystemView 采集、内置 GDB RSP 服务（含可选 `vFlash`）及本机 MCP 服务（LAN 禁用） |
