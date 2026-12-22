@@ -116,7 +116,9 @@ Select the target manually in both environments. Features depend on the target p
 Download installers from **GitHub Releases** or trigger **Actions → Release ProbeX Insight Desktop**:
 - **Windows**: `.exe` (NSIS) / `.msi`
 - **macOS**: Universal `.dmg` (Apple Silicon & Intel)
-- **Linux**: `.deb` / `.AppImage`
+- **Linux**: `.deb` / `.AppImage` / `.rpm`
+
+Starting with v0.3.0, signed desktop releases check GitHub for stable updates on startup and every six hours. Click the app icon to check manually or the new version badge to download. After verification, save your work, stop GDB and disconnect the probe before choosing **Install and restart**. Closing the app discards the download. Users on older builds must install an updater-enabled release manually once. [Release setup](docs/desktop-updates.md)
 
 > **Linux USB Permissions (first-time setup)**:
 > ```bash

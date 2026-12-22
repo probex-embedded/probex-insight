@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { version } from '../../src-tauri/tauri.conf.json';
+import { useDesktopUpdates } from './DesktopUpdates';
 import { McpSettings } from './Mcp';
 import {
     ChevronDown,
@@ -52,6 +54,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const isCompact = density === 'compact';
   const isTauriDesktop = hostEnvironment === 'tauri';
+  const { updateVersion, updateControls } = useDesktopUpdates(isTauriDesktop);
   const runtimeLabel = isTauriDesktop ? 'Desktop' : 'WebUI';
   const runtimeTitle = isTauriDesktop
     ? tr("ProbeX Insight Desktop (Tauri v2 原生桌面运行时)")
@@ -89,7 +92,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <TextButton
           type="button"
           onClick={() => setAboutOpen(true)}
-          title={tr("关于 ProbeX Insight v2.0.0")}
+          title={tr("关于 ProbeX Insight")}
           className="inline-flex items-center justify-center rounded-md focus:outline-none focus:ring-1 focus:ring-oz-accent transition-transform hover:scale-105 cursor-pointer shrink-0"
         >
           <img
@@ -113,28 +116,34 @@ export const TopBar: React.FC<TopBarProps> = ({
             {runtimeLabel}
           </span>
         </TextButton>
+        {isTauriDesktop && updateVersion && (
+          <Button size="xs" variant="accent" onClick={() => setAboutOpen(true)}>
+            {tr("新版本")} v{updateVersion}
+          </Button>
+        )}
       </div>
 
       {aboutOpen && (
         <Dialog title={tr("关于 ProbeX Insight")} onDismiss={() => setAboutOpen(false)}>
-              <div className="flex items-center gap-3.5">
-                <img
-                  src="/icon.png?v=8"
-                  alt="ProbeX Insight Logo"
-                  className="w-14 h-14 object-contain drop-shadow-lg shrink-0"
-                />
-                <div>
-                  <h2 className="font-display text-base font-semibold tracking-tight">
-                    ProbeX Insight
-                  </h2>
-                  <p className="font-mono text-xs text-oz-accent-text mt-0.5">
-                    v2.0.0 · {runtimeLabel}
-                  </p>
-                </div>
-              </div>
-            <p className="text-xs text-oz-muted leading-relaxed mt-4">
-              {tr("可停靠的嵌入式 ELF 调试工作台，集成自由分屏 Dockview 引擎、ProbeX USB V2.0 原生驱动、DWARF CFI 栈回溯、多实例内存检查器与实时变量示波器。")}
-            </p>
+          <div className="flex items-center gap-3.5">
+            <img
+              src="/icon.png?v=8"
+              alt="ProbeX Insight Logo"
+              className="w-14 h-14 object-contain drop-shadow-lg shrink-0"
+            />
+            <div>
+              <h2 className="font-display text-base font-semibold tracking-tight">
+                ProbeX Insight
+              </h2>
+              <p className="font-mono text-xs text-oz-accent-text mt-0.5">
+                v{version} · {runtimeLabel}
+              </p>
+            </div>
+          </div>
+          <p className="text-xs text-oz-muted leading-relaxed mt-4">
+            {tr("可停靠的嵌入式 ELF 调试工作台，集成自由分屏 Dockview 引擎、ProbeX USB V2.0 原生驱动、DWARF CFI 栈回溯、多实例内存检查器与实时变量示波器。")}
+          </p>
+          {updateControls}
         </Dialog>
       )}
 

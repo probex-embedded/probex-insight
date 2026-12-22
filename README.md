@@ -116,7 +116,9 @@
 前往仓库的 **GitHub Releases** 或运行 **Actions → Release ProbeX Insight Desktop** 获取对应平台的安装包：
 - **Windows**：`.exe` (NSIS) / `.msi`
 - **macOS**：Universal `.dmg`（Apple Silicon & Intel）
-- **Linux**：`.deb` / `.AppImage`
+- **Linux**：`.deb` / `.AppImage` / `.rpm`
+
+从 v0.3.0 起，带更新签名的桌面版会在启动后和每隔 6 小时检查 GitHub 最新正式版。点击左上角图标可手动检查，或点击“新版本”下载更新。验证签名后，保存工作、停止 GDB 服务并断开探针，再选择“安装并重启”。关闭应用会清除已下载的更新包。旧版用户需先手动安装一次支持更新的版本。[发布配置](docs/desktop-updates.md)
 
 > **Linux USB 权限配置（首次连接实体调试器）**：
 > ```bash
