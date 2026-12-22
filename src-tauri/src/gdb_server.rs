@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Local RSP adapter. The USB session owns execution, hart selection and receipts.
 mod cortex_points;
+#[path = "gdb_server/cortex_vflash.rs"]
+mod cortex_vflash;
 #[path = "gdb_server/hpm_vflash.rs"]
 mod hpm_vflash;
 use hpm_vflash::points;
@@ -150,6 +152,7 @@ struct GdbUsb<'a> {
     arm: Option<ArmGdb>,
     recovering: bool,
     flash: Option<hpm_vflash::Config>,
+    cortex_flash: Option<Arc<cortex_vflash::Config>>,
     point_options: Option<&'a points::Options>,
     cortex_options: Option<&'a cortex_points::Options>,
 }
@@ -175,6 +178,16 @@ trait Target {
     }
     fn cortex_options(&self) -> Option<&cortex_points::Options> {
         None
+    }
+    fn cortex_flash(&self) -> Option<&cortex_vflash::Config> {
+        None
+    }
+    async fn program_cortex_flash(
+        &self,
+        _image: Vec<probex_cortex::image::Segment>,
+        _erase: Vec<probex_cortex::Range>,
+    ) -> Result<(), FlashFailure> {
+        Err(FlashFailure::Rejected("No Cortex-M vFlash backend".into()))
     }
     fn point_options(&self) -> Option<&points::Options> {
         None
@@ -562,6 +575,20 @@ impl Target for GdbUsb<'_> {
     fn cortex_options(&self) -> Option<&cortex_points::Options> {
         self.cortex_options
     }
+    fn cortex_flash(&self) -> Option<&cortex_vflash::Config> {
+        self.cortex_flash.as_deref()
+    }
+    async fn program_cortex_flash(
+        &self,
+        image: Vec<probex_cortex::image::Segment>,
+        erase: Vec<probex_cortex::Range>,
+    ) -> Result<(), FlashFailure> {
+        let config = self
+            .cortex_flash
+            .clone()
+            .ok_or_else(|| FlashFailure::Rejected("Cortex-M Flash downloads are disabled".into()))?;
+        cortex_vflash::program(self, config, image, erase).await
+    }
     fn flash_regions(&self) -> Vec<vflash::Region> {
         self.flash.map(|c| c.regions()).unwrap_or_default()
     }
@@ -890,6 +917,7 @@ impl ArmRecovery {
             session,
             arm: Some(self.arm),
             flash: None,
+            cortex_flash: None,
             point_options: None,
             cortex_options: None,
             memory: None,
@@ -923,6 +951,7 @@ struct GdbSessionContext {
     resume_thread: u32,
     cursor: usize,
     flash: vflash::Stage,
+    cortex_flash: cortex_vflash::Stage,
     flash_failed: bool,
     thumb_uncertain: bool,
     xpi: points::Session,
@@ -1211,7 +1240,9 @@ fn thumb_mem_read_addrs(pc: u32, instruction: u16, sp: u32) -> Option<Vec<u32>> 
                 addrs.push(sp.checked_add(i * 4)?);
             }
         }
-        _ => {}
+        // Zero-read plan_with_memory families: ADD/SUB SP, ADD Rd,SP, STR [SP], PUSH.
+        0xb000..=0xb0ff | 0xa800..=0xafff | 0x9000..=0x97ff | 0xb400..=0xb5ff => {}
+        _ => return None,
     }
     if addrs.iter().any(|&a| a & 3 != 0 || a >= 0x4000_0000) {
         return None;
@@ -1358,7 +1389,9 @@ async fn handle_gdb_command(
         }
         let mut features =
             "PacketSize=1000;vContSupported+;QStartNoAckMode+;qXfer:features:read+".to_string();
-        if usb.point_options().is_none() && !usb.flash_regions().is_empty() {
+        if usb.point_options().is_none()
+            && (!usb.flash_regions().is_empty() || usb.cortex_flash().is_some())
+        {
             features.push_str(";qXfer:memory-map:read+");
         }
         return features;
@@ -1375,7 +1408,11 @@ async fn handle_gdb_command(
         return slice_qxfer(&xml, off, len);
     }
     if let Some(rest) = cmd.strip_prefix("qXfer:memory-map:read::") {
-        let Some(xml) = usb.flash_memory_map() else {
+        let Some(xml) = usb
+            .cortex_flash()
+            .map(cortex_vflash::Config::memory_map)
+            .or_else(|| usb.flash_memory_map())
+        else {
             return String::new();
         };
         let Some((offset, len)) = rest.split_once(',').filter(|(off, len)| {
@@ -1459,6 +1496,49 @@ async fn handle_gdb_command(
         return "E01".into();
     }
     if cmd == "vFlashDone" || cmd.starts_with("vFlashErase:") || cmd == "vFlashWrite" {
+        if let Some(config) = usb.cortex_flash() {
+            if !threads.can_run(ctx.selected_thread)
+                || ctx.cortex.active()
+                || !matches!(usb.control(6).await, Ok(true))
+            {
+                ctx.cortex_flash.reject();
+                return "E01".into();
+            }
+            if cmd != "vFlashDone" {
+                return match ctx.cortex_flash.stage(config, cmd, raw_cmd_bytes) {
+                    Ok(()) => "OK",
+                    Err(error) => {
+                        eprintln!("GDB Cortex-M vFlash refused: {error}");
+                        "E01"
+                    }
+                }
+                .into();
+            }
+            let (image, erase) = match ctx.cortex_flash.finish() {
+                Ok(tx) => tx,
+                Err(error) => {
+                    eprintln!("GDB Cortex-M vFlash refused: {error}");
+                    return "E01".into();
+                }
+            };
+            if !ctx.clean_points(usb).await {
+                return "E0E".into();
+            }
+            usb.publish(Vec::new()).await;
+            return match usb.program_cortex_flash(image, erase).await {
+                Ok(()) => "OK",
+                Err(FlashFailure::Rejected(error)) => {
+                    eprintln!("GDB Cortex-M vFlash refused: {error}");
+                    "E01"
+                }
+                Err(FlashFailure::EnteredLoader(error)) => {
+                    ctx.flash_failed = true;
+                    eprintln!("GDB Cortex-M vFlash failed: {error}");
+                    "E0E"
+                }
+            }
+            .into();
+        }
         let regions = usb.flash_regions();
         if regions.is_empty() {
             return String::new();
@@ -1500,12 +1580,13 @@ async fn handle_gdb_command(
         }
         .into();
     }
-    if !usb.flash_regions().is_empty()
+    if (!usb.flash_regions().is_empty() || usb.cortex_flash().is_some())
         && ["vFlashErase", "vFlashWrite", "vFlashDone"]
             .iter()
             .any(|verb| cmd.starts_with(verb))
     {
         ctx.flash.reject();
+        ctx.cortex_flash.reject();
         return "E01".into();
     }
     if ctx.flash.pending()
@@ -1911,6 +1992,7 @@ async fn serve_gdb_client(
     regions: ArmRegions<'_>,
     settings: (
         Option<hpm_vflash::Config>,
+        Option<Arc<cortex_vflash::Config>>,
         Option<&points::Options>,
         Option<&cortex_points::Options>,
     ),
@@ -1921,7 +2003,7 @@ async fn serve_gdb_client(
     let server = app.state::<GdbServerState>();
     let state = app.state::<ProbeXUsbState>();
     // A new TCP client must not inherit a previous client's interrupted patch.
-    if settings.2.is_some_and(|o| {
+    if settings.3.is_some_and(|o| {
         o.path.try_exists().unwrap_or(true)
             || o.path
                 .with_extension("pending")
@@ -1943,8 +2025,9 @@ async fn serve_gdb_client(
         usb: &state,
         session,
         flash: settings.0,
-        point_options: settings.1,
-        cortex_options: settings.2,
+        cortex_flash: settings.1,
+        point_options: settings.2,
+        cortex_options: settings.3,
         memory: memory.as_deref(),
         arm_ram: regions.ram,
         arm_flash: regions.flash,
@@ -2046,8 +2129,12 @@ async fn serve_session(
                             {
                                 // Binary vFlashWrite payloads were recognized above. A rejected
                                 // Flash packet must also invalidate any earlier staged erase.
-                                if raw.starts_with(b"vFlash") && !usb.flash_regions().is_empty() {
+                                if raw.starts_with(b"vFlash")
+                                    && (!usb.flash_regions().is_empty()
+                                        || usb.cortex_flash().is_some())
+                                {
                                     ctx.flash.reject();
+                                    ctx.cortex_flash.reject();
                                 }
                                 "E01".into()
                             } else {
@@ -2131,6 +2218,7 @@ pub async fn probex_gdb_server_start(
     dwt_v2: Option<bool>,
     arm_ram: Option<Vec<(u32, u64)>>,
     arm_flash: Option<Vec<crate::arm_context::Window>>,
+    arm_flash_profile: Option<cortex_vflash::Request>,
     arm_jtag: Option<bool>,
     clock_hz: Option<u32>,
     app: AppHandle,
@@ -2180,6 +2268,15 @@ pub async fn probex_gdb_server_start(
     if is_arm && flash.is_some() {
         return Err("GDB Flash requires a RISC-V target".into());
     }
+    if !is_arm && arm_flash_profile.is_some() {
+        return Err("Cortex-M Flash profile requires ARM_CORTEX_M".into());
+    }
+    if is_arm && arm_flash_profile.is_some() && point_policy.is_some() {
+        return Err("Cortex-M vFlash cannot be combined with point-only mode".into());
+    }
+    let cortex_flash = arm_flash_profile
+        .map(|req| cortex_vflash::Config::resolve(req, arm.unwrap(), &arm_flash).map(Arc::new))
+        .transpose()?;
     let flash = flash
         .map(|request| {
             hpm_vflash::resolve(memory.as_deref().ok_or("Missing memory profile")?, request)
@@ -2253,7 +2350,12 @@ pub async fn probex_gdb_server_start(
                             ram: &arm_ram,
                             flash: &arm_flash,
                         },
-                        (flash, point_options.as_ref(), cortex_options.as_ref()),
+                        (
+                            flash,
+                            cortex_flash.clone(),
+                            point_options.as_ref(),
+                            cortex_options.as_ref(),
+                        ),
                         expected_session,
                         app.clone(),
                         arm,
