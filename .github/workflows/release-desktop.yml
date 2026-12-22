@@ -82,8 +82,8 @@ jobs:
           releaseBody: |
             ## ProbeX Insight Desktop Release
             - Native USB WinUSB/nusb ProbeX V2.0 (`34b7:8003`) engine
-            - Built-in loopback-only, thread-aware GDB RSP server (`127.0.0.1:3333`); `vFlash` is not supported — flash with the workbench instead
-            - Linux users: install `99-probex-usb.rules` to `/etc/udev/rules.d/` and run `sudo udevadm control --reload-rules && sudo udevadm trigger`
+            - Built-in loopback-only, thread-aware GDB RSP server (`127.0.0.1:3333`). Desktop `vFlash` is off by default and requires a supported HPM XPI profile. Disable GDB XPI software breakpoints before enabling it. HPM5100EVK has passed hardware tests. Other supported profiles are experimental.
+            - Linux users: install [99-probex-usb.rules](https://raw.githubusercontent.com/probex-embedded/probex-insight/${{ github.ref_name }}/src-tauri/resources/99-probex-usb.rules) to `/etc/udev/rules.d/` and run `sudo udevadm control --reload-rules && sudo udevadm trigger`
           includeUpdaterJson: false
           releaseDraft: true
           prerelease: false

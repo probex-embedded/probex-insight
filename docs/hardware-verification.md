@@ -184,7 +184,7 @@ ELF：<来源与 sha256>；是否带 DWARF：是/否
     - RTOS/诊断：`fr.elf`（5 任务）上 `insight_rtos`（5 tasks）、`insight_fault`、`insight_diagnose`、`insight_stack_usage`（5 stacks）、`insight_batch` 全部成功。
     - RAM 重新下载审批：`pinRam()` 固定镜像 SHA-256 指纹后 `insight_capabilities` 列出 approved image；`insight_download` 与 `insight_restart`（control+ram 权限）均成功回到 `main 0x00002c44`。
   - Native UART 终端：在可见 Desktop 的 RTT/终端面板选择 `SERIAL`、`/dev/ttyACM4 · ProbeX OB` @115200，使用 `打开原生串口` 连接；运行 RAM `hello_world` 收到 `hello world`，发送随机 token 获得回显，断开后恢复按钮状态。
-- **未覆盖/限制**：按本次范围不测试 HPM6750 双核（Hart 切换/CPU1 停驻释放）；`vFlash` 按设计不支持；Flash XPI 通过 headless 引擎与 UART 真机验证，未在可见 Desktop 中执行 UI 确认弹窗与烧录；保存帧求值仍只读取 RAM 快照；Pop-out 多窗口、工程配置导入导出与条件/日志断点 UI 流程本次未在真板复跑（由自动化单测覆盖）。
+- **未覆盖/限制**：按本次范围不测试 HPM6750 双核（Hart 切换/CPU1 停驻释放）；本次测试未启用 `vFlash`，未验证 Flash 下载成功路径（[当前支持范围](gdb-vflash.md)）；Flash XPI 通过 headless 引擎与 UART 真机验证，未在可见 Desktop 中执行 UI 确认弹窗与烧录；保存帧求值仍只读取 RAM 快照；Pop-out 多窗口、工程配置导入导出与条件/日志断点 UI 流程本次未在真板复跑（由自动化单测覆盖）。
 
 ## 6. 已知限制
 
