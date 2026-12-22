@@ -231,7 +231,7 @@ export class ProbeXSessionClient extends RiscvDebug {
       rv: meta.arch === 'RISCV_RV32' ? this.features : undefined,
     };
     if (this.session) {
-      this.session = { ...this.session, activeTransport: active };
+      this.session = { ...this.session, targetLost: false, activeTransport: active };
       this.callbacks.onSessionUpdate(this.session);
     }
     return active;
@@ -294,6 +294,14 @@ export class ProbeXSessionClient extends RiscvDebug {
     const active = await this.attachTransport(kind, safeClockHz);
     await this.resetHalt();
     return active;
+  }
+
+  markTargetLost() {
+    if (!this.session) return;
+    this.cancelMonitor();
+    this.forgetCortexPoints();
+    this.session = { ...this.session, activeTransport: null, targetLost: true };
+    this.callbacks.onSessionUpdate(this.session);
   }
 
   public async releaseTransport(): Promise<void> {

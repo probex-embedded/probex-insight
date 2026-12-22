@@ -103,7 +103,7 @@ export function buildCommandPaletteActions(opts: {
       subtitle: '根据 ELF 的 PT_LOAD 物理地址自动识别 RAM 或 Flash XIP',
       category: 'Flash',
       keywords: 'flash program burn download',
-      run: () => flashCurrentElf(true, true),
+      run: () => void flashCurrentElf(true, true),
     },
     {
       id: 'mass-erase',

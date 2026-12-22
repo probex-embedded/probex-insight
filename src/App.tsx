@@ -27,6 +27,7 @@ import {
     connectProbeX,
     controlStep,
     disconnectProbeX,
+    releaseTransport,
     exportCrashDump,
     exportProfile,
     flashCurrentElf,
@@ -115,7 +116,7 @@ export default function App() {
   const caps = deviceCapabilities(sess.selectedChipId, sess.probexSession, sess.activeCoreIndex);
   const canTransfer = (kind: string | undefined) => !targetProfile(sess.selectedChipId).cortexEngine ||
     (kind === 'ram' ? caps.canLoadRam : caps.canDownload);
-  const canDownload = Boolean(canTransfer(downloadPlan?.kind) && downloadPlan?.segments && !fw.diskElfPending && !sess.isFlashing && !fw.isParsingElf);
+  const canDownload = Boolean((!sess.probexSession?.activeTransport || canTransfer(downloadPlan?.kind)) && downloadPlan?.segments && !fw.diskElfPending && !sess.isFlashing && !fw.isParsingElf);
   const destination = fw.isParsingElf
     ? tr("解析中")
     : fw.importFailed
@@ -135,6 +136,8 @@ export default function App() {
     sess.probexSession?.activeTransport && telemetryBus.probexClient?.isConnected()
   );
 
+  const entryDisabled = sess.isFlashing || fw.isParsingElf || sess.connectionStatus === 'connecting' ||
+    !sess.selectedChipId || offline || (!sess.probexSession && sess.hostEnvironment === 'tauri' && !sess.selectedProbeSerial);
   const commandPaletteActions = useMemo(
     () =>
       buildCommandPaletteActions({
@@ -238,39 +241,35 @@ export default function App() {
               <RefreshCw className="w-3.5 h-3.5 text-oz-muted" />
             </IconButton>
             <ConnectionSettings />
+            {sess.probexSession && !hardwareAttachedNow && (
+              <IconButton variant="secondary" title={t('toolbar.disconnect')} onClick={asyncCallback(disconnectProbeX)}
+                disabled={sess.isFlashing || sess.connectionStatus === 'connecting'}>
+                <Unplug className="w-3.5 h-3.5" />
+              </IconButton>
+            )}
             <Button
-              variant={sess.probexSession ? 'warning' : 'secondary'}
-              title={!sess.probexSession && !sess.selectedChipId ? tr('请先选择目标设备') : undefined}
-              disabled={sess.isFlashing || fw.isParsingElf || sess.connectionStatus === 'connecting' ||
-                (!sess.probexSession && (!sess.selectedChipId ||
-                  offline || (sess.hostEnvironment === 'tauri' && !sess.selectedProbeSerial)))}
-              onClick={asyncCallback(async () =>
-                sess.probexSession
-                  ? disconnectProbeX()
-                  : connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb')
-              )}
+              variant={hardwareAttachedNow ? 'secondary' : 'accent'}
+              disabled={entryDisabled}
+              onClick={asyncCallback(async () => {
+                if (hardwareAttachedNow) releaseTransport();
+                else await connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb');
+              })}
             >
-              {sess.probexSession ? (
-                <>
-                  <Unplug className="w-3.5 h-3.5" />
-                  {t('toolbar.disconnect')}
-                </>
-              ) : (
-                <>
-                  <Plug className="w-3.5 h-3.5 text-oz-accent-text" />
-                  {t('toolbar.connect')}
-                </>
-              )}
+              {hardwareAttachedNow ? <Unplug className="w-3.5 h-3.5" /> : <Plug className="w-3.5 h-3.5" />}
+              {hardwareAttachedNow ? t('toolbar.release') : sess.probexSession?.targetLost
+                ? t('toolbar.reattach') : t('toolbar.attach')}
             </Button>
             <Button
-              variant="accent"
+              variant="secondary"
               title={`${t('toolbar.downloadDebug')} (Ctrl+F5)`}
-              disabled={!hardwareAttachedNow || !canDownload}
-              onClick={() => flashCurrentElf(true, true)}
+              disabled={entryDisabled || !canDownload}
+              onClick={() => void flashCurrentElf(true, true)}
             >
               <Download className="w-3.5 h-3.5" />
               {t('toolbar.downloadDebug')}
             </Button>
+            {sess.probexSession?.targetLost && <Badge tone="neutral">{t('toolbar.unavailable')}</Badge>}
+            {hardwareAttachedNow && fw.elf && <Badge tone="neutral">{t('toolbar.unverified')}</Badge>}
             {destination && (
               <Badge tone="neutral" data-testid="destination" title={destinationHint}>
                 {t('toolbar.destination')} · {destination}
@@ -312,7 +311,7 @@ export default function App() {
                 size="xs"
                 disabled={confirmation.elf !== fw.elf || !hardwareAttachedNow || !canTransfer(confirmation.kind) ||
                   (external ? fw.diskElfPending || fw.isParsingElf || sess.isFlashing : !canDownload)}
-                onClick={() => flashCurrentElf(true, true, true)}
+                onClick={() => void flashCurrentElf(true, true, true)}
               >
                 {confirmation.kind === 'ram' ? tr("确认写入 RAM") : tr("确认烧录")}
               </Button>

@@ -53,7 +53,7 @@ function observeSession() {
   const { status } = useDebugStore.getState();
   const { elf } = useFirmwareStore.getState();
   const { isFlashing, gdbServerStatus: { running: gdbServerRunning } } = useSessionStore.getState();
-  if (status !== 'running' || isFlashing || useSessionStore.getState().gdbServerStatus.clientConnected) return;
+  if ((status !== 'running' && status !== 'halted') || isFlashing || useSessionStore.getState().gdbServerStatus.clientConnected) return;
   const client = telemetryBus.probexClient;
   const sess = client?.getSession();
   const hwAttached = Boolean(
@@ -63,8 +63,38 @@ function observeSession() {
 
   let cancelled = false;
   let pollTimer: number | undefined;
+  const lost = (error: unknown) => {
+    if (cancelled || client !== telemetryBus.probexClient || !client.isConnected() ||
+        client.getSession()?.activeTransport !== sess?.activeTransport || useSessionStore.getState().isFlashing ||
+        telemetryBus.controlPending || telemetryBus.switchingCore || hasFlashRun(client)) return;
+    cancelled = true;
+    useUiStore.getState().setConfirmDownload(null);
+    useDebugStore.setState({status: 'uncertain', disconnectedSnapshot: useDebugStore.getState().snapshot});
+    client.markTargetLost();
+    useUiStore.getState().setErrorBanner(String(error));
+  };
+  if (status === 'halted') {
+    if (gdbServerRunning) return;
+    const check = async () => {
+      const epoch = telemetryBus.controlEpoch;
+      if (!cancelled && !client.getSession()?.streaming && !telemetryBus.controlPending &&
+          !telemetryBus.switchingCore && !hasFlashRun(client) && !flashBusy(client)) {
+        try {
+          const stop = await client.pollTargetHalted();
+          if (!cancelled && epoch === telemetryBus.controlEpoch && !stop.halted)
+            useDebugStore.getState().setStatus('running');
+        } catch (error) {
+          if (epoch === telemetryBus.controlEpoch) lost(error);
+        }
+      }
+      if (!cancelled) pollTimer = window.setTimeout(asyncCallback(check), 2000);
+    };
+    pollTimer = window.setTimeout(asyncCallback(check), 2000);
+    return () => { cancelled = true; globalThis.clearTimeout(pollTimer); };
+  }
   const poll = async () => {
     let evaluating = false;
+    let polling = true;
     try {
       if (cancelled || flashBusy(client) || telemetryBus.switchingCore || client.getSession()?.streaming || !client.isConnected()) return;
       const epoch = telemetryBus.controlEpoch;
@@ -102,6 +132,7 @@ function observeSession() {
       const st = capture
         ? { halted: true, pc: capture.registers[32], cause: (capture.registers[41]! >>> 6) & 7, dfsr: undefined }
         : await client.pollTargetHalted();
+      polling = false;
       if (!current()) return;
       if (st.halted) {
         let stop;
@@ -228,6 +259,7 @@ function observeSession() {
         useDebugStore.getState().setStatus('halted');
       }
     } catch (err) {
+      if (!evaluating && polling) lost(err);
       // A conditional monitor can already have stepped past a trigger. Never
       // resubmit that transaction on an ambiguous transport failure.
       if (evaluating && !cancelled && client === telemetryBus.probexClient) {
@@ -247,7 +279,7 @@ function observeSession() {
   return () => {
     unsubscribe();
     cancelled = true;
-    window.clearTimeout(pollTimer);
+    globalThis.clearTimeout(pollTimer);
     client.cancelMonitor();
   };
 }

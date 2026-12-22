@@ -847,6 +847,8 @@ export abstract class RiscvDebug extends SessionState {
       1500
     );
     const st = parseRiscvHartStatusResponse(res.payload);
+    if (st.hartIndex !== this.activeCoreIndex || (st.flags & 12) || st.halted === st.running)
+      throw Error('Hart unavailable');
     if (!st.halted) return { halted: false };
     return { halted: true, pc: await this.readDpc() };
   }

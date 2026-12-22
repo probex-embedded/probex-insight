@@ -83,7 +83,7 @@ export function gdbPointPolicy(client: Client, mode: 'Auto' | 'SW' | 'HW') {
   return { mode, key, cortex: device ? { part, pages, device } : { part, pages } };
 }
 
-export async function recoverFlashRun(c: Client, serial: string) {
+export async function recoverFlashRun(c: Client, serial: string, inspectOnly = false) {
   keys.delete(c);
   if (!persistentSerial(serial)) return;
   const chip = c.targetId;
@@ -99,6 +99,7 @@ export async function recoverFlashRun(c: Client, serial: string) {
     keys.set(c, { chip, key });
     return;
   }
+  if (inspectOnly) throw Error('Pending Flash breakpoint recovery. Passive attach cannot restore Flash.');
   if (native != null && local != null) throw Error('Conflicting Flash breakpoint recovery records');
   await exclusive(c, async () => {
     await c.halt();

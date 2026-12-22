@@ -33,6 +33,7 @@ export interface ProbeXDiscoveredSession {
   electricalCaps: ProbeXElectricalCaps | null;
   electricalStatus: ProbeXElectricalStatus | null;
   nativeCaps: ProbeXNativeDebugCaps | null;
+  targetLost?: boolean;
   activeTransport: {
     kind: ProbeXDebugTransportKind;
     name: string;

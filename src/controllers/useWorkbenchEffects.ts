@@ -279,7 +279,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
         return;
       }
       if (e.key === 'F5') {
-        if (e.ctrlKey) flashCurrentElf(true, true);
+        if (e.ctrlKey) void flashCurrentElf(true, true);
         else runTarget();
       } else if (e.key === 'F6') {
         haltTarget();

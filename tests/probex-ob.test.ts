@@ -2491,3 +2491,15 @@ test('GDB and Desktop share the attached probe journal and only acknowledge veri
   await recoverFlashRun(client, 'USB-1:2');
   assert.throws(() => gdbPointPolicy(client, 'Auto'), /serial/);
 });
+
+test('WAIT_HART_STOP never maps an unavailable or nonexistent hart to running', () => {
+  const wait = new Uint8Array(30);
+  wait[2] = 1;
+  wait[0] = 2;
+  assert.throws(() => parseRvWait(wait, 0), /unavailable/);
+  wait[0] = 0;
+  wait[12] = 8;
+  assert.throws(() => parseRvWait(wait, 0), /unavailable/);
+  wait[12] = 2;
+  assert.deepEqual(parseRvWait(wait, 0), { halted: false });
+});

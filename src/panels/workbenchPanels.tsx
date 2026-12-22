@@ -476,7 +476,7 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
         isFlashing={isFlashing}
         downloadReady={canDownload}
         downloadSummary={[destination, destinationHint].filter(Boolean).join(' · ')}
-        onFlashCurrentElf={flashCurrentElf}
+        onFlashCurrentElf={(...args) => void flashCurrentElf(...args)}
         onFlashExternalFile={(...args) => void flashExternalFile(...args)}
         firmwareName={elf.fileSize ? elf.fileName : ''}
         selectedChipId={selectedChipId}
