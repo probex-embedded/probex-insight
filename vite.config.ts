@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import ispHashes from './catalog/wch/isp-hashes.json';
+import ispHashes from './catalog/wch/isp-hashes.json' with { type: 'json' };
 import { defineConfig } from 'vite';
 
 const rootDir = import.meta.dirname;
