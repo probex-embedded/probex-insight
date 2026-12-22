@@ -36,3 +36,6 @@ coverage/
 
 /web-cortex/target/
 /public/probex-cortex.wasm
+/public/loaders/wch-ch569.bin
+/public/loaders/wch-ch571.bin
+/public/loaders/wch-ch573.bin

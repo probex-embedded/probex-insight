@@ -1,0 +1,1086 @@
+{
+  "ch32h417": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(HBPERIPH_BASE + 0x22000)",
+    "Link_v3f.ld": {
+      "FLASH": [
+        "0x00000000",
+        "64K"
+      ],
+      "RAM": [
+        "(0x20110000+256)",
+        "(448K-256)"
+      ],
+      "RAM_CODE": [
+        "0x20100000",
+        "64K"
+      ],
+      "RAM_LOAD": [
+        "0x20110000",
+        "256"
+      ]
+    },
+    "Link_v5f.ld": {
+      "FLASH": [
+        "0x00010000",
+        "128K"
+      ],
+      "RAM": [
+        "(0x200C0000+512+256)",
+        "(256K-512-256)"
+      ],
+      "RAM_CODE": [
+        "0x200A0000",
+        "128K"
+      ],
+      "RAM_LOAD": [
+        "(0x200C0000+512)",
+        "256"
+      ]
+    },
+    "idAddress": 536868612,
+    "ids": {
+      "CH32H415REU": [
+        "415005xd"
+      ],
+      "CH32H416RDU": [
+        "416005xd"
+      ],
+      "CH32H417MEU": [
+        "417105xd"
+      ],
+      "CH32H417QEU": [
+        "417005xd"
+      ],
+      "CH32H417WEU": [
+        "417205xd"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseBlock_Fast",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ProgramHalfWord",
+      "FLASH_ProgramOptionByteData",
+      "FLASH_ProgramPage_Fast",
+      "FLASH_ProgramWord"
+    ],
+    "pageBytes": [
+      256
+    ]
+  },
+  "ch32l103": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(HBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "64K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "20K"
+      ]
+    },
+    "buffered": {
+      "bits": {
+        "CR_BUF_LOAD": 262144,
+        "CR_BUF_RST": 524288,
+        "CR_FLOCK_Set": 32768,
+        "CR_PAGE_ER": 131072,
+        "CR_PAGE_PG": 65536,
+        "CR_STRT_Set": 64,
+        "FLASH_KEY1": 1164378403,
+        "FLASH_KEY2": 3455027627
+      },
+      "stride": [
+        4
+      ],
+      "sync": false
+    },
+    "chipBase": "0x1FFFF704",
+    "eraseBytes": 2048,
+    "idAddress": 536868612,
+    "ids": {
+      "CH32L103C8T": [
+        "103107x0"
+      ],
+      "CH32L103F8P": [
+        "103a07x0"
+      ],
+      "CH32L103F8U": [
+        "103d07x0"
+      ],
+      "CH32L103G8R": [
+        "103b07x0"
+      ],
+      "CH32L103K8U": [
+        "103207x0"
+      ],
+      "CH32M103G8R": [
+        "103307x0"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllPages",
+      "FLASH_EraseBlock_32K_Fast",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramPage_Fast"
+    ],
+    "pageBytes": [
+      256
+    ]
+  },
+  "ch32m030": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(HBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "64K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "12K"
+      ]
+    },
+    "buffered": {
+      "bits": {
+        "CR_BUF_LOAD": 262144,
+        "CR_BUF_RST": 524288,
+        "CR_FLOCK_Set": 32768,
+        "CR_PAGE_ER": 131072,
+        "CR_PAGE_PG": 65536,
+        "CR_STRT_Set": 64,
+        "FLASH_KEY1": 1164378403,
+        "FLASH_KEY2": 3455027627
+      },
+      "stride": [
+        8
+      ],
+      "sync": true
+    },
+    "idAddress": 536867716,
+    "ids": {
+      "CH32M030C8T": [
+        "03b10800"
+      ],
+      "CH32M030C8U3": [
+        "03b30800"
+      ],
+      "CH32M030C8U7": [
+        "03b00800"
+      ],
+      "CH32M030C9U7": [
+        "03b90800"
+      ],
+      "CH32M030G8R": [
+        "03bb0800"
+      ],
+      "CH32M030K8U": [
+        "03b20800"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllBank1Pages",
+      "FLASH_EraseAllPages",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramPage_Fast"
+    ],
+    "pageBytes": [
+      128
+    ]
+  },
+  "ch32v002_004_005_006_007": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(HBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "62K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "8K"
+      ]
+    },
+    "buffered": {
+      "bits": {
+        "CR_BUF_LOAD": 262144,
+        "CR_BUF_RST": 524288,
+        "CR_FLOCK_Set": 32768,
+        "CR_PAGE_ER": 131072,
+        "CR_PAGE_PG": 65536,
+        "CR_STRT_Set": 64,
+        "FLASH_KEY1": 1164378403,
+        "FLASH_KEY2": 3455027627
+      },
+      "stride": [
+        4
+      ],
+      "sync": false
+    },
+    "eraseBytes": 1024,
+    "idAddress": 536868612,
+    "ids": {
+      "CH32M007E8R": [
+        "007308x0"
+      ],
+      "CH32M007E8U": [
+        "007408x0"
+      ],
+      "CH32M007G8R": [
+        "007008x0"
+      ],
+      "CH32V002A4M": [
+        "002206x0"
+      ],
+      "CH32V002D4U": [
+        "002306x0"
+      ],
+      "CH32V002F4P": [
+        "002006x0"
+      ],
+      "CH32V002F4U": [
+        "002106x0"
+      ],
+      "CH32V002J4M": [
+        "002406x0"
+      ],
+      "CH32V004F6P": [
+        "004006x0"
+      ],
+      "CH32V004F6U": [
+        "004106x0"
+      ],
+      "CH32V005D6U": [
+        "005306x0"
+      ],
+      "CH32V005E6R": [
+        "005006x0"
+      ],
+      "CH32V005F6P": [
+        "005206x0"
+      ],
+      "CH32V005F6U": [
+        "005106x0"
+      ],
+      "CH32V006D8U": [
+        "006706x0"
+      ],
+      "CH32V006E8R": [
+        "006106x0"
+      ],
+      "CH32V006F4U": [
+        "006406x0"
+      ],
+      "CH32V006F8P": [
+        "006306x0"
+      ],
+      "CH32V006F8U": [
+        "006206x0"
+      ],
+      "CH32V006K8U": [
+        "006006x0"
+      ],
+      "CH32V007E8R": [
+        "007106x0"
+      ],
+      "CH32V007K8U": [
+        "007206x0"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllPages",
+      "FLASH_EraseBlock_32K_Fast",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramPage_Fast"
+    ],
+    "pageBytes": [
+      256
+    ]
+  },
+  "ch32v003": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(AHBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "16K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "2K"
+      ]
+    },
+    "buffered": {
+      "bits": {
+        "CR_BUF_LOAD": 262144,
+        "CR_BUF_RST": 524288,
+        "CR_FLOCK_Set": 32768,
+        "CR_PAGE_ER": 131072,
+        "CR_PAGE_PG": 65536,
+        "CR_STRT_Set": 64,
+        "FLASH_KEY1": 1164378403,
+        "FLASH_KEY2": 3455027627
+      },
+      "stride": [
+        4
+      ],
+      "sync": false
+    },
+    "eraseBytes": 1024,
+    "idAddress": 536868804,
+    "ids": {
+      "CH32V003A4M": [
+        "003205x0"
+      ],
+      "CH32V003F4P": [
+        "003005x0"
+      ],
+      "CH32V003F4U": [
+        "003105x0"
+      ],
+      "CH32V003J4M": [
+        "003305x0"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllPages",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramHalfWord",
+      "FLASH_ProgramOptionByteData",
+      "FLASH_ProgramPage_Fast",
+      "FLASH_ProgramWord"
+    ],
+    "pageBytes": [
+      64
+    ]
+  },
+  "ch32v103": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(AHBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "64K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "20K"
+      ]
+    },
+    "buffered": {
+      "bits": {
+        "CR_BUF_LOAD": 262144,
+        "CR_BUF_RST": 524288,
+        "CR_FLOCK_Set": 32768,
+        "CR_PAGE_ER": 131072,
+        "CR_PAGE_PG": 65536,
+        "CR_STRT_Set": 64,
+        "FLASH_KEY1": 1164378403,
+        "FLASH_KEY2": 3455027627
+      },
+      "stride": [],
+      "sync": false
+    },
+    "eraseBytes": 1024,
+    "idAddress": 536868996,
+    "ids": {
+      "CH32V103C8T": [
+        "25004102"
+      ],
+      "CH32V103R8T": [
+        "2500410f"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllBank1Pages",
+      "FLASH_EraseAllPages",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramHalfWord",
+      "FLASH_ProgramOptionByteData",
+      "FLASH_ProgramPage_Fast",
+      "FLASH_ProgramWord"
+    ],
+    "pageBytes": [
+      128,
+      256
+    ],
+    "syncXor": 4096
+  },
+  "ch32v205": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(HBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "256K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "32K"
+      ]
+    },
+    "buffered": {
+      "bits": {
+        "CR_BUF_LOAD": 262144,
+        "CR_BUF_RST": 524288,
+        "CR_FLOCK_Set": 32768,
+        "CR_PAGE_ER": 131072,
+        "CR_PAGE_PG": 65536,
+        "CR_STRT_Set": 64,
+        "FLASH_KEY1": 1164378403,
+        "FLASH_KEY2": 3455027627
+      },
+      "stride": [
+        4
+      ],
+      "sync": false
+    },
+    "chipBase": "0x1FFFF704",
+    "eraseBytes": 2048,
+    "idAddress": 536868612,
+    "ids": {
+      "CH32V203CCT": [
+        "205405x0"
+      ],
+      "CH32V205CCT": [
+        "205205x0"
+      ],
+      "CH32V205RCT": [
+        "205105x0"
+      ],
+      "CH32V205VCT": [
+        "205005x0"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllPages",
+      "FLASH_EraseBlock_64K_Fast",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramPage_Fast"
+    ],
+    "pageBytes": [
+      256
+    ]
+  },
+  "ch32v20x": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(AHBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "64K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "20K"
+      ]
+    },
+    "eraseBytes": 4096,
+    "idAddress": 536868612,
+    "ids": {
+      "CH32V203C6T": [
+        "203305x0"
+      ],
+      "CH32V203C8T": [
+        "203105x0"
+      ],
+      "CH32V203C8U": [
+        "203005x0"
+      ],
+      "CH32V203F6P": [
+        "203705x0",
+        "203905x0"
+      ],
+      "CH32V203F8P": [
+        "203a05x0"
+      ],
+      "CH32V203F8U": [
+        "203d05x0"
+      ],
+      "CH32V203G6U": [
+        "203605x0"
+      ],
+      "CH32V203G8R": [
+        "203b05x0"
+      ],
+      "CH32V203K8T": [
+        "203205x0"
+      ],
+      "CH32V203K8U": [
+        "203215x0"
+      ],
+      "CH32V203RBT": [
+        "203405xc"
+      ],
+      "CH32V208CBU": [
+        "208205xc"
+      ],
+      "CH32V208GBU": [
+        "208305xc"
+      ],
+      "CH32V208RBT": [
+        "208105xc"
+      ],
+      "CH32V208WBU": [
+        "208005xc"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllBank1Pages",
+      "FLASH_EraseAllPages",
+      "FLASH_EraseAll_Delay",
+      "FLASH_EraseBlock_32K_Fast",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramHalfWord",
+      "FLASH_ProgramOptionByteData",
+      "FLASH_ProgramPage_Fast",
+      "FLASH_ProgramWord"
+    ],
+    "pageBytes": [
+      256
+    ]
+  },
+  "ch32v307": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(AHBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "288K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "32K"
+      ]
+    },
+    "eraseBytes": 4096,
+    "idAddress": 536868612,
+    "ids": {
+      "CH32V303CBT": [
+        "303305x4"
+      ],
+      "CH32V303RBT": [
+        "303205x4"
+      ],
+      "CH32V303RCT": [
+        "303105x4"
+      ],
+      "CH32V303VCT": [
+        "303005x4"
+      ],
+      "CH32V305CCT": [
+        "305c05x8"
+      ],
+      "CH32V305FBP": [
+        "305205x8"
+      ],
+      "CH32V305GBU": [
+        "305b05x8"
+      ],
+      "CH32V305RBT": [
+        "305005x8"
+      ],
+      "CH32V307FBP": [
+        "307205x8"
+      ],
+      "CH32V307RCT": [
+        "307105x8"
+      ],
+      "CH32V307VCT": [
+        "307005x8"
+      ],
+      "CH32V307WCU": [
+        "307305x8"
+      ],
+      "CH32V317TCU": [
+        "3175b5x8"
+      ],
+      "CH32V317VCT": [
+        "3170b5x8"
+      ],
+      "CH32V317WCU": [
+        "3173b5x8"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllBank1Pages",
+      "FLASH_EraseAllPages",
+      "FLASH_EraseAll_Delay",
+      "FLASH_EraseBlock_32K_Fast",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramHalfWord",
+      "FLASH_ProgramOptionByteData",
+      "FLASH_ProgramPage_Fast",
+      "FLASH_ProgramWord"
+    ],
+    "pageBytes": [
+      256
+    ]
+  },
+  "ch32v407_ch32v467": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(HBPERIPH_BASE + 0x22000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "576K"
+      ],
+      "RAM": [
+        "0x20000000+1024",
+        "136K-1K"
+      ]
+    },
+    "eraseBytes": 4096,
+    "idAddress": 536868612,
+    "ids": {
+      "CH32V406RET": [
+        "467700x2"
+      ],
+      "CH32V407KEU": [
+        "467600x3"
+      ],
+      "CH32V407RET": [
+        "467200x2"
+      ],
+      "CH32V407VET": [
+        "467000x0"
+      ],
+      "CH32V407WEU": [
+        "467100x1"
+      ],
+      "CH32V467RET": [
+        "467500x2"
+      ],
+      "CH32V467VET": [
+        "467300x0"
+      ],
+      "CH32V467WEU": [
+        "467400x1"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllPages",
+      "FLASH_EraseAll_Delay",
+      "FLASH_EraseBlock_32K_Fast",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ProgramHalfWord",
+      "FLASH_ProgramOptionByteData",
+      "FLASH_ProgramPage_Fast",
+      "FLASH_ProgramWord"
+    ],
+    "pageBytes": [
+      256
+    ]
+  },
+  "ch32x035": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(AHBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "62K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "20K"
+      ]
+    },
+    "buffered": {
+      "bits": {
+        "CR_BUF_LOAD": 262144,
+        "CR_BUF_RST": 524288,
+        "CR_FLOCK_Set": 32768,
+        "CR_PAGE_ER": 131072,
+        "CR_PAGE_PG": 65536,
+        "CR_STRT_Set": 64,
+        "FLASH_KEY1": 1164378403,
+        "FLASH_KEY2": 3455027627
+      },
+      "stride": [
+        4
+      ],
+      "sync": false
+    },
+    "eraseBytes": 1024,
+    "idAddress": 536868612,
+    "ids": {
+      "CH32X033F8P": [
+        "035a06x1"
+      ],
+      "CH32X035C8T": [
+        "035106x1"
+      ],
+      "CH32X035F7P": [
+        "035706x1"
+      ],
+      "CH32X035F8U": [
+        "035e06x1"
+      ],
+      "CH32X035G8R": [
+        "035b06x1"
+      ],
+      "CH32X035G8U": [
+        "035606x1"
+      ],
+      "CH32X035R8T": [
+        "035006x1"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllPages",
+      "FLASH_EraseBlock_32K_Fast",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramPage_Fast"
+    ],
+    "pageBytes": [
+      256
+    ]
+  },
+  "ch32x315": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(HBPERIPH_BASE + 0x22000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "192K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "64K"
+      ]
+    },
+    "eraseBytes": 4096,
+    "idAddress": 536868612,
+    "ids": {
+      "CH32X305RCT": [
+        "315300x3"
+      ],
+      "CH32X315CCU": [
+        "315100x1"
+      ],
+      "CH32X315MCU": [
+        "315000x0"
+      ],
+      "CH32X315WCU": [
+        "315200x2"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllPages",
+      "FLASH_EraseAll_Delay",
+      "FLASH_EraseBlock_32K_Fast",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ProgramHalfWord",
+      "FLASH_ProgramOptionByteData",
+      "FLASH_ProgramPage_Fast",
+      "FLASH_ProgramWord"
+    ],
+    "pageBytes": [
+      256
+    ]
+  },
+  "ch569": {
+    "EEPROM_BLOCK_SIZE": 4096,
+    "FLASH_ROM_MAX_SIZE": 458752,
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "448K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "16K"
+      ],
+      "RAMX": [
+        "0x20020000",
+        "32K"
+      ]
+    },
+    "chipIds": {
+      "CH565W": 115,
+      "CH569W": 113
+    },
+    "chipRegister": 1073745921
+  },
+  "ch570": {
+    "FLASH_BLOCK_SIZE": 4096,
+    "FLASH_ROM_MAX_SIZE": 245760,
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "240K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "12K"
+      ]
+    },
+    "chipIds": {
+      "CH570": 112,
+      "CH572": 114
+    },
+    "chipRegister": 1073745985,
+    "operations": [],
+    "pageBytes": []
+  },
+  "ch573": {
+    "EEPROM_BLOCK_SIZE": 4096,
+    "FLASH_ROM_MAX_SIZE": 458752,
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "448K"
+      ],
+      "RAM": [
+        "0x20003800",
+        "18K"
+      ]
+    },
+    "chipIds": {
+      "CH571": 113,
+      "CH573": 115
+    },
+    "chipRegister": 1073745985
+  },
+  "ch583": {
+    "EEPROM_BLOCK_SIZE": 4096,
+    "FLASH_ROM_MAX_SIZE": 458752,
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "448K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "32K"
+      ]
+    },
+    "chipIds": {
+      "CH581": 129,
+      "CH582": 130,
+      "CH583": 131
+    },
+    "chipRegister": 1073745985,
+    "operations": [],
+    "pageBytes": []
+  },
+  "ch585": {
+    "EEPROM_BLOCK_SIZE": 4096,
+    "FLASH_ROM_MAX_SIZE": 458752,
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "448K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "128K"
+      ]
+    },
+    "chipIds": {
+      "CH584": 146,
+      "CH585": 147,
+      "CH585C": 144
+    },
+    "chipRegister": 1073745985,
+    "operations": [],
+    "pageBytes": []
+  },
+  "ch587": {
+    "FLASH_BLOCK_SIZE": 4096,
+    "FLASH_ROM_MAX_SIZE": 983040,
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "960K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "256K"
+      ]
+    },
+    "chipIds": {
+      "CH587": 137
+    },
+    "chipRegister": 1073745985
+  },
+  "ch592": {
+    "EEPROM_BLOCK_SIZE": 4096,
+    "FLASH_ROM_MAX_SIZE": 458752,
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "448K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "26K"
+      ]
+    },
+    "chipIds": {
+      "CH591": 145,
+      "CH592": 146
+    },
+    "chipRegister": 1073745985,
+    "operations": [],
+    "pageBytes": []
+  },
+  "ch595": {
+    "FLASH_BLOCK_SIZE": 2048,
+    "FLASH_ROM_MAX_SIZE": 245760,
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "240K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "32K"
+      ]
+    },
+    "chipIds": {
+      "CH595": 151,
+      "CH596": 150
+    },
+    "chipRegister": 1073745985
+  },
+  "ch641": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(AHBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "16K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "2K"
+      ]
+    },
+    "buffered": {
+      "bits": {
+        "CR_BUF_LOAD": 262144,
+        "CR_BUF_RST": 524288,
+        "CR_FLOCK_Set": 32768,
+        "CR_PAGE_ER": 131072,
+        "CR_PAGE_PG": 65536,
+        "CR_STRT_Set": 64,
+        "FLASH_KEY1": 1164378403,
+        "FLASH_KEY2": 3455027627
+      },
+      "stride": [
+        4
+      ],
+      "sync": false
+    },
+    "eraseBytes": 1024,
+    "idAddress": 536868804,
+    "ids": {
+      "CH641D": [
+        "641105x0"
+      ],
+      "CH641F": [
+        "641005x0"
+      ],
+      "CH641P": [
+        "641605x0"
+      ],
+      "CH641X": [
+        "641205x0"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllPages",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramHalfWord",
+      "FLASH_ProgramOptionByteData",
+      "FLASH_ProgramPage_Fast",
+      "FLASH_ProgramWord"
+    ],
+    "pageBytes": [
+      64
+    ]
+  },
+  "ch643": {
+    "FLASH_BASE": "((uint32_t)0x08000000)",
+    "FLASH_R_BASE": "(AHBPERIPH_BASE + 0x2000)",
+    "Link.ld": {
+      "FLASH": [
+        "0x00000000",
+        "62K"
+      ],
+      "RAM": [
+        "0x20000000",
+        "20K"
+      ]
+    },
+    "buffered": {
+      "bits": {
+        "CR_BUF_LOAD": 262144,
+        "CR_BUF_RST": 524288,
+        "CR_FLOCK_Set": 32768,
+        "CR_PAGE_ER": 131072,
+        "CR_PAGE_PG": 65536,
+        "CR_STRT_Set": 64,
+        "FLASH_KEY1": 1164378403,
+        "FLASH_KEY2": 3455027627
+      },
+      "stride": [
+        4
+      ],
+      "sync": false
+    },
+    "eraseBytes": 1024,
+    "idAddress": 536868612,
+    "ids": {
+      "CH643L": [
+        "64330601"
+      ],
+      "CH643Q": [
+        "64310601"
+      ],
+      "CH643U": [
+        "64340601"
+      ],
+      "CH643W": [
+        "64300601"
+      ]
+    },
+    "operations": [
+      "FLASH_EraseAllPages",
+      "FLASH_EraseBlock_32K_Fast",
+      "FLASH_EraseOptionBytes",
+      "FLASH_ErasePage",
+      "FLASH_ErasePage_Fast",
+      "FLASH_ProgramPage_Fast"
+    ],
+    "pageBytes": [
+      256
+    ]
+  }
+}

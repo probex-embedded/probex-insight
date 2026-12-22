@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { programWch } from './wchLoader';
+import { isWchCatalogId } from './wch';
 import { targetProfile } from './targetProfile';
 /**
  * ProbeX Flash Programmer, CMSIS-Pack `.FLM` Algorithm Parser & CRC32 Verifier
@@ -154,7 +156,7 @@ export const BUILTIN_FLASH_DRIVERS: Record<string, BuiltinFlashDriver> = {
   },
   stm32f1_ch32: {
     id: 'stm32f1_ch32',
-    familyName: 'STM32F1 / GD32F1 / CH32V30x Flash',
+    familyName: 'STM32F1 / GD32F1 Flash',
     keyrAddr: 0x40022004,
     optKeyrAddr: 0x40022008,
     srAddr: 0x4002200c,
@@ -399,9 +401,10 @@ export function crc32Segments(segments: FlashSegment[]): number {
  */
 export function extractElfFlashSegments(elf: ParsedElfImage, chipId?: string): FlashSegment[] {
   const segments: FlashSegment[] = [];
+  if (isWchCatalogId(chipId) && !targetProfile(chipId).wch) throw Error('WCH memory profile unavailable');
   const loadPhs = elf.programHeaders.filter((ph) => ph.type === 1 && ph.filesz > 0);
   const profile = targetProfile(chipId);
-  const physical = profile.memory !== undefined || profile.cortexM !== undefined || profile.cortexEngine !== undefined;
+  const physical = !!profile.wch || profile.memory !== undefined || profile.cortexM !== undefined || profile.cortexEngine !== undefined;
   const expectedMachine = profile.cortexM || profile.cortexEngine ? 40 : 243;
   if (physical && (elf.header.machine !== expectedMachine || elf.header.elfClass !== 32 ||
       elf.header.endianness !== 'little' || !loadPhs.length ||
@@ -783,6 +786,7 @@ export async function programAndVerifyTarget(
     chipId?: string;
     verify: boolean;
     resetAfter: boolean;
+    wchConfirmed?: boolean;
     forceFlmExecution?: boolean;
     entryPoint?: number;
     hpmLoader?: Uint8Array;
@@ -792,6 +796,16 @@ export async function programAndVerifyTarget(
   }
 ): Promise<{ totalBytes: number; crc32: number; durationMs: number; verified: boolean }> {
   const startedAt = performance.now();
+  if (options.chipId && targetProfile(options.chipId).wch && options.wchConfirmed && !options.forceFlmExecution) {
+    const start = performance.now();
+    await programWch(client, options.chipId, segments, options.entryPoint);
+    const bytes = segments.reduce((n,s)=>n+s.data.length,0), crc32 = crc32Segments(segments);
+    options.onProgress({stage:'done',percent:100,bytesDone:bytes,bytesTotal:bytes,speedKBps:0,crc32,message:'WCH verified · halted'});
+    return {totalBytes:bytes,crc32,
+      durationMs:performance.now()-start,verified:true};
+  }
+  if (isWchCatalogId(options.chipId) || isWchCatalogId(client.targetId))
+    throw Error('WCH download profile unavailable');
   const totalBytes = segments.reduce((acc, s) => acc + s.data.byteLength, 0);
   if (totalBytes === 0) {
     throw new Error('没有可烧录的非空段（总字节数为 0）。');

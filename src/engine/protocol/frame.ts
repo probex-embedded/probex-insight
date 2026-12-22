@@ -183,6 +183,7 @@ export const PROBEX_VOLTAGE_PRESET_LABELS: Record<ProbeXVoltagePreset, string> =
 
 export enum ProbeXRiscvOp {
   GET_INTERFACE_INFO = 0x01,
+  DMI_READ = 0x03,
   GET_DM_INFO = 0x05,
   SELECT_HART = 0x06,
   GET_HART_STATUS = 0x07,

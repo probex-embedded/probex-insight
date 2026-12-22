@@ -777,6 +777,7 @@ pub async fn cortex_debug_arm(
     ap: u8,
     link: Option<String>,
     action: String,
+    psoc6: Option<bool>,
     programming: Option<bool>,
     patch: Option<crate::cortex_patch::Request>,
     allow_sram: Option<bool>,
@@ -789,6 +790,7 @@ pub async fn cortex_debug_arm(
 ) -> Result<serde_json::Value, String> {
     use probex_core::ArmCoreRegOp;
     use probex_cortex::programmer::Arm;
+    let psoc6 = psoc6 == Some(true) && action == "reset_halt" && matches!(ap, 1 | 2);
     let link = match link
         .as_deref()
         .unwrap_or("swd")
@@ -796,6 +798,7 @@ pub async fn cortex_debug_arm(
         .as_str()
     {
         "swd" => ArmLink::Swd,
+        "jtag" if psoc6 => ArmLink::Jtag { bypass_ir_bits: 18 },
         "jtag" => ArmLink::Jtag { bypass_ir_bits: 0 },
         other => return Err(format!("Unsupported Cortex link {other}")),
     };
@@ -925,7 +928,7 @@ pub async fn cortex_debug_arm(
                         (serde_json::json!({ "ap": ap }), Some(Target::Uncertain))
                     }
                     "reset_halt" => {
-                        let pc = arm_reset_halt(&mut arm, std::time::Duration::from_secs(3))?;
+                        let pc = crate::cortex_lifecycle::reset_halt_with_reconnect(&mut arm, std::time::Duration::from_secs(3), psoc6)?;
                         (serde_json::json!({ "pc": pc }), Some(Target::Halted))
                     }
                     "install_breakpoint" => {

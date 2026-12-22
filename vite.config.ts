@@ -2,12 +2,20 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import ispHashes from './catalog/wch/isp-hashes.json' with { type: 'json' };
 import { defineConfig } from 'vite';
 
 const rootDir = import.meta.dirname;
 
 export default defineConfig(() => {
+  const available = Object.entries(ispHashes).filter(([driver, hash]) => {
+    const file = path.join(rootDir, 'public/loaders', 'wch-'+driver+'.bin');
+    return existsSync(file) && createHash('sha256').update(readFileSync(file)).digest('hex') === hash;
+  }).map(([driver]) => driver);
   return {
+    define: { 'import.meta.env.WCH_ISP_DRIVERS': JSON.stringify(available) },
     plugins: [
       {
         name: 'exclude-test-fixtures',

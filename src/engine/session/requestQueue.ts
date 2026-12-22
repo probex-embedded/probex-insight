@@ -133,6 +133,8 @@ export abstract class RequestQueue {
   }
 
   protected allowsFrame(tunnel: number, opcode: number, payload: Uint8Array) {
+    const bound = this.session?.activeTransport?.wchTargetId;
+    if (bound && bound !== this.targetId && tunnel === ProbeXTunnel.RiscvDebug) return false;
     return supportsFrame(this.targetId, tunnel, opcode, payload);
   }
 

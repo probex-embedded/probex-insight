@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { matchesWchId } from './wch';
 import type { ProbeXDiscoveredSession } from './probexClient';
 import { supportedTarget, supportsTransport } from './platform';
 import { cortexDebugProfile, cortexGdbRamRanges, supportsSwo, targetProfile } from './targetProfile';
@@ -28,20 +29,23 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     !!active &&
     active.arch === target.arch &&
     supportsTransport(id, active.kind) &&
+    (!profile.wch || (active.wchTargetId === id && matchesWchId(profile.wch, active.idcodeOrDpidr) && core === profile.wch.hart)) &&
     (profile.idcode === undefined || active.idcodeOrDpidr === profile.idcode);
   const rv = attached ? active.rv : undefined;
   const cortexM = attached && active.arch === 'ARM_CORTEX_M' && profile.cortexM;
   const engine = profile.cortexEngine;
   const runControl = cortexM || (engine && attached) ? true : !!rv?.step;
   const legacyCore = findChipById(id)?.core ?? '';
-  const dataWatchpoints = cortexDebugProfile(id, core)?.dataWatchpoints
-    ?? (target?.arch === 'ARM_CORTEX_M' && /Cortex-M0(?:\+|plus)?\b/i.test(legacyCore) ? 'none' : 'full');
+  const baseline = target?.arch === 'ARM_CORTEX_M' && /Cortex-M0(?:\+|plus)?\b/i.test(legacyCore);
+  const dataWatchpoints = !target || profile.wch ? 'none' : cortexDebugProfile(id, core)?.dataWatchpoints
+    ?? (baseline ? 'none' : 'full');
   const watchpointSlots = dataWatchpoints === 'none' ? 0 : dataWatchpoints === 'limited' ? 2 : 4;
   const cortexFlash = engine?.flashAvailable && core === engine.ap;
   const loader = target ? (profile.loader ?? profile.cortexM?.loader ?? (cortexFlash ? 'cortex-engine' : undefined)) : undefined;
   const cortexWrite = !!engine && core === engine.ap && attached && !session?.streaming &&
     (session?.link === 'tauri-usb' || (engine.builtin && session?.link === 'webusb'));
-  const canDownload = engine
+  const canDownload = profile.wch ? profile.wch.mode !== 'debug' && !!rv?.step && rv.registers && rv.progbufMethod && rv.fenceI && core === profile.wch.hart && !session?.streaming
+    : engine
     ? !!cortexFlash && cortexWrite
     : cortexM
     ? !!profile.cortexM?.loader && core === 0 && !session?.streaming
@@ -62,7 +66,7 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
     runControl,
     dataWatchpoints,
     watchpointSlots,
-    reset: engine ? attached : cortexM ? true : profile.reset === 'ndm' ? !!rv?.resetTransaction : runControl,
+    reset: profile.wch ? false : engine ? attached : cortexM ? true : profile.reset === 'ndm' ? !!rv?.resetTransaction : runControl,
     switchCore: attached && (profile.cores?.length ?? 1) > 1 && !session?.streaming,
     liveWatch: !!rv?.sba || (attached && active?.arch === 'ARM_CORTEX_M'),
     progbuf: !!rv?.progbuf,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { useEffect, useState } from 'react';
+import { wchLinks } from '../engine/wch';
+import { useEffect, useMemo, useState } from 'react';
 import { syncBuiltinTransport } from '../engine/cortexEngine';
 import { targetProfile } from '../engine/targetProfile';
 import { supportedTarget, supportsTransport } from '../engine/platform';
@@ -32,7 +33,9 @@ export function useLinkSettings() {
   }, [refreshable, selectedChipId]);
   const preference = preferredLink(serial, selectedChipId, saved);
   const preselect = !probexSession && !!serial && !!selectedChip;
-  const knownTransports = probexSession?.transports ?? probedTransports;
+  const records = probexSession?.transports ?? probedTransports;
+  const knownTransports = useMemo(() => records && targetProfile(selectedChipId).wch
+    ? wchLinks(selectedChipId, records) : records, [records, selectedChipId]);
   // Only an attached session has unapplied edits. Disconnected selectors share
   // the probe/target preference synchronously, even when switching probes rapidly.
   const [draft, setDraft] = useState<{ kind: ProbeXDebugTransportKind; clockHz: number }>();

@@ -260,7 +260,7 @@ test('Built-in Flash driver resolver matches STM32F4, STM32H7, STM32G4, CH32V, a
   assert.equal(resolveBuiltinFlashDriver('stm32f407vg')?.id, 'stm32f4');
   assert.equal(resolveBuiltinFlashDriver('stm32h747xi')?.id, 'stm32h7');
   assert.equal(resolveBuiltinFlashDriver('stm32g474re')?.id, 'stm32g4');
-  assert.equal(resolveBuiltinFlashDriver('ch32v307vct6')?.id, 'stm32f1_ch32');
+  assert.equal(resolveBuiltinFlashDriver('ch32v307vct6'), null);
   assert.equal(resolveBuiltinFlashDriver('nrf52840')?.id, 'nrf52');
 });
 

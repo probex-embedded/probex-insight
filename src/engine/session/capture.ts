@@ -233,7 +233,10 @@ export class PeriodicCapture {
         this.callbacks.onPeriodicBatch({ arch: 'ARM_CORTEX_M', sampleBytes: offset, timerHz: 1000,
           records: [{timestampMs, data}] });
         if (this.session) this.session = {...this.session, streamSamplesRx: this.session.streamSamplesRx + 1};
-        await new Promise(resolve => setTimeout(resolve, Math.max(1, periodUs / 1000 - (performance.now() - timestampMs))));
+        // A USB round trip already yields to the event loop. Avoid another
+        // timer tick if the read consumed the requested sampling period.
+        const remaining = periodUs / 1000 - (performance.now() - timestampMs);
+        if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.ceil(remaining)));
       }
     } catch (error) {
       if (!signal.aborted) this.samplingFailed(String(error));

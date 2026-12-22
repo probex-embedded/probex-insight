@@ -1,0 +1,31 @@
+{
+  "source": "ch32h417",
+  "cores": {
+    "V3F": {
+      "hart": 0,
+      "start": 0,
+      "ram": 537919488,
+      "kib": 64
+    },
+    "V5F": {
+      "hart": 1,
+      "start": 65536,
+      "ram": 537526272,
+      "kib": 128
+    }
+  },
+  "eraseByKB": {
+    "480": 4096,
+    "960": 8192
+  },
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/ch32-riscv-ug/CH32H417/ef59ff4528b27bf67484a5fe12adb5f6ba0c0a95/datasheet_en/CH32H417DS0.PDF",
+      "sha256": "097d8e56799f3599b07cebd0012aa2636aea0a31356e143e1321d4b9f725d61f"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/ch32-riscv-ug/CH32H417/ef59ff4528b27bf67484a5fe12adb5f6ba0c0a95/datasheet_en/CH32H417RM.PDF",
+      "sha256": "072365c32f93a5540b4e05bd86e85bbc16513a19fcbfd3ad58e8532788121917"
+    }
+  ]
+}

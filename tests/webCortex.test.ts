@@ -5,7 +5,8 @@ import test from 'node:test';
 import type { CortexCatalogDevice, CortexProgramRequest } from '../src/engine/cortexEngine';
 import { automaticBanks, BUILTIN_CORTEX, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { planFlash } from '../src/engine/flashMap';
-import { pickerCatalog, pickerGroups } from '../src/engine/targetPickerCatalog';
+import { pickerDirectory } from '../src/engine/pickerDirectory';
+import { buildPickerIndex, pickerCatalog, pickerGroups, searchRow } from '../src/engine/targetPickerCatalog';
 import { supportedTarget } from '../src/engine/platform';
 import { cortexPointProfile, inCortexCode, cortexSectorSize, targetProfile } from '../src/engine/targetProfile';
 
@@ -276,10 +277,29 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     assert.ok((result as { error: string }).error);
   }
   const rows = pickerCatalog(catalog);
+  const pickerIndex = JSON.parse(readFileSync(new URL('../src/engine/cortexPickerIndex.json', import.meta.url), 'utf8'));
+  assert.deepEqual(pickerIndex, buildPickerIndex(rows), 'Regenerate with node --import tsx scripts/build-picker-index.ts');
+  for (const category of ['chip', 'board'] as const) {
+    const directory = pickerDirectory('', category);
+    const full = pickerGroups(rows, '', category);
+    assert.deepEqual(directory.counts, full.counts);
+    assert.equal(directory.vendors.size, full.vendors.size);
+    for (const [vendor, targets] of full.vendors) {
+      assert.equal(directory.vendors.get(vendor), targets.length, vendor);
+      const keys = (items: typeof targets) => items.map(t => [t.id, searchRow(t).text, t.flashSizeKB]).sort();
+      assert.deepEqual(keys(directory.targets(vendor)), keys(targets), vendor);
+    }
+  }
+  for (const term of ['STM32H747XIHx CM4', 'EVK-MIMXRT1060', 'CH32H417', 'HPM5100EVK', 'no-such-target']) {
+    const fast = pickerDirectory(term, 'chip');
+    const full = pickerGroups(rows, term, 'chip');
+    assert.deepEqual(fast.counts, full.counts);
+    assert.equal(fast.category, full.category);
+  }
   assert.equal(new Set(rows.map(r => r.target.id)).size, rows.length);
   const chips = pickerGroups(rows, '', 'chip');
   assert.equal(chips.vendors.size, 22);
-  assert.deepEqual(chips.counts, {chip: 7262, board: 572});
+  assert.deepEqual(chips.counts, {chip: 7262 + 114, board: 572});
   assert.equal(chips.vendors.get('HPMicro')?.length, 69);
   const cm4 = pickerGroups(rows, ' STM32H747XIHx  cm4 ', 'chip');
   assert.equal(cm4.category, 'chip');

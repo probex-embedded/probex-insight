@@ -52,9 +52,9 @@ test('Cortex-M batches and debug receipts reject incomplete or unsuccessful oper
 });
 
 function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = false,
-  linkKind: 'webusb' | 'tauri-usb' = 'webusb') {
+  linkKind: 'webusb' | 'tauri-usb' = 'webusb', name = 'STUB_DUAL') {
   const target = registerImportedCortexTarget(builtin ? BUILTIN_CORTEX : 'a'.repeat(64), {
-    vendor: 'Example', family: 'Dual', name: 'STUB_DUAL', core: 'Cortex-M7', processor: 'CM7', ap: 0,
+    vendor: 'Example', family: 'Dual', name, core: 'Cortex-M7', processor: 'CM7', ap: 0,
     coreProfile: {
       name: 'Cortex-M7', architecture: 'armv7-m', trustZone: 'no', fpu: 'yes',
       dsp: 'yes', helium: 'no', cache: 'yes', dataWatchpoints: 'full', cpuidPart: 0xc27,
@@ -325,6 +325,38 @@ test('connect under reset releases the physical pin after a failed attach', asyn
   client.getSession()!.transports = [];
   await assert.rejects(client.connectUnderReset(Link.ArmSwd, 1_000_000), /attach failed/);
   assert.deepEqual(operations, [[1], [2]]);
+});
+
+test('PSoC 6 WebUSB recovers a lost port without repeating SYSRESETREQ', async () => {
+  for (const kind of [Link.ArmSwd, Link.ArmJtag]) {
+    const { client } = mockCortexSession(kind, undefined, true, 'webusb', 'CY8C624ABZI-S2D44');
+    const reset = 1 << 25;
+    const reads = [0, new Error('lost port'), reset, 0];
+    if (kind === Link.ArmJtag) reads.push(0, new Error('IoFault'), 0, reset, 0, 0, 0);
+    reads.push(1 << 17);
+    let demcr = 0;
+    let requests = 0;
+    let reconnects = 0;
+    Object.assign(client, {
+      armWord: async (addr: number) => {
+        if (addr === 0xe000edfc) return demcr;
+        const next = reads.shift();
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      armWriteWord: async (addr: number, data: number) => {
+        if (addr === 0xe000edfc) demcr = data;
+        if (addr === 0xe000ed0c) requests++;
+      },
+      reconnectPsoc6: async () => { reconnects++; },
+      halt: async () => ({ pc: 0x101c0000 }),
+    });
+    assert.equal((await client.resetHalt()).pc, 0x101c0000);
+    assert.equal(reconnects, kind === Link.ArmJtag ? 3 : 1);
+    assert.equal(requests, 1);
+    assert.equal(demcr, 0);
+    assert.equal(reads.length, 0);
+  }
 });
 
 test('WebUSB reset checks SYSRESETREQ evidence and restores DEMCR without stepping', async () => {

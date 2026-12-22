@@ -1,0 +1,15 @@
+WCH ISP loaders for WCH microcontrollers only
+Copyright (c) Nanjing Qinheng Microelectronics Co., Ltd.
+Apache License 2.0, see wch-isp-LICENSE.txt.
+
+The CH570 loader compiles selected CH57x_flash.c ROM routines with a
+modified command adapter. CH583, CH585 and CH592 link the corresponding
+EVT ISP libraries with ProbeX's command adapter. Original repositories
+https://github.com/openwch/ch570
+https://github.com/openwch/ch583
+https://github.com/openwch/ch585
+https://github.com/openwch/ch592
+The exact revisions and file hashes are recorded in catalog/wch/evt.json.
+
+CH572, CH582, CH584 and CH591 use the corresponding CH570, CH583,
+CH585 and CH592 family libraries with device-specific parameters.

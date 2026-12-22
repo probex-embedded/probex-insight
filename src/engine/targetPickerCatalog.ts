@@ -1,21 +1,34 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { wchCatalog, type WchEntry } from './wch';
 import type { CatalogTarget } from './chipDatabase';
 import type { CortexCatalogDevice } from './cortexEngine';
 import { supportedTargets } from './platform';
 
+type Preview = Pick<CortexCatalogDevice, 'vendor' | 'family' | 'name' | 'core' | 'processor' | 'ap' | 'jtagDebug' | 'board'>;
+type IndexGroup = Omit<Preview, 'name' | 'board'> & {
+  names: string[];
+  boards: { device: string; board: NonNullable<Preview['board']>; flashSizeKB: number }[];
+};
+
 export type PickerTarget = Pick<CatalogTarget, 'name' | 'family' | 'category' | 'vendor' | 'id' |
   'coreArch' | 'package' | 'cjtag' | 'flashSizeKB'> & {
+    preview?: Preview;
     builtin?: CortexCatalogDevice;
+    wch?: WchEntry;
   };
 
 // Only the picker sees these keys. A usable pack target must still be
 // registered with a processor, AP, security state and Flash algorithm.
-export function pickerKey(d: CortexCatalogDevice) {
+export function pickerKey(d: Preview) {
   return JSON.stringify([d.vendor, d.name, d.core, d.processor, d.ap, d.board?.name, d.board?.part]);
 }
 
 export function pickerCatalog(devices: CortexCatalogDevice[]) {
-  const rows: PickerTarget[] = [...supportedTargets];
+  const rows: PickerTarget[] = supportedTargets.filter(t => t.vendor !== 'WCH');
+  for (const wch of wchCatalog) {
+    rows.push({ id: wch.id, name: wch.name, vendor: 'WCH', category: 'chip', family: wch.family,
+      coreArch: wch.core ?? 'RISC-V', package: wch.package, flashSizeKB: 0, wch });
+  }
   const boards = new Map<string, CortexCatalogDevice>();
   for (const device of devices) {
     if (device.packId || device.board) continue;
@@ -46,25 +59,51 @@ export function pickerCatalog(devices: CortexCatalogDevice[]) {
         d.core, d.processor, d.ap, variant.banks.map(b => [b.name, b.start, b.size, b.boardProfile, b.securityStates])]);
       if (!boards.has(key) || d.name === variant.board!.part) boards.set(key, variant);
     }
-    rows.push({
-      id: pickerKey(d), vendor: d.vendor, family: d.family, name: d.name, category: 'chip',
-      coreArch: d.core, package: [d.processor || d.core, 'AP' + d.ap].join(' · '),
-      flashSizeKB: 0, builtin: d,
-    });
+    rows.push(pickerEntry(d, 0));
   }
   for (const d of boards.values()) {
-    const board = d.board!;
-    rows.push({
-      id: pickerKey(d), builtin: d, vendor: d.vendor, category: 'board', name: board.name,
-      family: d.family, package: board.part, coreArch: d.processor || d.core,
-      flashSizeKB: d.banks.length === 1 ? d.banks[0]!.size! / 1024 : 0,
-    });
+    rows.push(pickerEntry(d, d.banks.length === 1 ? d.banks[0]!.size! / 1024 : 0));
   }
-  return rows.map(target => ({
-    target, text: [target.vendor, target.family, target.name, target.coreArch, target.package,
-      target.builtin?.board?.aliases, target.builtin?.name, target.builtin?.core,
-      target.builtin ? 'AP' + target.builtin.ap : target.id].join(' ').toLowerCase(),
-  }));
+  return rows.map(searchRow);
+}
+
+export function pickerEntry(device: Preview | CortexCatalogDevice, flashSizeKB: number): PickerTarget {
+  const { vendor, family, core, processor, board, ap } = device;
+  return {
+    id: pickerKey(device), vendor, family, flashSizeKB,
+    ...('banks' in device ? { builtin: device } : { preview: device }),
+    category: board ? 'board' : 'chip',
+    name: board?.name ?? device.name,
+    coreArch: board ? processor || core : core,
+    package: board ? board.part : (processor || core) + ' · AP' + ap,
+  };
+}
+
+export function searchRow(target: PickerTarget) {
+  const device = target.builtin ?? target.preview;
+  return { target, text: [target.vendor, target.family, target.name, target.coreArch, target.package,
+    target.wch?.aliases, device?.board?.aliases, device?.name, device?.core,
+    device ? 'AP' + device.ap : target.id].join(' ').toLowerCase() };
+}
+
+// Share repeated processor metadata across models. Only the engine supplies
+// actual banks, memory maps and debug capabilities when a target is selected.
+export function buildPickerIndex(rows: ReturnType<typeof pickerCatalog>) {
+  const groups = new Map<string, IndexGroup>();
+  for (const { target } of rows) {
+    const d = target.builtin;
+    if (!d) continue;
+    const { vendor, family, core, processor, ap, jtagDebug } = d;
+    const key = JSON.stringify([vendor, family, core, processor, ap, jtagDebug]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { vendor, family, core, processor, ap, jtagDebug, names: [], boards: [] };
+      groups.set(key, group);
+    }
+    if (d.board) group.boards.push({ device: d.name, board: d.board, flashSizeKB: target.flashSizeKB });
+    else group.names.push(d.name);
+  }
+  return [...groups.values()];
 }
 
 export function pickerGroups(rows: ReturnType<typeof pickerCatalog>, query: string, preferred: 'chip' | 'board') {

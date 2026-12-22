@@ -67,9 +67,16 @@ static int within_code(uint32_t base, uint32_t offset, uint32_t length)
 uint32_t code_init(uint32_t base, uint32_t size, uint32_t chip_id)
 {
     uint32_t actual = *word(CHIP_ID);
+#ifdef PROBEX_WCH_PACKAGE_ID
+    // Insight supplies the complete ID read from DMI, including the package nibble.
+    if (base != FLASH_BASE || actual != chip_id ||
+        !((chip_id >> 20 == 0x315 && size == 480u * 1024) ||
+          (chip_id >> 20 == 0x467 && size == 480u * 1024))) {
+#else
     if (base != FLASH_BASE || (actual & 0xfffffff0u) != chip_id ||
         !((chip_id == 0x31500010 && size == 480u * 1024) ||
           (chip_id == 0x46700010 && size == 512u * 1024))) {
+#endif
         return INVALID;
     }
     uint32_t status = wait(BSY | WRBSY);
@@ -91,6 +98,9 @@ uint32_t code_info(uint32_t base, uint32_t *info)
     if (!within_code(base, 0, 1)) {
         return INVALID;
     }
+#ifdef PROBEX_WCH_PACKAGE_ID
+    if ((uintptr_t)info != 0x20001400u) return INVALID;
+#endif
     info[0] = flash_size;
     info[1] = PAGE_SIZE;
     info[2] = SECTOR_SIZE;
@@ -138,6 +148,9 @@ uint32_t code_program(uint32_t base, uint32_t offset, const uint32_t *data, uint
     if (!within_code(base, offset, length) || (offset | length) % PAGE_SIZE != 0) {
         return INVALID;
     }
+#ifdef PROBEX_WCH_PACKAGE_ID
+    if ((uintptr_t)data != 0x20001400u || length > SECTOR_SIZE) return INVALID;
+#endif
     uint32_t status = prepare_operation();
     for (uint32_t end = offset + length; status == 0 && offset < end; offset += PAGE_SIZE) {
         uint32_t control = (saved_control & ~(LOCK | FAST_LOCK)) | FTPG;

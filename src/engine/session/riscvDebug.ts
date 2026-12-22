@@ -255,7 +255,8 @@ export abstract class RiscvDebug extends SessionState {
   private async rvHaltCommand(op: ProbeXRiscvOp, flags?: number, readPc = true): Promise<{ pc?: number }> {
     const response = await this.request(ProbeXTunnel.RiscvDebug, op,
       flags === undefined ? undefined : new Uint8Array([flags]));
-    if (!parseRiscvHartStatusResponse(response.payload).halted) {
+    const receipt = parseRiscvHartStatusResponse(response.payload);
+    if (!receipt.halted || (targetProfile(this.targetId).wch && (receipt.hartIndex !== this.activeCoreIndex || (receipt.flags & 14)))) {
       throw new Error('RISC-V hart did not halt');
     }
     return readPc ? { pc: await this.readDpc() } : {};
@@ -473,20 +474,76 @@ export abstract class RiscvDebug extends SessionState {
     return parseRv32StepPast(receipt, point.remove[0]!);
   }
 
+  protected abstract reconnectPsoc6(): Promise<void>;
+
   public async resetHalt(): Promise<{ pc?: number }> {
+    if (targetProfile(this.targetId).wch) throw Error('WCH reset unsupported');
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
       if (this.scriptTarget) return { pc: await this.scriptControl('resetHalt') };
-      const engine = this.desktopCortexDebug<{ pc: number }>('reset_halt');
-      if (engine) return { pc: (await engine).pc };
-      // NATIVE_DEBUG action 4 is STEP. Use SYSRESETREQ with vector catch.
-      // Match cortex_lifecycle::arm_reset_halt for non-scripted WebUSB.
-      const reset = 1 << 25;
-      const halted = 1 << 17;
+      const profile = targetProfile(this.targetId).cortexEngine;
+      const psoc6 = profile?.builtin && profile.deviceName === 'CY8C624ABZI-S2D44' &&
+        profile.swdTargetSel === undefined;
       const ap = this.armAp();
       const current = () => this.session?.activeTransport === active && this.armAp() === ap;
       const check = () => { if (!current()) throw Error('Cortex-M session changed'); };
+      const reset = 1 << 25;
+      const halted = 1 << 17;
+      const settleJtag = async (requireHalt: boolean) => {
+        // The boot core can restart CM4 again after the first reset latch clears.
+        // In background tabs Chrome can coalesce timers to one tick per second.
+        // Keep the USB status checks independent of the number of timer ticks.
+        const deadline = performance.now() + 5000;
+        let stable = 0;
+        let nextSample = performance.now() + 20;
+        let reconnect = true;
+        let detail = 'reset active';
+        while (performance.now() < deadline) {
+          const delay = nextSample - performance.now();
+          if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+          nextSample += 20;
+          check();
+          try {
+            if (reconnect) {
+              await this.reconnectPsoc6();
+              check();
+              reconnect = false;
+            }
+            const status = await this.armWord(0xe000edf0);
+            check();
+            detail = 'DHCSR=0x' + status.toString(16);
+            if (!(status & reset) && (!requireHalt || (status & halted))) {
+              if (++stable === 3) return;
+            } else {
+              stable = 0;
+              nextSample = performance.now() + 20;
+            }
+          } catch (error) {
+            check();
+            if (!/IoFault|IO_FAULT|WAIT|timeout/i.test(String(error))) throw error;
+            detail = String(error);
+            stable = 0;
+            nextSample = performance.now() + 20;
+            reconnect = true;
+          }
+        }
+        throw Error('PSoC 6 JTAG did not stabilize: ' + detail);
+      };
+      const dualTap = psoc6 && active.kind === ProbeXDebugTransportKind.ArmJtag;
+      const engine = this.desktopCortexDebug<{ pc: number }>('reset_halt', psoc6 ? { psoc6 } : {});
+      if (engine) {
+        const { pc } = await engine;
+        if (dualTap) {
+          await settleJtag(true);
+          const stop = await this.pollTargetHalted();
+          check();
+          if (!stop.halted) throw Error('PSoC 6 lost halt after reset');
+          return { pc: stop.pc ?? pc };
+        }
+        return { pc };
+      }
+      // NATIVE_DEBUG action 4 is STEP. Use SYSRESETREQ with vector catch.
       const read = async (address: number) => {
         check();
         const value = await this.armWord(address);
@@ -517,11 +574,19 @@ export abstract class RiscvDebug extends SessionState {
         catch (error) { lastError = error; }
         const until = performance.now() + 3000;
         let observed = false;
+        let reconnect = false;
         while (current()) {
           try {
+            if (reconnect) {
+              await this.reconnectPsoc6();
+              reconnect = false;
+            }
             if ((await read(0xe000edf0)) & reset) observed = true;
             else if (observed) break;
-          } catch (error) { lastError = error; }
+          } catch (error) {
+            lastError = error;
+            reconnect = !!psoc6;
+          }
           if (performance.now() >= until) {
             const detail = observed ? 'reset did not clear' : 'reset did not assert';
             throw Error('Cortex reset did not complete: ' + String(lastError ?? detail));
@@ -529,6 +594,7 @@ export abstract class RiscvDebug extends SessionState {
           await new Promise(resolve => setTimeout(resolve, 5));
         }
         check();
+        if (dualTap) await settleJtag(false);
         stop = await this.halt();
       } catch (error) {
         try { await restore(); }
@@ -565,6 +631,7 @@ export abstract class RiscvDebug extends SessionState {
   // Some targets require a real NDM pulse. Completion and cleanup are
   // reported in the transaction body independently of the USB frame status.
   public async resetRv32System(halt: boolean): Promise<void> {
+    if (targetProfile(this.targetId).wch) throw Error('WCH reset unsupported');
     if (this.session?.activeTransport?.arch !== 'RISCV_RV32') throw new Error('未连接 RISC-V 目标');
     const previous = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.RESET_TRANSACTION,
       new Uint8Array([1, 0, 0, 0, 0]));
@@ -684,13 +751,13 @@ export abstract class RiscvDebug extends SessionState {
       return out;
     }
 
-    // RISC-V: batch read x0..x31 + dpc (0x07b1)
-    const regnos = [...Array.from({ length: 32 }, (_, i) => 0x1000 + i), 0x07b1];
+    const count = targetProfile(this.targetId).wch?.gprs ?? 32;
+    const regnos = [...Array.from({ length: count }, (_, i) => 0x1000 + i), 0x07b1];
     const vals = await this.readRv32Registers(regnos);
-    for (let i = 0; i < 32; i++) {
+    for (let i = 0; i < count; i++) {
       if (vals[i] !== undefined) out[`x${i}`] = vals[i]! >>> 0;
     }
-    if (vals[32] !== undefined) out.pc = vals[32] >>> 0;
+    if (vals[count] !== undefined) out.pc = vals[count] >>> 0;
     return out;
   }
 
@@ -887,6 +954,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   canBatchStopRegisters() {
+    if (targetProfile(this.targetId).wch?.gprs === 16) return false;
     const s = this.session;
     return !!s && s.activeTransport?.arch === 'RISCV_RV32' && this.features.registers &&
       Math.min(s.hello.probePayloadMax, s.limits.reqMax) >= 128 &&
@@ -907,6 +975,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   supportsCapture(action: CaptureAction): boolean {
+    if (targetProfile(this.targetId).wch?.gprs === 16) return false;
     const s = this.session;
     if (action === 'reset' && (targetProfile(this.targetId).reset !== 'ndm' || !this.features.resetTransaction)) return false;
     if (!this.features.step) return false;
@@ -1229,7 +1298,17 @@ export abstract class RiscvDebug extends SessionState {
     return Math.min(8168, max) & ~3;
   }
 
+  private rvTransferGuard() {
+    const bound = this.session?.activeTransport;
+    return () => {
+      if (bound?.wchTargetId && (this.session?.activeTransport !== bound ||
+          this.targetId !== bound.wchTargetId || this.session.targetLost || this.session.reconnectRequired))
+        throw Error('WCH memory session changed');
+    };
+  }
+
   private async readRvMemory(addr: number, byteLen: number, op: ProbeXRiscvOp): Promise<Uint8Array> {
+    const guard = this.rvTransferGuard();
     const limit = this.rvMemoryLimit(addr, byteLen, false);
     const out = new Uint8Array(byteLen);
     for (let off = 0; off < byteLen; off += limit) {
@@ -1237,6 +1316,7 @@ export abstract class RiscvDebug extends SessionState {
       const width = ((addr + off) | size) & 3 ? 1 : 4;
       const { payload } = await this.request(ProbeXTunnel.RiscvDebug, op,
         buildRiscvReadMemoryPayload(addr + off, size / width, width));
+      guard();
       if (payload.length !== size) throw new Error(`Short RV32 read: ${payload.length}/${size}`);
       out.set(payload, off);
     }
@@ -1244,12 +1324,14 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   private async writeRvMemory(addr: number, data: Uint8Array, op: ProbeXRiscvOp): Promise<void> {
+    const guard = this.rvTransferGuard();
     const limit = this.rvMemoryLimit(addr, data.length, true);
     for (let off = 0; off < data.length; off += limit) {
       const chunk = data.subarray(off, off + limit);
       const width = ((addr + off) | chunk.length) & 3 ? 1 : 4;
       await this.request(ProbeXTunnel.RiscvDebug, op,
         buildRiscvWriteMemoryPayload(addr + off, chunk, width));
+      guard();
     }
   }
 

@@ -1,0 +1,228 @@
+{
+  "manual": "https://www.wch.cn/uploads/file/20250124/1737704462135866.pdf",
+  "revision": "WCH-Link V2.4 Table 6 pages 4-5",
+  "sha256": "cebca96b31bc271a8c258f2c5afced0add2985a9b39500827060165f5dd9f97f",
+  "wires": {
+    "SDI": [
+      "CH32V003",
+      "CH641"
+    ],
+    "both": [
+      "CH32V002",
+      "CH32V004",
+      "CH32V005",
+      "CH32V006",
+      "CH32V007",
+      "CH564",
+      "CH584",
+      "CH585",
+      "CH570",
+      "CH572",
+      "CH32M030C8",
+      "CH32M030G8",
+      "CH32M030K8",
+      "CH32M007E8",
+      "CH32M007K8/G8",
+      "CH32V467",
+      "CH32X305",
+      "CH32H415",
+      "CH32H416",
+      "CH32H417",
+      "CH595",
+      "CH596",
+      "CH586",
+      "CH587"
+    ],
+    "RVSWD": [
+      "CH32V103",
+      "CH32V203",
+      "CH32V205",
+      "CH32V208",
+      "CH32V303",
+      "CH32V305",
+      "CH32V307",
+      "CH32V317",
+      "CH32L103",
+      "CH32X035",
+      "CH32X033",
+      "CH643",
+      "CH645",
+      "CH569",
+      "CH573",
+      "CH583",
+      "CH591",
+      "CH592",
+      "CH32M103",
+      "CH582",
+      "CH571"
+    ]
+  },
+  "cores": {
+    "CH32V003": [
+      "V2A"
+    ],
+    "CH32V307": [
+      "V4F"
+    ],
+    "CH32H417": [
+      "V5F",
+      "V3F"
+    ],
+    "CH32X033": [
+      "V4C"
+    ],
+    "CH32V004": [
+      "V2C"
+    ]
+  },
+  "aliases": {
+    "CH32M007K8/G8": [
+      "CH32M007K8",
+      "CH32M007G8"
+    ],
+    "CH32H417/6/5": [
+      "CH32H416",
+      "CH32H415"
+    ],
+    "CH32V407/467": [
+      "CH32V467"
+    ],
+    "CH569": [
+      "CH569/5"
+    ]
+  },
+  "coreSources": {
+    "CH32V003": {
+      "url": "https://raw.githubusercontent.com/openwch/ch32v003/main/README.md",
+      "sha256": "6dd561c40626c374f722f8023078c154ab1b8c8f945dc7f6cd317b66e82ab775"
+    },
+    "CH32V307": {
+      "url": "https://raw.githubusercontent.com/openwch/ch32v307/main/README.md",
+      "sha256": "eca12c02b5d82b044fd30f51a0e3871813e8de5da01228b89544f50853066da7"
+    },
+    "CH32H417": {
+      "url": "https://raw.githubusercontent.com/openwch/ch32h417/main/README.md",
+      "sha256": "865352c49680db664ea7c1c4fa2c62dea14c9a597342b2bac45bd0082b691a4c"
+    },
+    "CH32X033": {
+      "url": "https://raw.githubusercontent.com/ch32-riscv-ug/CH32X035/50ad7e624f66e0a13e167f018412fa389342ed20/datasheet_en/CH32X035DS0.PDF",
+      "sha256": "1714c07d9448bc87ec667a602eba3e4c784a6ca7ca25ef125445df0ee4cc755d"
+    },
+    "CH32V004": {
+      "url": "https://raw.githubusercontent.com/ch32-riscv-ug/CH32V006/349858374fe6dda11f62e073e67e5440825bf43e/datasheet_en/CH32V004DS0.PDF",
+      "sha256": "3c3f995fc315ac0a407e5c67943c65468a4b59ce68a84d9843e6e784289258de"
+    }
+  },
+  "unresolved": {
+    "CH569/5": "CH569"
+  },
+  "coreFamilies": {
+    "CH32M007E8": "CH32M007",
+    "CH32M007K8/G8": "CH32M007",
+    "CH32M030C8": "CH32M030",
+    "CH32M030K8": "CH32M030",
+    "CH32M030G8": "CH32M030"
+  },
+  "evtGroups": {
+    "ch32h417": [
+      "CH32H417",
+      "CH32H415",
+      "CH32H416"
+    ],
+    "ch32l103": [
+      "CH32L103",
+      "CH32M103"
+    ],
+    "ch32m030": [
+      "CH32M030"
+    ],
+    "ch32v002_004_005_006_007": [
+      "CH32V002",
+      "CH32V004",
+      "CH32V005",
+      "CH32V006",
+      "CH32V007",
+      "CH32M007"
+    ],
+    "ch32v003": [
+      "CH32V003"
+    ],
+    "ch32v103": [
+      "CH32V103"
+    ],
+    "ch32v20x": [
+      "CH32V203",
+      "CH32V208"
+    ],
+    "ch32v307": [
+      "CH32V303",
+      "CH32V305",
+      "CH32V307",
+      "CH32V317"
+    ],
+    "ch32v407_ch32v467": [
+      "CH32V407",
+      "CH32V467"
+    ],
+    "ch32x035": [
+      "CH32X035",
+      "CH32X033"
+    ],
+    "ch32x315": [
+      "CH32X315",
+      "CH32X305"
+    ],
+    "ch569": [
+      "CH569"
+    ],
+    "ch570": [
+      "CH570",
+      "CH572"
+    ],
+    "ch583": [
+      "CH583",
+      "CH582"
+    ],
+    "ch585": [
+      "CH585",
+      "CH584"
+    ],
+    "ch592": [
+      "CH592",
+      "CH591"
+    ],
+    "ch641": [
+      "CH641"
+    ],
+    "ch643": [
+      "CH643"
+    ],
+    "ch32v205": [
+      "CH32V205"
+    ],
+    "ch573": [
+      "CH571",
+      "CH573"
+    ],
+    "ch587": [
+      "CH586",
+      "CH587"
+    ],
+    "ch595": [
+      "CH595",
+      "CH596"
+    ]
+  },
+  "extraManual": {
+    "url": "https://raw.githubusercontent.com/ch32-riscv-ug/WCH-common/63a40da6681cb01ffdfb3f8a4ed879fcc60e31e0/datasheet_en/WCH-LinkUserManual.PDF",
+    "sha256": "cf54329bc5f9f8879a5c6f3fcb1db869c6f624631a4f12f27b4dd52da387a375",
+    "revision": "V2.7 Table 6"
+  },
+  "pageOverrides": {
+    "CH32V205.html": {
+      "core": "V3B",
+      "evt": "ch32v205",
+      "wire": "both"
+    }
+  }
+}

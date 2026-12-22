@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 export const workspaceEnglish = {
+  'P6.4/P6.5 未配置为 JTAG，请检查 UART 复用。已保留 SWD 连接': 'P6.4/P6.5 are not configured for JTAG. Check UART pin routing. SWD remains connected.',
+  'PSoC 6 JTAG 需要 P6.4/P6.5 用于调试。请检查 UART 复用和 TDI/TDO 接线。': 'PSoC 6 JTAG needs P6.4/P6.5 for debug. Check UART pin routing and TDI/TDO wiring.',
+  '请先停止采样再切换 JTAG': 'Stop sampling before switching to JTAG.',
   '仅调试': 'Debug only',
   '烧录请切换至 AP': 'To program, switch to AP',
   '可用功能': 'Available features',
@@ -226,6 +229,8 @@ export const workspaceEnglish = {
   连接时校验: 'Verify on connect',
   应用设置: 'Apply settings',
   连接目标: 'Connect target',
+  连接并暂停: 'Connect and Halt',
+  'WCH 下载需要核验身份、寄存器批量访问、Progbuf 和 FENCE.I': 'WCH downloads require verified identity, register batches, Progbuf and FENCE.I',
   外置: 'External',
   '· 建议在高级设置中使用复位下连接': '· Try Connect under reset in Advanced settings',
   固件下载: 'Firmware download',

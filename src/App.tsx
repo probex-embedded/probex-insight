@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { supportedTarget } from './engine/platform';
 import { deviceCapabilities } from './engine/deviceCapabilities';
 import { targetProfile } from './engine/targetProfile';
 import { asyncCallback } from './engine/asyncCallback';
@@ -78,13 +79,17 @@ export default function App() {
     setOfflineCrashDump: s.setOfflineCrashDump,
   })));
   const sess = useSessionStore(useShallow(s => ({
-    activeCoreIndex: s.activeCoreIndex,
+    activeCoreIndex: s.activeCoreIndex, verifiedDownload: s.verifiedDownload,
     xpiOverrides: s.xpiFlashOverrides[s.selectedChipId],
     selectedChipId: s.selectedChipId, probexSession: s.probexSession, isFlashing: s.isFlashing,
     hostEnvironment: s.probe.hostEnvironment, connectionStatus: s.probe.status,
     discoveredProbes: s.discoveredProbes, selectedProbeSerial: s.selectedProbeSerial,
     setSelectedProbeSerial: s.setSelectedProbeSerial,
   })));
+  const receipt = sess.verifiedDownload;
+  const verified = receipt && receipt.elf === fw.elf && !fw.diskElfPending && !fw.isParsingElf &&
+    receipt.chip === sess.selectedChipId && receipt.core === sess.activeCoreIndex &&
+    receipt.transport === sess.probexSession?.activeTransport;
   const cortexQueryOpen = useSessionStore((s) => Boolean(s.cortexQuery));
   const dbg = useDebugStore(useShallow(s => ({
     peripherals: s.snapshot.peripherals, status: s.status,
@@ -114,9 +119,10 @@ export default function App() {
   const offline = !!sess.selectedProbeSerial && !sess.probexSession &&
     !sess.discoveredProbes.some(d => d.serialNumber === sess.selectedProbeSerial);
   const caps = deviceCapabilities(sess.selectedChipId, sess.probexSession, sess.activeCoreIndex);
-  const canTransfer = (kind: string | undefined) => !targetProfile(sess.selectedChipId).cortexEngine ||
+  const wch = targetProfile(sess.selectedChipId).wch;
+  const canTransfer = (kind: string | undefined) => (!wch && !targetProfile(sess.selectedChipId).cortexEngine) ||
     (kind === 'ram' ? caps.canLoadRam : caps.canDownload);
-  const canDownload = Boolean((!sess.probexSession?.activeTransport || canTransfer(downloadPlan?.kind)) && downloadPlan?.segments && !fw.diskElfPending && !sess.isFlashing && !fw.isParsingElf);
+  const canDownload = Boolean(wch?.mode !== 'debug' && (!sess.probexSession?.activeTransport || canTransfer(downloadPlan?.kind)) && downloadPlan?.segments && !fw.diskElfPending && !sess.isFlashing && !fw.isParsingElf);
   const destination = fw.isParsingElf
     ? tr("解析中")
     : fw.importFailed
@@ -252,11 +258,11 @@ export default function App() {
               disabled={entryDisabled}
               onClick={asyncCallback(async () => {
                 if (hardwareAttachedNow) releaseTransport();
-                else await connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb');
+                else await connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb', wch ? 'halt' : 'attach');
               })}
             >
               {hardwareAttachedNow ? <Unplug className="w-3.5 h-3.5" /> : <Plug className="w-3.5 h-3.5" />}
-              {hardwareAttachedNow ? t('toolbar.release') : sess.probexSession?.targetLost
+              {hardwareAttachedNow ? t('toolbar.release') : wch ? (locale === 'en-US' ? 'Connect and Halt' : '连接并暂停') : sess.probexSession?.targetLost
                 ? t('toolbar.reattach') : t('toolbar.attach')}
             </Button>
             <Button
@@ -269,7 +275,9 @@ export default function App() {
               {t('toolbar.downloadDebug')}
             </Button>
             {sess.probexSession?.targetLost && <Badge tone="neutral">{t('toolbar.unavailable')}</Badge>}
-            {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone="neutral">{t('toolbar.unverified')}</Badge>}
+            {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone={verified ? 'success' : 'neutral'}>
+              {verified ? t('toolbar.verified') : t('toolbar.unverified')}
+            </Badge>}
             {destination && (
               <Badge tone="neutral" data-testid="destination" title={destinationHint}>
                 {t('toolbar.destination')} · {destination}
@@ -322,7 +330,7 @@ export default function App() {
             {confirmation.kind === 'ram' ? tr("即将写入 RAM，校验后保持暂停 ·")
               : confirmation.kind === 'flash' ? tr("即将写入 Flash ·") : tr("即将写入 Flash XIP ·")} {external?.name ?? confirmation.elf.fileName} · {external?.detail ?? destinationHint} ·{' '}
             {flashTarget && (flashTarget.flashBank || flashTarget.autoBanks) && `${flashTarget.deviceName} · AP${flashTarget.ap} · ${flashTarget.flashBank?.name ?? flashTarget.autoBanks?.map(b => b.name).join(' + ')} · `}
-            {sess.probexSession?.deviceLabel}
+            {wch && `${supportedTarget(sess.selectedChipId)?.name} · ${wch.core} · Hart ${wch.hart} · `}{sess.probexSession?.deviceLabel}
           </span>
         </Banner>
       )}

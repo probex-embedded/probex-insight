@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { wchProfile, type WchDebugProfile } from './wch';
 import capabilities from '../../src-tauri/vendor/probex-host-tools/crates/probex-cortex/debug-capabilities.json';
 import catalog from '../../src-tauri/src/hpm-catalog.json';
 import { findChipById, LEGACY_CHIP_ALIASES } from './chipDatabase';
@@ -52,6 +53,7 @@ export type CortexEngineProfile = {
   supportLevel?: 'verified' | 'model' | 'catalog';
 };
 export type TargetProfile = {
+  wch?: WchDebugProfile;
   cortexM?: CortexMProfile;
   cortexEngine?: CortexEngineProfile;
   swo?: boolean;
@@ -98,7 +100,6 @@ const profiles: Record<string, TargetProfile> = {
   stm32u575ri: { swo: true, builtinFlash: 'stm32g4' },
   gd32f303rc: { builtinFlash: 'stm32f1_ch32' },
   gd32vf103vbt6: { builtinFlash: 'stm32f1_ch32' },
-  ch32v307vct6: { builtinFlash: 'stm32f1_ch32' },
   nrf52840: { swo: true, builtinFlash: 'nrf52' },
   stm32h747xi: {
     swo: true,
@@ -200,6 +201,8 @@ export function targetProfile(chip = ''): TargetProfile {
     };
   }
   const id = chip.toLowerCase();
+  const wch = wchProfile(id);
+  if (wch) return { wch };
   if (Object.hasOwn(profiles, id)) return profiles[id]!;
   return /^hpm(?:67|64)[a-z0-9]{2}$/.test(id) ? familyMemory : generic;
 }

@@ -26,6 +26,14 @@ pub(crate) fn arm_reset_halt(
     arm: &mut probex_cortex::programmer::Arm<'_>,
     timeout: std::time::Duration,
 ) -> Result<u32, String> {
+    reset_halt_with_reconnect(arm, timeout, false)
+}
+
+pub(crate) fn reset_halt_with_reconnect(
+    arm: &mut Arm<'_>,
+    timeout: std::time::Duration,
+    psoc6: bool,
+) -> Result<u32, String> {
     let demcr = arm.word(0xe000_edfc)?;
     let reset = (|| -> Result<(), String> {
         const RESET: u32 = 1 << 25;
@@ -43,8 +51,17 @@ pub(crate) fn arm_reset_halt(
         let mut last_error = arm.write_word(0xe000_ed0c, 0x05fa_0004).err();
         let deadline = probex_core::clock::Instant::now() + timeout;
         let mut saw_reset = false;
+        let mut reconnect = false;
         loop {
-            match arm.word(0xe000_edf0) {
+            let status = if reconnect {
+                probex_core::clock::sleep(std::time::Duration::from_millis(20));
+                arm.reconnect_psoc6_debug()
+                    .and_then(|_| arm.word(0xe000_edf0))
+            } else {
+                arm.word(0xe000_edf0)
+            };
+            reconnect = psoc6 && status.is_err();
+            match status {
                 Ok(dhcsr) if dhcsr & RESET != 0 => saw_reset = true,
                 Ok(_) if saw_reset => break,
                 Ok(_) => {}
