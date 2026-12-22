@@ -1,0 +1,17 @@
+{
+  "ch569":{"ids":["CH569W"],"safe":2,"library":"libISPEM569.a","local":true},
+  "ch571":{"ids":["CH571"],"safe":4,"library":"libISP573.a","source":"ch573","local":true,"codeKB":192},
+  "ch573":{"ids":["CH573"],"safe":4,"library":"libISP573.a","local":true},
+  "ch570":{"ids":["CH570"],"safe":12,"library":"CH57x_flash.c"},
+  "ch583":{"ids":["CH583"],"safe":12,"library":"libISP583.a"},
+  "ch585":{"ids":["CH585","CH585C"],"safe":12,"library":"libISP585.a"},
+  "ch592":{"ids":["CH592"],"safe":12,"library":"libISP592.a","checkCpbr":true},
+  "ch572":{"ids":["CH572"],"safe":12,"library":"CH57x_flash.c","source":"ch570"},
+  "ch582":{"ids":["CH582"],"safe":12,"library":"libISP583.a","source":"ch583"},
+  "ch584":{"ids":["CH584"],"safe":12,"library":"libISP585.a","source":"ch585","checkCpbr":true,"extended":true},
+  "ch591":{"ids":["CH591"],"safe":12,"library":"libISP592.a","checkCpbr":true,"source":"ch592","codeKB":192},
+  "ch586":{"ids":["CH587"],"source":"ch587","safe":12,"library":"serial","codeKB":448,"idBit":0},
+  "ch587":{"ids":["CH587"],"safe":12,"library":"serial","codeKB":448,"idBit":1},
+  "ch595":{"ids":["CH595"],"safe":12,"library":"latch"},
+  "ch596":{"ids":["CH596"],"source":"ch595","safe":12,"library":"latch"}
+}

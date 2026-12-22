@@ -356,7 +356,7 @@ async function attachEntry(client: ProbeXSessionClient, download: boolean,
   }
 }
 
-export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach' | 'download' | 'probe' = 'attach') {
+export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach' | 'download' | 'probe' | 'halt' = 'attach') {
   if (link === 'virtual-v2') return requireHardware();
   if (useFirmwareStore.getState().isParsingElf) return;
   const sessState = useSessionStore.getState();
@@ -368,7 +368,7 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
   if (sessState.probexSession) {
     const existing = telemetryBus.probexClient;
     if (existing && !sessState.probexSession.activeTransport && intent !== 'probe')
-      return attachEntry(existing, intent === 'download');
+      return attachEntry(existing, intent === 'download' || intent === 'halt');
     return;
   }
   if (link === 'tauri-usb' && !sessState.selectedProbeSerial) {
@@ -544,7 +544,7 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
       );
 
       if (intent !== 'probe' && client === telemetryBus.probexClient)
-        return await attachEntry(client, intent === 'download', sessState.probeTransportsBySerial[sessState.selectedProbeSerial]);
+        return await attachEntry(client, intent === 'download' || intent === 'halt', sessState.probeTransportsBySerial[sessState.selectedProbeSerial]);
     } catch (err) {
       await client.close().catch(() => undefined);
       if (telemetryBus.probexClient !== client) return;
@@ -579,7 +579,7 @@ export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number)
     useUiStore.getState().setErrorBanner('Select a supported link after releasing the target');
     return;
   }
-  void attachEntry(client, false, undefined, {kind, clockHz});
+  void attachEntry(client, !!targetProfile(client.targetId).wch, undefined, {kind, clockHz});
 }
 
 export function releaseTransport(): void {
@@ -842,7 +842,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     return;
   }
   const activeProfile = targetProfile(sess.selectedChipId);
-  if (!activeProfile.memory && !activeProfile.cortexM && !activeProfile.cortexEngine && client.getLinkKind() !== 'virtual-v2') {
+  if (!activeProfile.wch && !activeProfile.memory && !activeProfile.cortexM && !activeProfile.cortexEngine && client.getLinkKind() !== 'virtual-v2') {
     ui.setErrorBanner('当前目标未配置下载算法');
     return;
   }
@@ -862,7 +862,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     return;
   }
   const external = confirmed && !ramOnly ? ui.confirmDownload?.external : undefined;
-  if (external && (!activeProfile.cortexEngine || ui.confirmDownload?.client !== client ||
+  if (external && ((!activeProfile.cortexEngine && !activeProfile.wch) || ui.confirmDownload?.client !== client ||
       ui.confirmDownload.chip !== sess.selectedChipId || ui.confirmDownload.elf !== fw.elf ||
       ui.confirmDownload.session !== client.getDesktopSessionId() || fw.offlineCrashDump ||
       (ui.confirmDownload.webTransport && ui.confirmDownload.webTransport !== client.getSession()?.activeTransport))) {
@@ -880,8 +880,19 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     return;
   }
 
-  const engine = activeProfile.cortexEngine;
   const { segments, main } = downloadPlan;
+  if (activeProfile.wch && confirmed && (!pending || pending.kind !== downloadPlan.kind ||
+      (!external && pending.wchEntry !== fw.elf.header.entryPoint) ||
+      pending.wchImage?.length !== segments.length || pending.wchImage.some((prev,i) => {
+        const next = segments[i]!;
+        return prev.address !== next.address || prev.data.length !== next.data.length ||
+          prev.data.some((value,j) => value !== next.data[j]);
+      }))) {
+    ui.setConfirmDownload(null);
+    ui.setErrorBanner('WCH download plan changed');
+    return;
+  }
+  const engine = activeProfile.cortexEngine;
   if (engine) {
     const core = client.getActiveCoreIndex();
     const usbSession = client.getDesktopSessionId();
@@ -1089,6 +1100,8 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       ui.confirmDownload.xpiOverrides !== xpiOverrides)
   ) {
     ui.setConfirmDownload({ elf: fw.elf, client, chip: sess.selectedChipId, kind: downloadPlan.kind, xpiOverrides,
+      wchEntry: activeProfile.wch ? fw.elf.header.entryPoint : undefined,
+      wchImage: activeProfile.wch ? segments.map(s => ({...s,data:s.data.slice()})) : undefined,
       transport: client.getSession()?.activeTransport ?? undefined, core: client.getActiveCoreIndex() });
     return;
   }
@@ -1097,13 +1110,23 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   // Consume the confirmation only after matching both the client and the image.
   ui.setConfirmDownload(null);
   const targetElf = fw.elf;
+  const entryPoint = external ? undefined : targetElf.header.entryPoint;
+  const authorized = activeProfile.wch ? segments.map(s => ({...s,data:s.data.slice()})) : segments;
+  const transport = client.getSession()?.activeTransport;
   const chipId = sess.selectedChipId;
   const flm = fw.loadedFlm;
 
+  if (activeProfile.wch && (client.targetId !== chipId || client.getActiveCoreIndex() !== activeProfile.wch.hart ||
+      (downloadPlan.kind === 'flash' && (!confirmed || !pending?.transport)))) throw Error('WCH download session changed');
   const managedDownload = !!targetProfile(chipId).memory || !!targetProfile(chipId).cortexM;
-  const loadOnly = !!activeProfile.cortexM && downloadPlan.kind === 'ram';
+  const loadOnly = !!activeProfile.wch || !!activeProfile.cortexM && downloadPlan.kind === 'ram';
   const effectiveReset = !loadOnly && (managedDownload || resetAfter);
   return withProgrammingLease(client, async () => {
+    if (activeProfile.wch && (!transport || client.getSession()?.activeTransport !== transport ||
+        client.getSession()?.activeTransport !== sess.probexSession?.activeTransport ||
+        targetElf !== useFirmwareStore.getState().elf || chipId !== useSessionStore.getState().selectedChipId ||
+        telemetryBus.probexClient !== client || useFirmwareStore.getState().diskElfPending))
+      throw Error('WCH download session changed');
     const effectiveVerify = managedDownload || verify;
 
     if (client.getSession()?.streaming) await client.stopPeriodicSampling();
@@ -1118,8 +1141,9 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     dbg.setSamples([]);
     dbg.setRttLogs([]);
 
-    const result = await programAndVerifyTarget(client, segments, {
-      entryPoint: targetElf.header.entryPoint,
+    const result = await programAndVerifyTarget(client, authorized, {
+      entryPoint,
+      wchConfirmed: !!activeProfile.wch,
       flm,
       chipId,
       xpiOverrides,
@@ -1167,21 +1191,23 @@ export async function flashExternalFile(
       : parseBinImage(new Uint8Array(await file.arrayBuffer()), baseAddr, file.name);
   };
   const engine = targetProfile(selectedChipId).cortexEngine;
-  if (engine) {
+  if (engine || targetProfile(selectedChipId).wch) {
     const ui = useUiStore.getState();
     ui.setConfirmDownload(null);
     const session = client.getDesktopSessionId();
-    const webTransport = engine.builtin && client.getSession()?.link === 'webusb'
+    const originalTransport = client.getSession()?.activeTransport;
+    const webTransport = (engine?.builtin || targetProfile(selectedChipId).wch) && client.getSession()?.link === 'webusb'
       ? client.getSession()?.activeTransport ?? undefined : undefined;
     try {
       const { segments, kind, bytes, ranges } = inspectSegments(await readFile(), selectedChipId);
-      if ((session === undefined && !webTransport) || (webTransport && webTransport !== client.getSession()?.activeTransport) ||
+      if (originalTransport !== client.getSession()?.activeTransport || (session === undefined && !webTransport) || (webTransport && webTransport !== client.getSession()?.activeTransport) ||
           client !== telemetryBus.probexClient || client.getDesktopSessionId() !== session ||
-          selectedChipId !== useSessionStore.getState().selectedChipId || client.getActiveCoreIndex() !== engine.ap ||
+          selectedChipId !== useSessionStore.getState().selectedChipId || client.getActiveCoreIndex() !== (engine?.ap ?? targetProfile(selectedChipId).wch?.hart ?? 0) ||
           !client.getSession()?.activeTransport || !bytes) throw Error('DFP download session changed');
       const detail = ranges.map(({ start, end }) => `0x${start.toString(16)}–0x${(end - 1).toString(16)}`).join(' · ');
       ui.setConfirmDownload({
-        elf: useFirmwareStore.getState().elf, client, chip: selectedChipId, session, webTransport, transport: client.getSession()?.activeTransport ?? undefined, kind,
+        elf: useFirmwareStore.getState().elf, client, chip: selectedChipId, session, core: client.getActiveCoreIndex(), webTransport, transport: client.getSession()?.activeTransport ?? undefined, kind,
+        wchImage: targetProfile(selectedChipId).wch ? segments.map(s => ({...s,data:s.data.slice()})) : undefined,
         external: { name: file.name, segments, detail: `${detail} · ${bytes} B` },
       });
     } catch (error) {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { wchCatalog, wchCapabilities, wchProfile } from '../engine/wch';
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Cpu, Search, SlidersHorizontal, X } from 'lucide-react';
 import { supportedTarget } from '../engine/platform';
@@ -108,6 +109,9 @@ export function TargetSelectorDialog({
     for (const button of selected) button.scrollIntoView({ block: 'nearest' });
   }, [activeVendor, activeFamily, activeTarget?.id, devices]);
 
+  const transports = useSessionStore(s => s.probexSession?.transports);
+  const wch = activeTarget?.wch;
+  const status = wch && wchCapabilities(wch, transports);
   const selectedBoard = activeTarget?.builtin?.board ? activeTarget.builtin : undefined;
   const banks = activeTarget?.vendor === 'HPMicro' ? targetProfile(activeTarget.id).xpiBanks : undefined;
   const primary = banks?.find(b => b.name === 'xpi0');
@@ -134,7 +138,7 @@ export function TargetSelectorDialog({
   };
 
   const confirm = (target: PickerTarget | null = activeTarget) => {
-    if (!target) return;
+    if (!target || (target.wch && !wchProfile(target.id))) return;
     const device = target.builtin;
     if (device) {
       if (imported?.packId === BUILTIN_CORTEX && pickerKey(imported.device) === target.id &&
@@ -338,7 +342,7 @@ export function TargetSelectorDialog({
                     const active = activeTarget?.id === chip.id;
                     return (
                       <button
-                        key={chip.id} aria-pressed={active} data-builtin-device={chip.builtin?.name}
+                        key={chip.id} aria-pressed={active} data-builtin-device={chip.builtin?.name} data-wch-device={chip.wch?.id}
                         type="button"
                         onClick={() => setSelectedId(chip.id)}
                         onDoubleClick={() => confirm(chip)}
@@ -350,6 +354,7 @@ export function TargetSelectorDialog({
                       >
                         <span className="truncate font-mono">{chip.name}</span>
                         <div className="flex items-center gap-1 shrink-0">
+                          {chip.wch?.core && <Badge tone="neutral">{chip.wch.core}</Badge>}
                           {chip.package && <Badge tone="neutral">{chip.package}</Badge>}
                           {(chip.builtin || targetProfile(chip.id).cortexM) && <Badge tone="neutral">SWD</Badge>}
                           {(chip.builtin ? chip.builtin.jtagDebug : targetProfile(chip.id).cortexM?.jtagBypassIrBits) && <Badge tone="neutral">JTAG</Badge>}
@@ -504,6 +509,32 @@ export function TargetSelectorDialog({
           </div>
         )}
 
+        {wch && status && (
+          <div role="status" data-wch-status={status.reason} className="text-xs text-oz-secondary">
+            {wch.parts ? <>
+              {en ? 'Select the exact part and core' : '请选择具体料号和内核'}
+              {wchCatalog.filter(row => wch.parts?.includes(row.id)).map(row =>
+                <button key={row.id} type="button" data-wch-part={row.id} className="ml-2 underline"
+                  onClick={() => { setQuery(row.name); setFamily(row.family); setSelectedId(row.id); }}>
+                  {row.name} {row.core}
+                </button>)}
+            </> : wch.debugOnly ? (en ? 'Experimental · Connect and halt only · RAM and Flash downloads unavailable'
+              : '实验性 · 仅支持连接并暂停调试，暂不支持 RAM 和 Flash 下载') : wch.shared ? (en ? 'Experimental · Connect and halt · Downloads require the other hart halted'
+              : '实验性 · 连接并暂停 · 下载前需另一核已暂停') : wch.isp?.local && !import.meta.env.WCH_ISP_DRIVERS.includes(wch.isp.driver) ? (en ? 'Experimental · Connect and halt · RAM · Flash requires a local ISP build'
+              : '实验性 · 连接并暂停 · RAM 下载 · Flash 需本地构建 ISP 加载器') : wchProfile(wch.id) ? (en ? 'Experimental · Connect and halt · RAM and Code Flash after identity check'
+              : '实验性 · 连接并暂停 · 核验身份后可下载 RAM 和程序 Flash') : <>
+            {wch.scope === 'group' && (en ? 'Series listing · ' : '系列条目 · ')}
+            {wch.wire === 'both' ? 'SDI / RVSWD' : wch.wire} {({
+              'identity-required': '',
+              'unknown-wire': en ? 'Debug interface unconfirmed.' : '调试接口待核实。',
+              'probe-unknown': en ? 'Probe capabilities unknown.' : '尚未获取探针能力。',
+              'missing-link': en ? 'No matching probe interface and clock.' : '探针未提供匹配的接口和时钟。',
+              'missing-profile': en ? 'Probe interface available. Target profile incomplete.' : '探针接口可用，目标档案尚不完整。',
+            })[status.reason]}
+            {en ? ' Catalog only. Debug and download unavailable.' : ' 仅供查阅，暂不支持调试和下载。'}</>}
+          </div>
+        )}
+
         {/* Footer: breadcrumb + Confirm / Cancel */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-oz-border">
           <div className="flex items-center gap-1 text-[11px] text-oz-muted min-w-0 truncate">
@@ -528,7 +559,7 @@ export function TargetSelectorDialog({
             <Button variant="ghost" onClick={onDismiss}>
               {tr('取消')}
             </Button>
-            <Button variant="accent" disabled={!activeTarget || (!enabled.xpi0 && !enabled.xpi1)} onClick={() => confirm()}>
+            <Button variant="accent" disabled={!activeTarget || (!!wch && !wchProfile(wch.id)) || (!enabled.xpi0 && !enabled.xpi1)} onClick={() => confirm()}>
               {tr('确认选择')}
             </Button>
           </div>

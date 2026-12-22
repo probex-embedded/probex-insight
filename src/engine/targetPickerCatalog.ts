@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { wchCatalog, type WchEntry } from './wch';
 import type { CatalogTarget } from './chipDatabase';
 import type { CortexCatalogDevice } from './cortexEngine';
 import { supportedTargets } from './platform';
@@ -6,6 +7,7 @@ import { supportedTargets } from './platform';
 export type PickerTarget = Pick<CatalogTarget, 'name' | 'family' | 'category' | 'vendor' | 'id' |
   'coreArch' | 'package' | 'cjtag' | 'flashSizeKB'> & {
     builtin?: CortexCatalogDevice;
+    wch?: WchEntry;
   };
 
 // Only the picker sees these keys. A usable pack target must still be
@@ -15,7 +17,11 @@ export function pickerKey(d: CortexCatalogDevice) {
 }
 
 export function pickerCatalog(devices: CortexCatalogDevice[]) {
-  const rows: PickerTarget[] = [...supportedTargets];
+  const rows: PickerTarget[] = supportedTargets.filter(t => t.vendor !== 'WCH');
+  for (const wch of wchCatalog) {
+    rows.push({ id: wch.id, name: wch.name, vendor: 'WCH', category: 'chip', family: wch.family,
+      coreArch: wch.core ?? 'RISC-V', package: wch.package, flashSizeKB: 0, wch });
+  }
   const boards = new Map<string, CortexCatalogDevice>();
   for (const device of devices) {
     if (device.packId || device.board) continue;
@@ -62,7 +68,7 @@ export function pickerCatalog(devices: CortexCatalogDevice[]) {
   }
   return rows.map(target => ({
     target, text: [target.vendor, target.family, target.name, target.coreArch, target.package,
-      target.builtin?.board?.aliases, target.builtin?.name, target.builtin?.core,
+      target.wch?.aliases, target.builtin?.board?.aliases, target.builtin?.name, target.builtin?.core,
       target.builtin ? 'AP' + target.builtin.ap : target.id].join(' ').toLowerCase(),
   }));
 }

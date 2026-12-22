@@ -226,6 +226,8 @@ export const workspaceEnglish = {
   连接时校验: 'Verify on connect',
   应用设置: 'Apply settings',
   连接目标: 'Connect target',
+  连接并暂停: 'Connect and Halt',
+  'WCH 下载需要核验身份、寄存器批量访问、Progbuf 和 FENCE.I': 'WCH downloads require verified identity, register batches, Progbuf and FENCE.I',
   外置: 'External',
   '· 建议在高级设置中使用复位下连接': '· Try Connect under reset in Advanced settings',
   固件下载: 'Firmware download',

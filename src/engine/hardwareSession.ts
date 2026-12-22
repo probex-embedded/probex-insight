@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { wchPlan } from './wchLoader';
 import type { ParsedElfImage, ProbeXUsbDeviceInfo } from '../types/debugger';
 import { ramPolicy } from './targetMemory';
 import { targetProfile } from './targetProfile';
@@ -13,7 +14,7 @@ export function selectProbe(devices: ProbeXUsbDeviceInfo[], previous: string) {
 
 export function inspectFirmware(elf: ParsedElfImage, chip: string, xpiOverrides: HpmXpiOverrides = {}) {
   const profile = targetProfile(chip);
-  if (!profile.memory && !profile.cortexM && !profile.cortexEngine) throw Error('未配置目标下载算法');
+  if (!profile.wch && !profile.memory && !profile.cortexM && !profile.cortexEngine) throw Error('未配置目标下载算法');
   const main = elf.symbols.find((s) => s.name === 'main' && s.type === 'FUNC')?.value;
   const rtt = elf.symbols.find((s) => /^_?SEGGER_RTT$/i.test(s.name) && s.sectionIndex !== 0)?.value;
   const segments = extractElfFlashSegments(elf, chip);
@@ -22,6 +23,10 @@ export function inspectFirmware(elf: ParsedElfImage, chip: string, xpiOverrides:
 
 export function inspectSegments(segments: FlashSegment[], chip: string, xpiOverrides: HpmXpiOverrides = {}) {
   const profile = targetProfile(chip);
+  if (profile.wch) {
+    const plan = wchPlan(profile.wch,segments);
+    return {kind:plan.kind,segments,ranges:plan.ranges,bytes:segments.reduce((n,s)=>n+s.data.length,0)};
+  }
   let kind: string;
   if (profile.cortexEngine) {
     let end = 0;

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Product boundary. Keep the protocol, file parsers and device library reusable.
+import { isWchCatalogId } from './wch';
 import { CHIP_DATABASE, resolveChipId } from './chipDatabase';
 import { targetProfile } from './targetProfile';
 import { automaticBanks, importedCortexTarget } from './cortexPackRegistry';
-import { ProbeXDebugTransportKind as Link, ProbeXTunnel, ProbeXControlOp } from './probexProtocol';
+import { ProbeXDebugTransportKind as Link, ProbeXTunnel, ProbeXControlOp, ProbeXRiscvOp } from './probexProtocol';
 import type { ParsedElfImage } from '../types/debugger';
 
 // A catalog entry alone is not support. HPMicro parts opt in through their
 // generated memory profile; Cortex-M parts require an explicit qualified profile.
 export const supportedTargets = CHIP_DATABASE.filter((c) => {
   const profile = targetProfile(c.id);
-  return (profile.memory !== undefined && profile.loader === 'xpi-v1' && !!profile.xpiBanks?.length)
+  return !!profile.wch || (profile.memory !== undefined && profile.loader === 'xpi-v1' && !!profile.xpiBanks?.length)
     || profile.cortexM?.loader === 'stm32f1-512k-v1';
 });
 export const vendors = [...new Set(supportedTargets.map((c) => c.vendor))];
@@ -67,6 +68,8 @@ export function supportsTransport(chip: string, kind: number) {
   const device = supportedTarget(chip);
   if (!device) return false;
   const profile = targetProfile(device.id);
+  if (profile.wch) return (kind === Link.WchSdi && profile.wch.wire !== 'RVSWD') ||
+    (kind === Link.WchRvswd && profile.wch.wire !== 'SDI');
   if (profile.cortexM) return kind === Link.ArmSwd || (kind === Link.ArmJtag && profile.cortexM.jtagBypassIrBits !== undefined);
   if (profile.cortexEngine) {
     return kind === Link.ArmSwd || (kind === Link.ArmJtag && profile.cortexEngine.jtag !== false && profile.cortexEngine.swdTargetSel === undefined);
@@ -74,6 +77,18 @@ export function supportsTransport(chip: string, kind: number) {
   return kind === Link.RiscvJtag || (kind === Link.RiscvCjtag && device.cjtag === true);
 }
 export function supportsFrame(chip: string, tunnel: number, op: number, bytes: Uint8Array) {
+  const wch = targetProfile(chip).wch;
+  if (wch) {
+    if (tunnel === ProbeXTunnel.RiscvDebug && op === ProbeXRiscvOp.SELECT_HART)
+      return wch.mode === 'shared' && bytes.length===4 && new DataView(bytes.buffer,bytes.byteOffset).getUint32(0,true)<=1;
+    if (tunnel === ProbeXTunnel.RiscvDebug)
+      return op !== ProbeXRiscvOp.RESET_HART && op !== ProbeXRiscvOp.RESET_TRANSACTION && op !== ProbeXRiscvOp.SELECT_HART;
+    return tunnel === ProbeXTunnel.Control && (op !== ProbeXControlOp.CONFIGURE || supportsTransport(chip, bytes[0]!));
+  }
+  if (isWchCatalogId(chip)) return tunnel === ProbeXTunnel.Control &&
+    [ProbeXControlOp.HELLO, ProbeXControlOp.ENUM_TUNNELS, ProbeXControlOp.GET_LIMITS,
+      ProbeXControlOp.GET_FIRMWARE_INFO, ProbeXControlOp.ENUM_DEBUG_TRANSPORTS,
+      ProbeXControlOp.STATUS, ProbeXControlOp.RELEASE, ProbeXControlOp.GET_NATIVE_DEBUG_CAPS].includes(op);
   const profile = targetProfile(chip);
   if (profile.cortexM || profile.cortexEngine) {
     return tunnel === ProbeXTunnel.ArmCoreSight || tunnel === ProbeXTunnel.Control;

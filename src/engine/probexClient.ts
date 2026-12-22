@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { matchesWchId, wchLinks, type WchDebugProfile, type WchIsp } from './wch';
 import { pickSupportedClockHz, supportsLink, transportFrequenciesHz } from './attachPreference';
 import { supportsTransport } from './platform';
 import { cortexTargetAp, supportsSwo, targetProfile } from './targetProfile';
 import {
+  buildRiscvReadMemoryPayload,
   buildArmAttachJtagPayload,
   buildArmDpSelectPayload,
   buildArmDpTransfer,
@@ -28,7 +30,6 @@ import {
   ProbeXStatus,
   ProbeXTunnel,
   ProbeXVoltagePreset,
-  ProbeXWchOp,
 } from './probexProtocol';
 import { ParsedElfImage } from '../types/debugger';
 import type { ProbeXDiscoveredSession, StepResult } from './probeTypes';
@@ -88,6 +89,30 @@ export class ProbeXSessionClient extends RiscvDebug {
     return status;
   }
 
+  // CH5xx exposes byte-wide IDs after halt. Do not publish a session until both match.
+  async readWchIspIdentity(p: WchIsp | Extract<WchDebugProfile,{mode:'debug'}>, guard: () => void) {
+    const byte = async (address:number) => {
+      guard();
+      const {payload} = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.READ_MEMORY_PROGBUF,
+        buildRiscvReadMemoryPayload(address,1,1));
+      if (payload.length !== 1) throw Error('Short WCH identity reply');
+      return payload[0]!;
+    };
+    const chip = await byte(p.idAddress);
+    if (!p.ids.includes(chip) || ('safe' in p && await byte(p.idAddress+1) !== p.safe))
+      throw Error('WCH identity mismatch');
+    if ('idBit' in p && p.idBit !== undefined && (await byte(p.idAddress-1) >>> 7) !== p.idBit)
+      throw Error('WCH identity mismatch');
+    // CH584 and CH592 both report 0x92. CPBR distinguishes the debug modules.
+    if ('checkCpbr' in p && p.checkCpbr) {
+      guard();
+      const {payload} = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.DMI_READ,Uint8Array.of(0x7c,0,0,0));
+      if (payload.length !== 4 || payload.every(b=>b===255) || !!(payload[2]! & 3) !== p.extended) throw Error('WCH CPBR mismatch');
+    }
+    guard();
+    return chip;
+  }
+
   private async discoverRiscv(kind: ProbeXDebugTransportKind, generation: number): Promise<number> {
     const query = () => this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.GET_INTERFACE_INFO);
     let response;
@@ -120,11 +145,45 @@ export class ProbeXSessionClient extends RiscvDebug {
       if (dm.payload.length !== 28 || !dm.payload[0]) throw new Error('Invalid RISC-V debug module');
       await this.selectHart(0);
     }
+    const wch = targetProfile(this.targetId).wch;
+    if (wch) {
+      const required = (1 << 1) | (1 << 6) | (1 << 17);
+      if ((info.caps0 & required) !== required) throw Error('WCH firmware lacks DMI, run control or register access');
+      const isp = wch.mode === 'isp' || wch.mode === 'debug';
+      const legacy = wch.idAddress === 0x1ffff884;
+      const memory = (1 << 11) | (1 << 19);
+      if ((isp || legacy) && (info.caps0 & memory) !== memory) throw Error('WCH identity requires progbuf');
+      const id = (await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.DMI_READ, Uint8Array.of(0x7f,0,0,0))).payload;
+      let chip = id.length === 4 ? new DataView(id.buffer,id.byteOffset).getUint32(0,true) : 0;
+      if (id.length !== 4 || (isp || legacy ? chip !== 0 : !matchesWchId(wch,chip)))
+        throw Error('WCH DMI chip ID mismatch');
+      if (wch.mode === 'shared') await this.selectHart(wch.hart);
+      const stop = parseRiscvHartStatusResponse((await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.HALT)).payload);
+      if (!stop.halted || (stop.flags & 14) || stop.hartIndex !== wch.hart) throw Error('WCH hart did not halt');
+      if (legacy) {
+        const {payload} = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.READ_MEMORY_PROGBUF,
+          buildRiscvReadMemoryPayload(wch.idAddress,1,4));
+        chip = payload.length===4 ? new DataView(payload.buffer,payload.byteOffset).getUint32(0,true) : 0;
+        if (!matchesWchId(wch,chip)) throw Error('WCH identity mismatch');
+      }
+      if (wch.mode === 'fast') {
+        const [arch, impl] = await this.readRv32Registers([0xf12,0xf13]);
+        if (arch !== parseInt(wch.marchid,16) || impl !== parseInt(wch.mimpid,16)) throw Error('WCH core mismatch');
+      } else if ((await this.readRv32Registers([0x7b1]))[0] === undefined) throw Error('Missing WCH DPC');
+      if (wch.mode === 'shared' && (await this.readRv32Registers([0xf14]))[0] !== wch.hart)
+        throw Error('WCH MHARTID mismatch');
+      this.activeCoreIndex = wch.hart;
+      info.idcode = isp ? await this.readWchIspIdentity(wch, () => {
+        if (targetProfile(this.targetId).wch !== wch) throw Error('WCH target changed');
+      }) : chip;
+    }
     this.rvCaps = info;
     return info.idcode;
   }
 
   protected validateLink(kind: ProbeXDebugTransportKind, clockHz: number): void {
+    if (targetProfile(this.targetId).wch && !supportsLink(wchLinks(this.targetId, this.session?.transports ?? []), {kind,clockHz}))
+      throw Error('WCH interface or clock unavailable');
     if (!supportsTransport(this.targetId, kind))
       throw Error('当前版本仅支持 HPMicro 目标及其已配置的调试接口');
     if (this.session && !supportsLink(this.session.transports, { kind, clockHz }))
@@ -158,6 +217,7 @@ export class ProbeXSessionClient extends RiscvDebug {
   ): Promise<NonNullable<ProbeXDiscoveredSession['activeTransport']>> {
     this.assertScriptIdle();
     this.validateLink(kind, clockHz);
+    const wchTargetId = targetProfile(this.targetId).wch ? this.targetId : undefined;
     const meta = PROBEX_TRANSPORT_KIND_META[kind];
     if (!this.session?.transports.some((transport) => transport.kind === kind && transport.available)) {
       throw new Error(`ProbeX 不支持 ${meta.name}`);
@@ -204,21 +264,22 @@ export class ProbeXSessionClient extends RiscvDebug {
       );
       const cfg = parseConfigureResponse(cfgRes.payload);
       generation = cfg.generation;
+      const requestedHz = clockHz;
       clockHz = cfg.clockHz;
       try {
+        if (targetProfile(this.targetId).wch && (cfg.mode !== 0 || requestedHz !== clockHz || !supportsLink(wchLinks(this.targetId, this.session?.transports ?? []), {kind,clockHz})))
+          throw Error('Unexpected WCH mode or clock');
         if (cfg.activeKind !== kind) throw new Error('ProbeX transport kind mismatch');
+        const checkSelection = () => {
+          if (wchTargetId !== (targetProfile(this.targetId).wch ? this.targetId : undefined))
+            throw Error('WCH target changed');
+        };
+        checkSelection();
         idcodeOrDpidr = await this.discoverRiscv(kind, generation);
+        checkSelection();
       } catch (error) {
         await this.releaseTransport().catch(() => undefined);
         throw error;
-      }
-
-      if (kind === ProbeXDebugTransportKind.WchSdi || kind === ProbeXDebugTransportKind.WchRvswd) {
-        try {
-          await this.request(ProbeXTunnel.WchDirect, ProbeXWchOp.READ_REG, new Uint8Array([0x7c]));
-        } catch {
-          // Optional WCH CPBR probe
-        }
       }
     }
 
@@ -229,6 +290,7 @@ export class ProbeXSessionClient extends RiscvDebug {
       clockHz,
       generation,
       idcodeOrDpidr,
+      ...(wchTargetId && {wchTargetId}),
       rv: meta.arch === 'RISCV_RV32' ? this.features : undefined,
     };
     if (this.session) {
@@ -242,12 +304,13 @@ export class ProbeXSessionClient extends RiscvDebug {
    * Connect Under Reset (rescuing targets in deep sleep / disabled SWD pins / hard-fault loops):
    *  - ARM Cortex-M: asserts nRST low -> attaches SWD/JTAG at safe clock -> sets DEMCR.VC_CORERESET
    *    (0xE000EDFC bit 0) -> releases nRST -> core halts cleanly on the Reset_Handler vector.
-   *  - RISC-V: attaches JTAG/cJTAG/WCH -> triggers RESET_HART with haltreq=1.
+   *  - RISC-V: attaches JTAG/cJTAG -> triggers RESET_HART with haltreq=1.
    */
   public async connectUnderReset(
     kind: ProbeXDebugTransportKind,
     clockHz: number
   ): Promise<NonNullable<ProbeXDiscoveredSession['activeTransport']>> {
+    if (targetProfile(this.targetId).wch) throw Error('WCH reset attach unavailable');
     const rec = this.session?.transports.find((t) => t.kind === kind && t.available);
     const safeClockHz =
       pickSupportedClockHz(transportFrequenciesHz(rec), Math.min(clockHz, 4_000_000)) ??
@@ -433,6 +496,36 @@ export class ProbeXSessionClient extends RiscvDebug {
     return this.capture.activeStreamTag;
   }
 
+  // Never halt or resume the peer implicitly. Restore selection even on rejection.
+  async checkWchPeer(guard: () => void) {
+    const p = targetProfile(this.targetId).wch;
+    if (p?.mode !== 'shared') throw Error('Expected shared WCH target');
+    const active = this.session?.activeTransport;
+    const peer = 1-p.hart;
+    guard();
+    const restoreSelection = async () => {
+      guard();
+      try {
+        const state = await this.selectHart(p.hart);
+        guard();
+        if (!state.halted || (await this.readRv32Registers([0xf14]))[0] !== p.hart)
+          throw Error('WCH selected hart not halted');
+      } catch (error) {
+        if (active && this.session?.activeTransport === active) this.markTargetLost();
+        throw error;
+      }
+    };
+    try {
+      const state = await this.selectHart(peer);
+      guard();
+      if (!state.halted || (await this.readRv32Registers([0xf14]))[0] !== peer)
+        throw Error('Shared WCH memory requires the other hart to be halted');
+    } finally {
+      await restoreSelection();
+    }
+    guard();
+  }
+
   private async selectHart(idx: number) {
     const payload = new Uint8Array(4);
     new DataView(payload.buffer).setUint32(0, idx, true);
@@ -457,7 +550,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     const profile = targetProfile(this.targetId);
     const allowedCores = profile.cores?.length
       ? profile.cores.map(([id]) => id)
-      : [profile.cortexEngine?.ap ?? 0];
+      : [profile.cortexEngine?.ap ?? profile.wch?.hart ?? 0];
     if (!Number.isInteger(apOrHartIndex) || apOrHartIndex < 0 || apOrHartIndex > 255 ||
         !allowedCores.includes(apOrHartIndex)) throw Error('Invalid core index');
     const idx = apOrHartIndex;

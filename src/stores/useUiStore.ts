@@ -28,6 +28,8 @@ export interface PanelLayout {
 }
 
 export interface ConfirmDownloadState {
+  wchImage?: FlashSegment[];
+  wchEntry?: number;
   core?: number;
   transport?: NonNullable<ProbeXDiscoveredSession['activeTransport']>;
   xpiOverrides?: HpmXpiOverrides;

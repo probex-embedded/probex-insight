@@ -412,7 +412,7 @@ export interface ChipTargetProfile {
   flashSizeKB: number;
   ramBase: number;
   ramSizeKB: number;
-  defaultTransport: 'ArmSwd' | 'ArmJtag' | 'RiscvJtag' | 'RiscvCjtag' | 'WchRvswd';
+  defaultTransport: 'ArmSwd' | 'ArmJtag' | 'RiscvJtag' | 'RiscvCjtag' | 'WchRvswd' | 'WchSdi';
   defaultClockHz: number;
   connectUnderResetRecommended?: boolean;
   multiCore?: string;

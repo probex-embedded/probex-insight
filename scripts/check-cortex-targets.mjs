@@ -34,7 +34,7 @@ async function check({js, reload}) {
     await wait('open primary picker', () => js(`const b=document.querySelector('[data-target-model]');
       if (!b || b.disabled) return false; b.click();return true`));
     await wait('chip tab', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
-      .find(b=>/^(芯片|Chip).*7262/.test(b.innerText)); b?.click(); return !!b;`));
+      .find(b=>/^(芯片|Chip).*7376/.test(b.innerText)); b?.click(); return !!b;`));
     await wait('22 vendors',()=>js(`return document.querySelectorAll('[data-target-col=vendor] button').length===22`));
     await js(`const el=document.querySelector('[data-target-search]');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,arguments[0]);
@@ -50,7 +50,7 @@ async function check({js, reload}) {
   await wait('primary automatic Flash routing',async()=>await click('Auto by address') || await click('按地址自动选择'));
   const fromNxp = await selected('MKE14Z128VLH7');
   assert.match(fromNxp,/:flash-auto$/);
-  console.log('PASS primary selector 22 vendors, 7262 chip entries, CM4 AP3 and NXP automatic Flash');
+  console.log('PASS primary selector 22 vendors, 7376 chip entries, CM4 AP3 and NXP automatic Flash');
   await open();
   await search('STM32H7P4IGK6');
   await wait('H7P4 1 MiB', () => click('STM32H7P4IGK6'));

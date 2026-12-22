@@ -25,6 +25,8 @@ jobs:
           node-version: '^22.18.0'
           cache: npm
       - run: npm ci
+      - run: python3 scripts/wch-catalog.py --check
+      - run: python3 scripts/test-wch-catalog.py
       - run: npm test
       - run: npm run lint
 

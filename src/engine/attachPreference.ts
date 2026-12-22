@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { wchLinks } from './wch';
 import { mapChipDefaultTransport } from './chipDatabase';
 import { targetProfile } from './targetProfile';
 import { supportedTarget, supportsTransport } from './platform';
@@ -70,9 +71,11 @@ export function defaultArmClockHz(rates: number[], desired = 10_000_000) {
 export function resolveProbeLink(chip: string, transports: ProbeXDebugTransportRecord[], preference?: AttachPreference) {
   const target = supportedTarget(chip);
   if (!target) return;
+  if (targetProfile(chip).wch) transports = wchLinks(chip, transports);
   const available = transports.filter(t => supportsTransport(chip, t.kind) && transportFrequenciesHz(t).length);
   const preferredKind = preference?.kind ?? mapChipDefaultTransport(target);
   // Unknown JTAG wiring requires an explicit selection, even on JTAG-only probes.
+  if (targetProfile(chip).wch && preference && !available.some(t => t.kind === preferredKind)) return;
   const record = available.find(t => t.kind === preferredKind) ??
     available.find(t => t.kind !== Link.ArmJtag || targetProfile(chip).cortexEngine?.jtag === true);
   if (!record) return;

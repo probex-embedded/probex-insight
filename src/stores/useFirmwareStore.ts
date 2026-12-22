@@ -95,7 +95,7 @@ export function computeDownloadPlan(
   if (!selectedChipId || !elf.fileSize || importFailed || isParsingElf || offlineCrashDump) return null;
   try {
     const profile = targetProfile(selectedChipId);
-    if (profile.memory || profile.cortexM || profile.cortexEngine) {
+    if (profile.wch || profile.memory || profile.cortexM || profile.cortexEngine) {
       const image = inspectFirmware(elf, selectedChipId, xpiOverrides);
       const ranges = image.ranges.map(
         ({ start, end }) =>

@@ -1351,9 +1351,12 @@ test('HPM67/64 translates only local SBA fields on the wire, preserving CPU and 
     await client.pollRttUp(0x80100);
     assert.deepEqual(reads.splice(0), [0x11c0100,0x11c0118]);
     assert.deepEqual(rtt,[0x200,0x11c0100,0x1180200]);
-    chip = 'ch32v307vct6';
+    chip = 'hpm5100evk';
     await client.readSba(0x80004,4);
-    assert.deepEqual(reads,[0x80004]);
+    assert.deepEqual(reads.splice(0),[0x80004]);
+    chip = 'ch32v307vct6';
+    await assert.rejects(client.readSba(0x80004,4), /不支持/);
+    assert.deepEqual(reads, []);
     chip = 'hpm6700';
     await client.startPeriodicSampling([0,0x80000,0x01040000].map(addr => ({addr,bytes:4})));
     assert.deepEqual(periodic,[0x1180000,0x11c0000,0x1040000]);
@@ -2502,4 +2505,134 @@ test('WAIT_HART_STOP never maps an unavailable or nonexistent hart to running', 
   assert.throws(() => parseRvWait(wait, 0), /unavailable/);
   wait[12] = 2;
   assert.deepEqual(parseRvWait(wait, 0), { halted: false });
+});
+
+test('WCH SDI and RVSWD check DMI before halt, then require core identity on the same generation', async () => {
+  const {WchSdi, WchRvswd} = ProbeXDebugTransportKind;
+  for (const [kind, target, chip, count] of [
+    [WchSdi,'wch:ch32x315',0x31500010,32], [WchRvswd,'wch:ch32x315',0x31500010,32],
+    [WchSdi,'wch:ch32h417qeu6:v5f',0x4170051d,32],[WchRvswd,'wch:ch32h416rdu6:v3f',0x4160051d,32],
+    [WchSdi,'wch:ch586',0x89,32],[WchRvswd,'wch:ch587',0x89,32],[WchSdi,'wch:ch595',0x97,32],[WchRvswd,'wch:ch596',0x96,32],
+    [WchSdi,'wch:ch584',0x92,32],[WchRvswd,'wch:ch32v103c8t6',0x25004102,32],
+    [WchSdi,'wch:ch570',0x70,32], [WchRvswd,'wch:ch569',0x71,32],
+    [WchRvswd,'wch:ch583',0x83,32], [WchSdi,'wch:ch585',0x93,32], [WchRvswd,'wch:ch592',0x92,32],
+    [WchSdi,'wch:ch32v002f4p6',0x00200610,16], [WchRvswd,'wch:ch32m030c8',0x03b10800,32],
+    [WchRvswd,'wch:ch643',0x64310601,32], [WchSdi,'wch:ch32v003f4p6',0x00300510,16], [WchRvswd,'wch:ch32v203f6p6',0x20390520,32],
+    [WchRvswd,'wch:ch32v307vct6',0x30700518,32],
+  ] as const) {
+    const transport = new ProbeXVirtualTransport(() => new McuSimulator(buildRiscvRv32gcbDemoElf()));
+    const open = transport.open.bind(transport), send = transport.sendFrame.bind(transport);
+    let reply: (raw: Uint8Array) => void;
+    const isp = chip < 256, shared = target.includes('ch32h'), legacy = target.includes('ch32v103');
+    const hart = target.endsWith('v5f') ? 1 : 0;
+    let selected = 0, peerRunning = false, chunks = 0;
+    let swapped = chip===0x89 || chip===0x97 || chip===0x96;
+    let badCpbr = chip === 0x92;
+    let wrong = true, halts = 0;
+    transport.open = async rx => { reply = rx; await open(rx); };
+    transport.sendFrame = async raw => {
+      const f = decodeProbeXFrame(raw)!;
+      const respond = (payload: Uint8Array) => reply(encodeProbeXFrame({...f,flags:ProbeXFlags.RESP,payload}));
+      if (f.tunnelId === ProbeXTunnel.Control && f.opcode === ProbeXControlOp.CONFIGURE) {
+        assert.equal(f.payload[0],kind);
+        return respond(Uint8Array.of(kind,...bytes('000000 03000000 40420f00')));
+      }
+      if (f.tunnelId !== ProbeXTunnel.RiscvDebug) return send(raw);
+      switch(f.opcode) {
+        case ProbeXRiscvOp.GET_INTERFACE_INFO:
+          return respond(Uint8Array.of(1,31,kind,3,0,0,0,255,255,255,127,...new Uint8Array(30)));
+        case 3:
+          if (f.payload[0]===0x7c) return respond(Uint8Array.of(0,0,badCpbr !== (target==='wch:ch584') ? 1 : 0,0));
+          assert.deepEqual(f.payload,bytes('7f000000'));
+          return respond(new Uint8Array(Uint32Array.of(wrong ? chip ^ 1 : isp || legacy ? 0 : chip).buffer));
+        case ProbeXRiscvOp.WRITE_MEMORY_PROGBUF: {
+          chunks++;
+          const current = client.getSession()!;
+          current.activeTransport = {...current.activeTransport!};
+          return respond(new Uint8Array());
+        }
+        case ProbeXRiscvOp.READ_MEMORY_PROGBUF: {
+          const addr = new DataView(f.payload.buffer,f.payload.byteOffset).getUint32(3,true);
+          if (legacy) {
+            assert.equal(addr,0x1ffff884);
+            return respond(new Uint8Array(Uint32Array.of(chip).buffer));
+          }
+          if (chip===0x89 && addr===0x40001040)
+            return respond(Uint8Array.of((target==='wch:ch587') !== swapped ? 128 : 0));
+          if ((chip===0x97 || chip===0x96) && addr===0x40001041) {
+            assert.equal(addr,0x40001041);
+            return respond(Uint8Array.of(swapped ? chip^1 : chip));
+          }
+          const start = chip===0x71 ? 0x40001001 : 0x40001041;
+          assert.ok(isp && f.payload[0]===1 && (addr===start || addr===start+1));
+          return respond(Uint8Array.of(addr===start?chip:chip===0x71?2:12));
+        }
+        case ProbeXRiscvOp.SELECT_HART:
+          assert.ok(shared);
+          selected = f.payload[0]!;
+          return respond(Uint8Array.of(selected,0,0,0,0,0,0,0,peerRunning && selected!==hart ? 2 : 1));
+        case ProbeXRiscvOp.HALT:
+          assert.equal(selected,hart);
+          halts++;
+          return respond(Uint8Array.of(selected,0,0,0,0,0,0,0,1));
+        case ProbeXRiscvOp.READ_REGISTERS_BATCH: {
+          if (f.payload[0] === 2) return respond(bytes('0200 0004 66d868dc 0004 038068dc'));
+          if (shared && f.payload[0]===1 && f.payload[3]===0x14)
+            return respond(Uint8Array.of(1,0,0,4,selected,0,0,0));
+          const n = f.payload[0]!;
+          assert.ok(n === 1 || n === count+1);
+          const data = new Uint8Array(2+6*n);
+          data[0] = n;
+          for (let i=0; i<n; i++) {
+            assert.equal(f.payload[3+3*i]! | f.payload[4+3*i]! << 8, i===n-1 ? 0x7b1 : 0x1000+i);
+            data[3+6*i] = 4;
+            data[4+6*i] = i;
+          }
+          return respond(data);
+        }
+        default: assert.fail('Unexpected WCH operation '+f.opcode);
+      }
+    };
+    const client = new ProbeXSessionClient(transport,{...callbacks,targetChipId:()=> target});
+    const session = await client.connectAndDiscover();
+    session.transports = [{kind,available:true,name:'WCH',flags:0,maxHz:1000000,
+      supportedFrequenciesHz:[1000000],freqBitmap:[2,0,0,0]}];
+    try {
+      await assert.rejects(client.attachTransport(kind,1000000),/DMI/);
+      assert.equal(halts,0);
+      wrong = false;
+      if (swapped) {
+        await assert.rejects(client.attachTransport(kind,1000000),/identity mismatch/);
+        assert.equal(session.activeTransport,null);
+        swapped = false;
+        halts = 0;
+      }
+      if (badCpbr) {
+        await assert.rejects(client.attachTransport(kind,1000000),/CPBR/);
+        assert.equal(session.activeTransport,null);
+        badCpbr = false;
+        halts = 0;
+      }
+      const attached = await client.attachTransport(kind,1000000);
+      assert.equal(attached.idcodeOrDpidr,chip);
+      assert.equal(attached.wchTargetId,target);
+      if (shared) {
+        assert.equal(client.getActiveCoreIndex(),hart);
+        peerRunning = true;
+        await assert.rejects(client.checkWchPeer(()=>{}),/other hart/);
+        assert.equal(selected,hart);
+        peerRunning = false;
+        await client.checkWchPeer(()=>{});
+        assert.equal(selected,hart);
+      }
+      const snapshot = await client.readCoreRegisters();
+      assert.equal(snapshot.pc,count);
+      assert.equal(Object.keys(snapshot).length,count+1);
+      assert.equal(halts,1);
+      if (target==='wch:ch587') {
+        await assert.rejects(client.writeProgbuf(0x20000000,new Uint8Array(16384)),/memory session changed/);
+        assert.equal(chunks,1);
+      }
+    } finally {await client.close();}
+  }
 });

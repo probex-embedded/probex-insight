@@ -1306,7 +1306,7 @@ import { targetProfile } from '../src/engine/targetProfile';
 import { regionsFor } from '../src/engine/targetRegions';
 
 test('HPMicro product catalog separates part capabilities from board wiring and geometry', () => {
-  assert.deepEqual(vendors,['STMicroelectronics','HPMicro']);
+  assert.deepEqual(vendors,['STMicroelectronics','HPMicro','WCH']);
   assert.deepEqual(chipFamilies('HPMicro'),[
     'HPM5100','HPM5300','HPM5E00','HPM6200','HPM6300','HPM6700/6400','HPM6800','HPM6E00','HPM6P00',
   ]);
@@ -3528,5 +3528,50 @@ test('toolbar entry keeps USB across releases, binds downloads and never replays
     useUiStore.setState(ui);
     useFirmwareStore.setState(fw);
     useDebugStore.setState(debug);
+  }
+});
+
+test('WCH confirmation binds the erase range, exact bytes and transport before taking a lease', async () => {
+  const {useFirmwareStore,useUiStore} = await import('../src/stores');
+  const {programCurrentElf} = await import('../src/controllers/probeSessionController');
+  const old = telemetryBus.probexClient, ui = useUiStore.getState();
+  const fw = useFirmwareStore.getState(), sess = useSessionStore.getState();
+  const elf = buildRiscvRv32gcbDemoElf();
+  elf.header.phNum = 1;
+  elf.header.entryPoint = 4094;
+  elf.programHeaders = [{...elf.programHeaders[0]!,type:1,offset:0,paddr:4094,filesz:4,memsz:4}];
+  let leases = 0;
+  try {
+    for (const link of ['tauri-usb','webusb']) {
+      const chip = 'wch:ch32x315';
+      let activeTransport = {};
+      telemetryBus.probexClient = {
+        targetId:chip,isConnected:()=>true,getSession:()=>({link,activeTransport}),
+        getActiveCoreIndex:()=>0,programming:async()=>{leases++;},
+      } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+      useSessionStore.setState({selectedChipId:chip,isFlashing:false});
+      useFirmwareStore.setState({elf,diskElfPending:false,importFailed:false,isParsingElf:false,offlineCrashDump:null});
+      assert.match(computeDownloadPlan(elf,chip,false,false,null)?.detail ?? '',/0x08000000–0x08001fff/);
+      await programCurrentElf(true,true);
+      assert.equal(useUiStore.getState().confirmDownload?.kind,'flash');
+      ui.setConfirmDownload(null);
+      await programCurrentElf(true,true,true);
+      await programCurrentElf(true,true);
+      activeTransport = {};
+      await programCurrentElf(true,true,true);
+      assert.match(useUiStore.getState().errorBanner ?? '',/session changed/);
+      await programCurrentElf(true,true);
+      elf.header.entryPoint = elf.header.entryPoint === 4094 ? 4096 : 4094;
+      await programCurrentElf(true,true,true);
+      assert.match(useUiStore.getState().errorBanner ?? '',/plan changed/);
+      await programCurrentElf(true,true);
+      elf.rawBytes[0] = elf.rawBytes[0]! ^ 1;
+      await programCurrentElf(true,true,true);
+      assert.match(useUiStore.getState().errorBanner ?? '',/plan changed/);
+      assert.equal(leases,0);
+    }
+  } finally {
+    telemetryBus.probexClient=old;
+    useUiStore.setState(ui);useFirmwareStore.setState(fw);useSessionStore.setState(sess);
   }
 });

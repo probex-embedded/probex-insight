@@ -173,10 +173,11 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const caps = deviceCapabilities(selectedChipId, probexSession, activeCoreIndex);
   const engineProfile = targetProfile(selectedChipId).cortexEngine;
   const halted = useDebugStore(s => s.status === 'halted');
-  const debugOnly = engineProfile && (!engineProfile.flashAvailable || (caps.attached && activeCoreIndex !== engineProfile.ap));
-  const managedDownload = !!selectedChip && !debugOnly && (!!engineProfile || !!caps.loader || !!targetProfile(selectedChipId).memory);
-  const downloadMethod = engineProfile ? (engineProfile.builtin ? 'FLM' : 'DFP') : selectedChip?.arch === 'ARM_CORTEX_M' ? 'Flash' : caps.loader ? 'XPI' : 'RAM';
-  const downloadRequirement = engineProfile
+  const debugOnly = targetProfile(selectedChipId).wch?.mode === 'debug' || engineProfile && (!engineProfile.flashAvailable || (caps.attached && activeCoreIndex !== engineProfile.ap));
+  const wch = targetProfile(selectedChipId).wch;
+  const managedDownload = !!selectedChip && !debugOnly && (!!wch || !!engineProfile || !!caps.loader || !!targetProfile(selectedChipId).memory);
+  const downloadMethod = wch ? 'Code Flash' : engineProfile ? (engineProfile.builtin ? 'FLM' : 'DFP') : selectedChip?.arch === 'ARM_CORTEX_M' ? 'Flash' : caps.loader ? 'XPI' : 'RAM';
+  const downloadRequirement = wch ? tr('WCH 下载需要核验身份、寄存器批量访问、Progbuf 和 FENCE.I') : engineProfile
     ? (engineProfile.builtin ? tr('请连接 USB，停止采样并选择 AP') : tr('DFP 下载需要桌面端 USB 连接，请停止采样并选择 AP')) + engineProfile.ap
     : selectedChip?.arch === 'ARM_CORTEX_M'
     ? tr('请连接匹配的 Cortex-M 目标，选择核 0 并停止采样')
@@ -417,7 +418,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                     disabled={!canAttach || unchanged}
                     onClick={() => onAttachTransport(selectedKind, selectedFreqHz)}
                   >
-                    {active ? tr("应用设置") : tr("连接目标")}
+                    {active ? tr("应用设置") : wch ? tr("连接并暂停") : tr("连接目标")}
                   </Button>
                 )}
               </>
@@ -425,8 +426,8 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
           </div>
           {selectedChip && (
             <div className="text-[11px] font-mono text-oz-muted break-words">
-              {selectedChip.family} · {debugOnly ? <>{tr('仅调试')} · AP{activeCoreIndex}
-                {engineProfile.flashAvailable && <> · {tr('烧录请切换至 AP')}{engineProfile.ap}</>}</> :
+              {selectedChip.family} · {debugOnly ? <>{tr('仅调试')} · {wch ? 'Hart' : 'AP'}{activeCoreIndex}
+                {engineProfile?.flashAvailable && <> · {tr('烧录请切换至 AP')}{engineProfile.ap}</>}</> :
                 <>Flash {engineProfile?.autoBanks
                 ? engineProfile.autoBanks.map(bank =>
                   `${bank.name} · ${(bank.size ?? 0) / 1024} KiB @ 0x${bank.start.toString(16).padStart(8, '0')}`
@@ -533,7 +534,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                 <span className="text-oz-muted shrink-0 ml-2 flex items-center gap-2">
                   {flashProgress.percent}%
                   {flashProgress.speedKBps > 0 ? ` · ${flashProgress.speedKBps.toFixed(1)} KB/s` : ''}
-                  {isFlashing && flashProgress.stage !== 'done' && flashProgress.stage !== 'error' && (
+                  {!wch && isFlashing && flashProgress.stage !== 'done' && flashProgress.stage !== 'error' && (
                     <Button size="xs" variant="secondary" onClick={() => void cancelCortexProgram().catch(() => undefined)}>
                       {tr('取消')}
                     </Button>
@@ -569,7 +570,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                     <>
                       <Button
                         variant="secondary"
-                        disabled={!canAttach}
+                        disabled={!!wch || !canAttach}
                         onClick={() => onConnectUnderReset(selectedKind, selectedFreqHz)}
                       >
                         {tr("复位下连接")}

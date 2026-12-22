@@ -279,7 +279,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   assert.equal(new Set(rows.map(r => r.target.id)).size, rows.length);
   const chips = pickerGroups(rows, '', 'chip');
   assert.equal(chips.vendors.size, 22);
-  assert.deepEqual(chips.counts, {chip: 7262, board: 572});
+  assert.deepEqual(chips.counts, {chip: 7262 + 114, board: 572});
   assert.equal(chips.vendors.get('HPMicro')?.length, 69);
   const cm4 = pickerGroups(rows, ' STM32H747XIHx  cm4 ', 'chip');
   assert.equal(cm4.category, 'chip');

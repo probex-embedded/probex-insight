@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { supportedTarget } from './engine/platform';
 import { deviceCapabilities } from './engine/deviceCapabilities';
 import { targetProfile } from './engine/targetProfile';
 import { asyncCallback } from './engine/asyncCallback';
@@ -114,9 +115,10 @@ export default function App() {
   const offline = !!sess.selectedProbeSerial && !sess.probexSession &&
     !sess.discoveredProbes.some(d => d.serialNumber === sess.selectedProbeSerial);
   const caps = deviceCapabilities(sess.selectedChipId, sess.probexSession, sess.activeCoreIndex);
-  const canTransfer = (kind: string | undefined) => !targetProfile(sess.selectedChipId).cortexEngine ||
+  const wch = targetProfile(sess.selectedChipId).wch;
+  const canTransfer = (kind: string | undefined) => (!wch && !targetProfile(sess.selectedChipId).cortexEngine) ||
     (kind === 'ram' ? caps.canLoadRam : caps.canDownload);
-  const canDownload = Boolean((!sess.probexSession?.activeTransport || canTransfer(downloadPlan?.kind)) && downloadPlan?.segments && !fw.diskElfPending && !sess.isFlashing && !fw.isParsingElf);
+  const canDownload = Boolean(wch?.mode !== 'debug' && (!sess.probexSession?.activeTransport || canTransfer(downloadPlan?.kind)) && downloadPlan?.segments && !fw.diskElfPending && !sess.isFlashing && !fw.isParsingElf);
   const destination = fw.isParsingElf
     ? tr("解析中")
     : fw.importFailed
@@ -252,11 +254,11 @@ export default function App() {
               disabled={entryDisabled}
               onClick={asyncCallback(async () => {
                 if (hardwareAttachedNow) releaseTransport();
-                else await connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb');
+                else await connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb', wch ? 'halt' : 'attach');
               })}
             >
               {hardwareAttachedNow ? <Unplug className="w-3.5 h-3.5" /> : <Plug className="w-3.5 h-3.5" />}
-              {hardwareAttachedNow ? t('toolbar.release') : sess.probexSession?.targetLost
+              {hardwareAttachedNow ? t('toolbar.release') : wch ? (locale === 'en-US' ? 'Connect and Halt' : '连接并暂停') : sess.probexSession?.targetLost
                 ? t('toolbar.reattach') : t('toolbar.attach')}
             </Button>
             <Button
@@ -322,7 +324,7 @@ export default function App() {
             {confirmation.kind === 'ram' ? tr("即将写入 RAM，校验后保持暂停 ·")
               : confirmation.kind === 'flash' ? tr("即将写入 Flash ·") : tr("即将写入 Flash XIP ·")} {external?.name ?? confirmation.elf.fileName} · {external?.detail ?? destinationHint} ·{' '}
             {flashTarget && (flashTarget.flashBank || flashTarget.autoBanks) && `${flashTarget.deviceName} · AP${flashTarget.ap} · ${flashTarget.flashBank?.name ?? flashTarget.autoBanks?.map(b => b.name).join(' + ')} · `}
-            {sess.probexSession?.deviceLabel}
+            {wch && `${supportedTarget(sess.selectedChipId)?.name} · ${wch.core} · Hart ${wch.hart} · `}{sess.probexSession?.deviceLabel}
           </span>
         </Banner>
       )}

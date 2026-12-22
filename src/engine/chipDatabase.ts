@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { wchCatalog, wchProfile } from './wch';
 import catalog from '../../src-tauri/src/hpm-catalog.json';
 import { ChipTargetProfile } from '../types/debugger';
 import { ProbeXDebugTransportKind } from './probexProtocol';
@@ -156,21 +157,6 @@ const library: ChipTargetProfile[] = [
     svdHint: 'MIMXRT1062.svd',
   },
   {
-    id: 'ch32v307vct6',
-    riscvIsa: 'rv32imafdc',
-    vendor: 'WCH',
-    name: 'CH32V307VCT6',
-    core: 'QingKe V4F (RV32IMAFDC) @ 144 MHz',
-    arch: 'RISCV_RV32',
-    flashBase: 0x08000000,
-    flashSizeKB: 256,
-    ramBase: 0x20000000,
-    ramSizeKB: 64,
-    defaultTransport: 'WchRvswd',
-    defaultClockHz: 10_000_000,
-    svdHint: 'CH32V30x.svd',
-  },
-  {
     id: 'esp32c3',
     riscvIsa: 'rv32imc',
     vendor: 'Espressif',
@@ -309,6 +295,18 @@ export const CHIP_DATABASE: CatalogTarget[] = parts.flatMap((part): CatalogTarge
   ];
 });
 
+for (const row of wchCatalog) {
+  const p = wchProfile(row.id);
+  if (!p) continue;
+  CHIP_DATABASE.push({
+    id: row.id, socId: row.id, name: row.name, vendor: 'WCH', family: row.family, category: 'chip',
+    package: row.package, core: p.core, coreArch: p.core, arch: 'RISCV_RV32',
+    ...(p.mode === 'debug' ? {flashBase:0, flashSizeKB:0, ramBase:0, ramSizeKB:0} :
+      {flashBase:p.mode === 'isp' ? 0 : 0x08000000+p.flashStart, flashSizeKB:p.codeKB, ramBase:p.ramStart, ramSizeKB:p.ramKB}),
+    defaultTransport: row.wire === 'SDI' ? 'WchSdi' : 'WchRvswd', defaultClockHz: 1000000,
+  });
+}
+
 // Map legacy short base-part IDs (e.g. "hpm6750", "hpm5151") to their canonical
 // package-qualified part (preferring the variant with an attached EVK board).
 export const LEGACY_CHIP_ALIASES = new Map<string, string>();
@@ -336,6 +334,7 @@ export function mapChipDefaultTransport(
       return ProbeXDebugTransportKind.RiscvJtag;
     case 'RiscvCjtag':
       return ProbeXDebugTransportKind.RiscvCjtag;
+    case 'WchSdi': return ProbeXDebugTransportKind.WchSdi;
     case 'WchRvswd':
       return ProbeXDebugTransportKind.WchRvswd;
     case 'ArmSwd':

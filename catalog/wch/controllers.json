@@ -1,0 +1,4 @@
+{
+  "CH32X315": {"evt":"ch32x315","core":"V3F","chip":"31500010","marchid":"dc68d866","mimpid":"dc688003","ramStart":536870912,"ramKB":64,"codeKB":480,"loaderKB":480,"flashMap":{"pages":1920,"reference":"CH32X315RM V1.2 Table 23-1","url":"https://file.wch.cn/download/file?id=566","sha256":"008980845bada9cd5fbb73994caed557b6a33e8bc0cf149827945a679b20f0e8"},"dataTriggers":false},
+  "CH32V407": {"evt":"ch32v407_ch32v467","core":"V3V","chip":"46700010","marchid":"dc68d876","mimpid":"dc688003","ramStart":536871936,"ramKB":135,"codeKB":480,"loaderKB":480,"dataTriggers":true}
+}

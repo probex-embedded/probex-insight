@@ -255,7 +255,8 @@ export abstract class RiscvDebug extends SessionState {
   private async rvHaltCommand(op: ProbeXRiscvOp, flags?: number, readPc = true): Promise<{ pc?: number }> {
     const response = await this.request(ProbeXTunnel.RiscvDebug, op,
       flags === undefined ? undefined : new Uint8Array([flags]));
-    if (!parseRiscvHartStatusResponse(response.payload).halted) {
+    const receipt = parseRiscvHartStatusResponse(response.payload);
+    if (!receipt.halted || (targetProfile(this.targetId).wch && (receipt.hartIndex !== this.activeCoreIndex || (receipt.flags & 14)))) {
       throw new Error('RISC-V hart did not halt');
     }
     return readPc ? { pc: await this.readDpc() } : {};
@@ -474,6 +475,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async resetHalt(): Promise<{ pc?: number }> {
+    if (targetProfile(this.targetId).wch) throw Error('WCH reset unsupported');
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
@@ -565,6 +567,7 @@ export abstract class RiscvDebug extends SessionState {
   // Some targets require a real NDM pulse. Completion and cleanup are
   // reported in the transaction body independently of the USB frame status.
   public async resetRv32System(halt: boolean): Promise<void> {
+    if (targetProfile(this.targetId).wch) throw Error('WCH reset unsupported');
     if (this.session?.activeTransport?.arch !== 'RISCV_RV32') throw new Error('未连接 RISC-V 目标');
     const previous = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.RESET_TRANSACTION,
       new Uint8Array([1, 0, 0, 0, 0]));
@@ -684,13 +687,13 @@ export abstract class RiscvDebug extends SessionState {
       return out;
     }
 
-    // RISC-V: batch read x0..x31 + dpc (0x07b1)
-    const regnos = [...Array.from({ length: 32 }, (_, i) => 0x1000 + i), 0x07b1];
+    const count = targetProfile(this.targetId).wch?.gprs ?? 32;
+    const regnos = [...Array.from({ length: count }, (_, i) => 0x1000 + i), 0x07b1];
     const vals = await this.readRv32Registers(regnos);
-    for (let i = 0; i < 32; i++) {
+    for (let i = 0; i < count; i++) {
       if (vals[i] !== undefined) out[`x${i}`] = vals[i]! >>> 0;
     }
-    if (vals[32] !== undefined) out.pc = vals[32] >>> 0;
+    if (vals[count] !== undefined) out.pc = vals[count] >>> 0;
     return out;
   }
 
@@ -887,6 +890,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   canBatchStopRegisters() {
+    if (targetProfile(this.targetId).wch?.gprs === 16) return false;
     const s = this.session;
     return !!s && s.activeTransport?.arch === 'RISCV_RV32' && this.features.registers &&
       Math.min(s.hello.probePayloadMax, s.limits.reqMax) >= 128 &&
@@ -907,6 +911,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   supportsCapture(action: CaptureAction): boolean {
+    if (targetProfile(this.targetId).wch?.gprs === 16) return false;
     const s = this.session;
     if (action === 'reset' && (targetProfile(this.targetId).reset !== 'ndm' || !this.features.resetTransaction)) return false;
     if (!this.features.step) return false;
@@ -1229,7 +1234,17 @@ export abstract class RiscvDebug extends SessionState {
     return Math.min(8168, max) & ~3;
   }
 
+  private rvTransferGuard() {
+    const bound = this.session?.activeTransport;
+    return () => {
+      if (bound?.wchTargetId && (this.session?.activeTransport !== bound ||
+          this.targetId !== bound.wchTargetId || this.session.targetLost || this.session.reconnectRequired))
+        throw Error('WCH memory session changed');
+    };
+  }
+
   private async readRvMemory(addr: number, byteLen: number, op: ProbeXRiscvOp): Promise<Uint8Array> {
+    const guard = this.rvTransferGuard();
     const limit = this.rvMemoryLimit(addr, byteLen, false);
     const out = new Uint8Array(byteLen);
     for (let off = 0; off < byteLen; off += limit) {
@@ -1237,6 +1252,7 @@ export abstract class RiscvDebug extends SessionState {
       const width = ((addr + off) | size) & 3 ? 1 : 4;
       const { payload } = await this.request(ProbeXTunnel.RiscvDebug, op,
         buildRiscvReadMemoryPayload(addr + off, size / width, width));
+      guard();
       if (payload.length !== size) throw new Error(`Short RV32 read: ${payload.length}/${size}`);
       out.set(payload, off);
     }
@@ -1244,12 +1260,14 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   private async writeRvMemory(addr: number, data: Uint8Array, op: ProbeXRiscvOp): Promise<void> {
+    const guard = this.rvTransferGuard();
     const limit = this.rvMemoryLimit(addr, data.length, true);
     for (let off = 0; off < data.length; off += limit) {
       const chunk = data.subarray(off, off + limit);
       const width = ((addr + off) | chunk.length) & 3 ? 1 : 4;
       await this.request(ProbeXTunnel.RiscvDebug, op,
         buildRiscvWriteMemoryPayload(addr + off, chunk, width));
+      guard();
     }
   }
 
