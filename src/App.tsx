@@ -269,7 +269,7 @@ export default function App() {
               {t('toolbar.downloadDebug')}
             </Button>
             {sess.probexSession?.targetLost && <Badge tone="neutral">{t('toolbar.unavailable')}</Badge>}
-            {hardwareAttachedNow && fw.elf && <Badge tone="neutral">{t('toolbar.unverified')}</Badge>}
+            {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone="neutral">{t('toolbar.unverified')}</Badge>}
             {destination && (
               <Badge tone="neutral" data-testid="destination" title={destinationHint}>
                 {t('toolbar.destination')} · {destination}
