@@ -117,8 +117,7 @@ pub extern "C" fn evaluate() -> usize {
     })
 }
 
-#[path = "../../src-tauri/src/hpm_step.rs"]
-mod hpm_step;
+use probex_step::hpm_step;
 
 #[no_mangle]
 pub extern "C" fn hpm_step() -> usize {
@@ -141,8 +140,7 @@ pub extern "C" fn hpm_step() -> usize {
 
 #[path = "../../src-tauri/src/arm_context.rs"]
 mod arm_context;
-#[path = "../../src-tauri/src/thumb_step.rs"]
-mod thumb_step;
+use probex_step::thumb_step;
 
 #[no_mangle]
 pub extern "C" fn arm_context_plan() -> usize {
@@ -187,7 +185,7 @@ pub extern "C" fn thumb_step() -> usize {
     })
 }
 
-#[path = "../../src-tauri/src/cortex_flash.rs"]
+#[path = "../../src-tauri/vendor/probex-backend/crates/probex-cortex/src/cortex_flash.rs"]
 mod cortex_flash;
 // The planner receives a layout per synchronous request. Only the transport
 // can execute an FLM, after resolving the bank against its own catalog.
@@ -209,7 +207,7 @@ struct Probe {
 }
 // Keep the step planner independent of the DFP parser and bundled catalog.
 #[allow(dead_code)]
-#[path = "../../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs"]
+#[path = "../../src-tauri/vendor/probex-backend/crates/probex-cortex/src/debug_mcu.rs"]
 pub(crate) mod debug_mcu;
 #[derive(serde::Deserialize)]
 struct FlashInput {

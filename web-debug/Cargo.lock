@@ -84,11 +84,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "probex-step"
+version = "0.2.1"
+dependencies = [
+ "rv32-breakpoint-step",
+ "serde",
+]
+
+[[package]]
 name = "probex-web-debug"
 version = "0.1.0"
 dependencies = [
  "gimli",
  "object",
+ "probex-step",
  "rv32-breakpoint-step",
  "serde",
  "serde_json",

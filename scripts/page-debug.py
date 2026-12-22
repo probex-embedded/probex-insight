@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLS = ROOT / "src-tauri/vendor/probex-host-tools/desktop/tools"
+TOOLS = ROOT / "src-tauri/vendor/probex-backend/tools"
 
 
 def fetch(directory):

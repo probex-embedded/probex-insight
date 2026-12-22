@@ -15,7 +15,7 @@ opt-level = "s"
 strip = true
 
 [dependencies]
-probex-core = { path = "../src-tauri/vendor/probex-host-tools/crates/probex-core" }
-probex-cortex = { path = "../src-tauri/vendor/probex-host-tools/crates/probex-cortex", features = ["bundled-catalog"] }
+probex-core = { path = "../src-tauri/vendor/probex-backend/crates/probex-core" }
+probex-cortex = { path = "../src-tauri/vendor/probex-backend/crates/probex-cortex", features = ["bundled-catalog"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

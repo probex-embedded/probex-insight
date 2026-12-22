@@ -34,7 +34,7 @@
 
 ```sh
 export HOLTEK_HT32_PACK=/absolute/path/to/Holtek.HT32_DFP.1.0.81.pack
-cargo test --manifest-path src-tauri/vendor/probex-host-tools/Cargo.toml \
+cargo test --manifest-path src-tauri/vendor/probex-backend/Cargo.toml \
   -p probex-cortex --features bundled-catalog --lib holtek_ht32 -- --include-ignored
 ```
 

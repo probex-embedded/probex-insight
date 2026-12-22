@@ -14,7 +14,7 @@ import unicorn
 from flm_probe import emulate, region, static_scan
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIG = ROOT / "src-tauri/vendor/probex-host-tools/crates/probex-cortex/debug-capabilities.json"
+CONFIG = ROOT / "src-tauri/vendor/probex-backend/crates/probex-cortex/debug-capabilities.json"
 DIRECT, GUARD, REPLACE, BLOCKED = "direct", "guard", "replace", "unsupported"
 CLASSES = [DIRECT, GUARD, REPLACE, BLOCKED]
 

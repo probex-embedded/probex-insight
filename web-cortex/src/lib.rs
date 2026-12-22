@@ -6,14 +6,10 @@
 mod cortex_bridge;
 #[path = "../../src-tauri/src/cortex_core.rs"]
 mod cortex_core;
-#[allow(dead_code)]
-#[path = "../../src-tauri/src/cortex_flash.rs"]
-mod cortex_flash;
-pub(crate) use probex_cortex::debug_mcu;
+pub(crate) use probex_cortex::cortex_flash;
+pub(crate) use probex_cortex::cortex_patch;
 #[path = "../../src-tauri/src/cortex_lifecycle.rs"]
 mod cortex_lifecycle;
-#[path = "../../src-tauri/src/cortex_patch.rs"]
-mod cortex_patch;
 #[path = "../../src-tauri/src/cortex_program.rs"]
 mod cortex_program;
 

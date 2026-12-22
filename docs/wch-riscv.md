@@ -89,6 +89,6 @@ python3 scripts/build-wch-isp.py /tmp/wch-evt /path/to/riscv-none-elf --local
 ## 自动化复现
 
 - `python3 scripts/wch-evt.py /tmp/wch-evt --check` 从锁定的官方版本提取事实并校验 Git blob。已有完整缓存时无需联网。厂商库的构建和分发范围见上节。
-- `python3 scripts/wch-catalog.py --check` 和 `python3 scripts/test-wch-catalog.py` 检查目录及冲突。核分类来自仓库内 [wch-cores.tsv](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/wch-cores.tsv) 和有来源的覆盖表。仅在更新快照时使用 `--refresh`。
+- `python3 scripts/wch-catalog.py --check` 和 `python3 scripts/test-wch-catalog.py` 检查目录及冲突。核分类来自仓库内 [wch-cores.tsv](../src-tauri/vendor/probex-backend/crates/probex-targets/wch-cores.tsv) 和有来源的覆盖表。仅在更新快照时使用 `--refresh`。
 - `bash scripts/build-wch-loader.sh /path/to/riscv-none-elf` 使用 GCC 15.2.0 将快速驱动链接到 0x20000400，半字和缓冲页驱动链接到 0x20000000。使用 Unicorn 2.1.4 执行 `python3 scripts/test-wch-loader.py` 核对真实机器码和模拟寄存器。编译器更换后须核对镜像摘要。
 - `npm test` 测试帧、模拟事务、确认和失联路径。`npm run test:web` 检查 Wasm 目录。在与 test:cortex 相同的隔离环境中运行 `node scripts/check-wch-targets.mjs` 检查 Chrome 和 Desktop 的实际选型与工具栏。未验证物理链路、电气时序、实际写保护或上电启动。

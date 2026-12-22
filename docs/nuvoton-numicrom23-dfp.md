@@ -37,7 +37,7 @@
 
 ```sh
 export NUMICRO_M23_PACK=/absolute/path/to/Nuvoton.NuMicroM23_DFP.1.0.9.pack
-cargo test --manifest-path src-tauri/vendor/probex-host-tools/Cargo.toml \
+cargo test --manifest-path src-tauri/vendor/probex-backend/Cargo.toml \
   -p probex-cortex --features bundled-catalog --lib numicro_m23 -- --ignored
 ```
 
