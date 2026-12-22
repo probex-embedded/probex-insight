@@ -80,6 +80,7 @@ struct MockState {
     erased: u8,
     fixed_service: bool,
     peer_running: bool,
+    peer_vtor: Option<u32>,
     peer_reset_on_upload: Option<u32>,
     external: bool,
     xip_modes: Vec<u32>,
@@ -128,6 +129,7 @@ impl Default for MockState {
             erased: 255,
             fixed_service: false,
             peer_running: false,
+            peer_vtor: None,
             peer_reset_on_upload: None,
             external: false,
             xip_modes: Vec::new(),
@@ -191,6 +193,7 @@ impl MockState {
             erased: 255,
             fixed_service: false,
             peer_running: false,
+            peer_vtor: None,
             peer_reset_on_upload: None,
             external: false,
             xip_modes: Vec::new(),
@@ -560,6 +563,9 @@ impl ArmExchange for MockFirmware {
                         0x02030001u32.to_le_bytes().to_vec()
                     }
                     (true, 2, DHCSR) if state.peer_running => 0x10001u32.to_le_bytes().to_vec(),
+                    (true, 2, 0xe000ed08) if state.peer_vtor.is_some() => {
+                        state.peer_vtor.unwrap().to_le_bytes().to_vec()
+                    }
                     _ => state.read_memory(address, words * 4),
                 };
             }
@@ -3339,6 +3345,88 @@ fn check_flash_roundtrip(
         let m = state.lock().unwrap();
         assert!(m.halted);
         assert_ne!(m.regs[15], saved[15]);
+    }
+}
+
+#[test]
+fn fixed_service_relocates_work_ram_away_from_vtor_and_stack() {
+    use crate::{
+        cortex_flash::Journal,
+        cortex_patch::{download_binding, execute, Request},
+    };
+    let catalog = probex_cortex::catalog::Catalog::bundled_shared();
+    let d = catalog
+        .devices
+        .iter()
+        .find(|d| d.name == "CY8C624ABZI-S2D44" && !d.banks.is_empty())
+        .unwrap();
+    let b = &d.banks[0];
+    let g = download_binding(&catalog, d, b).unwrap();
+    let loader = catalog.loader(b).unwrap();
+    let fixed = loader.fixed.unwrap();
+    let base = g.start();
+    let unit = loader.sector(base).unwrap().size;
+
+    let mut m = MockState::new(&loader);
+    m.erased = loader.erased;
+    m.flash_base = g.base;
+    m.loader.erase_size = unit;
+    m.flash = vec![1; (base - g.base + unit) as usize];
+    m.cpuid = 0x410cc601;
+    m.halted = true;
+    m.debug_enabled = true;
+    m.fixed_service = true;
+    m.peer_vtor = Some(0x0800_2000);
+    // Real PSoC 6 layout: CM0+ VTOR at 0x0800_0000, SP/MSP at 0x0800_1fd8, CM4 VTOR at 0x0800_2000.
+    m.regs[13] = 0x0800_1fd8;
+    m.regs[17] = 0x0800_1fd8;
+    m.regs[15] = base + 8;
+    m.regs[16] = 0x0100_0000;
+    m.write_ram(fixed.identity.0, &fixed.identity.1.to_le_bytes());
+    m.write_ram(0xe000ed08, &0x0800_0000u32.to_le_bytes());
+    m.write_ram(0x0800_0008, &13u32.to_le_bytes());
+    let protected = m.read_ram(0x0800_0000, 0x2400);
+    let reloc_orig = vec![0x3c; 0x2040];
+    m.write_ram(0x0800_2400, &reloc_orig);
+
+    let saved = m.regs;
+    let state = Arc::new(Mutex::new(m));
+    let mut arm = probex_cortex::programmer::Arm::from_wire(
+        Box::new(CortexWireBridge::new(MockFirmware {
+            state: state.clone(),
+        })),
+        1_000_000,
+        ArmLink::Swd,
+        d.ap,
+        None,
+    );
+    let request = |restore| Request {
+        device: d.name.clone(),
+        preflight: false,
+        restore,
+        journal: Journal {
+            identity: [g.part, g.size, 0x410cc601, 0, 0],
+            addresses: vec![base + 4],
+            original: [(base, vec![1; unit as usize])].into(),
+        },
+    };
+    execute(&mut arm, request(false)).unwrap();
+    {
+        let m = state.lock().unwrap();
+        assert_eq!(m.read_ram(0x0800_0000, 0x2400), protected);
+        assert_eq!(m.read_ram(0x0800_2400, reloc_orig.len()), reloc_orig);
+        assert_eq!(m.regs, saved);
+        let i = (base - g.base + 4) as usize;
+        assert_eq!(m.flash[i..i + 2], [0, 190]);
+    }
+    execute(&mut arm, request(true)).unwrap();
+    {
+        let m = state.lock().unwrap();
+        assert_eq!(m.read_ram(0x0800_0000, 0x2400), protected);
+        assert_eq!(m.read_ram(0x0800_2400, reloc_orig.len()), reloc_orig);
+        assert_eq!(m.regs, saved);
+        let i = (base - g.base + 4) as usize;
+        assert_eq!(m.flash[i..i + 2], [1, 1]);
     }
 }
 

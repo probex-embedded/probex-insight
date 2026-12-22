@@ -1186,6 +1186,39 @@ async fn thumb_snapshot(usb: &impl Target) -> Result<[u32; 17], String> {
         .map_err(|_| "Incomplete Thumb snapshot".into())
 }
 
+fn thumb_mem_read_addrs(pc: u32, instruction: u16, sp: u32) -> Option<Vec<u32>> {
+    let h = u32::from(instruction);
+    let mut addrs = Vec::new();
+    match h {
+        // LDR Rt, [PC, #imm8<<2]
+        0x4800..=0x4fff => {
+            let addr = ((pc + 4) & !3).checked_add((h & 0xff) << 2)?;
+            addrs.push(addr);
+        }
+        // LDR Rt, [SP, #imm8<<2]
+        0x9800..=0x9fff => {
+            let addr = sp.checked_add((h & 0xff) << 2)?;
+            addrs.push(addr);
+        }
+        // POP {reglist, pc}
+        0xbc00..=0xbdff => {
+            let mask = (h & 0xff) | if h & 0x100 != 0 { 1 << 15 } else { 0 };
+            let count = mask.count_ones();
+            if count == 0 {
+                return None;
+            }
+            for i in 0..count {
+                addrs.push(sp.checked_add(i * 4)?);
+            }
+        }
+        _ => {}
+    }
+    if addrs.iter().any(|&a| a & 3 != 0 || a >= 0x4000_0000) {
+        return None;
+    }
+    Some(addrs)
+}
+
 async fn try_thumb_step(usb: &impl Target, ctx: &mut GdbSessionContext) -> Result<bool, String> {
     if ctx.thumb_uncertain {
         return Err("Unconfirmed Thumb step".into());
@@ -1238,10 +1271,7 @@ async fn try_thumb_step(usb: &impl Target, ctx: &mut GdbSessionContext) -> Resul
         ArmPoint::Software(_) => return Err("BKPT changed".into()),
         ArmPoint::Dwt { .. } => return Ok(false),
     };
-    let wide = if core.access() == crate::thumb_step::Access::Wide
-        && crate::thumb_step::needs_suffix(instruction)
-        && pc < 0x3fff_fffe
-    {
+    let wide = if crate::thumb_step::needs_suffix(instruction) && pc < 0x3fff_fffe {
         Some((arm_read_u32(usb, (pc + 2) & !3).await? >> (((pc + 2) & 2) * 8)) as u16)
     } else {
         None
@@ -1257,12 +1287,39 @@ async fn try_thumb_step(usb: &impl Target, ctx: &mut GdbSessionContext) -> Resul
         dfsr,
         icsr: arm_read_u32(usb, 0xe000_ed04).await?,
     };
-    let Some(plan) = stop.plan() else {
-        return Ok(false);
+    let (reg_writes, mem_writes) = if let Some(plan) = stop.plan() {
+        (plan.writes, Vec::new())
+    } else {
+        let Some(addrs) = thumb_mem_read_addrs(pc, instruction, regs[13]) else {
+            return Ok(false);
+        };
+        let mut words = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            let mut bytes = arm_read_u32(usb, addr).await?.to_le_bytes();
+            ctx.cortex.overlay(addr, &mut bytes);
+            words.push((addr, u32::from_le_bytes(bytes)));
+        }
+        let Some(plan) =
+            stop.plan_with_memory(|addr| words.iter().find_map(|&(a, v)| (a == addr).then_some(v)))
+        else {
+            return Ok(false);
+        };
+        if plan.mem_writes.iter().any(|w| {
+            w.address & 3 != 0
+                || w.address >= 0x4000_0000
+                || ctx.cortex.original(w.address).is_some()
+                || ctx.cortex.original(w.address + 2).is_some()
+        }) {
+            return Ok(false);
+        }
+        (plan.reg_writes, plan.mem_writes)
     };
     usb.arm_event(ScriptCommand::BeforeGo).await?;
-    let writes: Vec<_> = plan.writes.iter().map(|&(i, v)| (true, i, v)).collect();
+    let writes: Vec<_> = reg_writes.iter().map(|&(i, v)| (true, i, v)).collect();
     ctx.thumb_uncertain = true;
+    for w in mem_writes {
+        arm_write_u32(usb, w.address, w.value).await?;
+    }
     arm_core_batch(usb, &writes).await?;
     arm_write_u32(usb, 0xe000_ed30, 2).await?;
     ctx.thumb_uncertain = false;
