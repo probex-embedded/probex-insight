@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { createStore } from 'zustand/vanilla';
 import { useI18nStore, workspaceNotice } from '../i18n';
 import { importedCortexTarget } from '../engine/cortexPackRegistry';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
@@ -303,15 +304,15 @@ export async function disconnectProbeX(): Promise<void> {
   }
 }
 
-let entryBusy = false;
+export const probeEntryBusy = createStore<boolean>(() => false);
 
 async function attachEntry(client: ProbeXSessionClient, download: boolean,
   preview?: ProbeXDebugTransportRecord[], requested?: {kind: ProbeXDebugTransportKind; clockHz: number}) {
   const state = useSessionStore.getState();
   const chip = state.selectedChipId;
   const session = client.getSession();
-  if (!session || entryBusy || session.activeTransport || client.targetId !== chip) return;
-  entryBusy = true;
+  if (!session || probeEntryBusy.getState() || session.activeTransport || client.targetId !== chip) return;
+  probeEntryBusy.setState(true);
   const ui = useUiStore.getState();
   ui.setErrorBanner(null);
   state.setProbe(prev => ({ ...prev, status: 'connecting' }));
@@ -352,7 +353,7 @@ async function attachEntry(client: ProbeXSessionClient, download: boolean,
     useDebugStore.getState().setStatus('uncertain');
     ui.setErrorBanner(String(error));
   } finally {
-    entryBusy = false;
+    probeEntryBusy.setState(false);
     if (current()) state.setProbe(prev => ({ ...prev, status: 'connected' }));
   }
 }
@@ -365,7 +366,7 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
     useUiStore.getState().setErrorBanner('请先选择目标设备');
     return;
   }
-  if (sessState.probe.status === 'connecting' || sessState.isFlashing || entryBusy) return;
+  if (sessState.probe.status === 'connecting' || sessState.isFlashing || probeEntryBusy.getState()) return;
   if (sessState.probexSession) {
     const existing = telemetryBus.probexClient;
     if (existing && !sessState.probexSession.activeTransport && intent !== 'probe')
@@ -446,7 +447,7 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
             ...prev,
             mode: 'probex-v2',
             activeBackend: 'probex-v2',
-            status: entryBusy ? 'connecting' : 'connected',
+            status: probeEntryBusy.getState() ? 'connecting' : 'connected',
             probeName: `${sess.firmware.profileName} (${sess.link})`,
           }));
         }
@@ -599,12 +600,12 @@ function releaseActiveTransport(afterRelease?: () => void, next?: ProbeXDebugTra
   const client = telemetryBus.probexClient;
   if (!client) return;
   const state = useSessionStore.getState();
-  if (entryBusy || state.isFlashing || state.gdbServerStatus.running || telemetryBus.controlPending) {
+  if (probeEntryBusy.getState() || state.isFlashing || state.gdbServerStatus.running || telemetryBus.controlPending) {
     useUiStore.getState().setErrorBanner('Stop GDB or finish the current debug operation before release');
     return;
   }
   useUiStore.getState().setConfirmDownload(null);
-  entryBusy = true;
+  probeEntryBusy.setState(true);
   let releasing = false;
   const release = async () => {
     const profile = targetProfile(client.targetId).cortexEngine;
@@ -623,7 +624,7 @@ function releaseActiveTransport(afterRelease?: () => void, next?: ProbeXDebugTra
     await client.releaseTransport();
   };
   void release().finally(() => {
-    entryBusy = false;
+    probeEntryBusy.setState(false);
     if (client === telemetryBus.probexClient) state.setProbe(prev => ({ ...prev, status: 'connected' }));
   }).then(afterRelease).catch((err) => {
     if (client !== telemetryBus.probexClient) return;
@@ -845,7 +846,7 @@ export function flashCurrentElf(verify: boolean, resetAfter: boolean, confirmed 
 async function downloadEntry(verify: boolean, resetAfter: boolean, confirmed: boolean) {
   const state = useSessionStore.getState();
   const firmware = useFirmwareStore.getState();
-  if (entryBusy || state.isFlashing || state.probe.status === 'connecting') return;
+  if (probeEntryBusy.getState() || state.isFlashing || state.probe.status === 'connecting') return;
   if (!confirmed && !state.probexSession?.activeTransport) {
     if (!state.selectedChipId) {
       useUiStore.getState().setErrorBanner('请先选择目标设备并连接 ProbeX');
