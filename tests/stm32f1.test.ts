@@ -98,6 +98,8 @@ test('the bundled host-tools Flash algorithm matches its manifest and target geo
   assert.equal(fetched.byteLength, bytes.byteLength);
 
   const algorithm = parseCmsisFlm(fetched, 'ProbeX-STM32F1-2K.FLM');
+  assert.equal(algorithm.szPage, 256);
+  assert.deepEqual(algorithm.sectors, [{ addrOffset: 0, size: 2048 }]);
   assert.equal(algorithm.devAdr, profile.flash.base);
   assert.equal(algorithm.szDev, profile.flash.size);
   assert.equal(algorithm.initAddr !== null, true);
