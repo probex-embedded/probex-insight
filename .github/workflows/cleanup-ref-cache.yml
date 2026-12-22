@@ -2,7 +2,7 @@
 name: Remove finished build caches
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
   workflow_call:
 
@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   cleanup:
+    # Fork PRs have a read-only token. The scheduled cleanup handles them.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -27,7 +29,7 @@ jobs:
           import subprocess
 
           ref = os.environ['GITHUB_REF']
-          if os.environ['GITHUB_EVENT_NAME'] == 'pull_request_target':
+          if os.environ['GITHUB_EVENT_NAME'] == 'pull_request':
               number = int(os.environ['PR_NUMBER'])
               refs = {f'refs/pull/{number}/merge'}
           elif re.fullmatch(r'refs/tags/v\d+\.\d+\.\d+', ref):
