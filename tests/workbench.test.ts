@@ -3302,7 +3302,7 @@ test('automatic reconnect follows only the previously attached persistent USB pr
   const oldNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const timers: (() => void)[] = [];
   Object.defineProperty(globalThis, 'window', {configurable:true, value:{
-    setTimeout(fn: () => void, ms: number) { if (ms === 1500) timers.push(fn); return 1; },
+    setTimeout(fn: () => void, ms: number) { if (ms === 1500 || ms === 2500) timers.push(fn); return 1; },
     clearTimeout() {},
   }});
   Object.defineProperty(globalThis, 'navigator', { configurable:true, value:{} });
@@ -3329,6 +3329,13 @@ test('automatic reconnect follows only the previously attached persistent USB pr
         assert.deepEqual(attempts, [serial]);
         assert.equal(timers.length, serial === 'PXOB-TEST' ? 1 : 0);
         if (!timers.length) continue;
+        // A stale inventory must not trigger open when live USB enumeration is empty.
+        useSessionStore.setState({discoveredProbes: [{serialNumber:serial, source:link,
+          id:serial, vid:0x34b7, pid:0x8003, productName:'Lite', manufacturerName:'ProbeX'}]});
+        timers.shift()!();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(attempts, [serial]);
+        assert.equal(timers.length, 1);
         useSessionStore.setState({selectedProbeSerial:'OTHER'});
         timers.shift()!();
         await new Promise(resolve => setImmediate(resolve));

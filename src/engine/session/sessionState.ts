@@ -248,6 +248,28 @@ export abstract class SessionState extends RequestQueue {
     }
   }
 
+  private async negotiateHello() {
+    const helloFrame = await this.request(
+      ProbeXTunnel.Control,
+      ProbeXControlOp.HELLO,
+      buildHelloPayload()
+    );
+    const hello = parseHelloResponse(helloFrame.payload);
+    if (hello.major !== PROBEX_PROTOCOL_MAJOR) throw new Error(`Unsupported ProbeX v${hello.major}`);
+    return hello;
+  }
+
+  // Losing VTref can reset the firmware protocol while USB remains open.
+  // HELLO releases the previous debug transport. Never issue it on a live target.
+  protected async renewTargetSession() {
+    const previous = this.session;
+    if (!previous?.targetLost || previous.activeTransport || previous.streaming || previous.reconnectRequired)
+      throw Error('Cannot renew this probe session');
+    const hello = await this.negotiateHello();
+    if (this.session !== previous || !this.isConnected()) throw Error('Probe connection changed');
+    this.session = { ...previous, hello };
+  }
+
   public async connectAndDiscover(): Promise<ProbeXDiscoveredSession> {
     await this.transport.open(
       (raw) => this.handleIncomingBytes(raw),
@@ -270,13 +292,7 @@ export abstract class SessionState extends RequestQueue {
     });
 
     // §4 Mandatory V2.0 startup sequence: HELLO -> ENUM_TUNNELS -> GET_LIMITS -> GET_FIRMWARE_INFO -> ENUM_DEBUG_TRANSPORTS -> ELECTRICAL -> NATIVE_CAPS
-    const helloFrame = await this.request(
-      ProbeXTunnel.Control,
-      ProbeXControlOp.HELLO,
-      buildHelloPayload()
-    );
-    const hello = parseHelloResponse(helloFrame.payload);
-    if (hello.major !== PROBEX_PROTOCOL_MAJOR) throw new Error(`Unsupported ProbeX v${hello.major}`);
+    const hello = await this.negotiateHello();
 
     const tunnelsFrame = await this.request(ProbeXTunnel.Control, ProbeXControlOp.ENUM_TUNNELS);
     const tunnels = parseEnumTunnelsResponse(tunnelsFrame.payload);

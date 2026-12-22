@@ -481,17 +481,25 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
             (link !== 'tauri-usb' && link !== 'webusb') || !persistentSerial(serial)) return;
 
         appendRttInfo(`调试器断连 (${reason || 'link lost'})，等待 ${serial} 重新上线`, 'WARN');
+        const stillWaiting = () => {
+          const now = useSessionStore.getState();
+          return attempt === connectionAttempt && now.autoReconnect && !telemetryBus.manualDisconnect &&
+            now.selectedProbeSerial === serial && now.selectedChipId === previous.selectedChipId &&
+            now.savedAttach === previous.savedAttach && !now.probexSession && now.probe.status !== 'connecting';
+        };
         const reconnect = () => {
           telemetryBus.reconnectTimer = null;
-          const now = useSessionStore.getState();
-          if (!now.autoReconnect || telemetryBus.manualDisconnect || now.selectedProbeSerial !== serial ||
-              now.selectedChipId !== previous.selectedChipId || now.savedAttach !== previous.savedAttach ||
-              now.probexSession || now.probe.status === 'connecting') return;
-          if (!now.discoveredProbes.some(d => d.serialNumber === serial)) {
-            telemetryBus.reconnectTimer = window.setTimeout(reconnect, 2500);
-            return;
-          }
-          void connectProbeX(link, 'probe');
+          if (!stillWaiting()) return;
+          // The UI inventory can still contain the unplugged device. Never
+          // open a stale or ambiguous serial, or take over a newer selection.
+          void listProbeXUsbDevices().then(devices => {
+            if (!stillWaiting()) return;
+            if (devices.filter(d => d.source === link && d.serialNumber === serial).length !== 1) {
+              telemetryBus.reconnectTimer = window.setTimeout(reconnect, 2500);
+              return;
+            }
+            void connectProbeX(link, 'probe');
+          });
         };
         scanProbes();
         telemetryBus.reconnectTimer = window.setTimeout(reconnect, 1500);
