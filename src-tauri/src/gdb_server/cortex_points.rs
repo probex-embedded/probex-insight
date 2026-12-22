@@ -1,38 +1,14 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use super::{arm_read_u32, arm_write_u32, Point, Target};
-use crate::cortex_flash::{code_start, nvmc_profile, probe_step, sector, sector_at, sector_base};
-use crate::cortex_flash::{identity_for, Journal, Pages, CONFIG, PAGE, READY};
-use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs, io::Write, path::PathBuf};
+use crate::cortex_flash::{identity_for, probe_step, sector, Journal, Pages, CONFIG, PAGE, READY};
+pub(crate) use probex_cortex::cortex_points::Profile;
+use probex_cortex::cortex_points::{
+    backup_bytes, begin_pending, finish_pending, normalize_probe_state, original_halfword,
+    overlay_bkpt, remove_backup_file, sector_spans, verify_backup_file, write_backup_file,
+    NVMC_ERASE_PAGE_ADDR, NVMC_READY_POLLS,
+};
+use std::{collections::BTreeSet, path::PathBuf};
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Profile {
-    pub part: u32,
-    pub pages: u32,
-    pub device: Option<String>,
-}
-impl Profile {
-    pub fn ap(&self) -> u8 {
-        crate::cortex_flash::generic(self.part).map_or(0, |g| g.ap)
-    }
-    pub fn valid(&self) -> bool {
-        if self.part >> 30 == 1 {
-            return crate::cortex_flash::generic(self.part).is_some_and(|g| {
-                self.device.as_ref() == Some(&g.device) && self.pages == g.pages()
-            });
-        }
-        match &self.device {
-            Some(device) => crate::cortex_patch::binding(device) == Ok((self.part, self.pages)),
-            None => nvmc_profile(self.part, self.pages),
-        }
-    }
-    pub fn contains(&self, addr: u32) -> bool {
-        let start = code_start(self.part);
-        let end = crate::cortex_flash::flash_base(self.part) + sector(self.part) * self.pages;
-        addr >= start && addr < end && addr & 1 == 0
-    }
-}
 pub(super) struct Options {
     pub profile: Profile,
     pub path: PathBuf,
@@ -45,15 +21,6 @@ pub(super) struct Session {
     run: Option<(Journal, Pages)>,
 }
 
-fn backup(journal: &Journal) -> Vec<u8> {
-    #[derive(serde::Serialize)]
-    struct Backup<'a> {
-        journal: &'a Journal,
-        checksum: [u8; 32],
-    }
-    let checksum = Sha256::digest(serde_json::to_vec(journal).unwrap()).into();
-    serde_json::to_vec(&Backup { journal, checksum }).unwrap()
-}
 async fn checks(usb: &impl Target) -> Result<[u32; 11], String> {
     let mut values = Vec::with_capacity(crate::cortex_flash::MAX_PROBE_WORDS);
     let profile = &usb.cortex_options().ok_or("Missing Flash profile")?.profile;
@@ -74,7 +41,7 @@ async fn checks(usb: &impl Target) -> Result<[u32; 11], String> {
     }
 }
 async fn ready(usb: &impl Target) -> Result<(), String> {
-    for _ in 0..512 {
+    for _ in 0..NVMC_READY_POLLS {
         if arm_read_u32(usb, READY).await? == 1 {
             return Ok(());
         }
@@ -85,7 +52,7 @@ async fn write(usb: &impl Target, ops: &[(u32, u32)]) -> Result<(), String> {
     for &(addr, value) in ops {
         arm_write_u32(usb, addr, value).await?;
         ready(usb).await?;
-        if addr == 0x4001e508
+        if addr == NVMC_ERASE_PAGE_ADDR
             && usb
                 .read_memory(value, PAGE as usize)
                 .await?
@@ -100,44 +67,25 @@ async fn write(usb: &impl Target, ops: &[(u32, u32)]) -> Result<(), String> {
     }
     Ok(())
 }
-fn io(error: std::io::Error) -> String {
-    error.to_string()
-}
-
 impl Session {
     pub fn active(&self) -> bool {
         self.run.is_some()
     }
     pub fn original(&self, pc: u32) -> Option<u16> {
-        let (j, _) = self.run.as_ref()?;
-        j.addresses.binary_search(&pc).ok()?;
-        let base = sector_base(j.identity[0], pc);
-        let data = &j.original[&base];
-        let i = (pc - base) as usize;
-        Some(u16::from_le_bytes([data[i], data[i + 1]]))
+        original_halfword(&self.run.as_ref()?.0, pc)
     }
     pub fn overlay(&self, addr: u32, bytes: &mut [u8]) {
         if let Some((j, _)) = &self.run {
-            for &a in &j.addresses {
-                let base = sector_base(j.identity[0], a);
-                for i in 0..2 {
-                    if let Some(b) = bytes.get_mut((a + i).wrapping_sub(addr) as usize) {
-                        if *b == [0, 0xbe][i as usize] {
-                            *b = j.original[&base][(a + i - base) as usize]
-                        }
-                    }
-                }
-            }
+            overlay_bkpt(j, addr, bytes);
         }
     }
     pub async fn verify(&self, usb: &impl Target) -> Result<(), String> {
         if let Some((j, patched)) = &self.run {
             let path = &usb.cortex_options().ok_or("Missing Flash profile")?.path;
-            if identity_for(j.identity[0], checks(usb).await?)? != j.identity
-                || fs::read(path).map_err(io)? != backup(j)
-            {
+            if identity_for(j.identity[0], checks(usb).await?)? != j.identity {
                 return Err("Flash backup or device changed".into());
             }
+            verify_backup_file(path, &backup_bytes(j), "Flash backup or device changed")?;
             for (&base, page) in patched {
                 if usb.read_memory(base, page.len()).await? != *page {
                     return Err("Patched page changed".into());
@@ -159,21 +107,11 @@ impl Session {
         }
         let unit = sector(options.profile.part);
         let mut state = checks(usb).await?;
-        // S_RETIRE_ST may describe application execution before the first
-        // halt sample. A new retirement after this point invalidates it.
-        state[1] &= !(1 << 24);
+        normalize_probe_state(&mut state);
         let mut live = Pages::new();
         let addresses: Vec<_> = self.points.iter().map(|p| p.1).collect();
-        for base in addresses
-            .iter()
-            .map(|&a| sector_base(options.profile.part, a))
-            .collect::<BTreeSet<_>>()
-        {
-            if !options.profile.contains(base) {
-                return Err("Outside code Flash".into());
-            }
-            let unit = sector_at(options.profile.part, base);
-            live.insert(base, usb.read_memory(base, unit as usize).await?);
+        for (base, size) in sector_spans(&options.profile, &addresses)? {
+            live.insert(base, usb.read_memory(base, size as usize).await?);
         }
         let journal = match &self.run {
             Some((j, _)) => j.clone(),
@@ -198,25 +136,16 @@ impl Session {
                 .await?;
             }
         }
-        let data = backup(&journal);
+        let data = backup_bytes(&journal);
         let path = &options.path;
         if !restore {
-            fs::create_dir_all(path.parent().ok_or("Missing journal directory")?).map_err(io)?;
-            let mut file = fs::File::create_new(path).map_err(io)?;
-            file.write_all(&data).map_err(io)?;
-            file.sync_all().map_err(io)?;
+            write_backup_file(path, &data)?;
             self.run = Some((journal.clone(), plan.patched.clone()));
         }
-        if fs::read(path).map_err(io)? != data {
-            return Err("Backup changed".into());
-        }
+        verify_backup_file(path, &data, "Backup changed")?;
         if let Some(device) = &options.profile.device {
             if !plan.flm.is_empty() {
-                let pending = path.with_extension("pending");
-                if pending.try_exists().map_err(io)? {
-                    return Err("Interrupted debug FLM".into());
-                }
-                fs::rename(path, &pending).map_err(io)?;
+                begin_pending(path)?;
                 self.uncertain = true;
                 debug_patch(
                     usb,
@@ -230,13 +159,14 @@ impl Session {
                 .await?;
             }
         } else {
+            self.uncertain = true;
             for (&base, ops) in &plan.actions {
                 if checks(usb).await? != state
                     || usb.read_memory(base, unit as usize).await? != live[&base]
-                    || fs::read(path).map_err(io)? != data
                 {
                     return Err("Flash target changed".into());
                 }
+                verify_backup_file(path, &data, "Flash target changed")?;
                 if let Err(e) = write(usb, ops).await {
                     if ready(usb).await.is_ok() {
                         write(usb, &[(CONFIG, 0)]).await?
@@ -265,19 +195,12 @@ impl Session {
                 return Err("Flash page changed during transaction".into());
             }
         }
-        if self.uncertain {
-            let pending = path.with_extension("pending");
-            if fs::read(&pending).map_err(io)? != data || path.try_exists().map_err(io)? {
-                return Err("FLM backup changed".into());
-            }
-            fs::rename(&pending, path).map_err(io)?;
-            self.uncertain = false;
+        if options.profile.device.is_some() && self.uncertain {
+            finish_pending(path, &data)?;
         }
+        self.uncertain = false;
         if restore {
-            if fs::read(path).map_err(io)? != data {
-                return Err("Backup changed".into());
-            }
-            fs::remove_file(path).map_err(io)?;
+            remove_backup_file(path, &data)?;
             self.run = None;
         }
         Ok(())
