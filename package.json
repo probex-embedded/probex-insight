@@ -2,7 +2,7 @@
   "name": "probex-insight",
   "private": true,
   "license": "BSD-3-Clause",
-  "version": "2.0.0",
+  "version": "0.3.0",
   "description": "ProbeX Insight — Embedded ELF Debugger Workbench",
   "type": "module",
   "scripts": {
@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "node node_modules/typescript-native/bin/tsc --noEmit && eslint . --max-warnings 0",
-    "test": "tsx --test tests/engine.test.ts tests/probex-ob.test.ts tests/workbench.test.ts tests/hpmXpiOptions.test.ts tests/browserDwarfSource.test.ts tests/svdParser.test.ts tests/stm32f1.test.ts tests/cortexPackTargets.test.ts tests/trustZoneSnapshot.test.ts tests/armExceptionFrames.test.ts tests/secureFault.test.ts tests/swoCapture.test.ts tests/armProtocolVectors.test.ts tests/dockviewPersistence.test.ts tests/dockviewRttScope.test.ts",
+    "test": "tsx --test tests/desktopRelease.test.mjs tests/engine.test.ts tests/probex-ob.test.ts tests/workbench.test.ts tests/hpmXpiOptions.test.ts tests/browserDwarfSource.test.ts tests/svdParser.test.ts tests/stm32f1.test.ts tests/cortexPackTargets.test.ts tests/trustZoneSnapshot.test.ts tests/armExceptionFrames.test.ts tests/secureFault.test.ts tests/swoCapture.test.ts tests/armProtocolVectors.test.ts tests/dockviewPersistence.test.ts tests/dockviewRttScope.test.ts",
     "hil:preflight": "node scripts/hil-preflight.mjs",
     "icons": "node scripts/generate-icons.mjs",
     "tauri": "node scripts/tauri-cli.mjs",

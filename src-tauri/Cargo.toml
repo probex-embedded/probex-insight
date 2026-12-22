@@ -1,6 +1,6 @@
 [package]
 name = "probex-insight"
-version = "2.0.0"
+version = "0.3.0"
 license = "BSD-3-Clause"
 description = "ProbeX Insight Desktop — Embedded ELF Debugger Workbench"
 authors = ["ProbeX Insight"]
@@ -20,6 +20,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 uuid = { version = "1", features = ["v4"] }
 tauri = { version = "2", features = [] }
+tauri-plugin-updater = "2.14.1"
 rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

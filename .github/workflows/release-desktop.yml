@@ -62,11 +62,19 @@ jobs:
 
       - run: npm ci
 
+      - name: Configure signed desktop updates
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+        run: node scripts/desktop-release.mjs configure
+
       - name: Build Tauri v2 Desktop Installers (Tag Release)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'ProbeX Insight Desktop ${{ github.ref_name }}'
@@ -75,6 +83,7 @@ jobs:
             - Native USB WinUSB/nusb ProbeX V2.0 (`34b7:8003`) engine
             - Built-in loopback-only, thread-aware GDB RSP server (`127.0.0.1:3333`); `vFlash` is not supported — flash with the workbench instead
             - Linux users: install `99-probex-usb.rules` to `/etc/udev/rules.d/` and run `sudo udevadm control --reload-rules && sudo udevadm trigger`
+          includeUpdaterJson: false
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
@@ -104,6 +113,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Generate one manifest after the matrix completes to avoid concurrent overwrites.
+      - name: Verify signed artifacts and upload the update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json assets > assets.json
+          gh release download "$GITHUB_REF_NAME" --pattern '*.sig' --dir signatures
+          node scripts/desktop-release.mjs manifest
+          gh release upload "$GITHUB_REF_NAME" latest.json --clobber
+
       - name: Publish after all desktop installers are uploaded
         env:
           GH_TOKEN: ${{ github.token }}

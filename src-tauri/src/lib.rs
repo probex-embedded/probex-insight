@@ -21,6 +21,7 @@ mod serial;
 mod step_ipc;
 mod thumb_step;
 mod trace;
+mod updates;
 mod usb_bulk;
 mod workspace_files;
 
@@ -365,6 +366,8 @@ fn probex_panel_windows(app: tauri::AppHandle) -> Vec<String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Pending::default())
         .plugin(step_ipc::StepIpc::default())
         .manage(workspace_files::Files::default())
         .manage(trace::TraceFile::default())
@@ -401,6 +404,9 @@ pub fn run() {
         })
         .manage(SerialState::default())
         .invoke_handler(tauri::generate_handler![
+            updates::check_update,
+            updates::download_update,
+            updates::install_update,
             plan_hpm_step,
             arm_context_plan,
             plan_thumb_step,
