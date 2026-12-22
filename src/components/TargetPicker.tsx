@@ -5,7 +5,8 @@ import { ChevronDown, ChevronRight, Cpu, Search, SlidersHorizontal, X } from 'lu
 import { supportedTarget } from '../engine/platform';
 import { bundledCortexTargets, type CortexCatalogDevice } from '../engine/cortexEngine';
 import { BUILTIN_CORTEX, buildImportedCores, importedCortexTarget, registerImportedCortexTarget } from '../engine/cortexPackRegistry';
-import { pickerCatalog, pickerGroups, pickerKey, type PickerTarget } from '../engine/targetPickerCatalog';
+import { pickerDirectory, resolvePickerDevice } from '../engine/pickerDirectory';
+import { pickerKey, type PickerTarget } from '../engine/targetPickerCatalog';
 import type { CatalogTarget } from '../engine/chipDatabase';
 import { targetProfile, type XpiBankConfig } from '../engine/targetProfile';
 import { defaultXpiWindows, xpiWindowLabel, type HpmXpiFlashOptions, type HpmXpiOverrides } from '../engine/hpmXpiLoader';
@@ -59,17 +60,9 @@ export function TargetSelectorDialog({
   const [family, setFamily] = useState(current?.family ?? '');
   const [selectedId, setSelectedId] = useState(() =>
     imported?.packId === BUILTIN_CORTEX ? pickerKey(imported.device) : current?.id ?? '');
-  const [devices, setDevices] = useState<CortexCatalogDevice[]>();
-  const [catalogError, setCatalogError] = useState('');
-  useEffect(() => {
-    let active = true;
-    void bundledCortexTargets().then(rows => {
-      if (active) setDevices(rows);
-    }, error => {
-      if (active) setCatalogError(String(error));
-    });
-    return () => { active = false; };
-  }, []);
+  const [requested, setRequested] = useState<string>();
+  const [boardDetails, setBoardDetails] = useState<CortexCatalogDevice>();
+  const [failure, setFailure] = useState<{ id: string; message: string }>();
   const [edit, setEdit] = useState<{
     target: string;
     controller: Controller;
@@ -80,14 +73,13 @@ export function TargetSelectorDialog({
   const [showPacks, setShowPacks] = useState(() => !!imported && imported.packId !== BUILTIN_CORTEX);
   const [configure, setConfigure] = useState<CortexCatalogDevice>();
   const q = query.trim();
-  const catalog = useMemo(() => pickerCatalog(devices ?? []), [devices]);
-  const { category, counts, vendors } = useMemo(
-    () => pickerGroups(catalog, q, preferredCategory), [catalog, q, preferredCategory]);
+  const { category, counts, vendors, targets } = useMemo(
+    () => pickerDirectory(q, preferredCategory), [q, preferredCategory]);
   const visibleVendors = [...vendors.keys()].sort((a,b) => Number(b === 'HPMicro') - Number(a === 'HPMicro') || a.localeCompare(b));
   const activeVendor = vendors.has(vendor) ? vendor : (visibleVendors[0] ?? '');
   const families = useMemo(() => {
     const groups = new Map<string, PickerTarget[]>();
-    for (const item of vendors.get(activeVendor) ?? []) {
+    for (const item of targets(activeVendor)) {
       const key = category === 'chip' ? item.family : '';
       const list = groups.get(key);
       if (list) list.push(item);
@@ -95,7 +87,7 @@ export function TargetSelectorDialog({
     }
     for (const list of groups.values()) list.sort((a,b) => a.name.localeCompare(b.name));
     return groups;
-  }, [activeVendor, vendors, category]);
+  }, [activeVendor, targets, category]);
   const visibleFamilies = [...families.keys()].sort((a,b) => a.localeCompare(b));
   const activeFamily = families.has(family) ? family : visibleFamilies[0] ?? '';
   const visibleChips = families.get(activeFamily) ?? [];
@@ -107,12 +99,12 @@ export function TargetSelectorDialog({
   useEffect(() => {
     const selected = document.querySelectorAll('[data-target-col] button[aria-pressed="true"]');
     for (const button of selected) button.scrollIntoView({ block: 'nearest' });
-  }, [activeVendor, activeFamily, activeTarget?.id, devices]);
+  }, [activeVendor, activeFamily, activeTarget?.id]);
 
   const transports = useSessionStore(s => s.probexSession?.transports);
   const wch = activeTarget?.wch;
   const status = wch && wchCapabilities(wch, transports);
-  const selectedBoard = activeTarget?.builtin?.board ? activeTarget.builtin : undefined;
+  const selectedBoard = boardDetails && pickerKey(boardDetails) === activeTarget?.id ? boardDetails : undefined;
   const banks = activeTarget?.vendor === 'HPMicro' ? targetProfile(activeTarget.id).xpiBanks : undefined;
   const primary = banks?.find(b => b.name === 'xpi0');
   const hybrid = banks?.find(b => b.name === 'xpi0_hybrid');
@@ -137,27 +129,50 @@ export function TargetSelectorDialog({
     setFlashError(null);
   };
 
-  const confirm = (target: PickerTarget | null = activeTarget) => {
-    if (!target || (target.wch && !wchProfile(target.id))) return;
-    const device = target.builtin;
-    if (device) {
-      if (imported?.packId === BUILTIN_CORTEX && pickerKey(imported.device) === target.id &&
+  // Only the live engine may authorize a selection. Keep the list usable
+  // during resolution, and discard stale replies after navigation or close.
+  const pending = !showPacks && requested === targetId;
+  const catalogError = failure?.id === targetId ? failure.message : undefined;
+  const resolveId = !showPacks && (pending || (activeTarget?.preview?.board && !catalogError)) ? targetId : '';
+  useEffect(() => {
+    if (requested && !pending) setRequested(undefined);
+    if (!resolveId) return;
+    let active = true;
+    void bundledCortexTargets().then(devices => {
+      if (!active) return;
+      const device = resolvePickerDevice(devices, activeVendor, resolveId);
+      if (!device) throw Error(en ? 'Device missing from the installed catalog' : '当前器件目录中找不到该型号');
+      if (device.board) setBoardDetails(device);
+      if (!pending) return;
+      setRequested(undefined);
+      if (imported?.packId === BUILTIN_CORTEX && pickerKey(imported.device) === resolveId &&
           device.coreProfile.trustZone !== 'optional' && device.banks.length === 1 && device.banks[0]?.autoSelect !== false) {
         onSelect(imported.id);
-        onDismiss();
-        return;
-      }
-      if (device.coreProfile.trustZone === 'optional' || device.banks.length !== 1 || (!device.board && device.banks[0]?.autoSelect === false)) {
+      } else if (device.coreProfile.trustZone === 'optional' || device.banks.length !== 1 ||
+          (!device.board && device.banks[0]?.autoSelect === false)) {
         setConfigure(device);
         setShowPacks(true);
         return;
-      }
-      try {
+      } else {
         const registered = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', {},
-          buildImportedCores(device, devices ?? []));
+          buildImportedCores(device, devices));
         onSelect(registered.id);
-        onDismiss();
-      } catch (error) { setCatalogError(String(error)); }
+      }
+      onDismiss();
+    }).catch(error => {
+      if (!active) return;
+      setRequested(undefined);
+      setFailure({ id: resolveId, message: String(error) });
+    });
+    return () => { active = false; };
+  }, [resolveId, pending, activeVendor, value]);
+
+  const confirm = (target: PickerTarget | null = activeTarget) => {
+    if (!target || (target.wch && !wchProfile(target.id))) return;
+    if (target.preview) {
+      setFailure(undefined);
+      setSelectedId(target.id);
+      setRequested(target.id);
       return;
     }
     if (configurable && target.id === targetId) {
@@ -261,7 +276,7 @@ export function TargetSelectorDialog({
         </div>
 
         {catalogError ? <div role="alert" className="text-xs text-oz-danger-text">{catalogError}</div>
-          : !devices && <div role="status" className="text-xs text-oz-muted">{en ? 'Loading Cortex-M devices…' : '正在加载 Cortex-M 器件…'}</div>}
+          : (pending || (resolveId && !selectedBoard)) && <div role="status" className="text-xs text-oz-muted">{en ? 'Loading device details…' : '正在加载器件详情…'}</div>}
         {/* Cascading Columns: Vendor -> Family -> Device (Chip) OR Vendor -> Board List (Board) */}
         <div
           className={`grid border border-oz-border rounded bg-oz-canvas overflow-hidden h-[230px] ${
@@ -275,7 +290,7 @@ export function TargetSelectorDialog({
             </div>
             <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
               {visibleVendors.map((v) => {
-                const count = vendors.get(v)!.length;
+                const count = vendors.get(v)!;
                 const active = v === activeVendor;
                 return (
                   <button
@@ -342,7 +357,7 @@ export function TargetSelectorDialog({
                     const active = activeTarget?.id === chip.id;
                     return (
                       <button
-                        key={chip.id} aria-pressed={active} data-builtin-device={chip.builtin?.name} data-wch-device={chip.wch?.id}
+                        key={chip.id} aria-pressed={active} data-builtin-device={chip.preview?.name} data-wch-device={chip.wch?.id}
                         type="button"
                         onClick={() => setSelectedId(chip.id)}
                         onDoubleClick={() => confirm(chip)}
@@ -356,8 +371,8 @@ export function TargetSelectorDialog({
                         <div className="flex items-center gap-1 shrink-0">
                           {chip.wch?.core && <Badge tone="neutral">{chip.wch.core}</Badge>}
                           {chip.package && <Badge tone="neutral">{chip.package}</Badge>}
-                          {(chip.builtin || targetProfile(chip.id).cortexM) && <Badge tone="neutral">SWD</Badge>}
-                          {(chip.builtin ? chip.builtin.jtagDebug : targetProfile(chip.id).cortexM?.jtagBypassIrBits) && <Badge tone="neutral">JTAG</Badge>}
+                          {(chip.preview || targetProfile(chip.id).cortexM) && <Badge tone="neutral">SWD</Badge>}
+                          {(chip.preview ? chip.preview.jtagDebug : targetProfile(chip.id).cortexM?.jtagBypassIrBits) && <Badge tone="neutral">JTAG</Badge>}
                           {chip.cjtag && <Badge tone="neutral">cJTAG</Badge>}
                         </div>
                       </button>
@@ -380,7 +395,7 @@ export function TargetSelectorDialog({
                   const active = activeTarget?.id === board.id;
                   return (
                     <button
-                      key={board.id} aria-pressed={active} data-target-board={board.name} data-board-core={board.builtin?.processor} data-board-part={board.package}
+                      key={board.id} aria-pressed={active} data-target-board={board.name} data-board-core={board.preview?.processor} data-board-part={board.package}
                       type="button"
                       onClick={() => setSelectedId(board.id)}
                       onDoubleClick={() => confirm(board)}
@@ -393,17 +408,17 @@ export function TargetSelectorDialog({
                       <div className="min-w-0">
                         <div className="truncate font-mono">{board.name}</div>
                         <div className="truncate text-[11px] opacity-75">
-                          {board.builtin ? board.package : board.family + ' · Flash ' + flashSize(board.flashSizeKB)}
+                          {board.preview ? board.package : board.family + ' · Flash ' + flashSize(board.flashSizeKB)}
                         </div>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
-                        {board.builtin && <>
+                        {board.preview && <>
                           {board.flashSizeKB > 0 && <span className="mr-2 text-[11px] font-mono opacity-75">{flashSize(board.flashSizeKB)}</span>}
                           <Badge tone="neutral">{board.coreArch}</Badge>
                           <Badge tone="neutral">SWD</Badge>
                         </>}
                         {board.cjtag && <Badge tone="neutral">cJTAG</Badge>}
-                        {(!board.builtin || board.builtin.jtagDebug) && <Badge tone="neutral">JTAG</Badge>}
+                        {(!board.preview || board.preview.jtagDebug) && <Badge tone="neutral">JTAG</Badge>}
                       </div>
                     </button>
                   );
@@ -559,7 +574,7 @@ export function TargetSelectorDialog({
             <Button variant="ghost" onClick={onDismiss}>
               {tr('取消')}
             </Button>
-            <Button variant="accent" disabled={!activeTarget || (!!wch && !wchProfile(wch.id)) || (!enabled.xpi0 && !enabled.xpi1)} onClick={() => confirm()}>
+            <Button variant="accent" disabled={pending || !activeTarget || (!!wch && !wchProfile(wch.id)) || (!enabled.xpi0 && !enabled.xpi1)} onClick={() => confirm()}>
               {tr('确认选择')}
             </Button>
           </div>

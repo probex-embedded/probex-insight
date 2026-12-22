@@ -43,6 +43,27 @@ async function check({js, reload}) {
       if(buttons.length!==1 || buttons[0].dataset.builtinDevice!==arguments[0]) return false;
       buttons[0].dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));return true;`,query.split(' ')[0]));
   }
+  // Capture the first committed vendor list, not the eventual result after a refresh.
+  await js(`window.firstTargetList = null; const start = performance.now();
+    const observer = new MutationObserver(() => {
+      const dialog = document.querySelector('[data-target-dialog]');
+      const vendors = dialog?.querySelectorAll('[data-target-col=vendor] button');
+      if (!vendors?.length) return;
+      observer.disconnect();
+      window.firstTargetList = JSON.stringify({
+        ms: Math.round(performance.now() - start), vendors: vendors.length,
+        st: dialog.querySelector('button[title="STMicroelectronics"] span:last-child')?.textContent,
+        totals: dialog.textContent.includes('7376') && dialog.textContent.includes('572'),
+      });
+    });
+    observer.observe(document.body, {childList: true, subtree: true});
+    document.querySelector('[data-target-model]').click();`);
+  const first = JSON.parse(await wait('initial vendor list', () =>
+    js('return window.firstTargetList')));
+  assert.ok(first.totals);
+  assert.ok((first.vendors === 22 && first.st === '3607') || (first.vendors === 14 && first.st === '242'));
+  console.log('PASS first vendor list', first);
+  await js('document.querySelector("[data-target-dialog] header button").click()');
   await primary('STM32H747XIHx CM4');
   const fromMain = await selected('STM32H747XIHx');
   assert.match(fromMain,/^pack:builtin:.*:CM4:3:disabled:/);
