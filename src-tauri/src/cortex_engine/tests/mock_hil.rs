@@ -1901,10 +1901,10 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
         let regs = m.regs;
         let ram = vec![0xa5; 4096];
         m.write_ram(0x20000000, &ram);
-        let uid = crate::cortex_flash::mcu::policy(id as u16)
+        let uid = crate::debug_mcu::policy(id as u16)
             .unwrap()
             .uid_base();
-        let [debug_id, density] = crate::cortex_flash::mcu::policy(id as u16)
+        let [debug_id, density] = crate::debug_mcu::policy(id as u16)
             .unwrap()
             .signature();
         let kib = pages * n / 1024;
@@ -2247,14 +2247,14 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     let m23 = name.starts_with("GD32E23");
     let gd = name.starts_with("GD");
     let (id, pages) = crate::cortex_patch::binding(name).unwrap();
-    let policy = crate::cortex_flash::mcu::policy(id as u16).unwrap();
+    let policy = crate::debug_mcu::policy(id as u16).unwrap();
     let [debug_id, size] = policy.signature();
     let uid = policy.uid_base();
     let dual = pages > 256;
     let xl = id == 0x430;
     let sector = matches!(
         policy.controller,
-        crate::cortex_flash::mcu::Controller::Sector(_)
+        crate::debug_mcu::Controller::Sector(_)
     );
     let code = if sector || xl {
         0x10000000 | id
@@ -2507,7 +2507,7 @@ fn debug_arm(state: &Arc<Mutex<MockState>>) -> probex_cortex::programmer::Arm<'s
 #[test]
 fn m0_fixed_vectors_are_reserved_even_without_vtor() {
     let loader = probex_cortex::flm::Loader::parse(include_bytes!(
-        "../../../vendor/probex-host-tools/desktop/assets/stm32-sector-debug/ProbeX-STM32F4.FLM"
+        "../../../vendor/probex-backend/assets/stm32-sector-debug/ProbeX-STM32F4.FLM"
     ))
     .unwrap();
     let mut m = MockState::new(&loader);
@@ -2535,7 +2535,7 @@ fn m0_fixed_vectors_are_reserved_even_without_vtor() {
 fn extended_debug_context_rejects_unsafe_state_and_restores_failed_calls() {
     use probex_cortex::debug_mcu::Core;
     let loader = probex_cortex::flm::Loader::parse(include_bytes!(
-        "../../../vendor/probex-host-tools/desktop/assets/stm32-sector-debug/ProbeX-STM32F4.FLM"
+        "../../../vendor/probex-backend/assets/stm32-sector-debug/ProbeX-STM32F4.FLM"
     ))
     .unwrap();
     for (core, cpu) in [

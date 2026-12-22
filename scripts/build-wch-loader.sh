@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 set -eu
 cd "$(dirname "$0")/.."
-base=src-tauri/vendor/probex-host-tools/flashloader
+base=src-tauri/vendor/probex-backend/flashloader
 tmp=$(mktemp -d)
 trap 'rm -f "$tmp/linker.ld" "$tmp/entry.S" "$tmp/build.sh"; rmdir "$tmp"' EXIT
 cp "$base"/rv32-code-flash/{build.sh,entry.S} "$tmp/"

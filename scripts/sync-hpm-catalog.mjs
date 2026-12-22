@@ -340,7 +340,7 @@ const catalog = Object.fromEntries(
 
 // Optional second NOR window, independent of the SDK's boot Flash.
 // Apply after inheritance so XPI0 option words never leak into XPI1.
-const extra = JSON.parse(readFileSync('src-tauri/vendor/probex-host-tools/crates/probex-targets/xpi-secondary.json', 'utf8'));
+const extra = JSON.parse(readFileSync('src-tauri/vendor/probex-backend/crates/probex-targets/xpi-secondary.json', 'utf8'));
 for (const part of Object.values(catalog)) {
   if (!extra.parts.some(prefix => part.basePart.startsWith(prefix))) continue;
   for (const target of [part, ...part.boards]) {

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLS = ROOT / "src-tauri/vendor/probex-host-tools/desktop/tools"
+TOOLS = ROOT / "src-tauri/vendor/probex-backend/tools"
 sys.path.insert(0, str(TOOLS))
 import build_stm32_sector_debug as builder
 

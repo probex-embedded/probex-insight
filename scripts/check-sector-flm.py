@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unicorn as uc
 from unicorn import arm_const as arm
 
-ASSETS = Path(__file__).resolve().parents[1] / "src-tauri/vendor/probex-host-tools/desktop/assets/stm32-sector-debug"
+ASSETS = Path(__file__).resolve().parents[1] / "src-tauri/vendor/probex-backend/assets/stm32-sector-debug"
 FLASH, CTRL, RCC, LOCK = 0x08000000, 0x40023c00, 0x40023800, 1 << 31
 
 

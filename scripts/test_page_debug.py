@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src-tauri/vendor/probex-host-tools/desktop/tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src-tauri/vendor/probex-backend/tools"))
 import build_page_debug as page
 
 

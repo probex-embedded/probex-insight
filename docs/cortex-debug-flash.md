@@ -81,14 +81,14 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 
 1. **设备与算法分开审核。** 设备提供身份、内核、物理 Bank 和 RAM。算法审核覆盖实际装入 RAM 的代码和调用约定。相同算法可以覆盖多个容量和封装，设备之间保留各自的边界与身份检查。
 2. **目录展示与执行共用准入。** `DebugTarget::resolve` 检查设备策略、完整擦除布局、算法和实际 RAM 布局。普通下载和调试使用不同算法时，两者必须覆盖相同的物理扇区。执行时重新解析并将算法范围收窄到选中的 Bank。
-3. **每次操作单独预检。** [事务执行器](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_patch.rs) 调用通用烧录规划器生成实际扇区集合。内核模块保存寄存器和工作 RAM，控制器模块检查保护和时钟。任一步失败都不能自动切换为普通下载或重新擦除。
+3. **每次操作单独预检。** [事务执行器](../src-tauri/vendor/probex-backend/crates/probex-cortex/src/debug_patch.rs) 调用通用烧录规划器生成实际扇区集合。内核模块保存寄存器和工作 RAM，控制器模块检查保护和时钟。任一步失败都不能自动切换为普通下载或重新擦除。
 4. **失败后按证据恢复。** 核对停核、复位、异常和芯片身份后才能恢复原现场。控制器仅处理已知的可逆变化。无法确认写入结果时保留日志并禁止自动继续。
 
 目前 1,106 条 FLM 绑定复用 27 份调试算法，另有 4 条 NVMC 记录使用停核直写。两条路径共用地址规划和日志格式。普通下载算法的数量、调试算法的数量和设备记录数分别统计。
 
 ## 贡献者接入指南
 
-[共享能力清单](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/debug-capabilities.json) 随程序构建。原生端与两个 WASM 模块使用同一个 [Rust 解析器](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs)。前端从清单读取 NVMC 名称和容量，FLM 能力由目录解析后提供。导入 DFP 或发送 RPC 都不能添加调试能力。
+[共享能力清单](../src-tauri/vendor/probex-backend/crates/probex-cortex/debug-capabilities.json) 随程序构建。原生端与两个 WASM 模块使用同一个 [Rust 解析器](../src-tauri/vendor/probex-backend/crates/probex-cortex/src/debug_mcu.rs)。前端从清单读取 NVMC 名称和容量，FLM 能力由目录解析后提供。导入 DFP 或发送 RPC 都不能添加调试能力。
 
 | 变化 | 接入位置 | 需要验证 |
 | --- | --- | --- |
@@ -96,8 +96,8 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 | 新硬件身份 | `identities` 和 `devices` | 只读签名地址、修订号、芯片代码和掩码、容量格式、可选设计者字段。保持日志中的 `part` 稳定且唯一 |
 | 新算法或算法升级 | `algorithms` | 复核代码副作用、控制器及调用约定，验证入口偏移、扇区、页长和工作区。不要仅更新摘要来消除失败 |
 | 同一控制器布局的策略差异 | `controllers` | 核对时钟、选项位、保护范围、第二个 Bank 的起始偏移及超时恢复模式。使用 `rangeCheck` 时算法必须提供范围检查入口 |
-| 新寄存器布局或恢复动作 | [控制器适配](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_controller.rs) | 先实现只读预检、忙状态检查、成功后的状态等价性和错误恢复。配置不能添加任意寄存器写入 |
-| 新内核能力 | [现场保护](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_context.rs) | 只访问已实现寄存器，验证栈、向量表和安全域。复位或异常后禁止写回旧现场 |
+| 新寄存器布局或恢复动作 | [控制器适配](../src-tauri/vendor/probex-backend/crates/probex-cortex/src/debug_controller.rs) | 先实现只读预检、忙状态检查、成功后的状态等价性和错误恢复。配置不能添加任意寄存器写入 |
+| 新内核能力 | [现场保护](../src-tauri/vendor/probex-backend/crates/probex-cortex/src/debug_context.rs) | 只访问已实现寄存器，验证栈、向量表和安全域。复位或异常后禁止写回旧现场 |
 
 例如，若新封装沿用 `GD32E230` 前缀、相同内置来源和已有容量组合，加入普通目录后即可复用现有绑定。若新型号只有 16 KiB Flash 和 4 KiB SRAM，应在相应设备的 `variants` 中单独增加一组，避免误放行同一算法支持的其他容量。以下前缀仅为示例。
 
@@ -117,13 +117,13 @@ Unicorn 在隔离内存中加载代码，设置实际的入口、栈、R9、返�
 
 ## 调试专用控制器与扩展内核
 
-设备描述通过算法绑定到 `driver: page` 或 `driver: sector`。页式和扇区式驱动分别实现快照、范围检查和超时恢复，描述文件不能提供寄存器写入脚本。[现场保护层](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_context.rs) 独立处理停核、工作 RAM、向量表、栈和寄存器。新控制器必须明确给出超时后还能安全执行的动作。扇区保护位和擦除超时命令按已验证的 FLM 扇区表从物理起点编号，跨区间不重新计数。
+设备描述通过算法绑定到 `driver: page` 或 `driver: sector`。页式和扇区式驱动分别实现快照、范围检查和超时恢复，描述文件不能提供寄存器写入脚本。[现场保护层](../src-tauri/vendor/probex-backend/crates/probex-cortex/src/debug_context.rs) 独立处理停核、工作 RAM、向量表、栈和寄存器。新控制器必须明确给出超时后还能安全执行的动作。扇区保护位和擦除超时命令按已验证的 FLM 扇区表从物理起点编号，跨区间不重新计数。
 
 恢复前重新检查整份内核快照，包括 VTOR、FPB、DEMCR、缓存与浮点状态。只有工作 RAM 写回并逐字节读回一致后才恢复寄存器。每批写入前确认停核且未复位，最后一批恢复 PC。若检测到目标已重新启动，不再为旧操作请求停核。链路丢失或目标状态变化仍可能导致现场只恢复了一部分，此时需保留日志并人工检查。
 
 - M4、M7 和 M33 检查 CPACR、浮点活动状态和缓存。浮点可访问时保存并读回校验 S0–S31 和 FPSCR。拒绝惰性浮点压栈、活动异常、工作区与栈指针或向量表重叠等情况。
 - M33 仅接受单安全域证据，检查 MSPLIM、PSPLIM，拒绝安全扩展或状态不明确的目标。专用路径目前只有模拟探针覆盖。[GD32E50x 手册第 270 页](https://www.gd32mcu.com/data/documents/userManual/GD32E50x_User_Manual_Rev2.2.pdf#page=270) 和 [DFP 1.3.2](https://gd32mcu.com/data/documents/pack/GigaDevice.GD32E50x_DFP.1.3.2.pack) 未提供足以准入的实测身份匹配值。
-- [STM32F401](https://github.com/STMicroelectronics/cmsis-device-f4/blob/master/Include/stm32f401xc.h) 和 [STM32F746](https://github.com/STMicroelectronics/cmsis-device-f7/blob/master/Include/stm32f746xx.h) 共用[扇区算法源码](../src-tauri/vendor/probex-host-tools/desktop/tools/stm32-sector-debug/flash.c)。扇区分别为 16/64/128 和 32/128/256 KiB，按实际容量截断。编程单次 1 KiB，逐字节写入。拒绝 DMA 或窗口看门狗时钟开启、HSI 未就绪、硬件看门狗模式、Flash 加速器开启或目标受保护的情况。算法不改变时钟、等待周期、选项字节或看门狗。
+- [STM32F401](https://github.com/STMicroelectronics/cmsis-device-f4/blob/master/Include/stm32f401xc.h) 和 [STM32F746](https://github.com/STMicroelectronics/cmsis-device-f7/blob/master/Include/stm32f746xx.h) 共用[扇区算法源码](../src-tauri/vendor/probex-backend/tools/stm32-sector-debug/flash.c)。扇区分别为 16/64/128 和 32/128/256 KiB，按实际容量截断。编程单次 1 KiB，逐字节写入。拒绝 DMA 或窗口看门狗时钟开启、HSI 未就绪、硬件看门狗模式、Flash 加速器开启或目标受保护的情况。算法不改变时钟、等待周期、选项字节或看门狗。
 - [STM32F1](https://github.com/STMicroelectronics/cmsis-device-f1/blob/master/Include/stm32f103xb.h) 也要求 HSI 已就绪、OBR 的 IWDG_SW 置位。STM32F0 和 STM32F1 的页式驱动通过 `checkWindowWatchdog` 检查 APB1 窗口看门狗时钟，开启时拒绝执行。软件模式无法证明应用没有启动独立看门狗。不能排除运行途中复位时，应优先用硬件断点。
 - 扇区算法返回超时后，仅在确认同一目标仍停核、控制器已空闲、命令与环境完全符合预期时清理完成位并重新上锁。超时依然返回失败。忙、状态异常或响应丢失时禁止猜测控制器状态。复位或异常进入后禁止回写原寄存器现场。保留未确认的扇区日志供恢复。
 
@@ -160,7 +160,7 @@ ID 按十六进制列出。先匹配 CPUID、停核、设备 ID 和版本，再�
 | value-line-axi | 14 | F730/750 的 64 KiB AXI 绑定需独立确认物理窗口、身份和执行映射。 |
 | alternate-source | 4 | pyOCD 的通用型号记录缺少本批审核的 DFP 来源和精确容量约束。 |
 
-同一寄存器布局的新型号只改 [profiles.json](../src-tauri/vendor/probex-host-tools/desktop/tools/stm32-sector-debug/profiles.json) 中已审核的 ID、型号前缀和 KiB 集合。生成器按型号保留不同的容量限制，按 ID 汇总 FLM 内部的合法容量，生成受限的寄存器配置、算法指纹、设备描述和静态资源映射。修改后复核差异并运行下方测试。新控制器布局仍需审核硬件语义。清单中的条目仅允许进入运行时预检，不能绕过现场保护。
+同一寄存器布局的新型号只改 [profiles.json](../src-tauri/vendor/probex-backend/tools/stm32-sector-debug/profiles.json) 中已审核的 ID、型号前缀和 KiB 集合。生成器按型号保留不同的容量限制，按 ID 汇总 FLM 内部的合法容量，生成受限的寄存器配置、算法指纹、设备描述和静态资源映射。修改后复核差异并运行下方测试。新控制器布局仍需审核硬件语义。清单中的条目仅允许进入运行时预检，不能绕过现场保护。
 
 生成前校验 JSON 重复键、未知字段、ID 冲突、型号容量重叠、扇区边界和 DFP 来源。生成器仅更新由它管理的扇区配置。原生和 WASM 解析器还会独立检查布局、容量上限、算法来源和工作区。FLM 在读取容量前校验内核、芯片 ID 和修订号，编程只接受约定的 1 KiB 页缓冲区。缓冲区地址由 RAM 基址加 2048 字节得到，主机在擦除前验证实际规划结果。变更此约定时需要同步更新生成器、运行时校验和模拟测试。
 
@@ -168,8 +168,8 @@ ID 按十六进制列出。先匹配 CPUID、停核、设备 ID 和版本，再�
 
 ```sh
 python3 -B scripts/test_sector_profiles.py -v
-python3 -B src-tauri/vendor/probex-host-tools/desktop/tools/build_stm32_sector_debug.py
-python3 -B src-tauri/vendor/probex-host-tools/desktop/tools/build_stm32_sector_debug.py --check
+python3 -B src-tauri/vendor/probex-backend/tools/build_stm32_sector_debug.py
+python3 -B src-tauri/vendor/probex-backend/tools/build_stm32_sector_debug.py --check
 python3 -B scripts/check-sector-flm.py
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib sector_catalog_admission
 ```
@@ -178,7 +178,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib sector_catalog_ad
 
 ## STM32F0 调试专用算法
 
-普通下载保留目录中原有的 6 份 DFP 算法。这些算法在初始化时修改 FLASH_ACR，存在配置和刷新独立看门狗的路径。软件断点只使用[自研 FLM](../src-tauri/vendor/probex-host-tools/desktop/tools/stm32f0-debug/flash.c)，两种构建均按 256 字节编程。算法只向 Flash 控制器的 KEYR、SR、CR、AR 和目标 Flash 半字写入。没有整片擦除入口，不写时钟、等待周期、选项字节或看门狗。
+普通下载保留目录中原有的 6 份 DFP 算法。这些算法在初始化时修改 FLASH_ACR，存在配置和刷新独立看门狗的路径。软件断点只使用[自研 FLM](../src-tauri/vendor/probex-backend/tools/stm32f0-debug/flash.c)，两种构建均按 256 字节编程。算法只向 Flash 控制器的 KEYR、SR、CR、AR 和目标 Flash 半字写入。没有整片擦除入口，不写时钟、等待周期、选项字节或看门狗。
 
 | DBGMCU ID | 型号 | 容量 KiB | 擦除 KiB |
 | --- | --- | --- | ---: |
@@ -215,9 +215,9 @@ python3 -B scripts/page-debug.py
 python3 -B scripts/page-debug.py --write --manual-dir /tmp/probex-manuals --fetch
 ```
 
-新系列先审核寄存器语义、擦除粒度、看门狗、缓存、工作区和异常恢复条件，再更新[系列配置](../src-tauri/vendor/probex-host-tools/desktop/tools/page-debug-profiles.json)。AT32 按控制器类、UID 系列和容量定义擦除布局。手册 PID 表仅用于回归采样，更新样本时复核提取结果及 `pidSha256`。Kinetis 的 SDID、容量和 RAM 偏移取自人工审核的配置。脚本校验下载的手册哈希，已有缓存可省略 `--fetch`。不传目录时直接使用仓库中的 PID 表。[逐型号清单](flm-audit/page-debug-review.tsv)列出匹配算法和待审原因。容量提示用于筛查，不能单独作为准入证据。
+新系列先审核寄存器语义、擦除粒度、看门狗、缓存、工作区和异常恢复条件，再更新[系列配置](../src-tauri/vendor/probex-backend/tools/page-debug-profiles.json)。AT32 按控制器类、UID 系列和容量定义擦除布局。手册 PID 表仅用于回归采样，更新样本时复核提取结果及 `pidSha256`。Kinetis 的 SDID、容量和 RAM 偏移取自人工审核的配置。脚本校验下载的手册哈希，已有缓存可省略 `--fetch`。不传目录时直接使用仓库中的 PID 表。[逐型号清单](flm-audit/page-debug-review.tsv)列出匹配算法和待审原因。容量提示用于筛查，不能单独作为准入证据。
 
-- [K32 L2 容量表](https://www.nxp.com/docs/en/fact-sheet/K32-L2-FS.pdf)与内置 FLM 的 FlashDevice 描述符一致。[封装配置](../src-tauri/vendor/probex-host-tools/desktop/tools/kinetis-banks.json)修正 K32L2A31 的 3 条记录和 K32L2B11、21 的 10 条记录。A31 使用 2 KiB 扇区，只开放普通烧录。B11、21、31 分别为 64、128、256 KiB，按 [K32L2B 手册](https://www.mouser.com/pdfdocs/NXP_K32L2B_RM.pdf) 检查 SIM_SDID 和 FCFG1，保留前两个扇区。通用 K32L2B 条目不自动选择容量。
+- [K32 L2 容量表](https://www.nxp.com/docs/en/fact-sheet/K32-L2-FS.pdf)与内置 FLM 的 FlashDevice 描述符一致。[封装配置](../src-tauri/vendor/probex-backend/tools/kinetis-banks.json)修正 K32L2A31 的 3 条记录和 K32L2B11、21 的 10 条记录。A31 使用 2 KiB 扇区，只开放普通烧录。B11、21、31 分别为 64、128、256 KiB，按 [K32L2B 手册](https://www.mouser.com/pdfdocs/NXP_K32L2B_RM.pdf) 检查 SIM_SDID 和 FCFG1，保留前两个扇区。通用 K32L2B 条目不自动选择容量。
 - [KL26](https://www.nxp.com/docs/en/data-sheet/KL26P121M48SF4.pdf) 和 [KL27](https://www.nxp.com/docs/pcn_attachments/16881_KL27P64M48SF6.pdf) 的 256 KiB 型号均使用 32 KiB RAM。FRDM-KL27Z 单独保留 MKL27Z64VLH4 的 64 KiB 映射。KL27 的 SUBFAMID 未能唯一确认，仅开放普通烧录。
 - [AT32F423](https://www.arterychip.com/download/RM/RM_AT32F423_V2.04_EN.pdf) 的 64、128 KiB 型号使用 1 KiB 扇区，256 KiB 型号使用 2 KiB 扇区。主机与 RAM 算法均核对 UID 高字节的系列号，避免相同 PID 跨系列误识别。
 - [KL46 参考手册](https://community.nxp.com/pwmxy87654/attachments/pwmxy87654/kinetis/30012/2/KL46P121M48SF4RM.pdf) 中的 256 KiB 配置复用下述 FTFA 约束。工作区从 `0x20000000` 开始。
@@ -241,7 +241,7 @@ python3 -B scripts/page-debug.py --write --manual-dir /tmp/probex-manuals --fetc
 | GD32F10x CL | 36 | 低 16 位 `0x0418`，有效版本及厂商校验 | 64、128、256、384、512、768、1024 | `0x1FFFF7E8` |
 | GD32F1x0 | 21 | `0x13030410` | 32、64 | `0x1FFFF7AC` |
 
-HD、XD 和 CL 复用同一份 ProbeX-GD32F10x.FLM。按所选型号和容量核对 [Flash 与 SRAM 组合](../src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/debug_mcu.rs)，对应 GD32F10x DFP 2.0.3 和 GD32F1x0 DFP 3.2.1。先读取 `0x1FFFF7E0` 中的两个容量字段，再按算法组选择 UID 地址。电子签名布局见 [GD32F10x 手册](https://www.gd32mcu.com/data/documents/userManual/GD32F10x_User_Manual_Rev2.9.pdf#page=42) 和 [GD32F1x0 手册](https://www.gd32mcu.com/data/documents/userManual/GD32F1x0_User_Manual_Rev3.6.pdf#page=46)。
+HD、XD 和 CL 复用同一份 ProbeX-GD32F10x.FLM。按所选型号和容量核对 [Flash 与 SRAM 组合](../src-tauri/vendor/probex-backend/crates/probex-cortex/src/debug_mcu.rs)，对应 GD32F10x DFP 2.0.3 和 GD32F1x0 DFP 3.2.1。先读取 `0x1FFFF7E0` 中的两个容量字段，再按算法组选择 UID 地址。电子签名布局见 [GD32F10x 手册](https://www.gd32mcu.com/data/documents/userManual/GD32F10x_User_Manual_Rev2.9.pdf#page=42) 和 [GD32F1x0 手册](https://www.gd32mcu.com/data/documents/userManual/GD32F1x0_User_Manual_Rev3.6.pdf#page=46)。
 
 [公开样本](https://mecrisp-stellaris-folkdoc.sourceforge.io/bluepill-diags-v1.640.html)包括 GD32F103VK、GD32F103VE 和 GD32F130C8，不能外推到所有批次。CL 的筛选条件只经过模拟验证。执行器还要求 CoreSight ROM 表的 JEP106 厂商为 GigaDevice（续码 7、标识 81，参考[读取示例](https://www.blaatschaap.be/some-side-notes/)），防止把同样使用 0x418 的其他厂商芯片误作 GD32。实际芯片的调试 ID 或厂商码不符合时拒绝执行。
 
@@ -299,10 +299,10 @@ FLM 会临时运行内核。外设计时、看门狗、NMI 和运行期间产生
 在仓库根目录运行。调试算法已经内置，第一行仅在重建 STM32F0 算法时运行，当前编译器为 arm-none-eabi-gcc 13.2.1。最后一项需要 Unicorn 2.1.4 以及 arm-none-eabi-nm 和 arm-none-eabi-objcopy。它在 Cortex-M0 和 Cortex-M3 模型执行原始 FLM，模拟同步完成的 Flash 控制器，覆盖 STM32F0 的 6 组、STM32F1 的 8 组容量和 GD32F1 的 36 组容量与 Bank 组合。另用 M0 模型执行 GD32E23 的 3 组算法指令，M23 现场保护由模拟探针测试覆盖。共 53 组，检查受保护时拒绝操作、最后一个扇区的补丁与还原、时钟状态和控制器重新上锁。
 
 ```sh
-python3 -B src-tauri/vendor/probex-host-tools/desktop/tools/build_stm32f0_debug.py
+python3 -B src-tauri/vendor/probex-backend/tools/build_stm32f0_debug.py
 PROBEX_PATCH_AUDIT="$PWD/docs/cortex-debug-flash.tsv" cargo test --locked --manifest-path src-tauri/Cargo.toml --lib audit_debug_loaders
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib debug_flm
 npm run test:web
-python3 src-tauri/vendor/probex-host-tools/desktop/tools/build_page_debug.py --check
+python3 src-tauri/vendor/probex-backend/tools/build_page_debug.py --check
 python3 scripts/check-debug-flm.py
 ```

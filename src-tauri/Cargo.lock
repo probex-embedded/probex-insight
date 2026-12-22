@@ -1691,17 +1691,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "617ee6cf8e3f66f3b4ea67a4058564628cde41901316e19f559e14c7c72c5e7b"
 dependencies = [
  "core-foundation-sys",
- "mach2 0.4.3",
-]
-
-[[package]]
-name = "io-kit-sys"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06d3a048d09fbb6597dbf7c69f40d14df4a49487db1487191618c893fc3b1c26"
-dependencies = [
- "core-foundation-sys",
- "mach2 0.5.0",
+ "mach2",
 ]
 
 [[package]]
@@ -1978,15 +1968,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mach2"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a1b95cd5421ec55b445b5ae102f5ea0e768de1f82bd3001e11f426c269c3aea"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "markup5ever"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2175,35 +2156,13 @@ dependencies = [
  "core-foundation 0.9.4",
  "core-foundation-sys",
  "futures-core",
- "io-kit-sys 0.4.1",
+ "io-kit-sys",
  "libc",
  "log",
  "once_cell",
  "rustix 0.38.44",
  "slab",
  "windows-sys 0.48.0",
-]
-
-[[package]]
-name = "nusb"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1de8b6d15f559f50760dad6c1b56fde4041f99dc96a08e55c2b41f44c7417ad9"
-dependencies = [
- "core-foundation 0.10.1",
- "core-foundation-sys",
- "futures-core",
- "io-kit-sys 0.5.0",
- "js-sys",
- "linux-raw-sys 0.12.1",
- "log",
- "once_cell",
- "rustix 1.1.6",
- "slab",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2654,11 +2613,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
+name = "probex-clock"
+version = "0.2.1"
+
+[[package]]
 name = "probex-core"
 version = "0.2.1"
 dependencies = [
  "hpm-rtt",
- "nusb 0.2.9",
+ "probex-clock",
+ "probex-flash-meta",
  "probex-proto",
  "rv32-breakpoint-step",
  "serde",
@@ -2668,13 +2632,14 @@ dependencies = [
 
 [[package]]
 name = "probex-cortex"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "ihex",
  "object",
  "probex-core",
  "probex-proto",
  "probex-script",
+ "probex-targets",
  "roxmltree",
  "serde",
  "serde_json",
@@ -2682,6 +2647,16 @@ dependencies = [
  "shlex",
  "tempfile",
  "zip 4.6.1",
+]
+
+[[package]]
+name = "probex-flash-meta"
+version = "0.2.1"
+dependencies = [
+ "probex-proto",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2693,10 +2668,11 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "nusb 0.1.14",
+ "nusb",
  "object",
  "probex-core",
  "probex-cortex",
+ "probex-step",
  "rfd",
  "rv32-breakpoint-step",
  "serde",
@@ -2723,9 +2699,27 @@ dependencies = [
 
 [[package]]
 name = "probex-script"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
+ "probex-clock",
+]
+
+[[package]]
+name = "probex-step"
+version = "0.2.1"
+dependencies = [
+ "rv32-breakpoint-step",
+ "serde",
+]
+
+[[package]]
+name = "probex-targets"
+version = "0.2.1"
+dependencies = [
+ "probex-flash-meta",
  "probex-proto",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3313,9 +3307,9 @@ dependencies = [
  "cfg-if",
  "core-foundation 0.10.1",
  "core-foundation-sys",
- "io-kit-sys 0.4.1",
+ "io-kit-sys",
  "libudev",
- "mach2 0.4.3",
+ "mach2",
  "nix 0.26.4",
  "scopeguard",
  "unescaper",

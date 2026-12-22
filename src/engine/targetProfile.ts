@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { wchProfile, type WchDebugProfile } from './wch';
-import capabilities from '../../src-tauri/vendor/probex-host-tools/crates/probex-cortex/debug-capabilities.json';
+import capabilities from '../../src-tauri/vendor/probex-backend/crates/probex-cortex/debug-capabilities.json';
 import catalog from '../../src-tauri/src/hpm-catalog.json';
 import { findChipById, LEGACY_CHIP_ALIASES } from './chipDatabase';
 import { automaticBanks, BUILTIN_CORTEX, importedCortexTarget } from './cortexPackRegistry';

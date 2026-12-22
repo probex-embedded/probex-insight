@@ -105,7 +105,7 @@ def generate(snapshot, profiles):
     # The catalog of cores is shared with probex-host-tools. A core label
     # alone never supplies a writable memory profile.
     cores_by_family = {}
-    source = ROOT / 'src-tauri/vendor/probex-host-tools/crates/probex-cortex/wch-cores.tsv'
+    source = ROOT / 'src-tauri/vendor/probex-backend/crates/probex-targets/wch-cores.tsv'
     for line in source.read_text().splitlines()[1:]:
         label, names = line.split('\t')
         if 'QingKe ' in label:

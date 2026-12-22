@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 REVIEW = ROOT / "scripts/dfp-review"
-BUNDLE = ROOT / "src-tauri/vendor/probex-host-tools/desktop/assets/programmer-catalog.zip"
+BUNDLE = ROOT / "src-tauri/vendor/probex-backend/assets/programmer-catalog.zip"
 
 
 def rows(name):

@@ -9,7 +9,7 @@ import subprocess
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
-ASSETS = ROOT / "src-tauri/vendor/probex-host-tools/desktop/assets"
+ASSETS = ROOT / "src-tauri/vendor/probex-backend/assets"
 BUNDLE = ASSETS / "programmer-catalog.zip"
 # Only add packs after reviewing all algorithms, memory mappings and license scope.
 STM32G5 = "01c2ef9c1080e9cb2e50f10e18335899a4d874e3bf62567491e03e0ecae1d2c9"

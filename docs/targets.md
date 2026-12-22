@@ -102,7 +102,7 @@ WebUI 和 Desktop 支持目录中的 HPM63xx、HPM67xx 芯片。板卡配置覆�
 
 WebUI 和 Desktop 首次选择双控制器芯片或开发板时只勾选 XPI0。勾选框决定允许烧录的窗口，点击名称切换参数页。两个控制器独立保存参数。ELF 预览会提示未勾选的窗口，整笔下载在擦除前中止。更改窗口或参数后需重新确认下载。如果双窗口目标的已保存配置无效，请重新勾选并保存。
 
-镜像按物理加载地址分区，各区依次复用同一份加载器。只写 XPI0 时无需连接 XPI1。跨区镜像在首次擦除前探测两颗 NOR，地址空洞、无响应或容量不足会中止下载。已完成的擦写无法自动回滚。XPI0 的自定义参数只应用于 XPI0。可选区域由 [xpi-secondary.json](../src-tauri/vendor/probex-host-tools/crates/probex-targets/xpi-secondary.json) 定义。
+镜像按物理加载地址分区，各区依次复用同一份加载器。只写 XPI0 时无需连接 XPI1。跨区镜像在首次擦除前探测两颗 NOR，地址空洞、无响应或容量不足会中止下载。已完成的擦写无法自动回滚。XPI0 的自定义参数只应用于 XPI0。可选区域由 [xpi-secondary.json](../src-tauri/vendor/probex-backend/crates/probex-targets/xpi-secondary.json) 定义。
 
 CLI 可用 `probex-cli --device hpm6300evk flash app.elf`，也支持 Intel HEX。单独写入 XPI1 的 BIN 文件时指定 `--base 0x90000000`。多段下载强制回读校验。Desktop 的 [GDB 下载](gdb-vflash.md) 要求 4 KiB 擦除扇区，按 GDB 请求重建擦除扇区。
 

@@ -1,2 +1,0 @@
-# Embedded by the host flashloader; required when building from a checkout.
-!hpm_xpi_flash.bin

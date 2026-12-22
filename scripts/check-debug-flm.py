@@ -13,7 +13,7 @@ from unicorn.arm_const import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-ASSETS = ROOT / "src-tauri/vendor/probex-host-tools/desktop/assets/stm32f1-flash"
+ASSETS = ROOT / "src-tauri/vendor/probex-backend/assets/stm32f1-flash"
 FLASH, RAM, RCC, CTRL = 0x08000000, 0x20000000, 0x40021000, 0x40022000
 CODE, BUFFER = RAM + 0x900, RAM + 0x400
 

@@ -190,7 +190,7 @@ DFP 是 CMSIS Device Family Pack。设备名、内核、内存范围和 AP 描�
 ## 七、证据、文件与限制
 
 - 当前目录来自 probex-cortex 的 Catalog::bundled()，按 Cortex-M 核心过滤，使用厂商、型号、核心、处理器、AP 五元组匹配。原生可烧录目标与当前 WebUI Wasm 导出的 4,841 个键完全一致。总目录以运行时合并后的结果为准，直接读取 ZIP 内的 devices.json 会包含其他类型或重复来源。
-- 来源说明见 src-tauri/vendor/probex-host-tools/desktop/assets/dfp-inventory-NOTICE.txt。内置资源归档 programmer-catalog.zip 的 SHA-256 为 4f150a0c5d1cf3f9a014b21c09658faea3e6e2e3b6b6b2bd86867f9255cfc95d。
+- 来源说明见 src-tauri/vendor/probex-backend/assets/dfp-inventory-NOTICE.txt。内置资源归档 programmer-catalog.zip 的 SHA-256 为 4f150a0c5d1cf3f9a014b21c09658faea3e6e2e3b6b6b2bd86867f9255cfc95d。
 - 兼容性等级沿用 2026-12-20 批量分析（基准 d814de6 加当时工作区改动）。隔离试装在 Native 和 Wasm 端分别对 8,448 个候选选区做首尾各 4 字节预检，通信在 Attach 阶段由模拟桩阻断。后续按记录关联多区域预检，拒绝非法组合也属于符合预期。本次复核了目录与记录对应关系，未重新下载所有包或执行真机擦写。
-- 相关实现位于 src-tauri/src/cortex_program.rs、src/components/CortexPackPicker.tsx 和 src-tauri/vendor/probex-host-tools/crates/probex-cortex/src/。目录工具位于 src-tauri/vendor/probex-host-tools/desktop/tools/。常用回归入口为 npm test、npm run test:web、npm run test:cortex 和 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib。双端界面测试需准备独立测试实例与驱动。
+- 相关实现位于 src-tauri/src/cortex_program.rs、src/components/CortexPackPicker.tsx 和 src-tauri/vendor/probex-backend/crates/probex-cortex/src/。目录工具位于 src-tauri/vendor/probex-backend/tools/。常用回归入口为 npm test、npm run test:web、npm run test:cortex 和 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib。双端界面测试需准备独立测试实例与驱动。
 - 随附明细包中的 targets.csv 每行一个缺口目标，按“厂商＋型号”检索，再按处理器和 AP 确定行。packs.csv 按编号关联版本、摘要和许可线索，vendors.csv 为厂商汇总。banks.csv 给出全部严格候选选区，algorithms.csv 按文件去重。编号以文本读取，地址为十六进制，大小以字节计。原始网址供追溯，当前可下载性未重验。附件不含厂商算法二进制。
