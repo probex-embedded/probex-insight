@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { CortexFlashRun } from '../engine/cortexFlashPoints';
 import { cortexPointProfile } from '../engine/targetProfile';
-import { FlashCommitUnknown, FlashRun, managedPoint } from '../engine/flashBreakpoints';
+import { FlashCommitUnknown, flashJournalKey, managedPoint } from '../engine/flashPointShared';
+import { FlashRun } from '../engine/flashBreakpoints';
 import { XpiExecutionUnknown } from '../engine/hpmXpiLoader';
 import { matchesPoint } from '../engine/sourceBreakpoints';
 import { persistentSerial } from '../engine/attachPreference';
@@ -87,7 +88,7 @@ export async function recoverFlashRun(c: Client, serial: string, inspectOnly = f
   keys.delete(c);
   if (!persistentSerial(serial)) return;
   const chip = c.targetId;
-  const key = FlashRun.key(chip, serial);
+  const key = flashJournalKey(chip, serial);
   if (typeof localStorage === 'undefined') return;
   const invoke = c.getSession()?.link === 'tauri-usb' && (c.targetId.startsWith('hpm') || cortexPointProfile(chip))
     ? (globalThis as { __TAURI_INTERNALS__?: import('../engine/probeTypes').TauriInternalsLike }).__TAURI_INTERNALS__?.invoke

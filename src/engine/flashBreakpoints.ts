@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { cortexPointFailure, cortexPointProfile, inCortexCode } from './targetProfile';
+import { FlashCommitUnknown, flashJournalKey, flashPointRange, managedPoint } from './flashPointShared';
 import { findChipById } from './chipDatabase';
 import { planHpmStep, showOriginalCode, stopRegisters } from './hpmStep';
 import { TriggerBankFull } from './session/riscvDebug';
 import type { Breakpoint } from '../types/debugger';
 import type { ProbeXSessionClient } from './probexClient';
-import { checkBytes, checkHpmTarget, findXpiBankForRange, hpmImageKind, programHpmXpi, type HpmXpiOverrides } from './hpmXpiLoader';
+import { checkBytes, checkHpmTarget, programHpmXpi, type HpmXpiOverrides } from './hpmXpiLoader';
 
-export function managedPoint(point: Pick<Breakpoint, 'type'>) {
-  return point.type === 'SW' || point.type === 'Auto';
-}
+export { FlashCommitUnknown, flashJournalKey, flashPointRange, managedPoint };
 
 export function instructionPatch(bytes: Uint8Array) {
   if (bytes.length < 2 || (bytes[0]! & 31) === 31) throw Error('Unsupported XPI instruction');
@@ -17,18 +15,6 @@ export function instructionPatch(bytes: Uint8Array) {
   if (bytes.length < patch.length || patch.every((b, i) => b === bytes[i]))
     throw Error('Incomplete instruction or existing EBREAK');
   return patch;
-}
-
-export function flashPointRange(chip: string, address: number, length: number, options: HpmXpiOverrides) {
-  const arm = cortexPointProfile(chip);
-  if (!arm) {
-    const reason = cortexPointFailure(chip);
-    if (reason) throw Error(reason);
-  }
-  if (arm && length === 2 && inCortexCode(arm, address)) return;
-  if (!Number.isInteger(address) || (address & 1) || !findXpiBankForRange(chip, address, address + length))
-    throw Error('Software breakpoints require an aligned HPM XPI or supported Cortex-M Flash instruction');
-  hpmImageKind([{ name: 'Breakpoint', address, data: new Uint8Array(length) }], chip, options);
 }
 
 // Retain complete original sectors until verified restoration. Store the
@@ -81,8 +67,6 @@ export function validateFlashJournal(record: Journal, chip: string) {
   }
   for (const s of sectors) if (!s.used || !same(s.bytes, s.expected)) throw Error('Invalid saved XPI patch');
 }
-
-export class FlashCommitUnknown extends Error {}
 
 function enabledPoints(points: Breakpoint[]) {
   return JSON.stringify(points.filter(p => p.enabled).map(p => [p.type, p.address, p.extraAddresses]));
@@ -185,7 +169,7 @@ export class FlashRun {
     private loader?: Uint8Array) { }
 
   static key(chip: string, serial: string) {
-    return 'probex.flashBP.v1.' + JSON.stringify([chip, serial]);
+    return flashJournalKey(chip, serial);
   }
 
   async allocate(points: Breakpoint[]) {

@@ -3448,7 +3448,7 @@ test('mixed Flash stop preserves the execute hit across loader EBREAK and masks 
 test('toolbar entry keeps USB across releases, binds downloads and never replays on loss', async t => {
   const { ProbeXSessionClient } = await import('../src/engine/probexClient');
   const { useUiStore, useFirmwareStore, useDebugStore } = await import('../src/stores');
-  const { connectProbeX, releaseTransport, flashCurrentElf } = await import('../src/controllers/probeSessionController');
+  const { connectProbeX, releaseTransport, flashCurrentElf, probeEntryBusy } = await import('../src/controllers/probeSessionController');
   const original = useSessionStore.getState(), ui = useUiStore.getState(), fw = useFirmwareStore.getState();
   const debug = useDebugStore.getState(), bus = { ...telemetryBus };
   const elf = buildRiscvRv32gcbDemoElf();
@@ -3500,8 +3500,18 @@ test('toolbar entry keeps USB across releases, binds downloads and never replays
       assert.deepEqual(calls, ['usb','attach']);
       await flashCurrentElf(true,true);
       assert.equal(useUiStore.getState().confirmDownload?.client,c);
+      telemetryBus.controlPending++;
+      try {
+        releaseTransport();
+        assert.deepEqual(calls, ['usb','attach']);
+        assert.equal(useUiStore.getState().confirmDownload?.client,c);
+      } finally {
+        telemetryBus.controlPending--;
+      }
       releaseTransport();
+      assert.equal(probeEntryBusy.getState(),true);
       await new Promise(resolve => setImmediate(resolve));
+      assert.equal(probeEntryBusy.getState(),false);
       assert.equal(useUiStore.getState().confirmDownload,null);
       assert.equal(useSessionStore.getState().probexSession?.activeTransport,null);
       assert.equal(telemetryBus.probexClient,c);

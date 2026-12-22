@@ -16,9 +16,11 @@ async function run(ui) {
       (!arguments[1] || b.textContent.trim() === arguments[1]));
     if (e) e.click(); return !!e;`, selector, text);
   const pc = () => js('return document.querySelector("[data-testid=toolbar-pc]")?.textContent');
-  let attached = false;
+  const released = () => js('return !!document.querySelector("[data-testid=disconnect-probe]:enabled")');
+  const attached = () => js('return !!document.querySelector("[data-testid=release-target]:enabled")');
+  let started = false;
   try {
-    assert(await js('return ![...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="Disconnect")'));
+    assert(await js('return !document.querySelector("[data-testid=release-target], [data-testid=disconnect-probe]")'));
     await js(`localStorage.setItem('probex.locale','en-US');
       localStorage.setItem('probex.manualTarget.v1','hpm5100evk');
       localStorage.setItem('probex.selectedSerial.v1',arguments[0]);`, SERIAL);
@@ -27,9 +29,9 @@ async function run(ui) {
     await wait('probe and board', () => js(`const probe=document.querySelector('select[aria-label="Select Probe"]');
       return probe?.value === arguments[0] && !probe.selectedOptions[0].textContent.includes("Offline") &&
         document.body.innerText.includes("HPM5100EVK");`, SERIAL));
-    await wait('connect', () => click('button','Connect'));
-    attached = true;
-    await wait('attached', () => js('return [...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="Disconnect"&&!b.disabled)'));
+    await wait('attach target', () => click('[data-testid=attach-target]'));
+    started = true;
+    await wait('attached', attached);
     await js(`const input=document.querySelector('input[accept^=".elf"]');
       const transfer=new DataTransfer();
       transfer.items.add(new File([Uint8Array.from(atob(arguments[0]),c=>c.charCodeAt(0))],'parity.elf'));
@@ -86,13 +88,20 @@ async function run(ui) {
     return rows;
   } finally {
     try {
-      if (attached) {
+      if (started && await js('return !!document.querySelector("[data-testid=release-target]")')) {
         await click('button','停止采集');
         await wait('reset', () => click('button[title=Reset]'));
-        await delay(1000);
+        await wait('reset complete', attached);
         await click('button[title^="Run ("]');
-        await wait('disconnect', () => click('button','Disconnect'));
-        await delay(600);
+        await wait('release target', () => click('[data-testid=release-target]'));
+        await wait('target released', released);
+      }
+      // Releasing the target keeps the USB session open for another attach.
+      if (started && await released()) {
+        assert(await click('[data-testid=disconnect-probe]'));
+        await wait('probe disconnected', () => js('return !document.querySelector("[data-testid=disconnect-probe]")'));
+        if (ui.sources) await wait('WebUSB closed', () => js(
+          'return navigator.usb.getDevices().then(ds => !ds.some(d => d.serialNumber === arguments[0] && d.opened))', SERIAL));
       }
     } finally { await ui.close(); }
   }

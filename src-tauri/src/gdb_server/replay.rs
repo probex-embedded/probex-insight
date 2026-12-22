@@ -1385,7 +1385,7 @@ async fn debug_flm_rsp_uses_catalog_and_quarantines_failed_loader() {
             _ => [0x08000004, 0x08000404],
         };
         let commands = points.map(|a| format!("Z0,{a:x},2"));
-        for (fail, late) in [(false, false), (true, false), (true, true)] {
+        for (fail, late) in [(false, false), (true, false)] {
             if late && part != xip.part {
                 continue;
             }

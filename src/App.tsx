@@ -16,6 +16,7 @@ import {
     X,
 } from 'lucide-react';
 import React, { useMemo, useRef } from 'react';
+import { useStore } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectionSettings } from './components/ConnectionSettings';
@@ -28,6 +29,7 @@ import {
     connectProbeX,
     controlStep,
     disconnectProbeX,
+    probeEntryBusy,
     releaseTransport,
     exportCrashDump,
     exportProfile,
@@ -142,7 +144,10 @@ export default function App() {
     sess.probexSession?.activeTransport && telemetryBus.probexClient?.isConnected()
   );
 
-  const entryDisabled = sess.isFlashing || fw.isParsingElf || sess.connectionStatus === 'connecting' ||
+  const entryBusy = useStore(probeEntryBusy);
+  const controlPending = useStore(telemetryBus.pendingControls, count => count > 0);
+  const gdbRunning = useSessionStore(s => s.gdbServerStatus.running);
+  const entryDisabled = entryBusy || sess.isFlashing || fw.isParsingElf || sess.connectionStatus === 'connecting' ||
     !sess.selectedChipId || offline || (!sess.probexSession && sess.hostEnvironment === 'tauri' && !sess.selectedProbeSerial);
   const commandPaletteActions = useMemo(
     () =>
@@ -248,14 +253,15 @@ export default function App() {
             </IconButton>
             <ConnectionSettings />
             {sess.probexSession && !hardwareAttachedNow && (
-              <IconButton variant="secondary" title={t('toolbar.disconnect')} onClick={asyncCallback(disconnectProbeX)}
-                disabled={sess.isFlashing || sess.connectionStatus === 'connecting'}>
+              <IconButton data-testid="disconnect-probe" variant="secondary" title={t('toolbar.disconnect')} onClick={asyncCallback(disconnectProbeX)}
+                disabled={entryBusy || sess.isFlashing || sess.connectionStatus === 'connecting'}>
                 <Unplug className="w-3.5 h-3.5" />
               </IconButton>
             )}
             <Button
               variant={hardwareAttachedNow ? 'secondary' : 'accent'}
-              disabled={entryDisabled}
+              data-testid={hardwareAttachedNow ? 'release-target' : 'attach-target'}
+              disabled={entryDisabled || (hardwareAttachedNow && (controlPending || gdbRunning))}
               onClick={asyncCallback(async () => {
                 if (hardwareAttachedNow) releaseTransport();
                 else await connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb', wch ? 'halt' : 'attach');

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { managedPoint, flashPointRange } from '../engine/flashBreakpoints';
+import { managedPoint, flashPointRange } from '../engine/flashPointShared';
 import { findXpiBankForRange } from '../engine/hpmXpiLoader';
 import { flashUncertain, parkedFlash, stepParkedFlash, stepFromFlashStop, hasFlashStop, forgetFlashStop, finishFlashRun, flashBusy, hasFlashRun, resumeFlashRun, submitSession } from './flashPointController';
 import { webDebug } from '../engine/webDebug';
