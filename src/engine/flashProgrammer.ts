@@ -562,6 +562,7 @@ export function parseCmsisFlm(rawBytes: Uint8Array, fileName: string): ParsedFlm
     parsed.sections.find((s) => (s.flags & 0x4) !== 0 && s.data.byteLength > 0);
   const devDscrSec =
     parsed.sections.find((s) => s.name === 'DevDscr') ??
+    parsed.sections.find((s) => s.name === 'FlashDescription') ??
     parsed.sections.find((s) => s.name.includes('rodata') && s.data.byteLength >= 160);
 
   const codeBlob = prgCodeSec?.data ?? new Uint8Array(0);
@@ -843,6 +844,8 @@ export async function programAndVerifyTarget(
       const bytes = await fetchStm32F1Algorithm();
       const bundled = parseCmsisFlm(bytes, 'ProbeX-STM32F1-2K.FLM');
       if (bundled.devAdr !== cortexM.flash.base || bundled.szDev !== cortexM.flash.size ||
+          bundled.szPage !== 256 || bundled.sectors.length !== 1 || bundled.sectors[0]?.addrOffset !== 0 ||
+          bundled.sectors[0].size !== cortexM.flash.pageSize || bundled.valEmpty !== 0xff ||
           bundled.initAddr === null || bundled.eraseSectorAddr === null || bundled.programPageAddr === null) {
         throw Error('捆绑的 STM32F1 Flash 算法与目标 Flash 几何不匹配');
       }

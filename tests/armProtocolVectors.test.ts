@@ -872,3 +872,25 @@ test('fast JTAG reads core registers individually, preserves selector order and 
     assert.equal(sent.length, 21);
   }
 });
+
+test('target loss renews HELLO on the open probe before reattaching without replaying writes', async () => {
+  const { client, sent, reply } = mockCortexSession(Link.ArmJtag);
+  client.setDetached();
+  client.markTargetLost();
+  assert.equal(sent.length, 0);
+  const failed = assert.rejects(client.attachTransport(Link.ArmJtag, 1000000), /HELLO/);
+  assert.equal(sent[0]!.tunnelId, ProbeXTunnel.Control);
+  assert.equal(sent[0]!.opcode, ProbeXControlOp.HELLO);
+  reply(sent[0]!);
+  await failed;
+  assert.equal(client.getSession()?.targetLost, true);
+  const attached = client.attachTransport(Link.ArmJtag, 1000000);
+  const hello = new Uint8Array(13);
+  hello[0] = 2;
+  reply(sent[1]!, hello);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent.map(f => f.opcode), [ProbeXControlOp.HELLO, ProbeXControlOp.HELLO, ProbeXArmOp.ATTACH_JTAG]);
+  reply(sent[2]!, Uint8Array.of(0x77, 0x14, 0xa0, 0x2b));
+  await attached;
+  assert.equal(client.getSession()?.targetLost, false);
+});

@@ -1470,8 +1470,9 @@ test('XPI preview and confirmation follow the selected windows and option words'
   const fw = useFirmwareStore.getState();
   const ui = useUiStore.getState();
   try {
+    const activeTransport = {};
     telemetryBus.probexClient = {
-      isConnected: () => true, getSession: () => ({ activeTransport: {} }),
+      isConnected: () => true, getSession: () => ({ activeTransport }), getActiveCoreIndex: () => 0,
     } as unknown as NonNullable<typeof telemetryBus.probexClient>;
     useFirmwareStore.setState({ elf, diskElfPending: false, importFailed: false, isParsingElf: false, offlineCrashDump: null });
     useSessionStore.setState({ selectedChipId: id, xpiFlashOverrides: {} });
@@ -2831,6 +2832,7 @@ test('Cortex-M RAM stays halted and DFP Flash releases debug before acquiring th
   let ap = 0;
   let session = 7;
   let cleanups = 0;
+  const ramTransport = { arch: 'ARM_CORTEX_M' };
   const host = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
   try {
     telemetryBus.probexClient = {
@@ -2843,7 +2845,7 @@ test('Cortex-M RAM stays halted and DFP Flash releases debug before acquiring th
         assert.equal(useSessionStore.getState().isFlashing, true);
         ap = 3;
       },
-      getSession: () => ({ activeTransport: { arch: 'ARM_CORTEX_M' } }),
+      getSession: () => ({ activeTransport: ramTransport }),
       pollTargetHalted: async () => ({ halted, pc }),
       writeMemory: async (address: number, bytes: Uint8Array) => {
         assert.equal(address, 0x2000_0000);
@@ -3057,11 +3059,11 @@ test('probe selection drains the latest query and locks before awaiting discover
     assert.equal(useSessionStore.getState().probeTransportsBySerial.C, undefined);
     before.setSelectedProbeSerial('B');
     ensureProbeTransports('B');
-    connectProbeX('tauri-usb');
+    void connectProbeX('tauri-usb');
     assert.equal(useSessionStore.getState().probe.status, 'connecting');
     before.setSelectedProbeSerial('A');
     before.setSelectedChipId('hpm5300evk');
-    connectProbeX('tauri-usb');
+    void connectProbeX('tauri-usb');
     assert.equal(useSessionStore.getState().selectedProbeSerial, 'B');
     assert.equal(useSessionStore.getState().selectedChipId, 'hpm5100evk');
     releases.shift()!();
@@ -3272,7 +3274,7 @@ test('immediate WebUSB reconnect waits for the old session to finish closing', a
       events.push('release'); await pending; events.push('closed');
     } } as unknown as InstanceType<typeof ProbeXSessionClient>;
     const close = disconnectProbeX();
-    connectProbeX('webusb');
+    void connectProbeX('webusb');
     await tick();
     assert.deepEqual(events, ['release']);
     release();
@@ -3300,7 +3302,7 @@ test('automatic reconnect follows only the previously attached persistent USB pr
   const oldNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const timers: (() => void)[] = [];
   Object.defineProperty(globalThis, 'window', {configurable:true, value:{
-    setTimeout(fn: () => void, ms: number) { if (ms === 1500) timers.push(fn); return 1; },
+    setTimeout(fn: () => void, ms: number) { if (ms === 1500 || ms === 2500) timers.push(fn); return 1; },
     clearTimeout() {},
   }});
   Object.defineProperty(globalThis, 'navigator', { configurable:true, value:{} });
@@ -3322,11 +3324,18 @@ test('automatic reconnect follows only the previously attached persistent USB pr
         telemetryBus.probexClient = null;
         useSessionStore.setState({selectedChipId: 'hpm5100evk', selectedProbeSerial: serial, autoReconnect: true,
           discoveredProbes: [], probexSession: null, probe: {...original.probe,status:'disconnected'}});
-        connectProbeX(link);
+        void connectProbeX(link);
         await new Promise(resolve => setImmediate(resolve));
         assert.deepEqual(attempts, [serial]);
         assert.equal(timers.length, serial === 'PXOB-TEST' ? 1 : 0);
         if (!timers.length) continue;
+        // A stale inventory must not trigger open when live USB enumeration is empty.
+        useSessionStore.setState({discoveredProbes: [{serialNumber:serial, source:link,
+          id:serial, vid:0x34b7, pid:0x8003, productName:'Lite', manufacturerName:'ProbeX'}]});
+        timers.shift()!();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(attempts, [serial]);
+        assert.equal(timers.length, 1);
         useSessionStore.setState({selectedProbeSerial:'OTHER'});
         timers.shift()!();
         await new Promise(resolve => setImmediate(resolve));
@@ -3433,5 +3442,91 @@ test('mixed Flash stop preserves the execute hit across loader EBREAK and masks 
     await resumeFlashRun(client, () => true);
     assert.deepEqual(log, ['arm auto', 'resume', 'remove auto', 'mask', 'step', 'restore', 'arm auto', 'resume']);
     await finishFlashRun(client);
+  }
+});
+
+test('toolbar entry keeps USB across releases, binds downloads and never replays on loss', async t => {
+  const { ProbeXSessionClient } = await import('../src/engine/probexClient');
+  const { useUiStore, useFirmwareStore, useDebugStore } = await import('../src/stores');
+  const { connectProbeX, releaseTransport, flashCurrentElf } = await import('../src/controllers/probeSessionController');
+  const original = useSessionStore.getState(), ui = useUiStore.getState(), fw = useFirmwareStore.getState();
+  const debug = useDebugStore.getState(), bus = { ...telemetryBus };
+  const elf = buildRiscvRv32gcbDemoElf();
+  elf.header.phNum = 1;
+  elf.programHeaders = [{ ...elf.programHeaders[0]!, type: 1, filesz: 4, memsz: 4, paddr: 0x80000000 }];
+  const calls: string[] = [];
+  const proto = ProbeXSessionClient.prototype;
+  type Client = InstanceType<typeof ProbeXSessionClient>;
+  function update(client: Client, activeTransport: unknown) {
+    const session = { ...client.getSession(), activeTransport, targetLost: false };
+    Reflect.set(client, 'session', session);
+    Reflect.get(client, 'callbacks').onSessionUpdate(session);
+  }
+  t.mock.method(proto, 'connectAndDiscover', async function(this: Client) {
+    calls.push('usb');
+    Reflect.set(this, 'session', { link: this.getLinkKind(), firmware: {profileName: 'test'}, tunnels: [],
+      transports: [{kind: 1, available: true, supportedFrequenciesHz: [10000000]}] });
+    update(this, null);
+    return this.getSession();
+  });
+  t.mock.method(proto, 'attachTransport', async function(this: Client) {
+    calls.push('attach');
+    update(this, {kind: 1, arch: 'RISCV_RV32', clockHz: 10000000});
+  });
+  t.mock.method(proto, 'releaseTransport', async function(this: Client) {
+    calls.push('release');
+    update(this, null);
+  });
+  t.mock.method(proto, 'isConnected', () => true);
+  const { startStopMonitor } = await import('../src/controllers/stopMonitor');
+  let lost = false;
+  t.mock.method(proto, 'pollTargetHalted', async () => {
+    if (lost) throw Error('Hart unavailable');
+    return {halted:false};
+  });
+  for (const op of ['halt','resetHalt','writeMemory','installBreakpoint'] as const)
+    t.mock.method(proto, op, () => { calls.push(op); throw Error(op); });
+  try {
+    for (const hostEnvironment of ['browser', 'tauri'] as const) {
+      calls.length = 0;
+      telemetryBus.probexClient = null;
+      useFirmwareStore.setState({elf, diskElfPending:false, importFailed:false, isParsingElf:false, offlineCrashDump:null});
+      useSessionStore.setState({selectedChipId:'hpm5100evk',selectedProbeSerial:'PX-TEST', autoReconnect:false,
+        probexSession:null, probe:{...original.probe,hostEnvironment,status:'disconnected'}});
+      await flashCurrentElf(true,true);
+      const c = useUiStore.getState().confirmDownload?.client;
+      assert.ok(c, useUiStore.getState().errorBanner ?? 'missing confirmation');
+      ui.setConfirmDownload(null);
+      assert.deepEqual(calls, ['usb','attach']);
+      await flashCurrentElf(true,true);
+      assert.equal(useUiStore.getState().confirmDownload?.client,c);
+      releaseTransport();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(useUiStore.getState().confirmDownload,null);
+      assert.equal(useSessionStore.getState().probexSession?.activeTransport,null);
+      assert.equal(telemetryBus.probexClient,c);
+      const link = hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb';
+      await connectProbeX(link);
+      assert.equal(useDebugStore.getState().status,'running');
+      lost = true;
+      const stopMonitor = startStopMonitor();
+      await new Promise(resolve => setImmediate(resolve));
+      stopMonitor();
+      lost = false;
+      assert.equal(useSessionStore.getState().probexSession?.targetLost,true);
+      await connectProbeX(link);
+      await flashCurrentElf(true,true);
+      Reflect.get(c,'callbacks').onDisconnected('USB lost');
+      assert.equal(useUiStore.getState().confirmDownload,null);
+      assert.equal(telemetryBus.probexClient,null);
+      await flashCurrentElf(true,true,true);
+      assert.deepEqual(calls,['usb','attach','release','attach','attach']);
+    }
+  } finally {
+    Object.assign(telemetryBus,bus);
+    useSessionStore.setState(original);
+    useUiStore.setState(ui);
+    useFirmwareStore.setState(fw);
+    useDebugStore.setState(debug);
   }
 });

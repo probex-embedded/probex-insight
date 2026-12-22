@@ -37,7 +37,7 @@ export const StatusBar: React.FC = () => {
     ? offlineCrashDump.bundle.fault
     : hardwareFaultReport ?? fault;
   const activeTransport = probexSession?.activeTransport;
-  const isConnected = Boolean(activeTransport && telemetryBus.probexClient?.isConnected());
+  const isConnected = Boolean(probexSession && telemetryBus.probexClient?.isConnected());
 
   return (
     <footer className="h-6 px-3 bg-oz-panel border-t border-oz-border flex items-center justify-between gap-4 text-[11px] font-mono tabular-nums text-oz-muted shrink-0 select-none">

@@ -44,6 +44,7 @@ export function parseRvWait(payload: Uint8Array, hart: number): RvStop {
   const v = new DataView(payload.buffer, payload.byteOffset, payload.length);
   if (payload.length !== 30 || v.getUint32(4, true) !== hart || payload[0]! > 2 ||
       !v.getUint16(2, true) || v.getUint16(2, true) > 64) throw Error('Invalid WAIT_HART_STOP');
+  if (payload[0] === 2 || (payload[12]! & 12)) throw Error('Hart unavailable');
   if (payload[0] !== 1) return { halted: false };
   if (!(payload[1]! & 1) || !(payload[12]! & 1) || payload[13]! > 7) throw Error('Invalid halt evidence');
   return { halted: true, pc: v.getUint32(22, true), cause: payload[13] };

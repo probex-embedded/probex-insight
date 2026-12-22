@@ -162,7 +162,8 @@ export class ProbeXSessionClient extends RiscvDebug {
     if (!this.session?.transports.some((transport) => transport.kind === kind && transport.available)) {
       throw new Error(`ProbeX 不支持 ${meta.name}`);
     }
-    if (this.session.activeTransport) await this.releaseTransport();
+    if (this.session.targetLost) await this.renewTargetSession();
+    else if (this.session.activeTransport) await this.releaseTransport();
     this.activeCoreIndex = meta.arch === 'ARM_CORTEX_M' ? cortexTargetAp(targetProfile(this.targetId)) : 0;
     this.rvCaps = { caps0: 0, caps1: 0 };
     let generation = 0;
@@ -231,7 +232,7 @@ export class ProbeXSessionClient extends RiscvDebug {
       rv: meta.arch === 'RISCV_RV32' ? this.features : undefined,
     };
     if (this.session) {
-      this.session = { ...this.session, activeTransport: active };
+      this.session = { ...this.session, targetLost: false, activeTransport: active };
       this.callbacks.onSessionUpdate(this.session);
     }
     return active;
@@ -294,6 +295,14 @@ export class ProbeXSessionClient extends RiscvDebug {
     const active = await this.attachTransport(kind, safeClockHz);
     await this.resetHalt();
     return active;
+  }
+
+  markTargetLost() {
+    if (!this.session) return;
+    this.cancelMonitor();
+    this.forgetCortexPoints();
+    this.session = { ...this.session, activeTransport: null, targetLost: true };
+    this.callbacks.onSessionUpdate(this.session);
   }
 
   public async releaseTransport(): Promise<void> {
