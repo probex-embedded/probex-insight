@@ -1901,12 +1901,8 @@ fn debug_flm_preserves_context_and_refuses_stale_or_unsafe_targets() {
         let regs = m.regs;
         let ram = vec![0xa5; 4096];
         m.write_ram(0x20000000, &ram);
-        let uid = crate::debug_mcu::policy(id as u16)
-            .unwrap()
-            .uid_base();
-        let [debug_id, density] = crate::debug_mcu::policy(id as u16)
-            .unwrap()
-            .signature();
+        let uid = crate::debug_mcu::policy(id as u16).unwrap().uid_base();
+        let [debug_id, density] = crate::debug_mcu::policy(id as u16).unwrap().signature();
         let kib = pages * n / 1024;
         if name.starts_with("GD32F107") {
             for (a, v) in [(0xe00fffd0, 7u32), (0xe00fffe4, 0x10), (0xe00fffe8, 0xd)] {
@@ -2252,10 +2248,7 @@ fn flash_patch_state(fail: bool, name: &str) -> MockState {
     let uid = policy.uid_base();
     let dual = pages > 256;
     let xl = id == 0x430;
-    let sector = matches!(
-        policy.controller,
-        crate::debug_mcu::Controller::Sector(_)
-    );
+    let sector = matches!(policy.controller, crate::debug_mcu::Controller::Sector(_));
     let code = if sector || xl {
         0x10000000 | id
     } else if m23 {
