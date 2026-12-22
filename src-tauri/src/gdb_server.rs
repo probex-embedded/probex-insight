@@ -1190,12 +1190,13 @@ async fn try_thumb_step(usb: &impl Target, ctx: &mut GdbSessionContext) -> Resul
     if ctx.thumb_uncertain {
         return Err("Unconfirmed Thumb step".into());
     }
+    let dfsr = arm_read_u32(usb, 0xe000_ed30).await?;
     if !ctx.cortex.active()
         && !ctx
             .arm_points
             .values()
             .any(|p| !matches!(p.point, ArmPoint::Dwt { .. }))
-        || arm_read_u32(usb, 0xe000_ed30).await? & 31 != 2
+        || dfsr & 31 != 2
     {
         return Ok(false);
     }
@@ -1224,11 +1225,9 @@ async fn try_thumb_step(usb: &impl Target, ctx: &mut GdbSessionContext) -> Resul
     if !core.supported() {
         return Ok(false);
     }
+    let dhcsr = arm_read_u32(usb, 0xe000_edf0).await?;
     let ccr = arm_read_u32(usb, 0xe000_ed14).await?;
-    if core
-        .fetch_barrier(arm_read_u32(usb, 0xe000_edf0).await?, ccr)
-        .is_some()
-    {
+    if core.fetch_barrier(dhcsr, ccr).is_some() {
         return Ok(false);
     }
     let regs = thumb_snapshot(usb).await?;
@@ -1254,53 +1253,18 @@ async fn try_thumb_step(usb: &impl Target, ctx: &mut GdbSessionContext) -> Resul
         instruction,
         ccr,
         regs,
-        dhcsr: arm_read_u32(usb, 0xe000_edf0).await?,
-        dfsr: arm_read_u32(usb, 0xe000_ed30).await?,
+        dhcsr,
+        dfsr,
         icsr: arm_read_u32(usb, 0xe000_ed04).await?,
     };
     let Some(plan) = stop.plan() else {
         return Ok(false);
     };
     usb.arm_event(ScriptCommand::BeforeGo).await?;
-    if let ArmPoint::Fpb { reg, installed, .. } = point {
-        let ctrl = arm_read_u32(usb, 0xe000_2000).await?;
-        if arm_read_u32(usb, reg).await? != installed
-            || ctrl & 1 == 0
-            || probex_cortex::programmer::fpb_encoding(ctrl, pc) != Some(installed)
-        {
-            return Err("FPB slot changed during BeforeGo".into());
-        }
-    }
-    if thumb_core(usb).await? != core {
-        return Err("Core changed during BeforeGo".into());
-    }
-    if let Some(suffix) = wide {
-        if (arm_read_u32(usb, (pc + 2) & !3).await? >> (((pc + 2) & 2) * 8)) as u16 != suffix {
-            return Err("Thumb-2 instruction changed".into());
-        }
-    }
-    ctx.cortex.verify(usb).await?;
-    if thumb_snapshot(usb).await? != regs
-        || arm_read_u32(usb, 0xe000_ed30).await? != 2
-        || arm_read_u32(usb, 0xe000_edf0).await? & 0x037f_0005 != 0x30001
-        || arm_read_u32(usb, 0xe000_ed04).await? != stop.icsr
-        || arm_read_u32(usb, 0xe000_ed14).await? != ccr
-        || (arm_read_u32(usb, pc & !3).await? >> ((pc & 2) * 8)) as u16 != live
-    {
-        return Err("Thumb stop changed during BeforeGo".into());
-    }
     let writes: Vec<_> = plan.writes.iter().map(|&(i, v)| (true, i, v)).collect();
     ctx.thumb_uncertain = true;
     arm_core_batch(usb, &writes).await?;
-    if thumb_snapshot(usb).await? != plan.after
-        || arm_read_u32(usb, 0xe000_edf0).await? & 0x037f_0005 != 0x30001
-    {
-        return Err("Unconfirmed Thumb step".into());
-    }
     arm_write_u32(usb, 0xe000_ed30, 2).await?;
-    if arm_read_u32(usb, 0xe000_ed30).await? & 31 != 0 {
-        return Err("Unexpected Thumb stop event".into());
-    }
     ctx.thumb_uncertain = false;
     Ok(true)
 }

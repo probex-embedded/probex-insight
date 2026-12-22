@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { FlashCommitUnknown } from './flashBreakpoints';
+import { FlashCommitUnknown } from './flashPointShared';
 import { showOriginalCode } from './hpmStep';
 import { cortexPointProfile, cortexSectorSize, inCortexCode } from './targetProfile';
 import { webStepPlan } from './webStepPlan';
@@ -287,20 +287,10 @@ export class CortexFlashRun {
     this.parked = false;
   }
 
-  private async verify() {
-    if (!this.journal || !this.patched || localStorage.getItem(this.key) !== (await backup(this.journal)))
-      throw Error('Missing Cortex Flash backup');
-    const state = await this.snapshot();
-    if (!same(state.identity, this.journal.identity))
-      throw Error('Unsafe Cortex Flash state');
-    for (const [base, bytes] of Object.entries(this.patched))
-      if (!same(await this.read(Number(base), this.unit(Number(base))), bytes)) throw Error('Cortex Flash page changed');
-    return this.journal;
-  }
-
   async park(pc: number) {
     if (!this.software.has(pc)) return false;
-    const j = await this.verify();
+    const j = this.journal;
+    if (!j || !this.patched) throw Error('Missing Cortex Flash journal');
     this.parked = true;
     this.stepped = false;
     showOriginalCode(this.c, (addr, data) => {
@@ -316,16 +306,13 @@ export class CortexFlashRun {
 
   async displace(pc: number, current: () => boolean) {
     if (!this.parked || this.stepped || !this.software.has(pc)) return;
-    const j = await this.verify();
+    const j = this.journal;
+    if (!j) throw Error('Missing Cortex Flash journal');
     const page = j.original[this.baseOf(pc)]!;
     const off = pc - this.baseOf(pc);
     const instruction = page[off]! | (page[off + 1]! << 8);
-    const readRegs = async () => {
-      const r = await this.c.readCoreRegisters();
-      return [...Array.from({ length: 13 }, (_, i) => r['R' + i]!), r.SP!, r.LR!, r.PC!, r.xPSR!];
-    };
-    const regs = await readRegs();
-    const icsr = await this.word(0xe000ed04);
+    const r = await this.c.readCoreRegisters();
+    const regs = [...Array.from({ length: 13 }, (_, i) => r['R' + i]!), r.SP!, r.LR!, r.PC!, r.xPSR!];
     const wide = instruction >= 0xe800 ? page[off + 2]! | (page[off + 3]! << 8) : undefined;
     type Step = { after: number[]; writes: [number, number][] };
     const input = {
@@ -334,7 +321,7 @@ export class CortexFlashRun {
       core: { cpuid: await this.word(0xe000ed00) },
       wide,
       regs,
-      icsr,
+      icsr: await this.word(0xe000ed04),
       ccr: await this.word(0xe000ed14),
       dhcsr: await this.word(0xe000edf0),
       dfsr: await this.word(0xe000ed30),
@@ -344,26 +331,13 @@ export class CortexFlashRun {
       ? await invoke<Step | null>('plan_thumb_step', { input })
       : await webStepPlan<Step>('thumb_step', input);
     if (!plan) return;
-    await this.verify();
-    if (
-      !same(await readRegs(), regs) ||
-      (await this.word(0xe000ed04)) !== icsr ||
-      (await this.word(0xe000ed30)) !== input.dfsr ||
-      (await this.word(0xe000ed00)) !== input.core.cpuid ||
-      (await this.word(0xe000ed14)) !== input.ccr ||
-      ((await this.word(0xe000edf0)) & 0x037f0005) !== 0x30001 ||
-      !current()
-    )
-      throw Error('Thumb stop changed');
+    if (!current()) throw Error('Thumb step cancelled');
     try {
       for (const [i, value] of plan.writes) {
         this.guard();
         await this.c.writeCoreRegister(i === 16 ? 'xPSR' : i === 15 ? 'PC' : 'R' + i, value);
       }
-      if (!same(await readRegs(), plan.after) || ((await this.word(0xe000edf0)) & 0x037f0005) !== 0x30001)
-        throw Error('Unexpected Thumb state');
       await this.write(0xe000ed30, 2);
-      if ((await this.word(0xe000ed30)) & 31) throw Error('Unexpected stop event');
     } catch (cause) {
       throw new FlashCommitUnknown('Unconfirmed Cortex register step. Reconnect before continuing.', {
         cause,
@@ -375,7 +349,6 @@ export class CortexFlashRun {
 
   async continuePatched(current: () => boolean) {
     if (!this.parked || !this.stepped) throw Error('Missing Thumb step');
-    await this.verify();
     if (!current()) throw Error('Cortex resume cancelled');
     this.parked = false;
     this.stepped = false;
