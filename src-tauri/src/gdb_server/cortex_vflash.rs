@@ -64,7 +64,10 @@ impl Config {
             d.name == req.device
                 && req.vendor.as_deref().is_none_or(|v| d.vendor == v)
                 && req.core.as_deref().is_none_or(|c| d.core == c)
-                && req.processor.as_deref().is_none_or(|p| d.processor.as_deref() == Some(p))
+                && req
+                    .processor
+                    .as_deref()
+                    .is_none_or(|p| d.processor.as_deref() == Some(p))
                 && req.ap.is_none_or(|ap| d.ap == ap)
                 && !d.banks.is_empty()
         });
@@ -201,7 +204,10 @@ impl Config {
     }
 }
 
-fn collect_groups(bindings: &[batch::Binding], settings: &Settings) -> Result<Vec<(Range, u32)>, String> {
+fn collect_groups(
+    bindings: &[batch::Binding],
+    settings: &Settings,
+) -> Result<Vec<(Range, u32)>, String> {
     let mut groups = Vec::new();
     let mut local = settings.clone();
     for binding in bindings {
@@ -559,7 +565,11 @@ mod tests {
         let mut stage = Stage::default();
         stage.stage(&cfg, "vFlashErase:8000000,800", b"").unwrap();
         stage
-            .stage(&cfg, "vFlashWrite", b"vFlashWrite:8000000:\x00\xff}\x03}\x04}]")
+            .stage(
+                &cfg,
+                "vFlashWrite",
+                b"vFlashWrite:8000000:\x00\xff}\x03}\x04}]",
+            )
             .unwrap();
         stage
             .stage(&cfg, "vFlashWrite", b"vFlashWrite:8000005:ab")
@@ -576,7 +586,9 @@ mod tests {
         assert!(bad.finish().is_err());
 
         let mut uncovered = Stage::default();
-        uncovered.stage(&cfg, "vFlashErase:8000000,400", b"").unwrap();
+        uncovered
+            .stage(&cfg, "vFlashErase:8000000,400", b"")
+            .unwrap();
         uncovered
             .stage(&cfg, "vFlashWrite", b"vFlashWrite:8000400:abcd")
             .unwrap();
@@ -625,7 +637,10 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(cfg.groups()[0], (Range::new(0x1000_0000, 0x20_0000).unwrap(), 512));
+        assert_eq!(
+            cfg.groups()[0],
+            (Range::new(0x1000_0000, 0x20_0000).unwrap(), 512)
+        );
     }
 
     struct MockCortexFlashTarget {
@@ -733,14 +748,20 @@ mod tests {
             .contains("qXfer:memory-map:read+"));
         let map = rsp_call(&mut client, b"qXfer:memory-map:read::0,400").await;
         assert!(map.starts_with('l') && map.contains("type=\"flash\""));
-        assert_eq!(rsp_call(&mut client, b"vFlashErase:8000000,400").await, "OK");
+        assert_eq!(
+            rsp_call(&mut client, b"vFlashErase:8000000,400").await,
+            "OK"
+        );
         assert_eq!(
             rsp_call(&mut client, b"vFlashWrite:8000000:\x00\xff}\x03}\x04}]").await,
             "OK"
         );
         assert_eq!(rsp_call(&mut client, b"vFlashDone").await, "OK");
         // Malformed packet poisons the staged erase so Done refuses to commit.
-        assert_eq!(rsp_call(&mut client, b"vFlashErase:8000400,400").await, "OK");
+        assert_eq!(
+            rsp_call(&mut client, b"vFlashErase:8000400,400").await,
+            "OK"
+        );
         assert_eq!(rsp_call(&mut client, b"vFlashErase:bad").await, "E01");
         assert_eq!(rsp_call(&mut client, b"vFlashDone").await, "E01");
         drop(client);
@@ -748,7 +769,10 @@ mod tests {
         assert!(clean);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].0[0].bytes, b"\x00\xff#$}");
-        assert_eq!(committed[0].1, vec![Range::new(0x0800_0000, 0x400).unwrap()]);
+        assert_eq!(
+            committed[0].1,
+            vec![Range::new(0x0800_0000, 0x400).unwrap()]
+        );
 
         // EnteredLoader returns E0E and locks the session fail-closed.
         let server2 = super::super::GdbServerState::default();
@@ -761,10 +785,14 @@ mod tests {
             committed: Default::default(),
         };
         let (mut client2, srv2) = tokio::io::duplex(8192);
-        let task2 = tokio::spawn(async move {
-            super::super::serve_session(srv2, &fail_target, &server2).await
-        });
-        assert_eq!(rsp_call(&mut client2, b"vFlashErase:8000000,400").await, "OK");
+        let task2 =
+            tokio::spawn(
+                async move { super::super::serve_session(srv2, &fail_target, &server2).await },
+            );
+        assert_eq!(
+            rsp_call(&mut client2, b"vFlashErase:8000000,400").await,
+            "OK"
+        );
         assert_eq!(rsp_call(&mut client2, b"vFlashDone").await, "E0E");
         assert_eq!(rsp_call(&mut client2, b"?").await, "E01");
         drop(client2);

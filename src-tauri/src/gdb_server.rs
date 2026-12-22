@@ -583,10 +583,9 @@ impl Target for GdbUsb<'_> {
         image: Vec<probex_cortex::image::Segment>,
         erase: Vec<probex_cortex::Range>,
     ) -> Result<(), FlashFailure> {
-        let config = self
-            .cortex_flash
-            .clone()
-            .ok_or_else(|| FlashFailure::Rejected("Cortex-M Flash downloads are disabled".into()))?;
+        let config = self.cortex_flash.clone().ok_or_else(|| {
+            FlashFailure::Rejected("Cortex-M Flash downloads are disabled".into())
+        })?;
         cortex_vflash::program(self, config, image, erase).await
     }
     fn flash_regions(&self) -> Vec<vflash::Region> {
@@ -1986,16 +1985,18 @@ struct ArmRegions<'a> {
     flash: &'a [crate::arm_context::Window],
 }
 
+struct GdbFlashSettings<'a> {
+    flash: Option<hpm_vflash::Config>,
+    cortex_flash: Option<Arc<cortex_vflash::Config>>,
+    point_options: Option<&'a points::Options>,
+    cortex_options: Option<&'a cortex_points::Options>,
+}
+
 async fn serve_gdb_client(
     stream: TcpStream,
     memory: Option<String>,
     regions: ArmRegions<'_>,
-    settings: (
-        Option<hpm_vflash::Config>,
-        Option<Arc<cortex_vflash::Config>>,
-        Option<&points::Options>,
-        Option<&cortex_points::Options>,
-    ),
+    settings: GdbFlashSettings<'_>,
     expected_session: u32,
     app: AppHandle,
     arm: Option<ArmGdb>,
@@ -2003,7 +2004,7 @@ async fn serve_gdb_client(
     let server = app.state::<GdbServerState>();
     let state = app.state::<ProbeXUsbState>();
     // A new TCP client must not inherit a previous client's interrupted patch.
-    if settings.3.is_some_and(|o| {
+    if settings.cortex_options.is_some_and(|o| {
         o.path.try_exists().unwrap_or(true)
             || o.path
                 .with_extension("pending")
@@ -2024,10 +2025,10 @@ async fn serve_gdb_client(
     let usb = GdbUsb {
         usb: &state,
         session,
-        flash: settings.0,
-        cortex_flash: settings.1,
-        point_options: settings.2,
-        cortex_options: settings.3,
+        flash: settings.flash,
+        cortex_flash: settings.cortex_flash,
+        point_options: settings.point_options,
+        cortex_options: settings.cortex_options,
         memory: memory.as_deref(),
         arm_ram: regions.ram,
         arm_flash: regions.flash,
@@ -2350,12 +2351,12 @@ pub async fn probex_gdb_server_start(
                             ram: &arm_ram,
                             flash: &arm_flash,
                         },
-                        (
+                        GdbFlashSettings {
                             flash,
-                            cortex_flash.clone(),
-                            point_options.as_ref(),
-                            cortex_options.as_ref(),
-                        ),
+                            cortex_flash: cortex_flash.clone(),
+                            point_options: point_options.as_ref(),
+                            cortex_options: cortex_options.as_ref(),
+                        },
                         expected_session,
                         app.clone(),
                         arm,
