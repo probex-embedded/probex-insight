@@ -3374,3 +3374,68 @@ fn fast_jtag_avoids_banked_reads_without_lowering_tck() {
         assert_eq!(state.lock().unwrap().register_batches, expected);
     }
 }
+
+#[test]
+fn psoc6_reset_reconnects_before_polling_ap2_without_replaying_reset() {
+    struct ResetLink {
+        probe: MockFirmware,
+        disconnected: bool,
+        reset_sent: bool,
+    }
+    impl ArmExchange for ResetLink {
+        fn exchange(
+            &mut self,
+            tunnel: u8,
+            op: u8,
+            body: &[u8],
+            timeout: u64,
+        ) -> Result<ExchangeReply, String> {
+            if op == 1 {
+                self.disconnected = false;
+                return Ok(ExchangeReply {
+                    status: 0,
+                    body: vec![1, 0, 0, 0, 0x77, 0x24, 0xa0, 0x6b],
+                });
+            }
+            if self.disconnected {
+                return Err("debug port lost".into());
+            }
+            if op == 3 && le32(body, 4) == 0x1600_0000 {
+                return Ok(ExchangeReply {
+                    status: 0,
+                    body: 0xe4531200u32.to_le_bytes().to_vec(),
+                });
+            }
+            if op == 4 && le32(body, 4) == 0xe000_ed0c {
+                assert!(!self.reset_sent);
+                self.reset_sent = true;
+                self.disconnected = true;
+            }
+            self.probe.exchange(tunnel, op, body, timeout)
+        }
+    }
+    let state = Arc::new(Mutex::new(MockState::default()));
+    state.lock().unwrap().regs[15] = 0x1000_0101;
+    let link = ResetLink {
+        probe: MockFirmware {
+            state: state.clone(),
+        },
+        disconnected: false,
+        reset_sent: false,
+    };
+    let mut arm = probex_cortex::programmer::Arm::from_wire(
+        Box::new(CortexWireBridge::new(link)),
+        1_000_000,
+        ArmLink::Swd,
+        2,
+        None,
+    );
+    let pc = crate::cortex_lifecycle::reset_halt_with_reconnect(
+        &mut arm,
+        std::time::Duration::from_secs(1),
+        true,
+    )
+    .unwrap();
+    assert_eq!(pc, 0x1000_0100);
+    assert_eq!(state.lock().unwrap().read_ram(0xe000_edfc, 4), vec![0; 4]);
+}

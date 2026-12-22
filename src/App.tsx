@@ -79,13 +79,17 @@ export default function App() {
     setOfflineCrashDump: s.setOfflineCrashDump,
   })));
   const sess = useSessionStore(useShallow(s => ({
-    activeCoreIndex: s.activeCoreIndex,
+    activeCoreIndex: s.activeCoreIndex, verifiedDownload: s.verifiedDownload,
     xpiOverrides: s.xpiFlashOverrides[s.selectedChipId],
     selectedChipId: s.selectedChipId, probexSession: s.probexSession, isFlashing: s.isFlashing,
     hostEnvironment: s.probe.hostEnvironment, connectionStatus: s.probe.status,
     discoveredProbes: s.discoveredProbes, selectedProbeSerial: s.selectedProbeSerial,
     setSelectedProbeSerial: s.setSelectedProbeSerial,
   })));
+  const receipt = sess.verifiedDownload;
+  const verified = receipt && receipt.elf === fw.elf && !fw.diskElfPending && !fw.isParsingElf &&
+    receipt.chip === sess.selectedChipId && receipt.core === sess.activeCoreIndex &&
+    receipt.transport === sess.probexSession?.activeTransport;
   const cortexQueryOpen = useSessionStore((s) => Boolean(s.cortexQuery));
   const dbg = useDebugStore(useShallow(s => ({
     peripherals: s.snapshot.peripherals, status: s.status,
@@ -271,7 +275,9 @@ export default function App() {
               {t('toolbar.downloadDebug')}
             </Button>
             {sess.probexSession?.targetLost && <Badge tone="neutral">{t('toolbar.unavailable')}</Badge>}
-            {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone="neutral">{t('toolbar.unverified')}</Badge>}
+            {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone={verified ? 'success' : 'neutral'}>
+              {verified ? t('toolbar.verified') : t('toolbar.unverified')}
+            </Badge>}
             {destination && (
               <Badge tone="neutral" data-testid="destination" title={destinationHint}>
                 {t('toolbar.destination')} · {destination}

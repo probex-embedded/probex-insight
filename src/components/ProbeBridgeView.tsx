@@ -424,6 +424,10 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               </>
             )}
           </div>
+          {engineProfile?.builtin && engineProfile.deviceName === 'CY8C624ABZI-S2D44' &&
+            selectedKind === ProbeXDebugTransportKind.ArmJtag && (
+              <p className="text-xs text-oz-muted">{tr('PSoC 6 JTAG 需要 P6.4/P6.5 用于调试。请检查 UART 复用和 TDI/TDO 接线。')}</p>
+            )}
           {selectedChip && (
             <div className="text-[11px] font-mono text-oz-muted break-words">
               {selectedChip.family} · {debugOnly ? <>{tr('仅调试')} · {wch ? 'Hart' : 'AP'}{activeCoreIndex}

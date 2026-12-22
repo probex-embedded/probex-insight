@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useI18nStore, workspaceNotice } from '../i18n';
 import { importedCortexTarget } from '../engine/cortexPackRegistry';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
@@ -575,15 +576,26 @@ function waitForFlashRecovery(retry: () => void) {
 export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number): void {
   const client = telemetryBus.probexClient;
   if (!client) return;
-  if (!supportsTransport(client.targetId, kind) || client.getSession()?.activeTransport) {
-    useUiStore.getState().setErrorBanner('Select a supported link after releasing the target');
+  if (!supportsTransport(client.targetId, kind) || !supportsLink(client.getSession()?.transports ?? [], {kind, clockHz})) {
+    useUiStore.getState().setErrorBanner('Select a supported interface and clock');
     return;
   }
-  void attachEntry(client, !!targetProfile(client.targetId).wch, undefined, {kind, clockHz});
+  const attach = () => {
+    if (client === telemetryBus.probexClient)
+      void attachEntry(client, !!targetProfile(client.targetId).wch, undefined, {kind, clockHz});
+  };
+  if (client.getSession()?.activeTransport) {
+    if (waitForFlashRecovery(() => attachTransport(kind, clockHz))) return;
+    releaseActiveTransport(attach, kind);
+  } else attach();
 }
 
 export function releaseTransport(): void {
   if (waitForFlashRecovery(() => releaseTransport())) return;
+  releaseActiveTransport();
+}
+
+function releaseActiveTransport(afterRelease?: () => void, next?: ProbeXDebugTransportKind): void {
   const client = telemetryBus.probexClient;
   if (!client) return;
   const state = useSessionStore.getState();
@@ -593,12 +605,33 @@ export function releaseTransport(): void {
   }
   useUiStore.getState().setConfirmDownload(null);
   entryBusy = true;
-  clearTarget();
-  void client.releaseTransport().finally(() => {
+  let releasing = false;
+  const release = async () => {
+    const profile = targetProfile(client.targetId).cortexEngine;
+    const active = client.getSession()?.activeTransport;
+    if (next === ProbeXDebugTransportKind.ArmJtag && active?.kind === ProbeXDebugTransportKind.ArmSwd &&
+        profile?.builtin && profile.deviceName === 'CY8C624ABZI-S2D44') {
+      if (client.getSession()?.streaming) throw Error('请先停止采样再切换 JTAG');
+      const pins = await client.readMemory(0x40300064, 4);
+      if (client !== telemetryBus.probexClient || client.getSession()?.activeTransport !== active)
+        throw Error('Cortex-M session changed');
+      if (pins[0] !== 0x1d || pins[1] !== 0x1d)
+        throw Error('P6.4/P6.5 未配置为 JTAG，请检查 UART 复用。已保留 SWD 连接');
+    }
+    releasing = true;
+    clearTarget();
+    await client.releaseTransport();
+  };
+  void release().finally(() => {
     entryBusy = false;
     if (client === telemetryBus.probexClient) state.setProbe(prev => ({ ...prev, status: 'connected' }));
-  }).catch((err) => {
+  }).then(afterRelease).catch((err) => {
     if (client !== telemetryBus.probexClient) return;
+    const message = err instanceof Error ? err.message : String(err);
+    if (!releasing) {
+      useUiStore.getState().setErrorBanner(workspaceNotice(useI18nStore.getState().locale, message));
+      return;
+    }
     useDebugStore.getState().setStatus('uncertain');
     useUiStore.getState().setErrorBanner(String(err));
     useSessionStore.getState().setProbe((prev) => ({
@@ -892,6 +925,15 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     ui.setErrorBanner('WCH download plan changed');
     return;
   }
+  const recordVerification = () => {
+    const transport = client.getSession()?.activeTransport;
+    if (!external && transport && client === telemetryBus.probexClient &&
+        fw.elf === useFirmwareStore.getState().elf && client.targetId === sess.selectedChipId) {
+      useSessionStore.setState({ verifiedDownload: {
+        elf: fw.elf, chip: sess.selectedChipId, core: client.getActiveCoreIndex(), transport,
+      } });
+    }
+  };
   const engine = activeProfile.cortexEngine;
   if (engine) {
     const core = client.getActiveCoreIndex();
@@ -984,6 +1026,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
           speedKBps: 0, crc32: expectedCrc,
           message: 'Cortex-M RAM 镜像已写入并回读校验；保持暂停，未启动新镜像',
         });
+        recordVerification();
         return { totalBytes: total, crc32: expectedCrc, durationMs: performance.now() - started, verified: true, started: false as const };
       } catch (error) {
         ui.setErrorBanner(error instanceof Error ? error.message : String(error));
@@ -1061,6 +1104,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       await client.attachTransport(active.kind, active.clockHz);
       checkTarget(true);
       useSessionStore.getState().setActiveCoreIndex(core);
+      recordVerification();
       // FLM restores the pre-programming context. Never run a new image
       // from that stale PC or restore breakpoints before the reset.
       const stop = await client.resetHalt();
@@ -1155,6 +1199,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   }, true, async (res) => {
     if (targetElf !== useFirmwareStore.getState().elf || chipId !== useSessionStore.getState().selectedChipId)
       throw Error('下载期间目标或 ELF 已切换，已取消运行到 main');
+    if ((managedDownload || verify) && res.verified) recordVerification();
     if (effectiveReset && managedDownload && main !== undefined && res.verified) {
       const st = await client.runToTemporaryBreakpoint(main, 97);
       if (!atMain(st.pc, main, targetElf.header.architecture)) throw Error('未停在 main，请检查目标 PC');

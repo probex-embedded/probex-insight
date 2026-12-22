@@ -191,6 +191,24 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   // A successful DPIDR read alone does not establish MEM-AP access.
+  protected async reconnectPsoc6() {
+    const active = this.session?.activeTransport;
+    if (!active) throw Error('Missing PSoC 6 session');
+    const hz = active.clockHz;
+    if (active.kind === ProbeXDebugTransportKind.ArmJtag) {
+      const res = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.ATTACH_JTAG,
+        buildArmAttachJtagPayload(hz, 18));
+      if (parseArmAttachJtagResponse(res.payload).idcode !== active.idcodeOrDpidr)
+        throw Error('PSoC 6 JTAG ID changed');
+    } else {
+      const res = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.PROBE_SWD,
+        buildArmProbeSwdPayload(hz));
+      const port = parseArmProbeSwdResponse(res.payload);
+      if (port.ack !== 1 || port.dpidr !== active.idcodeOrDpidr) throw Error('PSoC 6 SWD ID changed');
+      await this.powerUpSwd(hz);
+    }
+  }
+
   private async powerUpSwd(clockHz: number) {
     const transfer = (offset: 0 | 4 | 8, value?: number) => this.request(
       ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, buildArmDpTransfer(clockHz, offset, value),

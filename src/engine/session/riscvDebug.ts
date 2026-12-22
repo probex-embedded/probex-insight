@@ -474,21 +474,76 @@ export abstract class RiscvDebug extends SessionState {
     return parseRv32StepPast(receipt, point.remove[0]!);
   }
 
+  protected abstract reconnectPsoc6(): Promise<void>;
+
   public async resetHalt(): Promise<{ pc?: number }> {
     if (targetProfile(this.targetId).wch) throw Error('WCH reset unsupported');
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
       if (this.scriptTarget) return { pc: await this.scriptControl('resetHalt') };
-      const engine = this.desktopCortexDebug<{ pc: number }>('reset_halt');
-      if (engine) return { pc: (await engine).pc };
-      // NATIVE_DEBUG action 4 is STEP. Use SYSRESETREQ with vector catch.
-      // Match cortex_lifecycle::arm_reset_halt for non-scripted WebUSB.
-      const reset = 1 << 25;
-      const halted = 1 << 17;
+      const profile = targetProfile(this.targetId).cortexEngine;
+      const psoc6 = profile?.builtin && profile.deviceName === 'CY8C624ABZI-S2D44' &&
+        profile.swdTargetSel === undefined;
       const ap = this.armAp();
       const current = () => this.session?.activeTransport === active && this.armAp() === ap;
       const check = () => { if (!current()) throw Error('Cortex-M session changed'); };
+      const reset = 1 << 25;
+      const halted = 1 << 17;
+      const settleJtag = async (requireHalt: boolean) => {
+        // The boot core can restart CM4 again after the first reset latch clears.
+        // In background tabs Chrome can coalesce timers to one tick per second.
+        // Keep the USB status checks independent of the number of timer ticks.
+        const deadline = performance.now() + 5000;
+        let stable = 0;
+        let nextSample = performance.now() + 20;
+        let reconnect = true;
+        let detail = 'reset active';
+        while (performance.now() < deadline) {
+          const delay = nextSample - performance.now();
+          if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+          nextSample += 20;
+          check();
+          try {
+            if (reconnect) {
+              await this.reconnectPsoc6();
+              check();
+              reconnect = false;
+            }
+            const status = await this.armWord(0xe000edf0);
+            check();
+            detail = 'DHCSR=0x' + status.toString(16);
+            if (!(status & reset) && (!requireHalt || (status & halted))) {
+              if (++stable === 3) return;
+            } else {
+              stable = 0;
+              nextSample = performance.now() + 20;
+            }
+          } catch (error) {
+            check();
+            if (!/IoFault|IO_FAULT|WAIT|timeout/i.test(String(error))) throw error;
+            detail = String(error);
+            stable = 0;
+            nextSample = performance.now() + 20;
+            reconnect = true;
+          }
+        }
+        throw Error('PSoC 6 JTAG did not stabilize: ' + detail);
+      };
+      const dualTap = psoc6 && active.kind === ProbeXDebugTransportKind.ArmJtag;
+      const engine = this.desktopCortexDebug<{ pc: number }>('reset_halt', psoc6 ? { psoc6 } : {});
+      if (engine) {
+        const { pc } = await engine;
+        if (dualTap) {
+          await settleJtag(true);
+          const stop = await this.pollTargetHalted();
+          check();
+          if (!stop.halted) throw Error('PSoC 6 lost halt after reset');
+          return { pc: stop.pc ?? pc };
+        }
+        return { pc };
+      }
+      // NATIVE_DEBUG action 4 is STEP. Use SYSRESETREQ with vector catch.
       const read = async (address: number) => {
         check();
         const value = await this.armWord(address);
@@ -519,11 +574,19 @@ export abstract class RiscvDebug extends SessionState {
         catch (error) { lastError = error; }
         const until = performance.now() + 3000;
         let observed = false;
+        let reconnect = false;
         while (current()) {
           try {
+            if (reconnect) {
+              await this.reconnectPsoc6();
+              reconnect = false;
+            }
             if ((await read(0xe000edf0)) & reset) observed = true;
             else if (observed) break;
-          } catch (error) { lastError = error; }
+          } catch (error) {
+            lastError = error;
+            reconnect = !!psoc6;
+          }
           if (performance.now() >= until) {
             const detail = observed ? 'reset did not clear' : 'reset did not assert';
             throw Error('Cortex reset did not complete: ' + String(lastError ?? detail));
@@ -531,6 +594,7 @@ export abstract class RiscvDebug extends SessionState {
           await new Promise(resolve => setTimeout(resolve, 5));
         }
         check();
+        if (dualTap) await settleJtag(false);
         stop = await this.halt();
       } catch (error) {
         try { await restore(); }

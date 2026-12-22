@@ -4,6 +4,7 @@ import { targetProfile } from '../engine/targetProfile';
 import { rememberLink, persistentSerial, preferredLink } from '../engine/attachPreference';
 import { create } from 'zustand';
 import {
+  type ParsedElfImage,
   GpioPinState,
   ProbeConnectionState,
   ProbeXUsbDeviceInfo,
@@ -140,6 +141,12 @@ interface SessionState {
   savedAttach?: import('../engine/workspaceCache').WorkspaceView['attach'];
   autoReconnect: boolean;
   isFlashing: boolean;
+  verifiedDownload?: {
+    elf: ParsedElfImage;
+    chip: string;
+    core: number;
+    transport: NonNullable<ProbeXDiscoveredSession['activeTransport']>;
+  };
   flashProgress: FlashProgress | null;
   cortexQuery: PendingCortexQueryState | null;
   gdbServerStatus: GdbServerStatusState;
@@ -219,7 +226,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         ? { ...s.probeTransportsBySerial, [s.selectedProbeSerial]: probexSession.transports }
         : s.probeTransportsBySerial;
     const active = probexSession?.activeTransport;
-    if (!active) return { probexSession, probeTransportsBySerial, activeCoreIndex: 0 };
+    if (!active) return { verifiedDownload: undefined, probexSession, probeTransportsBySerial, activeCoreIndex: 0 };
     if (!s.selectedProbeSerial) return { probexSession, probeTransportsBySerial };
     const before = s.savedAttach;
     if (before && before.serial === s.selectedProbeSerial && before.chip === s.selectedChipId &&
@@ -256,7 +263,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }),
   setActiveCoreIndex: (activeCoreIndex) => set({ activeCoreIndex }),
   toggleAutoReconnect: () => set((s) => ({ autoReconnect: !s.autoReconnect })),
-  setIsFlashing: (isFlashing) => set({ isFlashing }),
+  setIsFlashing: (isFlashing) => set(isFlashing ? { isFlashing, verifiedDownload: undefined } : { isFlashing }),
   setFlashProgress: (flashProgress) => set({ flashProgress }),
   setCortexQuery: (cortexQuery) => set({ cortexQuery }),
   answerCortexQueryDialog: (value) => {
