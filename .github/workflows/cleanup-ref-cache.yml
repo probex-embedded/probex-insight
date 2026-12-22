@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: BSD-3-Clause
+name: Remove finished build caches
+
+on:
+  pull_request_target:
+    types: [closed]
+  workflow_call:
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Use only event metadata. Never check out or execute code from the PR.
+      - name: Remove caches for this closed PR or published tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          ref = os.environ['GITHUB_REF']
+          if os.environ['GITHUB_EVENT_NAME'] == 'pull_request_target':
+              number = int(os.environ['PR_NUMBER'])
+              refs = {f'refs/pull/{number}/merge'}
+          elif re.fullmatch(r'refs/tags/v\d+\.\d+\.\d+', ref):
+              # Some cache entries include an extra refs/heads/ prefix.
+              refs = {ref, f'refs/heads/{ref}'}
+          else:
+              raise SystemExit('Expected a closed PR or a stable release tag')
+
+          path = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/caches"
+          lines = subprocess.check_output([
+              'gh', 'api', path + '?per_page=100', '--paginate',
+              '--jq', '.actions_caches[] | @json',
+          ], text=True)
+          caches = [json.loads(line) for line in lines.splitlines()]
+          selected = [c for c in caches if c['ref'] in refs]
+          print(f"Removing {len(selected)} caches ({sum(c['size_in_bytes'] for c in selected)} bytes)")
+          for cache in selected:
+              print(f"Removing cache {cache['id']} for {cache['ref']}")
+              subprocess.run(['gh', 'api', '--method', 'DELETE', f"{path}/{cache['id']}"], check=True)

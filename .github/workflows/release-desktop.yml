@@ -58,6 +58,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ matrix.platform }}
 
       - run: npm ci
@@ -130,3 +131,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  cleanup-release-cache:
+    needs: publish-release
+    permissions:
+      actions: write
+    uses: ./.github/workflows/cleanup-ref-cache.yml
