@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: BSD-3-Clause
+name: Clean up Actions storage
+
+on:
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview without deleting anything
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+
+concurrency: actions-storage-cleanup
+
+jobs:
+  cleanup:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Prune old build artifacts and idle caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          from datetime import datetime, timedelta, timezone
+
+          base = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+          preview = os.environ['DRY_RUN'] == 'true'
+          now = datetime.now(timezone.utc)
+
+          def api(path, *args):
+              return subprocess.check_output(['gh', 'api', f'{base}/{path}', *args], text=True)
+
+          def items(path, field):
+              lines = api(path + ('&' if '?' in path else '?') + 'per_page=100', '--paginate', '--jq', f'.{field}[] | @json')
+              return [json.loads(line) for line in lines.splitlines()]
+
+          def older(timestamp, days):
+              return datetime.fromisoformat(timestamp.replace('Z', '+00:00')) < now - timedelta(days=days)
+
+          # Never prune during a build. The cleanup itself is also an active run.
+          for status in ('in_progress', 'queued', 'waiting'):
+              runs = items(f'runs?status={status}', 'workflow_runs')
+              if any(str(r['id']) != os.environ['GITHUB_RUN_ID'] for r in runs):
+                  print('Another workflow is active. Deferring cleanup.')
+                  raise SystemExit(0)
+
+          builds = {}
+          for artifact in items('artifacts', 'artifacts'):
+              run = artifact.get('workflow_run')
+              if run and artifact['name'].startswith('ProbeX-Insight-'):
+                  builds.setdefault(run['id'], []).append(artifact)
+
+          # Keep the newest successful main and version builds until native expiry.
+          protected = set()
+          expired = []
+          for run_id in sorted(builds, reverse=True):
+              artifacts = builds[run_id]
+              branch = artifacts[0]['workflow_run']['head_branch'] or ''
+              group = 'release' if re.fullmatch(r'v\d+\.\d+\.\d+', branch) else branch
+              if group in ('main', 'release') and group not in protected:
+                  run = json.loads(api(f'runs/{run_id}'))
+                  if run['conclusion'] == 'success' and run['event'] != 'pull_request':
+                      protected.add(group)
+                      print(f'Keeping {group} run {run_id}')
+                      continue
+              if all(older(a['created_at'], 7) for a in artifacts):
+                  expired.extend(artifacts)
+
+          idle = [c for c in items('caches', 'actions_caches')
+                  if older(c['last_accessed_at'], 3) and older(c['created_at'], 3)]
+          for kind, entries in [('artifacts', expired), ('caches', idle)]:
+              size = sum(e['size_in_bytes'] for e in entries)
+              print(f'Preview={preview}: {len(entries)} {kind}, {size} bytes')
+              for entry in entries:
+                  path = f"{kind}/{entry['id']}"
+                  print(path)
+                  if not preview:
+                      api(path, '--method', 'DELETE', '--silent')
