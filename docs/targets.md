@@ -1,6 +1,6 @@
 # 支持的 SoC、能力矩阵与目标移植指南
 
-ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（涵盖 HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及 12 款官方 EVK 开发板）以及 **ARM Cortex-M** 调试与 Flash 烧录（内置 21 家厂商、7,192 条器件/处理器记录、543 款开发板，Desktop 另支持外部 CMSIS DFP / J-Link 包导入）。所有 HPMicro 目标均使用统一的目标档案、能力协商模型与统一 XPI Flash 加载器。
+ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（涵盖 HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及 12 款官方 EVK 开发板）、**ARM Cortex-M** 调试与 Flash 烧录（内置 21 家厂商、7,192 条器件/处理器记录、543 款开发板，Desktop 另支持外部 CMSIS DFP / J-Link 包导入），以及 **WCH RISC-V（实验性）** 调试与下载（见 [WCH RISC-V 目录与验证边界](wch-riscv.md)）。所有 HPMicro 目标均使用统一的目标档案、能力协商模型与统一 XPI Flash 加载器。
 
 ---
 
@@ -36,7 +36,7 @@ ProbeX Insight 在桌面端与浏览器 WebUSB 中内置了统一的 Rust `probe
 | **Analog Devices** | 1 | 1 | M33 | ADuCM410 |
 | **Nuvoton（新唐）** | 1 | 1 | M4 | M46x |
 
-> 说明：上表按 `(device, core, ap)` 汇总为 7,191 条唯一记录；多核或同 AP 多处理器条目展开后应用内共展示 **7,192 条**可选择记录与 **8,085 个** Flash Bank，另单独保留 `STM32F103ZET6` 固定档案。其余未内置的芯片可在 Desktop 中直接导入厂商 CMSIS DFP / J-Link 包。
+> 说明：上表按 `(device, core, ap)` 汇总为 7,191 条唯一记录；Toshiba `TMPM411F20XBG` 存在同 AP 的多处理器条目，展开后应用内共展示 **7,192 条**可选择记录（Toshiba 130 条）与 **8,085 个** Flash Bank，另单独保留 `STM32F103ZET6` 固定档案。上表中的 `WCH（沁恒）` 4 条记录为 Cortex-M3（CH32F）；WCH RISC-V 系列另见下方第 2.4 节与 [wch-riscv.md](wch-riscv.md)。其余未内置的芯片可在 Desktop 中直接导入厂商 CMSIS DFP / J-Link 包。
 
 ### 1.2 内置 Cortex-M 烧录流程
 
@@ -52,7 +52,7 @@ WebUSB 烧录需要支持 WebAssembly JSPI 的浏览器（详见 [WebUI 与 Desk
 ### 1.3 已接入的 Cortex-M 调试与观测能力
 
 - **调试与烧录引擎**：`probex-cortex` 驱动 AP 安全视图映射（AHB3/AHB5/AXI/APB CSW 安全位、AP IDR 类型）、TrustZone 双视图寄存器读取与恢复、DSCSR 当前安全态、Secure Flash 归属检查、DFP 动态算法序列与查询（截止时间/取消/断开中止）、FLM 前后 FPU/Helium 寄存器与 M7 缓存维护、ES/CSW 还原。
-- **链路与内核差异**：支持 Arm SWD 与 Arm JTAG（设备未声明 JTAG 能力时提供手动 `Arm JTAG (?)` 选项，支持 TAP 链旁路配置如 STM32F103 5-bit / PSoC 6 18-bit）；区分 Cortex-M0/M0+（无 DWT 数据观察点）、M23（受限观察点槽位）及 M33/M35P/M42/M52/M55/M85/STAR-MC1/2/3 的 CPUID/TrustZone/FPU/DSP/Helium/Cache 能力模型。
+- **链路与内核差异**：支持 Arm SWD 与 Arm JTAG（设备未声明 JTAG 能力时提供手动 `Arm JTAG (?)` 选项，支持 TAP 链旁路配置如 STM32F103 5-bit / PSoC 6 18-bit）；PSoC 6（`CY8C624ABZI-S2D44`）额外包含 SWD/JTAG 切换与复位停核稳定性校验，并在 JTAG 模式下提示核对 `P6.4/P6.5` 复用与 `TDI/TDO` 接线；区分 Cortex-M0/M0+（无 DWT 数据观察点）、M23（受限观察点槽位）及 M33/M35P/M42/M52/M55/M85/STAR-MC1/2/3 的 CPUID/TrustZone/FPU/DSP/Helium/Cache 能力模型。
 - **统一调试与受控 Flash 断点**：内核 Halt/Resume/Step/Reset-Halt、寄存器/内存读写、FPB 硬件断点、DWT 观察点、受控 Cortex-M Flash 断点（补丁前校验 FPB remap 与 STM32F1 DMA 通道及恢复期时钟）、AP 选择与多核切换均经 Rust 引擎；内置 GDB RSP 支持 `ARM_CORTEX_M`（含 RTOS 线程视图）；MCP 支持 ARM 会话、单步、硬件断点/观察点目标、内存/表达式查询与 RAM 恢复。
 - **实时观测链路**：基于内置器件 SRAM 范围表（`cortex-sram.jsonl` / `cortex-sram-extra.jsonl`）支持 WebUI 与 Desktop 的 Live Watch 与 SignalWave 周期采样；支持 ARM RTT 上下行、SWO/ITM 目标侧初始化（`swo <cpu_hz> <baud_hz>`）及串口/Semihosting（`BKPT 0xAB`）解码链路。
 - **当前限制**：Cortex-M 硬件 SWO 线直采尚未接入探针固件，当前 SWO/ITM 经串口或 Semihosting 字节流解码。
@@ -112,6 +112,13 @@ HPM5E00 芯片和 HPM5E00EVK 默认同时勾选 XPI0（`0x80000000`）与 XPI0 H
 
 对于支持可选 TrustZone 的 Cortex-M 目标，先选择与芯片实际配置匹配的安全状态。按地址自动选择只在同一 AP 和安全状态内匹配算法。对目录明确标注为同一物理区域的多个地址别名，每次下载只能使用一个别名。
 
+### 2.4 WCH RISC-V（实验性）
+
+Desktop 和 WebUI 共用同一套 WCH RISC-V 目录（[wchCatalog.json](../src/engine/wchCatalog.json)）、选型、调试和下载流程，当前尚未完成 Insight 实板验证：
+
+- **覆盖范围**：114 条查阅项中，106 条实验性支持调试和 RAM 下载，103 条随包提供 Code Flash 加载器，另 3 条（CH569、CH571、CH573）需本地构建 ISP 加载器。详见 [WCH RISC-V 目录与验证边界](wch-riscv.md) 及 [coverage.csv](../catalog/wch/coverage.csv)。
+- **接口与行为边界**：按型号使用 SDI 或 RVSWD（ProbeX OB 暂未启用）；入口为 **连接并暂停**（不支持无扰附加）。下载后校验并保持暂停（ELF 将 PC 设为入口，不自动复位或运行到 `main`）；暂未开放复位、GDB、数据观察点、Flash 软件断点、整片擦除和解除保护。
+
 ---
 
 ## 3. 调试器支持与动态能力矩阵
@@ -128,9 +135,9 @@ ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**Pr
 | **SEGGER SystemView** | 原生 USB（Desktop）或 WebUSB（支持双向 SBA RTT 的 HPM 目标）+ 已声明目标内存映射 + 停止内置 GDB 服务 + 固件含 `SysView` RTT 通道 |
 | **SWO / ITM 与 Semihosting** | 仅 Cortex-M 目标（`supportsSwo`）：支持目标侧 SWO 初始化脚本及经串口/Semihosting 字节流进入 SWO/ITM 解码链路 |
 | **RTOS Awareness** | 目标已连接且目标档案配置 `rtosAbi`（HPMicro 全系列 `andes-rv32`）或为 `ARM_CORTEX_M` 会话（支持 FreeRTOS / ThreadX / µC/OS-III / RT-Thread / Zephyr） |
-| **内置 GDB RSP 服务** | Desktop 原生 USB + 运行控制 + 已声明目标内存映射（或 Cortex-M 引擎），目标暂停后可启动；支持 `RISCV_RV32` 与 `ARM_CORTEX_M`。HPMicro 单核/双 XPI 板卡可显式勾选开启 `vFlash` 烧录（除 `hpm5100evk` 外标为实验性）与 XPI 软件断点，见 [gdb-vflash.md](gdb-vflash.md) |
-| **固件下载（RAM）** | HPMicro：目标档案支持 + 真实硬件链路 + 固件支持复位事务与 `FENCE.I` + 当前选中核 0 + 未处于波形采集中；Cortex-M：当前选中目标 AP、未处于采样中且具备已解析的 SRAM 范围 |
-| **Flash 烧录** | HPMicro：在 RAM 下载条件基础上具备显式 XPI Bank 参数（统一加载器 `xpi-v1`，支持 HPM6300/6700 双 XPI 与 HPM5E00 混合窗口）；Cortex-M：目标具备可用 Flash 算法且选中对应 AP（Desktop 支持内置目录与外部 DFP，WebUSB 支持内置目录） |
+| **内置 GDB RSP 服务** | Desktop 原生 USB + 运行控制 + 已声明目标内存映射（或 Cortex-M 引擎），目标暂停后可启动；支持 `RISCV_RV32`（HPMicro）与 `ARM_CORTEX_M`，暂不支持 WCH RISC-V。HPMicro 单核/双 XPI 板卡可显式勾选开启 `vFlash` 烧录（除 `hpm5100evk` 外标为实验性）与 XPI 软件断点，见 [gdb-vflash.md](gdb-vflash.md) |
+| **固件下载（RAM）** | HPMicro：目标档案支持 + 真实硬件链路 + 固件支持复位事务与 `FENCE.I` + 当前选中核 0 + 未处于波形采集中；Cortex-M：当前选中目标 AP、未处于采样中且具备已解析的 SRAM 范围；WCH RISC-V：核验芯片身份 + 寄存器批量访问 / Progbuf / `FENCE.I` + 匹配核且未处于采样中 |
+| **Flash 烧录** | HPMicro：在 RAM 下载条件基础上具备显式 XPI Bank 参数（统一加载器 `xpi-v1`，支持 HPM6300/6700 双 XPI 与 HPM5E00 混合窗口）；Cortex-M：目标具备可用 Flash 算法且选中对应 AP（Desktop 支持内置目录与外部 DFP，WebUSB 支持内置目录）；WCH RISC-V：实验性 Code Flash（见 [wch-riscv.md](wch-riscv.md)，部分 CH5xx 需本地构建 ISP 加载器） |
 | **多核切换** | 目标配置包含多核拓扑 + 未处于周期波形采集中 |
 
 ---
@@ -141,7 +148,7 @@ ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**Pr
 | --- | --- | --- |
 | 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与会话管理，支持原生单步采集 |
 | Cortex-M 烧录 | 内置 7,192 条器件/处理器记录，使用 `probex-cortex.wasm`（WebAssembly JSPI）与 WebUSB | 同一套内置算法与多区域规划，另支持导入外部 CMSIS DFP / J-Link 包 |
-| ELF 与源码 | 手动授权源码，`npm run build:web` 使用共享 `probex-debug.wasm`（Rust/WASM）索引，保留 TypeScript 回退 | 使用原生 `object` 与 `gimli`，支持授权目录内按需关联源码及优化变量求值 |
+| ELF 与源码 | 授权挂载本地源码目录一次即可按需自动加载（也支持手动 `+ 源码`），`npm run build:web` 使用共享 `probex-debug.wasm`（Rust/WASM）索引，保留 TypeScript 回退 | 使用原生 `object` 与 `gimli`，支持授权目录内按需关联源码及优化变量求值 |
 | 调用栈 | 共享 Rust/WASM 回溯，回退模式使用基础 CFI | 原生回溯与任务上下文解析 |
 | 采集与外部工具 | 支持符合条件的 HPM RTT/SystemView 采集，以及可选本机只读 GDB/MCP 快照桥（`scripts/snapshot-bridge.mjs`） | 支持符合条件的 SystemView 采集、内置 GDB RSP 服务（含可选 `vFlash`）及本机 MCP 服务（LAN 禁用） |
 

@@ -264,7 +264,7 @@ WebUI、Desktop 和 GDB Server 共用 `thumb_step.rs`。在 Flash 上命中当�
 | Cortex-M33、M35P | 仅当 CPUID 匹配且 ID_PFR1 为 0x200 时允许模拟。该值要求 MProgMod 为 2 且 Security 为 0。读零、保留值、带安全扩展的配置均回退 |
 | Cortex-M52、M55、M85、M42、其他未知实现 | 硬件单步。可观察的向量谓词和尾部元素大小不足以还原隐藏的循环分支及分支保护状态。 |
 
-寄存器读取失败时停止本次操作。不能确认单一安全域时，Desktop 和 GDB Server 也不在 FPB 用尽后自动改写 SRAM。现有 Flash 软件断点后端仅支持下节列出的 Armv7-M 系列器件。禁止把同一物理 Flash 的 Secure 和 Non-secure 别名分别作为两份可独立恢复的页面。
+寄存器读取失败时停止本次操作。不能确认单一安全域时，Desktop 和 GDB Server 也不在 FPB 用尽后自动改写 SRAM。现有 Flash 软件断点专用后端覆盖下方及 [Flash 软件断点审核](cortex-debug-flash.md) 列出的 Armv6-M、Armv7-M 与 Armv8-M Baseline 单安全域器件。禁止把同一物理 Flash 的 Secure 和 Non-secure 别名分别作为两份可独立恢复的页面。
 
 涉及 SP、MSPLIM、PSPLIM、异常返回、SG、BXNS、BLXNS 和 IT/ICI 的操作留给处理器执行。将来若支持带安全扩展的模拟，必须同时验证调试授权、DSCSR 的当前域和寄存器组、MEM-AP 访问属性、SAU/IDAU 归属及挂起异常。DSCSR.CDS 单独不能证明这些条件。
 
@@ -290,7 +290,7 @@ WebUI 通过 WebAssembly、Desktop 通过 Tauri、GDB Server 通过原生 Rust �
 
 ### Cortex-M Flash 软件断点
 
-内置目录中通过算法与设备审核的 393 条 FLM 记录通过现场预检后可使用经过审核的 1 KiB、2 KiB 或 4 KiB 擦除单元对应的 FLM。它们会在 RAM 中运行，并在恢复原调试现场后校验。适用范围、限制与异常恢复见 [Flash 软件断点审核](cortex-debug-flash.md)。
+内置目录当前有 **1,110 条**记录走专用调试路径（1,106 条 FLM + 4 条 NVMC 直写），覆盖 Armv6-M（STM32F0、KL25/KL26/KL46/K32L2B）、Armv7-M（STM32F1/F2/F4/F7、GD32F1、AT32、nRF52）和 Armv8-M Baseline 单安全域（GD32E230/231）；此外手动选择 `Software` 策略时，还可尝试 **6,034 条**通用 Flashloader 路径（含 16/64/128/256 KiB 等多类扇区几何，`Auto` 不会调用通用下载算法）。这些路径会在 RAM 中运行算法，并在恢复原调试现场后校验。完整范围、限制与异常恢复见 [Flash 软件断点审核](cortex-debug-flash.md)。
 
 停核直写路径为内置的 nRF52832_xxAA、nRF52832_xxAB、nRF52833_xxAA、nRF52840_xxAA 开启。首次设置和恢复前都先检查实际 CPUID，只有 Cortex-M4 才继续读取这些器件的厂商寄存器。目标须使用 AP0、关闭指令缓存、允许正常擦写。参照 Nordic 的 [FICR](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/ficr.html) 和 [NVMC](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/nvmc.html) 寄存器说明，通过 MEM-AP 在停核期间直接操作内部代码 Flash。不会运行下载算法或使用整片擦除。未经过开发板实测，使用前应保留完整固件备份并确保供电稳定。
 

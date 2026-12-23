@@ -50,7 +50,7 @@ export async function performTrace(
   if (
     !client ||
     !stopId ||
-    stopId !== args.stopId ||
+    (args.stopId !== undefined && stopId !== args.stopId) ||
     hart === undefined ||
     !elf.nativeImageId ||
     diskElfPending ||
@@ -170,17 +170,18 @@ export async function performTrace(
         text('已准备写观察点 ', 'Write watch prepared ') + hex32(watch.address) + ' · ' + watch.size + ' B',
     };
   }
-  const { kind, timeoutMs } = args;
+  const { kind } = args;
   const health = name === 'insight_health_monitor';
   const monitoring = health || name === 'insight_monitor';
+  const timeoutMs = args.timeoutMs ?? (health ? 10000 : 5000);
   if (
     !Number.isInteger(timeoutMs) ||
-    timeoutMs! < 1 ||
-    timeoutMs! > (health ? 90000 : monitoring ? 30000 : 1200)
+    timeoutMs < 1 ||
+    timeoutMs > (health ? 90000 : 30000)
   )
     throw Error('Invalid timeout');
   let watch: Watch | undefined, address: number;
-  if (monitoring && kind === 'write') {
+  if (kind === 'write') {
     if (!client.features.progbuf && !armMemory) throw Error('Program Buffer required');
     watch =
       writeTarget(elf, useDebugStore.getState().hardwareCallStack?.[0], target, chip, hart) ?? undefined;

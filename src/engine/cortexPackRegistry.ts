@@ -169,26 +169,52 @@ export function importedCortexTarget(id: string | undefined) {
   return targets.get(id);
 }
 
-// Older persisted selections collapsed missing JTAG metadata to false.
-// Refresh transport and memory metadata, preserving the selected board,
-// Flash bank, AP, manual cores and imported pack settings.
+/** A board may not use chip-wide automatic routing when it excludes an automatic bank. */
+export function boardScopedBanks(device: CortexCatalogDevice, banks: CortexCatalogBank[]) {
+  return device.banks.some(b => b.autoSelect && !banks.includes(b))
+    ? banks.map(b => ({ ...b, autoSelect: false })) : banks;
+}
+
+const refreshed = new WeakMap<ImportedCortexTarget, CortexCatalogDevice>();
+
+/** Rebind a saved selection to the current directory; never substitute a different algorithm. */
 export function refreshCortexTransport(id: string, rows: CortexCatalogDevice[]) {
   const target = importedCortexTarget(id);
   if (target?.packId !== BUILTIN_CORTEX) return false;
-  const d = target.device;
-  const row = rows.find(r => r.vendor === d.vendor && r.name === d.name && r.core === d.core &&
-    r.processor === d.processor && r.ap === d.ap);
-  if (!row) return false;
-  const bank = target.flashBank;
-  const current = bank && row.banks.find(b => b.start === bank.start && b.name === bank.name);
-  const sameMap = (a = d.ramRegions ?? [], b = row.ramRegions ?? []) =>
-    a.length === b.length && a.every((r, i) => r.start === b[i]!.start && r.size === b[i]!.size);
-  if (sameMap() && sameMap(d.flashRegions ?? [], row.flashRegions ?? []) &&
-      d.jtagDebug === row.jtagDebug && d.jtagBypassIrBits === row.jtagBypassIrBits &&
-      (!current || bank?.jtagBypassIrBits === current.jtagBypassIrBits)) return false;
-  target.device = { ...d, jtagDebug: row.jtagDebug, jtagBypassIrBits: row.jtagBypassIrBits,
-    ramRegions: row.ramRegions, flashRegions: row.flashRegions };
-  if (bank && current) target.flashBank = { ...bank, jtagBypassIrBits: current.jtagBypassIrBits };
+  const saved = target.device;
+  const row = rows.find(r => !r.packId && r.vendor === saved.vendor && r.name === saved.name &&
+    r.core === saved.core && r.processor === saved.processor && r.ap === saved.ap);
+  if (row && refreshed.get(target) === row) return false;
+
+  const invalidate = () => {
+    targets.delete(id);
+    persist();
+    return true;
+  };
+  if (!row) return invalidate();
+  let banks = row.banks;
+  const board = saved.board;
+  if (board) {
+    banks = boardScopedBanks(row, banks.filter(b => b.size && b.securityStates?.length &&
+      b.boards?.some(v => v.name === board.name && v.part === board.part)));
+  }
+  const device = { ...row, ...(board ? { board } : {}), banks, packId: BUILTIN_CORTEX };
+  const sameBank = (a: CortexCatalogBank, b: CortexCatalogBank) => a.name === b.name && a.start === b.start;
+  const state = target.securityState;
+  const bank = target.flashBank && banks.find(b => sameBank(b, target.flashBank!));
+  if (target.autoFlash) {
+    const before = automaticBanks(saved, state);
+    const after = automaticBanks(device, state);
+    if (!after.length || before.length !== after.length ||
+        !before.every((b, i) => sameBank(b, after[i]!))) return invalidate();
+  } else if (!bank?.size || !bankMatchesSecurity(device, bank, state)) {
+    return invalidate();
+  }
+
+  refreshed.set(target, row);
+  if (JSON.stringify(saved) === JSON.stringify(device) && JSON.stringify(target.flashBank) === JSON.stringify(bank)) return false;
+  target.device = device;
+  target.flashBank = bank;
   persist();
   return true;
 }

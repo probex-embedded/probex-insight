@@ -10,9 +10,11 @@ npm run build:web
 npm run test:web
 ```
 
-开发时使用 `npm run dev:web`。Web Worker 从同源加载 `probex-debug.wasm`，复用 Desktop 的 ELF32 索引、DWARF 行表、单步计划、栈回溯和局部变量恢复。应用仍需用户授权源码目录。停机状态下的 RV32 表达式使用快照中的寄存器和内存，不额外访问目标。缺失的内存、部分表达式和不支持的镜像会回退到 TypeScript。只有 Desktop 执行原生调试事务。普通 Vite 构建不会自行编译 Rust，若 public 中已有 WASM 文件会一同打包。加载成功后 ELF 按钮提示包含 Rust/WASM。修改共享 Rust 模块后需重新运行 build:web 或 dev:web。
+开发时使用 `npm run dev:web`。Web Worker 从同源加载 `probex-debug.wasm`，复用 Desktop 的 ELF32 索引、DWARF 行表、单步计划、栈回溯和局部变量恢复。浏览器端可通过「定位源码目录」挂载一次本地源码目录（File System Access API 或 `webkitdirectory` 回退）以按需自动加载 DWARF 源码并配合路径映射，也可手动点击 `+ 源码` 选择文件。停机状态下的 RV32 表达式使用快照中的寄存器和内存，不额外访问目标。缺失的内存、部分表达式和不支持的镜像会回退到 TypeScript。只有 Desktop 执行原生调试事务。普通 Vite 构建不会自行编译 Rust，若 public 中已有 WASM 文件会一同打包。加载成功后 ELF 按钮提示包含 Rust/WASM。修改共享 Rust 模块后需重新运行 build:web 或 dev:web。
 
 在支持 RTT 双向 SBA 的 HPM 目标上，WebUSB 可从 ELF 的 `_SEGGER_RTT` 定位 SysView 通道。运行后在 Trace Timeline 开始或停止采集。浏览器串行读取二进制数据，保留最近 65536 条事件。完整文件归档使用桌面端。浏览器后台节流和目标环形缓冲区容量会影响采集。
+
+WCH RISC-V 目标同样在 WebUI 与 Desktop 间共用选型、调试与下载流程（实验性），见 [WCH RISC-V 目录与验证边界](wch-riscv.md)。
 
 ## Cortex-M 内置算法
 

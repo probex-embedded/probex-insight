@@ -441,6 +441,7 @@ pub fn run() {
             plan_cortex_pages,
             cortex_probe,
             mcp::mcp_start,
+            mcp::mcp_update_policy,
             mcp::mcp_stats,
             mcp::mcp_stop,
             mcp::mcp_finish,

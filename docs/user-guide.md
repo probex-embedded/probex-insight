@@ -28,13 +28,13 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 - **Debug（核心调试）**：代码/反汇编视图 + 文件/符号/断点/调用栈侧栏 + 寄存器/外设检查器 + Watch/Locals/RTT 底部区。
 - **Scope & Trace（波形与追踪）**：聚焦 SignalWave 实时波形与 RTOS SystemView 时间线。
 - **Diagnostics（故障与静态分析）**：聚焦异常故障诊断器（Fault Inspector）、ELF 空间占用树状图与静态栈深分析。
-- **Hardware & Flash（硬件与烧录）**：聚焦调试器链路状态、目标芯片详情、固件下载、内置 GDB 服务、Target Init Script 与 GPIO 控制。
+- **Hardware & Flash（硬件与烧录）**：聚焦 **Probe & Flash** 面板（调试器链路状态、目标芯片详情、固件下载、内置 GDB 服务、Target Init Script 与 GPIO 控制），以及 ELF 检查器和 RTT 终端页签。
 
-顶部导航栏还支持：
-- **面板 / 窗口**：随时打开或聚焦任意面板，并可创建多个独立的 **Memory Hex** 与 **Live Scope** 实例。
-- **5 套护眼视觉主题**：柔雾石板暗色、实验室精密浅色、北欧柔蓝护眼、森雾青绿护眼、暖棕柔光护眼（同步配色至示波器与时间线）。
-- **信息密度切换**：标准 / 高密度，适配笔记本与 4K 大屏。
-- **中 / 英双语切换**：实时切换主工作台界面语言。
+顶部导航栏（TopBar）与第二行调试工具栏（DebugToolbar）还支持：
+- **面板 / 窗口**（TopBar）：随时打开或聚焦任意面板，并可创建多个独立的 **Memory Hex** 与 **Live Scope** 实例；Desktop 端另提供 **MCP** 开关和 `Ctrl+K` 全局命令面板。
+- **5 套护眼视觉主题**（DebugToolbar）：柔雾石板暗色、实验室精密浅色、北欧柔蓝护眼、森雾青绿护眼、暖棕柔光护眼（同步配色至示波器与时间线）。
+- **信息密度切换**（DebugToolbar）：标准 / 高密度，适配笔记本与 4K 大屏。
+- **中 / 英双语切换**（DebugToolbar）：实时切换主工作台界面语言。
 
 ---
 
@@ -47,9 +47,10 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
    - **HPMicro 芯片路径**：`厂商 → 芯片家族 → 芯片型号 → XPI Flash 参数（HPMicro）`，支持按自定义板卡修改 `Header`（`0xFCF90001` / `0xFCF90002`）、`Option 0` 与 `Option 1`；
    - **开发板路径**：`厂商 → 开发板 → 开发板列表`，自动加载该 EVK 的默认接口与板载 Flash 参数；
    - **Cortex-M / DFP… 路径**：可直接检索内置 **21 家厂商、7,192 条器件/处理器记录**与 **543 个去重板名**，支持 TrustZone 安全状态选择与按地址自动匹配算法；Desktop 另支持导入外部 CMSIS DFP / J-Link 包。
+   - **WCH RISC-V 路径（实验性）**：可直接筛选 114 条查阅项（106 条实验性支持调试和 RAM 下载，103 条随包提供 Flash 加载器，3 条需本地构建），详见 [WCH RISC-V 目录与验证边界](wch-riscv.md)。
    - 多款 HPMicro 设备共用同一 JTAG IDCODE，连接前请核对目标型号。
-3. **选择接口与时钟频率**：顶栏提供调试接口（HPMicro 支持 JTAG / cJTAG；Cortex-M 支持 Arm SWD / Arm JTAG，未声明 JTAG 时提供手动 `Arm JTAG (?)` 选项并支持 TAP 旁路/链配置）与频率选择。可选频率来自当前探针固件回报的支持列表（而非固定表）；工作台按「调试器序列号 + 目标型号」自动记忆偏好，不支持的偏好会回退到不超过当前选择的最高支持频率，连接失败时释放接口并允许重选。
-4. **选择操作**。要调试板上现有程序，点 **附加到目标**。支持直接附加时，工作台不下载、不复位，也不主动暂停。部分目标需要初始化脚本，可能无法直接附加。要换固件，打开 ELF 后直接点 **下载并调试**，无需先附加。
+3. **选择接口与时钟频率**：顶栏提供调试接口（HPMicro 支持 JTAG / cJTAG；Cortex-M 支持 Arm SWD / Arm JTAG，未声明 JTAG 时提供手动 `Arm JTAG (?)` 选项并支持 TAP 旁路/链配置；WCH RISC-V 支持 SDI / RVSWD，ProbeX OB 暂未启用）与频率选择。可选频率来自当前探针固件回报的支持列表（而非固定表）；工作台按「调试器序列号 + 目标型号」自动记忆偏好，不支持的偏好会回退到不超过当前选择的最高支持频率，连接失败时释放接口并允许重选。
+4. **选择操作**。要调试板上现有程序，HPMicro / Cortex-M 点 **附加到目标**。支持直接附加时，工作台不下载、不复位，也不主动暂停。部分目标需要初始化脚本，可能无法直接附加。**WCH RISC-V（实验性）** 不支持无扰附加，入口按钮为 **连接并暂停**（初始化需写调试配置，且暂未开放复位、数据观察点、GDB 和 Flash 软件断点）。要换固件，打开 ELF 后直接点 **下载并调试**，无需先附加。
 5. **切核**。多核芯片（如 HPM6750）连接后可在 **Hardware & Flash** 中通过「内核」下拉框在 Hart 0 与 Hart 1 之间切换（切核前请停止波形采样并移除硬件触发点）。
 
 附加时，打开 ELF 只用于符号解析和源码定位。显示“未验证”时，工作台无法确认 ELF 和板上程序一致。反汇编取自 ELF，不能据此判断板上的实际指令。
@@ -74,7 +75,7 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 - 工作台优先校验 DWARF 中的 **MD5 原始字节摘要**，无摘要时辅以文件大小与修改时间提示版本差异。
 - 通过系统文件选择器打开的 ELF 与源码会自动监控磁盘改动：断开状态下重编译后自动重载，并按函数偏移/源码行自动重定位断点与 Watch 路径；连接期间保留当前现场，断开后应用新镜像。
 
-> 浏览器 WebUI 版受限于浏览器沙盒，请通过代码栏 **+ 源码** 或 **Files** 手动授权本地文件/目录。
+> 浏览器 WebUI 版也可点击 **定位源码目录** 授权挂载一次本地源码目录（优先使用 File System Access API，不支持时回退至文件夹选择）以按需自动加载 DWARF 源码并配合路径映射；此外仍可通过代码栏 **+ 源码** 或 **Files** 手动选择本地文件/目录。
 
 ---
 
@@ -87,6 +88,7 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
   - **RAM 镜像**：直接装载至目标 RAM，不改动 Flash。
   - **HPMicro Flash XIP 镜像**：弹出二次确认条展示文件名、地址范围与设备信息，确认后调用统一 HPMicro XPI 算法（[许可说明](../public/loaders/LICENSE.txt)）按目标 XPI 参数初始化并自动探测 NOR Flash 扇区与容量，执行增量擦写、回读校验，并在复位后停机调试。HPM6300/HPM6700 支持勾选 **XPI0 + XPI1 双控制器**下载，HPM5E00 支持 **XPI0 / XPI0 Hybrid** 窗口选择（详见 [targets.md](targets.md#22-hpm6300-和-hpm6700-双-xpi-下载)）。
   - **Cortex-M Flash 镜像**：支持 ELF 及在硬件面板「其他烧录选项」中选择的 HEX / BIN，支持多区域按地址自动选择算法或手动指定算法，核对目标、AP、安全状态与范围后在同一会话内顺序擦写、回读校验并复位暂停（详见 [targets.md](targets.md#12-内置-cortex-m-烧录流程)）。
+  - **WCH RISC-V Code Flash / RAM 镜像（实验性）**：支持 ELF 及在硬件面板「其他烧录选项」中选择的 HEX / 指定基址的 BIN。确认框显示按实际擦除单位扩展的扇区范围，校验后保持暂停（ELF 将 PC 设为入口，不自动复位、启动或运行到 `main`；详见 [wch-riscv.md](wch-riscv.md)）。
 
 ---
 
@@ -106,7 +108,7 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 - **局部结构体与数组展开**：在 **Locals** 视图中可直接按需展开局部结构体（≤256 B）与分页局部数组，并支持通过顶部栈帧下拉框与 Call Stack 联动切换查看任意调用方上下文。
 - **跟随 / 已固定模式**：点击代码栏「跟随」可切换为「已固定」，自由浏览其他代码时单步仍更新寄存器与调用栈；点击 **PC** 随时回到当前执行点。
 - **覆盖率热力与指令轨迹**：`Cov` 统计已观测的地址和命中次数。`Trace` 显示最近 256 个在停点或单步时记录的 PC 值，无法还原连续指令流。
-- **Flash 软件断点策略**：在 **Breakpoints → 新断点策略** 中可切换 `Hardware` / `Auto` / `Software`，支持 **HPM XPI Flash 软件断点**（含擦写前扇区备份、单步指令规划与断连恢复，见 [docs/gdb-vflash.md](gdb-vflash.md#hpm-xpi-breakpoints)）与受控 **Cortex-M Flash 断点**（补丁前校验 FPB remap 与 DMA 状态）。
+- **Flash 软件断点策略**：在 **Breakpoints → 新断点策略** 中可切换 `Hardware` / `Auto` / `Software`，支持 **HPM XPI Flash 软件断点**（含擦写前扇区备份、单步指令规划与断连恢复，见 [docs/gdb-vflash.md](gdb-vflash.md#hpm-xpi-breakpoints)）与 **Cortex-M Flash 断点**（专用路径覆盖 1,110 条记录并校验现场与保护位；显式 `Software` 策略还可尝试 6,034 条通用 Flashloader 路径，`Auto` 不会调用通用下载算法，详见 [docs/cortex-debug-flash.md](cortex-debug-flash.md)）。
 - **单步延迟剖析**：点击工具栏当前 **PC** 可弹出最近 256 批单步的 P50 / P95 / Max 分段耗时统计（前端排队、Rust/USB 锁、设备往返、PX01 编解码与帧提交）。
 
 ---
@@ -130,10 +132,10 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 ## 7. SignalWave 高速实时波形
 
 - 点击 Watch 标量行旁的波形图标，或切换至 **Live Scope / SignalWave** 面板，最多可同时配置 **8 路** 4 字节对齐 RAM 通道（支持 `u32 / i32 / f32` 与变量名/地址添加）。
-- 支持 **100 Hz / 1 kHz / 2 kHz / 5 kHz** 等可选采样率。Cortex-M 可由探针采样或主机轮询。实际速率请看面板统计。环形缓存可保存 65,536 组数据。
+- **Live Scope** 支持 **100 Hz / 1 kHz / 2 kHz / 5 kHz / 10 kHz** 等可选采样率（`Probe & Flash` 折叠工具内的旧周期采样入口提供 500 Hz / 1 kHz / 2 kHz / 4 kHz）。Cortex-M 可由探针采样或主机轮询。实际速率请看面板统计。环形缓存可保存 65,536 组数据。
 - **纵向分轨（Split Tracks）**：工具栏可在叠加模式与分轨模式间切换；分轨模式为每个通道渲染独立纵向车道、独立 Y 轴刻度与通道级触发参考线，共享时基、光标、IRQ 标记与十字准星，设置随界面持久化。
 - **按信号分窗**：Watch 行支持一键将单个信号弹出为独立 Dockview 面板（不占用主示波器页签），也可将多通道按纵向拆分并弹出独立 OS 窗口；通道地址必须对齐且位于目标非缓存 RAM（Cortex-M 目标由内置器件 SRAM 范围表提供 WebUI 与 Desktop 实时采样与 Live Watch 地址范围）。
-- 支持上升沿 / 下降沿 / 双沿触发与单次触发（Single-Shot）、A/B 双光标时间差（Δt）与幅值测量、波形冻结缩放，以及当前窗口 **CSV / VCD** 导出。
+- 支持上升沿 / 下降沿触发（`off / auto / normal / single` 模式与单次触发 Single-Shot）、A/B 双光标时间差（Δt）与幅值测量、波形冻结缩放，以及当前窗口 **CSV / VCD** 导出。
 
 ---
 
@@ -160,7 +162,7 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 
 ## 10. SEGGER RTT 终端与原生串口
 
-- **SEGGER RTT**：加载含 `_SEGGER_RTT` 符号的 ELF 后自动定位控制块（也支持手动输入地址），支持多通道切换、暂停接收、关键词过滤、自动滚动、命令历史与日志导出。
+- **SEGGER RTT**：加载含 `_SEGGER_RTT` 符号的 ELF 后自动定位控制块（也支持手动输入地址），支持多通道切换（`ALL / RTT0 / RTT1 / SWO / SERIAL`）、关键词过滤、轮询周期与自动轮询开关、时间戳开关、命令历史、日志导出与清空。
 - **原生串口（UART）**：Desktop 版内置 Rust `serialport` 原生串口终端（WebUI 版自动回退 WebSerial），支持扫描系统串口、波特率配置与双向交互。
 
 ---
@@ -171,7 +173,7 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 
 - 复用当前主窗口的 ProbeX USB 会话，支持 **RISC-V（RV32）** 与 **ARM Cortex-M（`ARM_CORTEX_M`）** 会话，并与工作台共享硬件断点/观察点池（RV32 触发器或 Cortex-M FPB/DWT），无需额外开启 OpenOCD 或抢占 USB 接口。
 - 支持 **RTOS 线程感知**：在 GNU GDB 中执行 `info threads` / `thread <n>` 可直接查看工作台识别出的全部 RTOS 任务及保存现场（非运行任务仅只读，禁止误单步）。
-- 面板内提供一键 **复制 VS Code cortex-debug launch.json** 按钮，快速接入 VS Code 调试工作流。
+- 面板内提供一键 **复制 VS Code RISC-V launch.json** 按钮（生成 `cppdbg` + `riscv-none-elf-gdb` 配置），快速接入 VS Code 调试工作流。
 - **可选 `vFlash` 烧录与断点策略**：内置 GDB 服务仅监听本机回环，默认关闭 `vFlash` 烧录并使用 `Hardware` 断点策略。如需通过 GNU GDB `load` 烧录 HPM XPI Flash 或启用 XPI 软件断点，请在 Probe Bridge 中显式勾选 **允许 GDB Flash 下载** 或调整 **GDB 断点策略**（两者互斥），详见 [GDB Flash 下载与 HPM XPI 断点](gdb-vflash.md)。
 
 ---

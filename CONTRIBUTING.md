@@ -24,10 +24,17 @@
 所有 PR 均需通过与 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 一致的全部离线检查（无需连接实体硬件）：
 
 ```bash
-# TypeScript 严格检查、ESLint（零警告）、单元测试与构建
-npm run lint
+# WCH 目录校验与前端严格检查、ESLint（零警告）、单元测试
+python3 scripts/wch-catalog.py --check
+python3 scripts/test-wch-catalog.py
 npm test
-npm run build
+npm run lint
+
+# WebUI WASM 测试、构建与 web-cortex 检查
+npm run test:web
+npm run build:web
+cargo fmt --manifest-path web-cortex/Cargo.toml -- --check
+cargo clippy --manifest-path web-cortex/Cargo.toml --locked --target wasm32-unknown-unknown -- -D warnings
 
 # Rust 格式、Clippy 严格模式（警告即错误）与单元测试
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check

@@ -4,46 +4,32 @@ Insight 的 MCP 服务使用当前主窗口的调试会话。AI 客户端无需�
 
 ## 开启和连接
 
-1. 正常启动 Desktop，打开 ELF。要读取停机现场或单步，先在 Desktop 连接目标并暂停。
-2. 点击顶部 **MCP**。默认允许查看和导航。根据需要勾选 **允许本机 AI 单步**。单步会执行真实固件，源码步过可能执行整个函数。
-3. 点击 **开启本机服务**。服务只绑定 `127.0.0.1` 的动态端口，局域网入口暂时禁用。
-4. 确认地址为 `http://127.0.0.1:<端口>/mcp`。仅在运行 Desktop 的机器上配置客户端。
-5. 点击 **复制配置**，在支持 Streamable HTTP 的原生 MCP 客户端里导入。如果客户端使用单独的表单，分别复制地址和令牌，认证方式选 Bearer。不要将令牌发到对话或提交到仓库。带浏览器 Origin 的请求会被拒绝。
-6. 点击 **完成** 返回工作区。主窗口下方的活动条会显示请求来源、目的、操作及结果。展开调试时间线可查看本次服务最近 24 条记录，包括请求来源、执行目的、结果、Desktop 处理耗时及单步时的源码位置、调用者与关键寄存器变化。关闭服务会清空这 24 条临时时间线记录。另行勾选保存的调查记录会保留，需在「AI 调试调查」中清空。再次打开 MCP 可按地址查看请求数、拒绝数和最近的认证来源。
+1. 正常启动 Desktop，打开 ELF。要读取停机现场、单步或控制目标，先在 Desktop 连接目标。
+2. 点击顶部 **MCP**，选择权限模式：
+   - **完整调试**：查看源码、符号、内存、变量、寄存器、RTOS/异常诊断，并允许单步、硬件断点/写观察点、`halt`/`resume`/`reset` 控制及重载当前 RAM ELF。
+   - **只读观测**：仅允许查看与导航，不执行目标代码。
+   服务运行期间可随时在设置窗口或顶部活动条点击模式徽章**实时热切换**，无需重启服务。已连接的客户端若仍显示旧工具，请刷新工具列表或重连。
+3. 端口默认为固定本机端口 `17419`（可自定义或填 `0` 自动分配），并持久化到本地偏好中，下次打开客户端配置无需反复修改。
+4. 本机回环（`127.0.0.1` / `localhost`）默认免 Bearer 令牌，开箱即连；如需令牌鉴权，可在设置中勾选「需要 Bearer 令牌」，令牌会持久保存且支持手动重新生成。外部网页 Origin 仍会被拒绝。
+5. 点击 **开启本机服务** 后，点击 **复制配置** 导入到支持 Streamable HTTP 的 MCP 客户端即可。
+6. 点击 **完成** 返回工作区。主窗口下方的活动条会实时显示 AI 的操作与结果，点击模式徽章可一键在「完整调试 / 只读」之间切换，遇到硬件运行时可随时点击 **取消运行**。
 
-点击活动条的停止按钮或设置中的 **关闭服务** 可停止本机服务。已发出的硬件操作无法撤销。更改单步权限时，关闭后按新权限重新开启。服务不会自动在下次启动时恢复。每次开启使用新端口和凭据，客户端需要更新配置。
+## 常用工具
 
-服务面向本机同一用户信任模型：令牌保存在主窗口内存与本机客户端配置中，不提供跨用户或系统级进程隔离。请求超时或客户端断开后，如果 Desktop 已领取该命令，服务会保持该请求占用直至 Desktop 回报完成，避免重叠执行或客户端重试造成二次运行；期间其他 MCP 请求会收到 `Desktop busy`。先核实当前现场再继续。
-
-连续三次认证失败后，该凭据的请求会收到 HTTP 429。首次等待 1 秒，后续认证失败按 2、4、8、16、32 秒退避，最长 32 秒。等待期间的请求不会延长退避。退避只作用于失败的凭据，不会阻塞使用有效令牌的客户端。请检查客户端是否仍使用旧配置，再等待重试。认证成功或连续 5 分钟未出现新的认证失败后清除计数。
-
-## 示例
-
-> 先检查当前目标和固件，再定位 main。若目标已暂停，检查调用栈和局部变量。每次操作给出一句简短的检查目的。得到单步授权后只步过一次，比较前后的 PC 和源码行。
+所有工具的 `purpose` 和 `stopId` 均为**可选参数**：省略 `purpose` 时界面会自动生成简短描述；省略 `stopId` 时默认作用于当前最新的停机现场（显式传入 `stopId` 时仍按乐观锁校验）。浏览已加载源码或反汇编（`insight_source`、`insight_inspect` 的 `code`/`resolve`）可以离线使用：指定文件、符号或地址即可。选择 `pc` 时需要当前停机现场；未连接或运行中没有当前 PC，不会代入上一次的 PC。
 
 | 工具 | 行为 |
 | --- | --- |
 | `insight_session` / `insight_capabilities` | 返回目标、核、固件、接口、能力、权限和连接状态，可用时返回 PC 和停机标识 |
-| `insight_download` / `insight_restart` | 仅限本机单独授权的 RAM 镜像。下载指定镜像或重新加载当前镜像，校验后停在 main |
-| `insight_monitor` | 使用原生执行器持续监测写入或运行至函数、行号、异常入口。可从 GUI 取消 |
-| `insight_show` | 激活源码、寄存器、Watch、RTOS、硬件或 ELF 面板 |
-| `insight_symbol` | 按唯一函数名跳到当前 ELF 对应地址 |
-| `insight_snapshot` | 展示寄存器、调用栈或当前帧局部变量，读取已发布的停机快照 |
-| `insight_rtos` | 展示当前内核、Tick、线程、可用栈范围、同步对象和定时器。任务表校验失败时报告检查结果。 |
-| `insight_fault` | 展示停机 CSR、陷入指令和源码位置、当前线程及停机调用栈。 |
-| `insight_diagnose` | 交叉检查活动 SP、任务链表和异常记录，有故障指令时导航到对应代码。 |
-| `insight_source` | 列出已加载文件、搜索符号，按函数、源码行或 PC 查看源码及混合反汇编 |
-| `insight_evaluate` | 在同一停机现场批量求值，将只读结果显示在 Watch 面板的 AI 区域 |
-| `insight_inspect` | 查询地址归属、查看 ELF 指令或按目标内存策略读取 RAM |
-| `insight_compare` | 保存基线或与已保留的停机快照对比 |
-| `insight_watchpoint` | 准备一次性硬件写观察点，返回本次停机有效的 token |
-| `insight_run_until` | 运行到源码行、函数、异常入口或已准备的写观察点，支持超时和 GUI 取消 |
-| `insight_report` | 用 `purpose` 标明调查目标，`finding` 写入客户端结论。该信息由客户端提供，不执行目标代码 |
-| `insight_step` | 仅向获得授权的入口提供。使用当前 stopId 执行一次指令单步、源码步入、步过或步出 |
-| `insight_until` | 默认按步数寻找源码行、函数入口或局部变量变化。额外授权后可用临时硬件断点或写观察点 |
-| `insight_plan` | 需要对应入口的单步权限。一次提交 1 至 6 步，由 Rust 逐步检查停机回执和预期 PC |
+| `insight_control` | 完整调试模式下提供：`halt`（暂停）、`resume`（继续运行）、`reset`（复位并暂停） |
+| `insight_step` / `insight_until` / `insight_plan` | 完整调试模式下提供：单步、按行/函数/变量变化执行（最多 64 步，默认 `auto` 自动选择单步或硬件断点/观察点），或连续执行 1–6 步（`expectedPc` 可选） |
+| `insight_run_until` / `insight_monitor` / `insight_health_monitor` | 硬件断点、异常捕获、写观察点监测（`kind=write` 可直接传变量或 `0xADDR:SIZE`，无需两步 token；单次运行超时支持 1–30000 ms，默认 5000 ms；健康监测支持 1–90 s） |
+| `insight_restart` / `insight_download` | 完整调试模式下可直接重载当前已打开的 RAM ELF（无需每次编译重新手动固定）；如需 A/B 切换多个镜像，可在设置中展开「多 RAM 镜像切换」固定 |
+| `insight_source` / `insight_evaluate` / `insight_inspect` | 浏览源码/反汇编、批量求值表达式、检查地址归属或读取停机 RAM（单次最多 4096 字节） |
+| `insight_rtos` / `insight_fault` / `insight_diagnose` / `insight_stack_usage` / `insight_batch` | 只读停机诊断：RTOS 任务表与栈余量、异常状态、调用栈及合并检查 |
+| `insight_show` / `insight_symbol` / `insight_snapshot` / `insight_compare` / `insight_report` | 导航工作区面板、定位符号、查看快照、对比停机/历史证据、在时间线记录结论（最长 2048 字符，支持多行） |
 
-单步成功时会一并返回调用者、x1、x2、x10 至 x17 和当前帧最多 8 个局部变量的原始值。数据来自同一份停机快照。局部变量在赋值前可能含有旧值。仅在需要完整列表时再请求 `insight_snapshot`。
+单步成功时会一并返回调用者、关键寄存器（RV32 为 `x1`、`x2`、`x10` 至 `x17`；Cortex-M 为 `R0–R12`、`SP`、`LR`、`PC`、`xPSR`）和当前帧最多 8 个局部变量的原始值。数据来自同一份停机快照。局部变量在赋值前可能含有旧值。仅在需要完整列表时再请求 `insight_snapshot`。
 
 所有工具都要求填写简短的 `purpose`。同一时刻只处理一个工作区操作。目标运行中、烧录中、GDB 占用或停机标识过期时，不执行单步；若排队等待期间停机现场已变化，该单步会被丢弃并返回错误。超时后先核实当前现场，避免重复操作。服务不开放任意地址写入、独立复位或 Flash 烧录。重新下载 RAM 镜像会重置目标执行现场，运行的代码可能改变外设状态。
 
@@ -54,8 +40,8 @@ Insight 的 MCP 服务使用当前主窗口的调试会话。AI 客户端无需�
 | 工具 | 使用约束 |
 | --- | --- |
 | `insight_capabilities` / `insight_session` | 查询已连接的调试器、固件、实际接口时钟、设备能力、当前镜像指纹和权限。仅获得本机 RAM 权限的客户端可见 approvedImages |
-| `insight_download` | 提交当前 stopId、purpose 和已授权的 image（完整 SHA-256）。使用 GUI 的 RAM 下载、校验和运行到 main 流程，拒绝 Flash、任意路径和其他目标 |
-| `insight_restart` | 在当前已授权镜像上重新执行上述流程，重新初始化 RAM。返回新 stopId。不会断电恢复外设 |
+| `insight_download` | 提交当前 stopId、purpose 和已授权的 image（完整 SHA-256）。使用 GUI 的 RAM 下载与校验流程，拒绝 Flash、任意路径和其他目标。RV32 完成后运行到 `main`；导入的 Cortex-M 镜像不要求含 `main` 并保持暂停（返回 `started: false`） |
+| `insight_restart` | 在当前已授权镜像上重新执行上述流程，重新初始化 RAM。返回新 stopId（导入的 Cortex-M 镜像同样保持暂停）。不会断电恢复外设 |
 | `insight_monitor` | 需要硬件运行权限。提交 stopId、purpose、kind、target 和 timeoutMs（1–30000）。function、line、exception 接受与 run_until 相同的目标，write 直接使用稳定的 RAM 标量路径或 0xADDRESS:SIZE |
 | `insight_report` | finding 最多 1024 字符。category 可选 observation、hypothesis、verification、limitation 和 conclusion。客户端报告与实际停机证据分开记录 |
 
