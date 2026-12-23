@@ -5,6 +5,19 @@ import { snapshotStackLength } from '../src/engine/armFaultFrame';
 import { deviceCapabilities } from '../src/engine/deviceCapabilities';
 import { ProbeXDebugTransportKind as Link } from '../src/engine/protocol/frame';
 
+if (typeof globalThis.localStorage === 'undefined') {
+  const values = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, String(value)); },
+      removeItem: (key: string) => { values.delete(key); },
+      clear: () => { values.clear(); },
+    },
+    configurable: true,
+  });
+}
+
 test('Cortex-M snapshot stack length stays inside STM32F103 SRAM at the top', () => {
   assert.equal(snapshotStackLength('ARM_CORTEX_M', 'stm32f103zet6', 0, 0x20010000), 0);
   assert.equal(snapshotStackLength('ARM_CORTEX_M', 'stm32f103zet6', 0, 0x2000ff00), 256);
@@ -32,4 +45,26 @@ test('fixed STM32F103ZET6 profile allows Desktop GDB over SWD and JTAG', () => {
     assert.equal(deviceCapabilities('stm32f103zet6', { ...session, link: 'virtual-v2' }).gdb, false);
     assert.equal(deviceCapabilities('stm32f103zet6', { ...session, streaming: true }).gdb, true);
   }
+});
+
+test('project profiles import for Cortex-M and reject mismatched or unsupported architectures', async () => {
+  const { importProfile } = await import('../src/controllers/workspaceIoController');
+  const { useSessionStore } = await import('../src/stores/useSessionStore');
+  const { useUiStore } = await import('../src/stores/useUiStore');
+  const project = (architecture: string, selectedChipId: string) => new File([JSON.stringify({
+    version: 2, format: 'probex-project', savedAt: '2026-12-23T00:00:00.000Z',
+    elfFileName: 'firmware.elf', architecture, selectedChipId, rttCtrlAddr: 0,
+    breakpoints: [], watchpoints: [], watchVariables: [], pathRules: [],
+    probexWsUrl: 'ws://127.0.0.1:3333',
+  })], 'test.probex-proj');
+
+  await importProfile(project('ARM_CORTEX_M', 'stm32f103zet6'));
+  assert.equal(useUiStore.getState().errorBanner, null);
+  assert.equal(useSessionStore.getState().selectedChipId, 'stm32f103zet6');
+
+  await importProfile(project('ARM_CORTEX_M', 'hpm5100evk'));
+  assert.match(useUiStore.getState().errorBanner ?? '', /不一致/);
+
+  await importProfile(project('OTHER', 'stm32f103zet6'));
+  assert.match(useUiStore.getState().errorBanner ?? '', /不支持此工程文件的架构/);
 });
