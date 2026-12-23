@@ -102,6 +102,10 @@
 | P3-43 | GDB 租约期间单步/继续后线程表 revision 失效，stop reply 退回线程 `1`，GNU GDB 线程列表错乱 | Fixed | `probex_usb.rs` 在 GDB 活动且同 hart 停核时保留最近有效任务表，避免未知线程 ID；真实 GNU GDB `info threads`、`stepi` 实板通过 |
 | P3-44 | DWARF 2–4 使用 `DW_OP_plus_uconst` 等表达式编码结构体成员偏移时，原生索引漏字段导致 MCP 结构体求值失败 | Fixed | `debug_image.rs` 解析常量与单操作偏移表达式，拒绝动态地址；Rust 单测与实板 MCP `state.count`/`state.flags` 求值通过 |
 | P3-45 | Flash 软件断点命中在 `PUSH/POP` 等带内存操作的 Thumb 指令时，`CortexFlashRun.displace` 仅调用寄存器规划器而返回无解，依赖恢复 Flash 后硬件单步 | Fixed | `thumbMemory.ts` 计算规划器所需内存读地址，`plan_thumb_step`/`thumb_step` 接入后端 `plan_with_memory`，主机先写栈再按 SP/LR/PC 正确名写寄存器；实板 6 HW 槽用尽后第 7 个 Auto 软断点完成 PUSH/POP 仿真、原地再命中与退出恢复 |
+| P3-46 | Cortex-M TrustZone-disabled 目标（R7KA8P1KF / Cortex-M85）AHB5-AP 停留在 Non-secure 视图，访问 Secure MRAM/SRAM 返回 `IO_FAULT`，Flash 无法下载 | Fixed | `CortexSecurityState::security_view_for_core` 对 TrustZone-capable core 的 Disabled 选择 Secure 视图；`configure_debug_view`/`apply_security_view` 按 core 传递；RA8P1 实板 Flash/寄存器/内存读写通过 |
+| P3-47 | 开启 D-cache 的 Cortex-M85 FLM 烧录时，调试器经 AP 写入页缓冲/恢复工作 RAM 绕过缓存，ProgramPage/Verify 读到旧页数据或恢复现场失败 | Fixed | `run_loader` 在 ProgramPage/Verify 页缓冲写入前做 cache clean/invalidate，恢复工作 RAM backup 前再次 clean/invalidate；RA8P1 开启缓存状态下实板烧录校验通过 |
+| P3-48 | 全局修改 `default_stack` 会破坏已审核 FLM 布局与目录测试；RA8P1 Code MRAM FLM 需要目标级 4 KiB 工作栈 | Fixed | `Bank.stack_bytes` 可选绑定目标 Bank，RA8 Code MRAM 设为 4096，其他 Bank 保持原默认栈；`probex-cortex` 121 项单测通过 |
+| P3-49 | `Registers & SVD` 顶部内联位域条长寄存器名（如 `DAUTHSTATUS`）与字段值重叠 | Fixed | `RightInspector.tsx` 位域条改为 `items-start`、名称自适应宽度、字段区 `min-w-0 flex-1 flex-wrap`；RA8P1 可见 UI 截图复核 |
 
 ## P4 — 清理与健壮性
 

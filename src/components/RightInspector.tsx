@@ -566,12 +566,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               {bitfieldRegs.map((reg) => (
                 <div
                   key={`bf-${reg.name}`}
-                  className="flex items-center gap-1.5 text-[10px] font-mono leading-[16px] overflow-x-auto"
+                  className="flex items-start gap-1.5 text-[10px] font-mono leading-[16px]"
                 >
-                  <span className="text-oz-accent-text font-semibold shrink-0 w-12">
+                  <span className="text-oz-accent-text font-semibold shrink-0 min-w-12">
                     {reg.name}
                   </span>
-                  <div className="flex items-center gap-1.5 flex-wrap">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5 flex-wrap">
                     {reg.bitFields!.map((bf) => (
                       <span
                         key={bf.name}

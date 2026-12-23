@@ -205,6 +205,19 @@ ELF：<来源与 sha256>；是否带 DWARF：是/否
 - 本次发现并修复的 6 个通用缺陷见 [`cortex-m-issues.md`](cortex-m-issues.md) P3-40–P3-45：快照栈边界裁剪、固定 Cortex-M GDB 能力、Cortex-M 工程导入、GDB 租约期间线程 ID 保留、DWARF 表达式成员偏移解析，以及 Flash 软件断点 `PUSH/POP` 主机仿真步进。
 - 限制/未覆盖：Cortex-M3 无 TrustZone/多核；固定档案 `supportsSwo=false`，仅验证解码链路；离线 `.probex-dump` 仅 HPM RV32；HPM XPI/SystemView 不适用；UI DWT 观察点槽位未单独点击（无界面 DWT 观察点及 MCP 写观察点/监测已通过）。
 
+### 5.4 ProbeX Lite + Renesas R7KA8P1KF（EK-RA8P1）实板回归（2026-12-23/24）
+
+- 分支/后端：`fix/cortex-scriptless-targets`（`85a38cd` + 本次提交），`probex-backend` `e3c87eb`（含 `b4f60fe` 通用修复与 `965244e` 按目标 Bank 绑定 FLM 栈，`R7KA8P1KF` Code MRAM 为 4096 B）。
+- 探针：ProbeX Lite `PXLITE-2816AD38`，固件 `0.5.0`；目标：R7KA8P1KF（Cortex-M85，CPUID `0x411fd231`，CPU0/AP0，TrustZone disabled，Code MRAM 1 MiB @ `0x02000000`，SRAM @ `0x22000000`）；可见 Desktop（非无头）SWD 10 MHz。
+- 测试固件：`build/ra8p1-hil/fw/hil.elf`（1596 B，向量表/Reset_Handler/main/RTT/变量/fault 注入，DWARF + 源码），烧录后停在 `main 0x02000464`。
+- **Flash / 恢复**：内置 `ProbeX-RA8-Code-MRAM.FLM` 经可见 UI 烧录并校验成功；验证了保留原向量区的 16 B 测试镜像、1596 B HIL 固件与单扇区 32 KiB 恢复镜像，最终 1 MiB MRAM 与测试前备份逐字节一致（备份 SHA-256 `bc853ef2252722cb3004035639f4c59137f3afb5545d0442c9f9b5d02fbd238f`），原厂固件恢复运行且 `CCR=0x000f0201`（D/I cache 已开启）。
+- **可见 UI 功能回归**：Attach/下载校验/停在 main；寄存器面板 38 个寄存器与 TrustZone 位域显示，R4 写入 `0x12345678` 并恢复；Step Over/Into/Out、源码断点命中 `worker`；Reset；Memory 读取 `0x22000010` 区、字节修改 `0x78→0xab→0x78`、Diff 基线与导出按钮；Watch 添加 `watch_u32/scope_square/state` 20 Hz 实时刷新并写入 `watch_u32=0x12345678`（十进制输入 305419896）；RTT 上行 `RA8P1 HIL READY`/`RA8P1 HIL` 与下行 token `RA8-ECHO-OK-77` 回显；Live Scope 3 通道 1 kHz 采样，实测 `Probe bursts · 3300 组 · 976 Hz · 断序 0 · 迟到 0`；UDF 故障注入后 Fault Inspector 解码 `HFSR=0x40000000 FORCED`、`CFSR=0x00010000 UNDEFINSTR`；MCP 完整/只读服务工具流 20/20 通过；GDB Server `127.0.0.1:3333` 连接 `gdb-multiarch`，完成寄存器/内存/线程/`stepi`（`0x0200058c→0x0200058e`）与 ELF 符号断点 `worker` 命中 `0x020003ca`。
+- **修复项**：TrustZone-disabled core 选择 Secure AP view（`security_view_for_core`）；FLM 页缓冲/恢复前 cache clean-invalidate；RA8 Code MRAM Bank 绑定 4096 B 工作栈（不改全局默认栈）；`Registers & SVD` 内联位域条长寄存器名与数值重叠修复（`RightInspector.tsx`，截图 `d-ra8-reg-fixed.png`）。
+- **已发现限制/待跟进**：
+  - `Breakpoint policy = Software` 在 RA8P1 返回 `No Flashloader context save for Cortex-M85`（与既有 FLM 审计一致）；Auto/Hardware 断点正常。
+  - 大镜像/跨多扇区连续烧录偶发 `ARM operation 0x04 failed ... IoFault`（Loader 已停在 trap，恢复阶段写工作 RAM 失败）；改为单扇区 32 KiB 烧录全部成功并完成 1 MiB 逐字节恢复。该现象待结合 `probex-firmware` dev 分支进一步定位。
+  - `Peripherals (0)`：当前未提供 RA8P1 SVD；未执行 RA8P1 原生 UART、FreeRTOS/RTOS Tasks、SWO 捕获与 Semihosting 实板项（无对应测试固件/接线）；Fault Inspector 在本固件上显示异常栈帧 unavailable，仅硬件故障寄存器解码。
+
 ## 6. 已知限制
 
 - 仓库当前可追溯的实板验证记录请见 [docs/targets.md](targets.md)；其余目录目标仅经过目录/配置/脚本化测试。
