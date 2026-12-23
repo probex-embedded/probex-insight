@@ -101,6 +101,7 @@
 | P3-42 | Cortex-M `.probex-proj` 导出正常但导入被硬编码为仅 HPMicro RV32 | Fixed | `workspaceIoController.ts` 按受支持 ELF 架构通用校验，并核对与当前 ELF/目标架构一致；ARM 导入与架构不匹配测试；可见 Desktop 实板导入验证 |
 | P3-43 | GDB 租约期间单步/继续后线程表 revision 失效，stop reply 退回线程 `1`，GNU GDB 线程列表错乱 | Fixed | `probex_usb.rs` 在 GDB 活动且同 hart 停核时保留最近有效任务表，避免未知线程 ID；真实 GNU GDB `info threads`、`stepi` 实板通过 |
 | P3-44 | DWARF 2–4 使用 `DW_OP_plus_uconst` 等表达式编码结构体成员偏移时，原生索引漏字段导致 MCP 结构体求值失败 | Fixed | `debug_image.rs` 解析常量与单操作偏移表达式，拒绝动态地址；Rust 单测与实板 MCP `state.count`/`state.flags` 求值通过 |
+| P3-45 | Flash 软件断点命中在 `PUSH/POP` 等带内存操作的 Thumb 指令时，`CortexFlashRun.displace` 仅调用寄存器规划器而返回无解，依赖恢复 Flash 后硬件单步 | Fixed | `thumbMemory.ts` 计算规划器所需内存读地址，`plan_thumb_step`/`thumb_step` 接入后端 `plan_with_memory`，主机先写栈再按 SP/LR/PC 正确名写寄存器；实板 6 HW 槽用尽后第 7 个 Auto 软断点完成 PUSH/POP 仿真、原地再命中与退出恢复 |
 
 ## P4 — 清理与健壮性
 

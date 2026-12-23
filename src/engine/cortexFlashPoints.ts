@@ -3,6 +3,7 @@ import { FlashCommitUnknown } from './flashPointShared';
 import { showOriginalCode } from './hpmStep';
 import { cortexPointProfile, cortexSectorSize, inCortexCode } from './targetProfile';
 import { webStepPlan } from './webStepPlan';
+import { thumbMemoryReadAddresses } from './thumbMemory';
 import type { ProbeXSessionClient as Client } from './probexClient';
 import type { Breakpoint } from '../types/debugger';
 
@@ -304,6 +305,17 @@ export class CortexFlashRun {
     return true;
   }
 
+  private originalWord(addr: number): number | undefined {
+    const j = this.journal;
+    if (!j || (addr & 3) !== 0) return undefined;
+    const base = this.baseOf(addr);
+    const page = j.original[base];
+    if (!page) return undefined;
+    const off = addr - base;
+    if (off < 0 || off + 4 > page.length) return undefined;
+    return (page[off]! | (page[off + 1]! << 8) | (page[off + 2]! << 16) | (page[off + 3]! << 24)) >>> 0;
+  }
+
   async displace(pc: number, current: () => boolean) {
     if (!this.parked || this.stepped || !this.software.has(pc)) return;
     const j = this.journal;
@@ -314,8 +326,33 @@ export class CortexFlashRun {
     const r = await this.c.readCoreRegisters();
     const regs = [...Array.from({ length: 13 }, (_, i) => r['R' + i]!), r.SP!, r.LR!, r.PC!, r.xPSR!];
     const wide = instruction >= 0xe800 ? page[off + 2]! | (page[off + 3]! << 8) : undefined;
-    type Step = { after: number[]; writes: [number, number][] };
-    const input = {
+    type MemWrite = { address: number; value: number };
+    type Step = {
+      after: number[];
+      writes?: [number, number][];
+      reg_writes?: [number, number][];
+      mem_writes?: MemWrite[];
+    };
+    const readAddrs = thumbMemoryReadAddresses(pc, instruction, regs[13]!);
+    let memory: [number, number][] | undefined;
+    if (readAddrs !== null) {
+      memory = [];
+      for (const addr of readAddrs) {
+        const original = this.originalWord(addr);
+        if (original !== undefined) {
+          memory.push([addr, original]);
+          continue;
+        }
+        try {
+          const bytes = await this.c.readMemory(addr, 4);
+          if (bytes.length !== 4) return;
+          memory.push([addr, new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true)]);
+        } catch {
+          return;
+        }
+      }
+    }
+    const input: Record<string, unknown> = {
       pc,
       instruction,
       core: { cpuid: await this.word(0xe000ed00) },
@@ -325,17 +362,30 @@ export class CortexFlashRun {
       ccr: await this.word(0xe000ed14),
       dhcsr: await this.word(0xe000edf0),
       dfsr: await this.word(0xe000ed30),
+      ...(memory !== undefined ? { memory } : {}),
     };
     const invoke = desktopPlanner();
     const plan = invoke
       ? await invoke<Step | null>('plan_thumb_step', { input })
       : await webStepPlan<Step>('thumb_step', input);
     if (!plan) return;
+    const regWrites = plan.reg_writes ?? plan.writes ?? [];
+    const memWrites = plan.mem_writes ?? [];
     if (!current()) throw Error('Thumb step cancelled');
+    const journalPages = this.journal ? Object.keys(this.journal.original).map(Number) : [];
+    for (const w of memWrites) {
+      if (!Number.isInteger(w.address) || (w.address & 3) !== 0 || w.address >= 0x4000_0000 ||
+          journalPages.some((base) => w.address >= base && w.address < base + this.unit(w.address))) return;
+    }
     try {
-      for (const [i, value] of plan.writes) {
+      for (const w of memWrites) {
         this.guard();
-        await this.c.writeCoreRegister(i === 16 ? 'xPSR' : i === 15 ? 'PC' : 'R' + i, value);
+        await this.write(w.address, w.value);
+      }
+      for (const [i, value] of regWrites) {
+        this.guard();
+        const name = i === 13 ? 'SP' : i === 14 ? 'LR' : i === 15 ? 'PC' : i === 16 ? 'xPSR' : 'R' + i;
+        await this.c.writeCoreRegister(name, value);
       }
       await this.write(0xe000ed30, 2);
     } catch (cause) {

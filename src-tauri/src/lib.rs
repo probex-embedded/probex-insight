@@ -48,9 +48,36 @@ fn arm_context_plan(input: arm_context::Input) -> arm_context::Report {
     input.plan()
 }
 
+#[derive(serde::Deserialize)]
+struct ThumbStepInput {
+    #[serde(flatten)]
+    stop: thumb_step::Stop,
+    #[serde(default)]
+    memory: Option<Vec<(u32, u32)>>,
+}
+
 #[tauri::command]
-fn plan_thumb_step(input: thumb_step::Stop) -> Option<thumb_step::Step> {
-    input.plan()
+fn plan_thumb_step(input: ThumbStepInput) -> Option<serde_json::Value> {
+    if let Some(memory) = input.memory {
+        let plan = input.stop.plan_with_memory(|addr| {
+            memory
+                .iter()
+                .find_map(|&(a, value)| (a == addr).then_some(value))
+        })?;
+        return Some(serde_json::json!({
+            "after": plan.after,
+            "reg_writes": plan.reg_writes,
+            "mem_writes": plan.mem_writes.iter().map(|w| serde_json::json!({
+                "address": w.address,
+                "value": w.value,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    let step = input.stop.plan()?;
+    Some(serde_json::json!({
+        "after": step.after,
+        "writes": step.writes,
+    }))
 }
 
 #[tauri::command]

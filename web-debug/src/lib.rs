@@ -174,13 +174,47 @@ pub extern "C" fn thumb_access() -> usize {
     })
 }
 
+#[derive(serde::Deserialize)]
+struct ThumbStepInput {
+    #[serde(flatten)]
+    stop: thumb_step::Stop,
+    #[serde(default)]
+    memory: Option<Vec<(u32, u32)>>,
+}
+
 #[no_mangle]
 pub extern "C" fn thumb_step() -> usize {
     SESSION.with_borrow_mut(|s| {
-        let Ok(stop) = serde_json::from_slice::<thumb_step::Stop>(&s.input) else {
+        let Ok(input) = serde_json::from_slice::<ThumbStepInput>(&s.input) else {
             return 0;
         };
-        s.output = serde_json::to_vec(&stop.plan()).unwrap_or_default();
+        if let Some(memory) = input.memory {
+            let Some(plan) = input.stop.plan_with_memory(|addr| {
+                memory
+                    .iter()
+                    .find_map(|&(a, value)| (a == addr).then_some(value))
+            }) else {
+                return 0;
+            };
+            s.output = serde_json::to_vec(&serde_json::json!({
+                "after": plan.after,
+                "reg_writes": plan.reg_writes,
+                "mem_writes": plan.mem_writes.iter().map(|w| serde_json::json!({
+                    "address": w.address,
+                    "value": w.value,
+                })).collect::<Vec<_>>(),
+            }))
+            .unwrap_or_default();
+        } else {
+            let Some(step) = input.stop.plan() else {
+                return 0;
+            };
+            s.output = serde_json::to_vec(&serde_json::json!({
+                "after": step.after,
+                "writes": step.writes,
+            }))
+            .unwrap_or_default();
+        }
         s.output.len()
     })
 }

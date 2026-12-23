@@ -4,6 +4,7 @@ import test from 'node:test';
 import { snapshotStackLength } from '../src/engine/armFaultFrame';
 import { deviceCapabilities } from '../src/engine/deviceCapabilities';
 import { ProbeXDebugTransportKind as Link } from '../src/engine/protocol/frame';
+import { thumbMemoryReadAddresses } from '../src/engine/thumbMemory';
 
 if (typeof globalThis.localStorage === 'undefined') {
   const values = new Map<string, string>();
@@ -67,4 +68,15 @@ test('project profiles import for Cortex-M and reject mismatched or unsupported 
 
   await importProfile(project('OTHER', 'stm32f103zet6'));
   assert.match(useUiStore.getState().errorBanner ?? '', /不支持此工程文件的架构/);
+});
+
+test('extended Thumb memory-step read addresses cover PUSH/POP/LDR/STR families', () => {
+  assert.deepEqual(thumbMemoryReadAddresses(0x100, 0xb480, 0x20001000), []); // push {r7}
+  assert.deepEqual(thumbMemoryReadAddresses(0x100, 0xbd80, 0x20001000), [0x20001000, 0x20001004]); // pop {r7,pc}
+  assert.deepEqual(thumbMemoryReadAddresses(0x100, 0x4801, 0x20001000), [0x108]); // ldr r0,[pc,#4]
+  assert.deepEqual(thumbMemoryReadAddresses(0x100, 0x9802, 0x20001000), [0x20001008]); // ldr r0,[sp,#8]
+  assert.deepEqual(thumbMemoryReadAddresses(0x100, 0x9001, 0x20001000), []); // str r0,[sp,#4]
+  assert.deepEqual(thumbMemoryReadAddresses(0x100, 0xb084, 0x20001000), []); // sub sp,#16
+  assert.equal(thumbMemoryReadAddresses(0x100, 0xbd80, 0x20001002), null); // unaligned stack
+  assert.equal(thumbMemoryReadAddresses(0x100, 0x4770, 0x20001000), null); // bx lr (register-only)
 });
