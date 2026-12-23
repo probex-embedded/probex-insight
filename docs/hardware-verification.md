@@ -186,6 +186,25 @@ ELF：<来源与 sha256>；是否带 DWARF：是/否
   - Native UART 终端：在可见 Desktop 的 RTT/终端面板选择 `SERIAL`、`/dev/ttyACM4 · ProbeX OB` @115200，使用 `打开原生串口` 连接；运行 RAM `hello_world` 收到 `hello world`，发送随机 token 获得回显，断开后恢复按钮状态。
 - **未覆盖/限制**：按本次范围不测试 HPM6750 双核（Hart 切换/CPU1 停驻释放）；本次测试未启用 `vFlash`，未验证 Flash 下载成功路径（[当前支持范围](gdb-vflash.md)）；Flash XPI 通过 headless 引擎与 UART 真机验证，未在可见 Desktop 中执行 UI 确认弹窗与烧录；保存帧求值仍只读取 RAM 快照；Pop-out 多窗口、工程配置导入导出与条件/日志断点 UI 流程本次未在真板复跑（由自动化单测覆盖）。
 
+### 5.3 ProbeX Lite + STM32F103ZET6 全功能实板回归（2026-12-23）
+
+- 分支：`dev/cortex-m-hil-fixes`（已 rebase 到 `origin/main` `e4bdd8e`，子模块 `probex-backend` `d9e3026`；含本次提交：`ba62ef7`、`45f94a1`、`499e455`、`8a7fe8b`、`adfd4c6`、`f19fee0`、`ff8cfb8`、`5a1598e`）。
+- 探针：ProbeX Lite `PXLITE-2816AD38`，固件 `0.5.0`（git `379560af448cb7111604d32802c43fedded1f7a6`），VTref ≈ 3.35 V（范围 1.7–5.0 V）。
+- 目标：STM32F103ZET6（DBGMCU ID `0x414`，512 KiB Flash / 64 KiB SRAM，CPUID `0x411fc231`）；SWD 1/10/30 MHz、JTAG 1/20 MHz；CH340 `/dev/ttyUSB0` ↔ USART1 115200 8N1。
+- 固件与备份：测试镜像 `hil.elf`（RTT/UART 回显、UDF 故障注入、Semihosting、DWARF 结构体）与 FreeRTOS 10.4.6 `freertos.elf`（3 Worker + IDLE）；完整 Flash 备份 SHA-256 `b13223022d3b53090a5c794f299ee5df7e3e45dca9ccb5305f20995d965b9a90`，测试后全 512 KiB 逐字节恢复并运行原固件。
+- **无界面引擎 15/15 通过**：探针/固件/频率表、SWD/JTAG 身份与时钟切换、STM32F1 FLM 烧录回读、Halt/寄存器/硬件断点/单步、RAM 非对齐 RMW、FPB/DWT 命中与恢复、RTT 双向、SignalWave（SWD 1 kHz 实测 ~993 Hz；JTAG 20 MHz 单区域 probe 10 kHz 实测 10000 Hz；双区域 5 kHz 请求主机回退约 3.1 kHz）、SVD 53 外设/722 寄存器、Semihosting、HardFault 解码。
+- **原生 UART**：漫游窗口与无界面均验证 115200 收发及回显。
+- **可见 Desktop 窗口（非无头）**：Attach/Release、ELF/DWARF 源码与反汇编、Flash 确认烧录并停在 main、F10/F11/Shift+F11、源码断点、硬件断点、条件/命中门控/非停机 Logpoint、Watch 添加/实时刷新/修改/类型切换、Memory 读写/Diff/导出 `.bin`、SVD 导入/刷新/快照导出、Live Scope 采样/触发/分轨/CSV+VCD 导出、RTT 终端与原生串口、UDF → Fault Inspector（HardFault Escalated / HFSR FORCED / CFSR UNDEFINSTR）、工程导出与 Cortex-M 工程导入。
+- **Cortex-M 目录目标（STM32F103ZE）**：3/3 通过；`CortexFlashRun` 软件 Flash 断点补丁→命中→park→恢复整页一致并清理 journal；`bx lr` 指令 `displace` 返回下一 PC 并完成继续与再次命中。
+- **硬件断点槽位耗尽后的 Flash 软件断点（STM32F103ZE）**：6 个 FPB 硬件槽全部占用后，第 7 个 Auto 断点自动回退为 Flash 软件断点。实板验证 `PUSH {r7}`、`POP {r7}` 与 `bx lr`：主机经 `plan_with_memory` 仿真内存读写并正确更新 SP/R7/PC，Flash 保持补丁状态、`continuePatched` 后原地再次命中；退出释放目标后 journal 清除、页面恢复、`FP_CTRL` 回到 `0x260`。
+- **最终分支复跑（rebase 后 + 最新 `probex-backend d9e3026`）**：重建 WASM/Desktop/USB 适配器后，固定目标无界面 HIL 15/15、目录目标 3/3、可见 Desktop 烧录并停在 main、MCP `evaluate`/`step`、FreeRTOS 4 任务与 GNU GDB `info threads`/`stepi`（`PC 0x08000c78 → 0x08000c7a`）、7 个 Auto Flash 断点 PUSH/POP 单步与再次命中全部通过；测试后原固件 512 KiB 全量逐字节校验一致。
+- **单元与构建回归**：`npm run lint` 通过，`npm test` 337/337，`cargo test --lib` 236 passed / 0 failed / 3 ignored，web-debug `wasm32` `cargo check` 通过。
+- **FreeRTOS 实板**：无界面解析、可见 UI `RTOS Tasks` 与 MCP `insight_rtos` 均识别 4 任务（IDLE Running + WorkerA/B/C Blocked）；GNU `gdb-multiarch` `info threads` 返回 4 个任务线程。
+- **MCP 工具流 20/20 通过**：完整模式 25 工具、只读模式 15 工具且控制工具被拒绝；`insight_session`/`capabilities`/`evaluate`/`inspect`/`source`/`symbol`/`snapshot`/`show`/`plan`/`step`/`run_until`/`watchpoint`/`monitor`/`health_monitor`/`compare`/`report`/`control` 及 RTOS/诊断工具均实板执行。
+- **GDB RSP**：固定 STM32F103ZET6 档案启用 Desktop GDB Server 后，原始 RSP `qSupported/?/qC/g/m/D` 通过；真实 GNU GDB 连接后 `info registers`、`info threads`、`stepi` 正常（`PC 0x08000c7a → 0x08000bd8`），停止服务与断开后目标恢复。
+- 本次发现并修复的 6 个通用缺陷见 [`cortex-m-issues.md`](cortex-m-issues.md) P3-40–P3-45：快照栈边界裁剪、固定 Cortex-M GDB 能力、Cortex-M 工程导入、GDB 租约期间线程 ID 保留、DWARF 表达式成员偏移解析，以及 Flash 软件断点 `PUSH/POP` 主机仿真步进。
+- 限制/未覆盖：Cortex-M3 无 TrustZone/多核；固定档案 `supportsSwo=false`，仅验证解码链路；离线 `.probex-dump` 仅 HPM RV32；HPM XPI/SystemView 不适用；UI DWT 观察点槽位未单独点击（无界面 DWT 观察点及 MCP 写观察点/监测已通过）。
+
 ## 6. 已知限制
 
 - 仓库当前可追溯的实板验证记录请见 [docs/targets.md](targets.md)；其余目录目标仅经过目录/配置/脚本化测试。

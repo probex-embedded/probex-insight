@@ -20,15 +20,17 @@ flowchart TB
   subgraph Shared["单一真相源配置（Rust 与 TypeScript 直接共享）"]
     Catalog["src-tauri/src/hpm-catalog.json\n（HPMicro 全系列 SoC/开发板目录、RAM 区间 / 缓存属性 / XPI 参数）"]
     CortexAssets["probex-cortex 内置算法目录 & cortex-sram.jsonl\n（7,192 条 Cortex-M 器件/处理器、543 款开发板与 SRAM 范围）"]
+    WchAssets["src/engine/wchCatalog.json & catalog/wch/\n（WCH RISC-V 114 条查阅项、106 条实验性档案与加载器清单）"]
   end
 
   subgraph Rust["Tauri v2 Rust 原生引擎（src-tauri/src）"]
     USB["ProbeX USB V2.0 会话（nusb / usb_bulk.rs）\n会话号单调分配 · USB 互斥仲裁"]
     Engine["DebugEngine 状态机 + DebugExecutor / cortex_engine\nPX01 二进制增量帧 · 写观察点单步退休 · Cortex-M 调试与烧录"]
     Image["DebugImage（object + gimli）\nDWARF4/5 行号 · CFI 栈回溯 · entry_value / piece 还原"]
-    GDB["内置 GDB RSP Server（rsp.rs + gdb_threads.rs + vflash.rs / hpm_vflash.rs）\n共享硬件触发器池 · RTOS 线程感知 · 可选 HPM XPI vFlash"]
+    GDB["内置 GDB RSP Server（rsp.rs + gdb_threads.rs + gdb_server/）\n共享硬件触发器池 · RTOS 线程感知 · 可选 HPM vFlash 与断点策略"]
     MCP["内置 MCP Server（mcp.rs）\n本机 Streamable HTTP · Bearer 鉴权"]
     Files["WorkspaceFiles（不透明句柄 + DWARF 源码校验）\n文件名/扩展名/大小校验 · 稳定读写校验"]
+    Updates["Tauri Updater（updates.rs）\n签名更新清单检查与下载"]
     UART["原生串口（serialport）"]
   end
 
@@ -53,7 +55,7 @@ flowchart TB
 ### 2.2 前端高频数据与渲染隔离
 
 - **状态分域**：`src/stores/` 将状态拆分为 `useDebugStore`（执行态/寄存器/断点/观察值）、`useFirmwareStore`（ELF/DWARF/源码/SVD）、`useSessionStore`（调试器连接/能力/采流健康）与 `useUiStore`（主题/密度/弹窗/提示）。
-- **零 React 抖动的高频通道**：65,536 组示波器环形缓存（`WaveformRingBuffer`）、指令覆盖率表与 SystemView 事件归档驻留在 [`src/services/telemetryBus.ts`](../src/services/telemetryBus.ts)，由 Canvas `requestAnimationFrame` 与分帧订阅器（`useFrameValue`）按需拉取，避免 5 kHz 采流阻塞 React 主树。
+- **零 React 抖动的高频通道**：65,536 组示波器环形缓存（`WaveformRingBuffer`）、指令覆盖率表与 SystemView 事件归档驻留在 [`src/services/telemetryBus.ts`](../src/services/telemetryBus.ts)，由 Canvas `requestAnimationFrame` 与分帧订阅器（`useFrameValue`）按需拉取，避免高速（最高 10 kHz 可选）采流阻塞 React 主树。
 - **多屏双向同步**。[windowSync.ts](../src/services/windowSync.ts) 通过 BroadcastChannel 同步浏览器和 Tauri 窗口，按主窗口、工作区和分离实例区分消息。子窗口就绪后，[dockController.ts](../src/workbench/dockController.ts) 保存标签位置和面板状态。主窗口通过 [popoutController.ts](../src/controllers/popoutController.ts) 执行受支持的调试操作。
 
 ### 2.3 安全与防误操作边界
@@ -74,11 +76,11 @@ probex-insight/
 │   ├── ui/                  # 统一设计系统原语（Button / Input / Select / Dialog / CompactControls / VirtualList）
 │   ├── workbench/           # Dockview 工作台宿主、视角预设、面板注册表与多屏 Popout 入口
 │   ├── panels/              # 各 Dockview 面板容器包装层（WatchLocals / Memory / RTT / Scope / RTOS / Fault / Profiling）
-│   ├── components/          # 仪器视图组件（CodeDisasm / WatchTable / WatchDetails / LocalObjectRow / TargetPicker / Mcp / Investigation 等）
-│   ├── controllers/         # 应用级业务控制器（调试执行 / 会话连接 / 工作区 IO / MCP 控制面 / Popout RPC）
+│   ├── components/          # 仪器视图组件（CodeDisasm / WatchTable / WatchDetails / LocalObjectRow / TargetPicker / DesktopUpdates / Mcp / Investigation 等）
+│   ├── controllers/         # 应用级业务控制器（调试执行 / 会话连接 / 工作区 IO / MCP 控制面 / Popout RPC / useDwarfSource）
 │   ├── stores/              # Zustand 分域 Store
 │   ├── services/            # telemetryBus 高频通道与 windowSync 多窗同步
-│   ├── engine/              # 纯 TS 协议与解析引擎（ELF / DWARF / 反汇编 / SVD / FLM / 表达式 / RTOS / 能力解码）
+│   ├── engine/              # 纯 TS 协议与解析引擎（ELF / DWARF / 反汇编 / SVD / FLM / WCH / pickerDirectory / browserSourceFs / RTOS / 能力解码）
 │   ├── i18n/                # 中英双语词库与工作区文案钩子
 │   └── theme/               # 5 套视觉主题与示波器联动配色
 ├── src-tauri/src/
@@ -90,13 +92,21 @@ probex-insight/
 │   ├── debug_session.rs     # 硬件触发器池、Live Watch 与共享内存策略
 │   ├── debug_worker.rs      # 常驻 USB 执行线程与 PX01 增量编码发布
 │   ├── cortex_engine.rs     # ARM Cortex-M 运行控制、FPB/DWT 断点与调试桥接
+│   ├── cortex_lifecycle.rs  # Cortex-M 通用复位停核证据校验
+│   ├── cortex_patch.rs      # Cortex-M Flash 软件断点事务与恢复
+│   ├── cortex_security.rs   # TrustZone 安全态与 AP 视图映射
 │   ├── cortex_program.rs    # ARM Cortex-M 内置目录与外部 DFP 多区域 Flash 烧录
+│   ├── thumb_step.rs        # Cortex-M 16/32 位 Thumb 断点跨越指令规划
+│   ├── hpm_step.rs          # HPM RV32 / XAndes 断点跨越指令规划
 │   ├── debug_image/         # Rust ELF + DWARF4/5 解析、CFI 回溯、entry_value 与 piece 求值
-│   ├── gdb_server/          # 内置 GDB RSP 服务、帧校验、RTOS 线程感知、可选 HPM vFlash 与回放测试
+│   ├── gdb_server/          # 内置 GDB RSP 服务（vflash / hpm_vflash / cortex_points / hpm_points / replay）
+│   ├── trace.rs             # SystemView CSV 事件归档
+│   ├── updates.rs           # Tauri Updater 签名检查、下载与安装
 │   ├── mcp.rs               # 本机 Streamable HTTP MCP 服务与协议/权限校验
 │   ├── hpm6750.rs           # HPM6750 CPU1 ROM 校验唤醒与无损停驻恢复
 │   ├── workspace_files.rs   # 原生文件选择、磁盘变更监控与安全 DWARF 源码加载
 │   └── hpm-catalog.json     # 前后端共享 HPMicro 全系列 RAM / 缓存属性 / XPI 参数与开发板目录
+├── catalog/wch/             # WCH RISC-V 来源快照、覆盖清单与 ISP 摘要档案
 ├── web-debug/               # 编译为 probex-debug.wasm，供 WebUI 复用 Rust ELF/DWARF/单步/回溯
 ├── web-cortex/              # 编译为 probex-cortex.wasm，供 WebUI 复用 Cortex-M 目录与烧录规划
 ├── tests/                   # TypeScript 核心引擎、协议与工作台单元测试

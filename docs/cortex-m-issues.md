@@ -96,6 +96,12 @@
 | P3-37 | 源行多地址断点在 ARM 兼容路径被禁用 | Fixed | `bpExtraSlots` 多令牌安装/移除/恢复，重定位、启用/禁用、删除和烧录恢复均支持 |
 | P3-38 | ARM 数据观察点无指令级 writer 证据 | Fixed（可确认时） | `findArmStoreWriter` 从停机 PC 前一存储指令与寄存器有效地址确认 writer，事件与 `capture.writer` 输出，无法确认时保持缺失 |
 | P3-39 | 自定义/旧 RTOS 任务帧布局只按固定偏移解析 | Fixed（常见布局 + 回退） | 识别保存的 EXC_RETURN/扩展 FP/TrustZone 附加状态，并按可执行 PC 在校验候选布局间回退 |
+| P3-40 | Cortex-M 初始 SP 位于 RAM 末尾时，停机快照按 256 B 越界读取并导致 ARM MEM_READ `IO_FAULT` 与 UI 会话丢失 | Fixed | `armFaultFrame.ts` 的 `snapshotStackLength` 对全部 Cortex-M 按目标 RAM 区间裁剪；`tests/hilLiteFixes.test.ts`；2026-12-23 ProbeX Lite + STM32F103ZET6 实板验证 |
+| P3-41 | 固定 Cortex-M 档案（`profile.cortexM`）未满足 `deviceCapabilities.gdb`，Desktop 内置 GDB Server 被错误禁用 | Fixed | `deviceCapabilities.ts` 将固定 Cortex-M 档案纳入 GDB 能力；单元测试覆盖 SWD/JTAG；实板启动 GDB Server 并完成 RSP 读写 |
+| P3-42 | Cortex-M `.probex-proj` 导出正常但导入被硬编码为仅 HPMicro RV32 | Fixed | `workspaceIoController.ts` 按受支持 ELF 架构通用校验，并核对与当前 ELF/目标架构一致；ARM 导入与架构不匹配测试；可见 Desktop 实板导入验证 |
+| P3-43 | GDB 租约期间单步/继续后线程表 revision 失效，stop reply 退回线程 `1`，GNU GDB 线程列表错乱 | Fixed | `probex_usb.rs` 在 GDB 活动且同 hart 停核时保留最近有效任务表，避免未知线程 ID；真实 GNU GDB `info threads`、`stepi` 实板通过 |
+| P3-44 | DWARF 2–4 使用 `DW_OP_plus_uconst` 等表达式编码结构体成员偏移时，原生索引漏字段导致 MCP 结构体求值失败 | Fixed | `debug_image.rs` 解析常量与单操作偏移表达式，拒绝动态地址；Rust 单测与实板 MCP `state.count`/`state.flags` 求值通过 |
+| P3-45 | Flash 软件断点命中在 `PUSH/POP` 等带内存操作的 Thumb 指令时，`CortexFlashRun.displace` 仅调用寄存器规划器而返回无解，依赖恢复 Flash 后硬件单步 | Fixed | `thumbMemory.ts` 计算规划器所需内存读地址，`plan_thumb_step`/`thumb_step` 接入后端 `plan_with_memory`，主机先写栈再按 SP/LR/PC 正确名写寄存器；实板 6 HW 槽用尽后第 7 个 Auto 软断点完成 PUSH/POP 仿真、原地再命中与退出恢复 |
 
 ## P4 — 清理与健壮性
 

@@ -114,38 +114,31 @@ export async function queryStop(
   const client = telemetryBus.probexClient;
   const { stopId, hart } = before;
   const { snapshot, hardwareCallStack } = useDebugStore.getState();
+  const staticOnly = name === 'insight_source' || (name === 'insight_inspect' && args.format !== 'memory');
+  const staleStop = args.stopId !== undefined && args.stopId !== stopId;
   if (
-    !stopId ||
-    args.stopId !== stopId ||
-    !client ||
-    hart === undefined ||
+    staleStop ||
     !elf.nativeImageId ||
     fw.diskElfPending ||
     fw.importFailed ||
     fw.isParsingElf ||
-    Number(before.pc) !== snapshot.pc
+    (!staticOnly && (!stopId || !client || hart === undefined || Number(before.pc) !== snapshot.pc))
   )
     throw Error('Current stop and ELF required');
   const valid = () =>
     enabled() &&
-    client === telemetryBus.probexClient &&
-    useDebugStore.getState().snapshot === snapshot &&
-    useFirmwareStore.getState().elf === elf;
+    useFirmwareStore.getState().elf === elf &&
+    (staticOnly || (client === telemetryBus.probexClient && useDebugStore.getState().snapshot === snapshot));
   async function verify() {
-    const after = await session(true),
-      now = useFirmwareStore.getState();
-    if (
-      !valid() ||
-      after.stopId !== stopId ||
-      after.target !== before.target ||
-      now.diskElfPending ||
-      now.importFailed ||
-      now.localSourceFiles !== fw.localSourceFiles ||
-      now.pathRules !== fw.pathRules
-    )
+    if (staticOnly) {
+      if (!valid()) throw Error('Image changed during inspection');
+      return;
+    }
+    const after = await session(true);
+    if (!valid() || after.stopId !== stopId || after.target !== before.target)
       throw Error('Stop or image changed during inspection');
   }
-  const { pc } = snapshot;
+  const pc = stopId && before.pc !== null ? Number(before.pc) : null;
   async function memory(address: number, length: number) {
     if (elf.header.architecture === 'ARM_CORTEX_M') {
       if (!valid()) throw Error('Inspection interrupted');
@@ -169,7 +162,7 @@ export async function queryStop(
     const files = fw.localSourceFiles.length
       ? computeActiveSourceFiles(elf, fw.localSourceFiles, fw.pathRules)
       : [];
-    const result = sourceQuery(elf, files, pc, args, hardwareCallStack?.[0]);
+    const result = sourceQuery(elf, files, pc, args, pc !== null ? hardwareCallStack?.[0] : undefined);
     await verify();
     if ('focus' in result) {
       if (result.focus !== undefined) useDebugStore.getState().setFocusAddress(result.focus);
@@ -218,6 +211,7 @@ export async function queryStop(
       evidence: code?.find((row) => row.address === hex32(address))?.instruction,
     };
   }
+  if (!client || !stopId || pc === null) throw Error('Current stop and ELF required');
   if (args.thread) await inspectStoppedTasks();
   const rtos = useDebugStore.getState().hardwareRtosSnapshot;
   const task = rtos?.tasks.find((t) => t.id === args.thread);

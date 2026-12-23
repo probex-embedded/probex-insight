@@ -23,8 +23,11 @@ export type QueryArgs = {
   frame?: number;
   thread?: string;
 };
-export function symbolAddress(elf: ParsedElfImage, target: string, pc: number) {
-  if (target === 'pc') return pc;
+export function symbolAddress(elf: ParsedElfImage, target: string, pc: number | null) {
+  if (target === 'pc') {
+    if (pc === null) throw Error('No current PC. Use a file, ELF symbol, or explicit address.');
+    return pc;
+  }
   if (/^0x[\da-f]{1,8}$/i.test(target)) return Number(target);
   const data = watchPath(elf, target);
   if (data) return data.address;
@@ -105,7 +108,7 @@ function page<T>(rows: T[], offset: number, limit: number) {
 export function sourceQuery(
   elf: ParsedElfImage,
   files: SourceFile[],
-  pc: number,
+  pc: number | null,
   args: QueryArgs,
   frame?: StackFrame,
 ) {
@@ -224,7 +227,7 @@ export function ramReadPlan(
   length: number,
   caps: { sba: boolean; progbuf: boolean },
 ) {
-  if (!Number.isInteger(address) || !Number.isInteger(length) || length < 1 || length > 256)
+  if (!Number.isInteger(address) || !Number.isInteger(length) || length < 1 || length > 4096)
     throw Error('Invalid RAM range');
   const span = watchSpan(address, length);
   const region = ramPolicy(chip, span.address, span.length, hart);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ramPolicy } from '../src/engine/targetMemory';
 import { resolveProbeLink } from '../src/engine/attachPreference';
-import { refreshCortexTransport, BUILTIN_CORTEX, buildImportedCores, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { refreshCortexTransport, BUILTIN_CORTEX, buildImportedCores, importedCortexTarget, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { armStackLength, armUnwindContext } from '../src/engine/armFaultFrame';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
 import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
@@ -73,6 +73,63 @@ test('a selected DFP device participates in target lookup and engine routing', (
   }
   const multidrop = registerImportedCortexTarget(BUILTIN_CORTEX, d, 'disabled', { swdTargetSel: 1 });
   assert.equal(supportsTransport(multidrop.id, Link.ArmJtag), false);
+});
+
+test('saved board follows current bank capacity, but never a renamed bank or another board', () => {
+  const board = { name: 'Demo EVK', part: 'DEMO', aliases: '' };
+  const main = { name: 'Main.FLM', start: 0x08000000, size: 512 * 1024, default: true,
+    autoSelect: true, securityStates: ['disabled'], boards: [board] };
+  const raw: CortexCatalogDevice = {
+    vendor: 'Example', family: 'Demo', name: 'DEMO', core: 'Cortex-M4', processor: null, ap: 0,
+    jtagDebug: true, hasScript: false, hasDfpFlash: false, banks: [main],
+    coreProfile: { name: 'M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'no',
+      dsp: 'no', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24 },
+  };
+  const select = () => registerImportedCortexTarget(BUILTIN_CORTEX, { ...raw, board }, 'disabled',
+    { swdTargetSel: 1 }, [[0, 'User core']]);
+  const { id } = select();
+  const other = { ...main, name: 'Other.FLM', start: 0x09000000, boards: [{ ...board, name: 'Other EVK' }] };
+  const updated = { ...main, size: 256 * 1024 };
+  const row = { ...raw, banks: [updated, other] };
+  assert.equal(refreshCortexTransport(id, [row]), true);
+  assert.equal(refreshCortexTransport(id, [row]), false);
+  const fresh = importedCortexTarget(id)!;
+  assert.deepEqual(fresh.device.banks.map(b => [b.name, b.size]), [['Main.FLM', 256 * 1024]]);
+  assert.equal(fresh.device.banks[0]!.autoSelect, false);
+  assert.equal(supportedTarget(id)?.flashSizeKB, 256);
+  assert.equal(targetProfile(id).cortexEngine?.flashBank?.size, 256 * 1024);
+  assert.equal(fresh.swdTargetSel, 1);
+  assert.deepEqual(fresh.cores, [[0, 'User core']]);
+
+  for (const rows of [
+    [{ ...row, banks: [{ ...updated, name: 'New.FLM' }, other] }],
+    [{ ...row, banks: [{ ...updated, boards: other.boards }] }],
+    [{ ...row, banks: [{ ...updated, securityStates: ['secure'] }] }],
+    [],
+  ]) {
+    select();
+    assert.equal(refreshCortexTransport(id, rows), true);
+    assert.equal(supportedTarget(id), undefined);
+    assert.equal(targetProfile(id).cortexEngine, undefined);
+  }
+  const next = registerImportedCortexTarget(BUILTIN_CORTEX, { ...raw, board, banks: [{ ...updated, name: 'New.FLM' }] }, 'disabled');
+  assert.notEqual(next.id, id);
+  assert.equal(targetProfile(next.id).cortexEngine?.flashBank?.name, 'New.FLM');
+});
+
+test('saved automatic routing requires re-selection when a bank is added or removed', () => {
+  const bank = { name: 'First', start: 0, size: 256, default: true, autoSelect: true, securityStates: ['disabled'] };
+  const device: CortexCatalogDevice = {
+    vendor: 'Example', family: 'Demo', name: 'AUTO_REFRESH', core: 'M4', processor: null, ap: 0,
+    jtagDebug: true, hasScript: false, hasDfpFlash: false, banks: [bank, { ...bank, name: 'Second', start: 0x1000 }],
+    coreProfile: { name: 'M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'no',
+      dsp: 'no', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24 },
+  };
+  for (const banks of [[bank], [...device.banks, { ...bank, name: 'Extra', start: 0x2000 }]]) {
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', {autoFlash: true});
+    assert.equal(refreshCortexTransport(id, [{ ...device, banks }]), true);
+    assert.equal(importedCortexTarget(id), undefined);
+  }
 });
 
 test('stale imported targets are pruned when a DFP pack is removed', () => {

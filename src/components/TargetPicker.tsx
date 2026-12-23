@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Cpu, Search, SlidersHorizontal, X } from 'lucide-react';
 import { supportedTarget } from '../engine/platform';
 import { bundledCortexTargets, type CortexCatalogDevice } from '../engine/cortexEngine';
-import { BUILTIN_CORTEX, buildImportedCores, importedCortexTarget, registerImportedCortexTarget } from '../engine/cortexPackRegistry';
+import { BUILTIN_CORTEX, buildImportedCores, importedCortexTarget, refreshCortexTransport, registerImportedCortexTarget } from '../engine/cortexPackRegistry';
 import { pickerDirectory, resolvePickerDevice } from '../engine/pickerDirectory';
 import { pickerKey, type PickerTarget } from '../engine/targetPickerCatalog';
 import type { CatalogTarget } from '../engine/chipDatabase';
@@ -140,15 +140,17 @@ export function TargetSelectorDialog({
     let active = true;
     void bundledCortexTargets().then(devices => {
       if (!active) return;
+      const sameSelection = pending && imported?.packId === BUILTIN_CORTEX && pickerKey(imported.device) === resolveId;
+      if (sameSelection) refreshCortexTransport(imported.id, devices);
       const device = resolvePickerDevice(devices, activeVendor, resolveId);
       if (!device) throw Error(en ? 'Device missing from the installed catalog' : '当前器件目录中找不到该型号');
       if (device.board) setBoardDetails(device);
       if (!pending) return;
       setRequested(undefined);
-      if (imported?.packId === BUILTIN_CORTEX && pickerKey(imported.device) === resolveId &&
-          device.coreProfile.trustZone !== 'optional' && device.banks.length === 1 && device.banks[0]?.autoSelect !== false) {
-        onSelect(imported.id);
-      } else if (device.coreProfile.trustZone === 'optional' || device.banks.length !== 1 ||
+      const restored = sameSelection && importedCortexTarget(imported.id);
+      if (restored && device.coreProfile.trustZone !== 'optional' && device.banks.length === 1 && device.banks[0]?.autoSelect !== false) {
+        onSelect(restored.id);
+      } else if ((sameSelection && !restored) || device.coreProfile.trustZone === 'optional' || device.banks.length !== 1 ||
           (!device.board && device.banks[0]?.autoSelect === false)) {
         setConfigure(device);
         setShowPacks(true);

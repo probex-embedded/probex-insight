@@ -15,6 +15,8 @@
 
 3. 使用递增的正式版标签，从 `v0.3.0` 开始，例如下一次补丁发布使用 `v0.3.1`。工作流从标签读取版本号，构建时写入桌面配置，开启更新包签名。各平台完成上传后，发布任务检查安装包、签名中的版本和密钥 ID，生成一份清单，再公开草稿。缺少签名配置或产物时发布会失败。
 
+> 注：仓库内的 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 保留基础版本号（如 `0.3.0`），仅在正式标签发布时由 `scripts/desktop-release.mjs configure` 覆写 `tauri.conf.json`，因此本地源码构建的“关于”对话框可能显示基础版本号。另外，手动触发的工作流 Artifact 上传列表不包含 `.rpm`，正式标签 Release 会同时构建并上传 `.deb`、`.AppImage` 与 `.rpm`。
+
 ## 验收
 
 首次手动安装带公钥的版本。发布更高版本后，检查顶栏提示和“关于”中的下载按钮。Windows 使用原安装格式 MSI 或 NSIS，macOS 的 Intel 和 Apple Silicon 使用同一个 Universal 应用归档，Linux 按 AppImage、deb 或 rpm 匹配。Linux 系统包可能要求管理员授权。

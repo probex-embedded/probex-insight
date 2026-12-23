@@ -6,6 +6,10 @@ coverage/
 *.log
 .env*
 
+# Local hardware HIL artifacts (Flash backups/readback dumps)
+/readback*.bin
+/flash-before*.bin
+
 /src-tauri/target/
 /src-tauri/gen/schemas/
 

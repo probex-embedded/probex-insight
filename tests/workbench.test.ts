@@ -1649,6 +1649,28 @@ test('MCP checks endpoint permissions and consumes a stopped state only once', a
     assert.equal(useDebugStore.getState().focusAddress, 0x10104);
     await assert.rejects(performMcp(fresh, active));
     assert.equal(executions, 1);
+    // Optional stopId & purpose work seamlessly for read/step/control, and static source works without a halted probe.
+    const noStopStep = await performMcp({ id: 'opt-step', peer: '127.0.0.1', lan: false, name: 'insight_step', args: { mode: 'inst' } }, active);
+    assert.ok('stepCompleted' in noStopStep && noStopStep.stepCompleted);
+    assert.equal(executions, 2);
+    let haltedCalled = 0;
+    (telemetryBus.probexClient as unknown as { halt: (x: boolean) => Promise<{ pc: number }> }).halt = async () => {
+      haltedCalled++;
+      return { pc: 0x10104 };
+    };
+    const origTryOb = telemetryBus.probexClient!.tryObCapture;
+    telemetryBus.probexClient!.tryObCapture = async (action: string) => {
+      if (action === 'halt') {
+        haltedCalled++;
+        const registers = Array(42).fill(0);
+        registers[32] = 0x10104;
+        return { registers, continuable: true, session_id: 20, revision } as never;
+      }
+      return origTryOb(action as never);
+    };
+    const ctrlRes = await performMcp({ id: 'ctrl-halt', peer: '127.0.0.1', lan: false, name: 'insight_control', args: { action: 'halt' } }, active);
+    assert.ok('action' in ctrlRes && ctrlRes.action === 'halt');
+    assert.equal(haltedCalled, 1);
     await assert.rejects(performMcp({...request,name:'insight_session'}, () => false));
   } finally {
     cancelTaskRefresh();
@@ -1765,6 +1787,45 @@ test('Trace comparison suppresses missing tasks on incomplete walks and ignores 
   assert.deepEqual(delta.registers,[{name:'x2',before:'0x100',after:'0x080'}]);
 });
 
+test('offline MCP queries resolve ELF targets without borrowing the previous PC', async () => {
+  const { performMcp } = await import('../src/controllers/mcpActions');
+  const { useDebugStore } = await import('../src/stores');
+  const debug = useDebugStore.getState();
+  const fw = useFirmwareStore.getState();
+  const client = telemetryBus.probexClient;
+  try {
+    telemetryBus.probexClient = null;
+    useDebugStore.setState({ snapshot: { ...debug.snapshot, pc: 0x12345678 } });
+    useFirmwareStore.setState({
+      elf: { ...emptyElf, nativeImageId: 1, symbols: [
+        { name: 'entry', index: 1, sectionName: '.text', sectionIndex: 1, type: 'FUNC',
+          value: 0x20, size: 4, bind: 'GLOBAL' },
+      ] },
+      localSourceFiles: [], diskElfPending: false, importFailed: false, isParsingElf: false,
+    });
+    const base = { id: 'offline', peer: 'localhost', lan: false };
+    const inspect = (target: string) => performMcp({
+      ...base, name: 'insight_inspect', args: { target, format: 'resolve' },
+    }, () => true);
+    for (const target of ['entry', '0x20']) {
+      const result = await inspect(target);
+      assert.ok('address' in result && result.address === '0x00000020');
+      assert.ok('pc' in result && result.pc === null);
+    }
+    await assert.rejects(inspect('pc'), /No current PC/);
+    const source = (target?: string) => performMcp({
+      ...base, name: 'insight_source', args: { target },
+    }, () => true);
+    assert.ok('items' in await source('files'));
+    await assert.rejects(source('pc'), /No current PC/);
+    await assert.rejects(source(), /No current PC/);
+  } finally {
+    telemetryBus.probexClient = client;
+    useDebugStore.setState(debug, true);
+    useFirmwareStore.setState(fw, true);
+  }
+});
+
 test('MCP source queries page mounted files, distinguish ambiguous basenames and resolve calls', async () => {
   const { sourceQuery, symbolAddress, codeAround } = await import('../src/engine/mcpQueries');
   const file: SourceFile = {
@@ -1798,7 +1859,8 @@ test('MCP inspected RAM uses the selected hart and never reads cacheable data by
   assert.equal(ram(0x80003,2,0).bus,0x1040000);
   assert.equal(ram(0x1080000,4).method,'Progbuf');
   assert.throws(()=>ram(0xbffff,2));
-  assert.throws(()=>ram(0x80000,257));
+  assert.equal(ram(0x80000,4096).length,4096);
+  assert.throws(()=>ram(0x80000,4097));
   assert.throws(()=>ramReadPlan(emptyElf,'hpm6750',1,0x1080000,4,{sba:true,progbuf:false}));
   const elf: ParsedElfImage = {...emptyElf, noncacheable:[[0x1080000,0x1080010]],
     dwarfVariables:[{name:'state',scope:'global',byteSize:8,typeName:'State',address:0x1080000}],

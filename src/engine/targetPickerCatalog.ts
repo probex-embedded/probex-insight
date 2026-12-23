@@ -3,6 +3,7 @@ import { wchCatalog, type WchEntry } from './wch';
 import type { CatalogTarget } from './chipDatabase';
 import type { CortexCatalogDevice } from './cortexEngine';
 import { supportedTargets } from './platform';
+import { boardScopedBanks } from './cortexPackRegistry';
 
 type Preview = Pick<CortexCatalogDevice, 'vendor' | 'family' | 'name' | 'core' | 'processor' | 'ap' | 'jtagDebug' | 'board'>;
 type IndexGroup = Omit<Preview, 'name' | 'board'> & {
@@ -50,9 +51,7 @@ export function pickerCatalog(devices: CortexCatalogDevice[]) {
     // Automatic programming resolves the full device in Rust. Do not offer it
     // if it could route to a region excluded by this board.
     for (const variant of bindings.values()) {
-      if (device.banks.some(b => b.autoSelect && !variant.banks.includes(b))) {
-        variant.banks = variant.banks.map(b => ({ ...b, autoSelect: false }));
-      }
+      variant.banks = boardScopedBanks(device, variant.banks);
       // A board part can list several synonymous catalog profiles. Collapse
       // only the same part, core, AP and Flash configuration.
       const key = JSON.stringify([d.vendor, variant.board!.name, variant.board!.part,

@@ -598,14 +598,21 @@ export async function importProfile(file: File): Promise<void> {
   if (hasFlashRun(telemetryBus.probexClient)) return useUiStore.getState().setErrorBanner('Halt before importing breakpoints');
   try {
     const parsed = parseProjectWorkspaceJson(await file.text());
-    if (parsed.architecture !== 'RISCV_RV32') throw Error('当前版本仅支持 HPMicro RV32 工作区');
     const fw = useFirmwareStore.getState();
     const sess = useSessionStore.getState();
     const dbg = useDebugStore.getState();
     const ui = useUiStore.getState();
 
+    if (parsed.architecture !== 'RISCV_RV32' && parsed.architecture !== 'ARM_CORTEX_M') {
+      throw Error('当前版本不支持此工程文件的架构');
+    }
+    if (fw.elf.fileSize > 0 && fw.elf.header.architecture !== parsed.architecture) {
+      throw Error('工程文件架构与当前已加载 ELF 不一致');
+    }
     if (typeof parsed.selectedChipId === 'string' && parsed.selectedChipId) {
-      if (!supportedTarget(parsed.selectedChipId)) throw Error('工作区目标不在当前支持列表中');
+      const target = supportedTarget(parsed.selectedChipId);
+      if (!target) throw Error('工作区目标不在当前支持列表中');
+      if (target.arch !== parsed.architecture) throw Error('工程文件目标架构与文件声明不一致');
       if (sess.probexSession?.activeTransport && parsed.selectedChipId !== sess.selectedChipId)
         throw Error('请先断开当前设备再导入其他目标的工作区');
       sess.setSelectedChipId(parsed.selectedChipId);

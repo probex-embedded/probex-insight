@@ -483,6 +483,31 @@ impl Local {
     }
 }
 
+// DWARF 2-4 compilers may encode member offsets as a DW_OP_plus_uconst
+// expression instead of a constant. Accept constants and expressions that
+// reduce to a single non-negative byte offset; reject dynamic addresses.
+fn member_offset_value<R: g::Reader>(
+    value: g::AttributeValue<R>,
+    encoding: g::Encoding,
+) -> Option<u64> {
+    use g::AttributeValue as A;
+    if let Some(offset) = value.udata_value() {
+        return Some(offset);
+    }
+    let A::Exprloc(expr) = value else {
+        return None;
+    };
+    let mut ops = expr.operations(encoding);
+    let offset = match ops.next().ok()? {
+        None => 0,
+        Some(g::Operation::PlusConstant { value }) => value,
+        Some(g::Operation::UnsignedConstant { value }) => value,
+        Some(g::Operation::SignedConstant { value }) => u64::try_from(value).ok()?,
+        Some(_) => return None,
+    };
+    ops.next().ok()?.is_none().then_some(offset)
+}
+
 #[allow(non_upper_case_globals)]
 fn collect_types(
     dwarf: &g::Dwarf<R>,
@@ -602,17 +627,17 @@ fn collect_types(
         match tag {
             DW_TAG_member => {
                 if let (Some(parent), Some(t)) = (parent, ty) {
+                    let offset = e
+                        .attr_value(DW_AT_data_member_location)?
+                        .and_then(|v| member_offset_value(v, unit.encoding()));
                     // Byte-addressed fields only. A bit field cannot be written as its storage unit.
                     if e.attr(DW_AT_bit_size)?.is_some()
-                        || (parent.tag != DW_TAG_union_type
-                            && num(DW_AT_data_member_location).is_none())
+                        || (parent.tag != DW_TAG_union_type && offset.is_none())
                     {
                         parents.push((key, scope, cfa_base));
                         continue;
                     }
-                    parent
-                        .fields
-                        .push((name, num(DW_AT_data_member_location).unwrap_or(0), t))
+                    parent.fields.push((name, offset.unwrap_or(0), t))
                 }
             }
             DW_TAG_subrange_type => {
@@ -2224,6 +2249,31 @@ mod tests {
                 vector["expectedSp"].as_u64().unwrap() as u32
             );
         }
+    }
+
+    #[test]
+    fn member_offsets_accept_constants_and_simple_location_expressions() {
+        let encoding = g::Encoding {
+            address_size: 4,
+            format: g::Format::Dwarf32,
+            version: 2,
+        };
+        let expr = |bytes: &'static [u8]| -> g::AttributeValue<R<'static>> {
+            g::AttributeValue::Exprloc(g::Expression(g::EndianSlice::new(bytes, LittleEndian)))
+        };
+        let udata: g::AttributeValue<R<'static>> = g::AttributeValue::Udata(8);
+        assert_eq!(member_offset_value(udata, encoding), Some(8));
+        // DW_OP_plus_uconst 4 (DWARF 2 GCC member offset)
+        assert_eq!(member_offset_value(expr(&[0x23, 4]), encoding), Some(4));
+        // DW_OP_constu 12 + DW_OP_plus_uconst 4
+        assert_eq!(
+            member_offset_value(expr(&[0x10, 12, 0x23, 4]), encoding),
+            None
+        );
+        assert_eq!(member_offset_value(expr(&[0x10, 12]), encoding), Some(12));
+        // Empty expression is a zero offset; dynamic expressions are rejected.
+        assert_eq!(member_offset_value(expr(&[]), encoding), Some(0));
+        assert_eq!(member_offset_value(expr(&[0x22]), encoding), None);
     }
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { create } from 'zustand';
-import { computeDownloadPlan, useFirmwareStore, useSessionStore, useDebugStore } from '../stores';
+import { computeDownloadPlan, useFirmwareStore, useSessionStore } from '../stores';
 import { telemetryBus } from '../services/telemetryBus';
 import { workspaceKey } from '../engine/workspaceCache';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
@@ -70,16 +70,18 @@ export async function restoreRam(
   stopId: string,
   image: string | undefined,
   active: () => boolean,
+  allowCurrent = false,
 ) {
   const client = telemetryBus.probexClient;
-  const item = useRamImages.getState().images.find((i) => i.target === target && i.image === image);
-  if (!item || !client)
-    throw Error('Select an approved RAM fingerprint from insight_capabilities');
-  const [session, hart, revision] = stopId.split('/').map(Number);
+  const pinned = useRamImages.getState().images.find((i) => i.target === target && i.image === image);
   const current = useFirmwareStore.getState().elf;
+  const currentFp = fingerprint(current);
+  const useCurrent = !pinned && allowCurrent && (!image || image === currentFp);
+  if ((!pinned && !useCurrent) || !client)
+    throw Error('Select an approved RAM fingerprint from insight_capabilities or open a RAM ELF');
+  const [session, hart, revision] = stopId.split('/').map(Number);
   const check = async () => {
     const state = await client.engineState();
-    const dbg = useDebugStore.getState();
     if (
       !active() ||
       telemetryBus.probexClient !== client ||
@@ -92,29 +94,31 @@ export async function restoreRam(
       state.temporary ||
       state.programming ||
       telemetryBus.controlPending ||
-      client.hasRvTriggers() ||
-      dbg.breakpoints.some((b) => b.enabled) ||
-      dbg.watchpoints.some((w) => w.enabled) ||
       !deviceCapabilities(target, client.getSession(), hart).canLoadRam
     )
-      throw Error('RAM restore needs an unchanged idle halt with no active points');
+      throw Error('RAM restore needs an idle halted target');
   };
   await check();
-  const key = await workspaceKey(item.name, item.bytes);
-  if (key.split('.').pop() !== image || current !== useFirmwareStore.getState().elf)
-    throw Error('Image changed');
-  if (current.workspaceKey !== key) {
-    await loadElfFile(new File([item.bytes], item.name), key, true, check);
+  if (pinned) {
+    const key = await workspaceKey(pinned.name, pinned.bytes);
+    if (key.split('.').pop() !== image || current !== useFirmwareStore.getState().elf)
+      throw Error('Image changed');
+    if (current.workspaceKey !== key) {
+      await loadElfFile(new File([pinned.bytes], pinned.name), key, true, check);
+    }
+    await check();
+    const fw = checkedRam(target);
+    if (fw.elf.workspaceKey !== key) throw Error('Image switch failed');
+    useFirmwareStore.setState({
+      localSourceFiles: pinned.sources,
+      pathRules: pinned.rules,
+      selectedSourcePath: null,
+      openSourcePaths: [],
+    });
+  } else {
+    checkedRam(target);
   }
-  await check();
-  const fw = checkedRam(target);
-  if (fw.elf.workspaceKey !== key) throw Error('Image switch failed');
-  useFirmwareStore.setState({
-    localSourceFiles: item.sources,
-    pathRules: item.rules,
-    selectedSourcePath: null,
-    openSourcePaths: [],
-  });
+  const fw = useFirmwareStore.getState();
   const result = await programCurrentElf(true, !targetProfile(target).cortexEngine, false, true);
   if (
     !active() ||
@@ -122,7 +126,7 @@ export async function restoreRam(
     fw.elf !== useFirmwareStore.getState().elf ||
     client !== telemetryBus.probexClient
   )
-    throw Error('RAM restore unconfirmed. Check Desktop before continuing');
+    throw Error('RAM restore could not be confirmed; call insight_session to inspect state');
   return {
     bytes: result.totalBytes, verified: true, crc32: result.crc32,
     ...('started' in result && result.started === false ? { started: false as const } : {}),

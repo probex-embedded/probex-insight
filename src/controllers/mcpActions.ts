@@ -15,11 +15,15 @@ import { dockController } from '../workbench/dockController';
 import type { PanelId } from '../workbench/panelRegistry';
 import type { ObStepCapture } from '../engine/probexClient';
 import {
+  clearTemporaryBreakpoints,
   controlStep,
   hardwareGoalAvailable,
   inspectStoppedTasks,
   isHardwareProbeAttached,
+  restoreHardwareDebugResources,
+  resumeHardware,
   runHardwareGoal,
+  syncHardwareSnapshotOnHalt,
 } from './debugExecutionController';
 import { Command, useMcp, text, hex } from './mcpState';
 
@@ -90,9 +94,13 @@ export async function performMcp(command: Command, enabled: () => boolean) {
   // Resolve argument setup and the first call using the same Rust plan as sourceInto.
   // Read the authoritative stop after this asynchronous lookup, before dispatch.
   const planPc = useDebugStore.getState().snapshot.pc;
+  const effectiveStrategy =
+    name === 'insight_until'
+      ? (args.strategy ?? (useMcp.getState().hardware ? 'auto' : 'step'))
+      : undefined;
   const plan =
     name === 'insight_until' &&
-    args.strategy === 'auto' &&
+    effectiveStrategy === 'auto' &&
     args.kind === 'function' &&
     command.index === 1 &&
     fw.elf.nativeImageId &&
@@ -106,11 +114,14 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     name === 'insight_fault' ||
     name === 'insight_diagnose';
   const query = name === 'insight_source' || name === 'insight_evaluate' || name === 'insight_inspect';
+  const staticQuery =
+    name === 'insight_source' || (name === 'insight_inspect' && args.format !== 'memory');
   const restore = name === 'insight_restart' || name === 'insight_download';
   const info = name === 'insight_session' || name === 'insight_capabilities';
-  const before = await session(info || restore || query || inspection || name === 'insight_compare');
+  const before = await session(info || restore || query || inspection || name === 'insight_compare' || name === 'insight_control');
   if (!enabled()) throw Error(text('服务已关闭', 'Service stopped'));
   const auth = useMcp.getState();
+  const canControl = command.lan ? auth.lanControl : auth.control;
   const ramAllowed = !!(auth.control && auth.ram && !command.lan);
   const cortexRamLoadOnly = !!targetProfile(before.target).cortexEngine;
   if (info) {
@@ -131,16 +142,77 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       permissions: {
         ram: ramAllowed,
         ramRestart: ramAllowed && !cortexRamLoadOnly,
-        step: command.lan ? auth.lanControl : auth.control,
-        hardware: auth.hardware && (command.lan ? auth.lanControl : auth.control),
+        step: canControl,
+        control: canControl,
+        hardware: auth.hardware && canControl,
       },
       summary: [before.target, before.status, before.pc].filter(Boolean).join(' · '),
     };
   }
+  if (name === 'insight_control') {
+    if (!canControl) throw Error(text('当前为只读模式，请在 MCP 设置中切换为完整调试', 'Control disabled in read-only mode'));
+    const client = telemetryBus.probexClient;
+    const transport = client?.getSession()?.activeTransport;
+    if (!client || !transport || !isHardwareProbeAttached())
+      throw Error(text('请先连接并附着实体 ProbeX', 'An attached ProbeX probe is required'));
+    const action = args.action;
+    if (!action || !['halt', 'resume', 'reset'].includes(action)) throw Error('Invalid control action');
+    const sessStore = useSessionStore.getState();
+    if (sessStore.isFlashing || fw.offlineCrashDump)
+      throw Error(text('当前会话正忙，无法执行运行控制', 'Target busy'));
+    const dbg = useDebugStore.getState();
+    const epoch = ++telemetryBus.controlEpoch;
+    telemetryBus.controlPending++;
+    const current = () => client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch;
+    try {
+      if (client.getSession()?.streaming) await client.stopPeriodicSampling();
+      if (action === 'halt') {
+        const capture = !sessStore.gdbServerStatus.running ? await client.tryObCapture('halt') : undefined;
+        const res = capture ? { pc: capture.registers[32] } : await client.halt(false);
+        if (current()) {
+          dbg.setStatus('halted');
+          clearTemporaryBreakpoints();
+          await syncHardwareSnapshotOnHalt(client, res.pc, capture ?? undefined);
+          reveal('code-disasm');
+        }
+      } else if (action === 'resume') {
+        await resumeHardware(client, current);
+        if (current()) dbg.setStatus('running');
+      } else {
+        const capture = !sessStore.gdbServerStatus.running ? await client.tryObCapture('reset') : undefined;
+        const arm = transport.arch === 'ARM_CORTEX_M';
+        if (arm) await client.clearCortexDebugPoints();
+        const res = capture ? { pc: capture.registers[32] } : await client.resetHalt();
+        if (current()) {
+          dbg.setStatus('halted');
+          clearTemporaryBreakpoints();
+          if (arm) await restoreHardwareDebugResources(client);
+          await syncHardwareSnapshotOnHalt(client, res.pc, capture ?? undefined, 'reset');
+          reveal('code-disasm');
+        }
+      }
+    } finally {
+      telemetryBus.controlPending--;
+    }
+    const after = await session(true);
+    const label =
+      action === 'halt'
+        ? text('已暂停', 'Halted')
+        : action === 'resume'
+          ? text('已继续运行', 'Resumed')
+          : text('已复位并暂停', 'Reset & halted');
+    return {
+      ...after,
+      action,
+      summary: [label, after.pc].filter(Boolean).join(' · '),
+    };
+  }
+  if (staticQuery) return queryStop(name, args, before, session, enabled);
   if (!before.stopId)
     throw Error(text('需要已连接且暂停的空闲调试会话', 'An attached, idle, halted target is required'));
+  const staleStop = args.stopId !== undefined && args.stopId !== before.stopId;
   if (restore) {
-    if (!ramAllowed || before.stopId !== args.stopId)
+    if (!ramAllowed || staleStop)
       throw Error('Local RAM permission and current stop required');
     if (name === 'insight_restart' && cortexRamLoadOnly)
       throw Error('Cortex-M RAM restart is unavailable without a verified startup context; insight_download loads without running');
@@ -149,6 +221,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       before.stopId,
       name === 'insight_download' ? args.image : fingerprint(fw.elf),
       enabled,
+      name === 'insight_restart',
     );
     clearTraces();
     clearQueryPreview();
@@ -171,7 +244,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     };
   }
   if (name === 'insight_compare' && args.fromEvidence && args.toEvidence) {
-    if (command.lan || before.stopId !== args.stopId || before.hart === undefined)
+    if (command.lan || staleStop || before.hart === undefined)
       throw Error('Local current stop required for historical evidence');
     return { ...before, ...compareEvidence(args.fromEvidence, args.toEvidence, before.target, before.hart) };
   }
@@ -189,7 +262,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       name,
       name === 'insight_health_monitor' ? { ...args, kind: 'exception' } : args,
       (command.lan ? 'lan/' : 'local/') + command.peer,
-      state.hardware && (command.lan ? state.lanControl : state.control),
+      state.hardware && canControl,
       before,
       session,
       enabled,
@@ -202,7 +275,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
   if (inspection) {
     const { snapshot, hardwareCallStack } = useDebugStore.getState();
     const client = telemetryBus.probexClient;
-    if (args.stopId !== before.stopId || fw.diskElfPending || fw.importFailed || !fw.elf.nativeImageId)
+    if (staleStop || fw.diskElfPending || fw.importFailed || !fw.elf.nativeImageId)
       throw Error(text('需要当前 ELF 和停机标识', 'Current ELF and stopId required'));
     const walk = await inspectStoppedTasks();
     const after = await session(true);
@@ -212,10 +285,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       before.stopId !== after.stopId ||
       before.target !== after.target ||
       client !== telemetryBus.probexClient ||
-      fw.elf !== useFirmwareStore.getState().elf ||
-      snapshot !== dbg.snapshot ||
-      useFirmwareStore.getState().diskElfPending ||
-      useFirmwareStore.getState().importFailed
+      fw.elf !== useFirmwareStore.getState().elf
     )
       throw Error(text('现场已变化，诊断结果已丢弃', 'Stop changed during inspection'));
     const facts = inspectStop(fw.elf, snapshot, hardwareCallStack, dbg.hardwareRtosSnapshot, walk ?? {});
@@ -299,10 +369,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
   }
   const mode = name === 'insight_until' ? (args.kind === 'function' ? 'sourceInto' : 'over') : args.mode;
   if ((name === 'insight_step' || name === 'insight_until') && mode) {
-    if (
-      !(command.lan ? useMcp.getState().lanControl : useMcp.getState().control) ||
-      args.stopId !== before.stopId
-    )
+    if (!canControl || staleStop)
       throw Error(text('单步未授权或停机状态已变化', 'Step not authorized or stale stop'));
     if (fw.elf !== useFirmwareStore.getState().elf) throw Error(text('固件已切换', 'ELF changed'));
     if (mode !== 'inst' && (!fw.elf.nativeImageId || fw.diskElfPending || fw.importFailed))
@@ -326,10 +393,9 @@ export async function performMcp(command: Command, enabled: () => boolean) {
       throw Error(text('目标不唯一、未映射或变量不可用', 'Ambiguous, unmapped or unavailable goal'));
     if (destination?.has(prev.pc))
       return { ...before, already: true, summary: text('已在目标位置 ', 'Already at target ') + before.pc };
-    const auto = args.strategy === 'auto';
-    if ((auto || args.strategy === 'hardware') && (!useMcp.getState().hardware || !goal))
+    const auto = effectiveStrategy === 'auto';
+    if ((auto || effectiveStrategy === 'hardware') && (!useMcp.getState().hardware || !goal))
       throw Error('Hardware run not authorized');
-    if (args.strategy === 'hardware' && args.maxSteps !== 1) throw Error('Only one hardware run allowed');
     const method =
       auto && goal && command.index === 1
         ? selectGoalMethod(
@@ -342,7 +408,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
             regionsFor(before.target),
             plan?.call?.[0],
           )
-        : args.strategy === 'hardware'
+        : effectiveStrategy === 'hardware'
           ? initial
             ? 'watchpoint'
             : 'breakpoint'
@@ -415,8 +481,8 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     )
       throw Error(
         text(
-          '未确认新的停机快照，请检查目标，不要重试',
-          'Unconfirmed stop. Inspect target before continuing. Do not retry.',
+          '未确认新的停机快照，请调用 insight_session 检查目标状态',
+          'Unconfirmed stop; call insight_session to check current target state.',
         ),
       );
     if (enabled()) {

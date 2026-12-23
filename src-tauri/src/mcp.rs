@@ -7,7 +7,7 @@ use hyper::{
 };
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr};
-use std::{collections::HashMap, time::Instant};
+use std::time::Instant;
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
@@ -19,8 +19,7 @@ use tokio::{net::TcpListener, sync::oneshot};
 use uuid::Uuid;
 
 const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
-// Localhost-only endpoint limits. A claimed workbench command keeps its pending
-// slot until mcp_finish arrives, so timing out never allows overlapping runs.
+const DEFAULT_PORT: u16 = 17419;
 const MAX_CLIENTS: usize = 32;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,6 +29,7 @@ struct Pending {
     id: String,
     answer: oneshot::Sender<Value>,
     claimed: bool,
+    deadline: Instant,
 }
 struct PendingGuard<'a> {
     endpoint: &'a Endpoint,
@@ -37,15 +37,15 @@ struct PendingGuard<'a> {
 }
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        // A dropped or timed-out request only frees an unclaimed slot. Once the
-        // workbench claimed it, mcp_finish owns cleanup of the pending entry.
+        // Free an unclaimed slot immediately on drop; claimed slots stay owned
+        // by mcp_finish until completion or until their hard deadline elapses.
         self.endpoint.abandon_operation(&self.id);
     }
 }
 struct Endpoint {
-    authority: String,
-    bearer: String,
-    catalog: Vec<Value>,
+    port: u16,
+    bearer: Option<String>,
+    catalog: std::sync::RwLock<Vec<Value>>,
     events: Channel<Value>,
     pending: Arc<Mutex<Option<Pending>>>,
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -57,25 +57,57 @@ struct Stats {
     requests: u64,
     denied: u64,
     peer: Option<IpAddr>,
-    // Keyed by presented credential, never by peer: every localhost process
-    // shares 127.0.0.1, so peer-scoped backoff lets one process lock out a
-    // legitimate client that sent no bad requests. Distinct guesses at a
-    // 122-bit bearer token are infeasible to spray.
-    #[serde(skip)]
-    failures: HashMap<u64, (u8, Instant)>,
 }
 
-fn credential_key(req: &Request<impl Sized>) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for value in req.headers().get_all("authorization").iter() {
-        for &byte in value.as_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+fn is_loopback_host(host: &str, expected_port: u16) -> bool {
+    let trimmed = host.trim();
+    let (name, port) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !addr.eq_ignore_ascii_case("::1") {
+            return false;
         }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        ("[::1]", port)
+    } else if let Some((addr, port_str)) = trimmed.rsplit_once(':') {
+        (addr, port_str.parse::<u16>().ok())
+    } else {
+        (trimmed, None)
+    };
+    let port_ok = port.is_none_or(|p| p == expected_port);
+    port_ok && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost") || name == "[::1]")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| {
+            trimmed
+                .get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("http://"))
+                .map(|_| &trimmed[7..])
+        })
+        .or_else(|| {
+            trimmed
+                .get(..8)
+                .filter(|p| p.eq_ignore_ascii_case("https://"))
+                .map(|_| &trimmed[8..])
+        });
+    let Some(authority) = rest else {
+        return false;
+    };
+    if authority.contains(['/', '?', '#', '@']) {
+        return false;
     }
-    hash
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map(|(addr, _)| addr)
+    } else {
+        Some(authority.split(':').next().unwrap_or(authority))
+    };
+    host.is_some_and(|h| h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost") || h == "::1")
 }
 
 fn serialize_response(id: &Value, response: Value, limit: usize) -> String {
@@ -109,31 +141,43 @@ impl Bridge {
 
 fn tools(control: bool) -> Vec<Value> {
     let mut result = vec![];
-    let mut add = |name: &str, description: &str, field: &str, choices: &[&str]| {
-        let mut props = json!({"purpose":{"type":"string","minLength":1,"maxLength":120,
-            "description":"Short user-facing diagnostic goal, in the user's language."}});
-        let mut required = vec!["purpose"];
+    let mut add = |name: &str,
+                   description: &str,
+                   field: &str,
+                   choices: &[&str],
+                   required_field: bool| {
+        let mut props = json!({"purpose":{"type":"string","maxLength":240,
+            "description":"Optional short user-facing goal shown in the workbench activity bar."}});
+        let mut required: Vec<&str> = vec![];
         if !field.is_empty() {
             props[field] = if choices.is_empty() {
-                json!({"type":"string","minLength":1,"maxLength":120})
+                json!({"type":"string","minLength":1,"maxLength":240})
             } else {
                 json!({"type":"string","enum":choices})
             };
-            required.push(field);
+            if required_field {
+                required.push(field);
+            }
         }
         if name == "insight_step" {
-            props["stopId"] = json!({"type":"string","minLength":1,"maxLength":120,"description":"Current stopId from insight_session or insight_snapshot"});
-            required.push("stopId");
+            props["stopId"] = json!({"type":"string","minLength":1,"maxLength":120,"description":"Optional optimistic-lock stopId from insight_session; defaults to the current halted stop."});
         }
         result.push(json!({"name":name,"description":description,
             "inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":required}}));
     };
-    add("insight_capabilities","Inspect actual transport, target, available actions and locally approved RAM image fingerprints.","",&[]);
     add(
-        "insight_session",
-        "Check the visible workspace, target, attachment and ELF before debugging.",
+        "insight_capabilities",
+        "Inspect actual transport, target, available actions and RAM image fingerprints.",
         "",
         &[],
+        false,
+    );
+    add(
+        "insight_session",
+        "Check the visible workspace, target, attachment, ELF and current stop state.",
+        "",
+        &[],
+        false,
     );
     add(
         "insight_show",
@@ -147,56 +191,69 @@ fn tools(control: bool) -> Vec<Value> {
             "probe-bridge",
             "elf-inspector",
         ],
+        true,
     );
     add(
         "insight_snapshot",
         "Inspect the current halted Desktop snapshot and reveal its panel.",
         "view",
         &["registers", "stack", "locals"],
+        true,
     );
     add(
         "insight_symbol",
         "Navigate to a defined function in the current ELF without running code.",
         "symbol",
         &[],
+        true,
     );
     add(
         "insight_report",
-        "Record a concise client conclusion (max 1024 characters) with supporting observations in the Desktop timeline. Does not execute code.",
+        "Record a client conclusion (max 2048 characters) with supporting observations in the Desktop timeline. Does not execute code.",
         "finding",
         &[],
+        true,
     );
     for (name, description) in [
-        ("insight_rtos", "Read the stopped kernel, validated tasks, stack bounds and synchronization objects. Use the current session stopId."),
-        ("insight_fault", "Read RISC-V trap CSRs, faulting instruction, source and stopped call stack. A recorded CSR alone does not establish an active exception."),
-        ("insight_diagnose", "Inspect a single stop for stack range violations, thread list integrity and active exceptions. Inspect findings and limitations before concluding."),
+        ("insight_rtos", "Read the stopped kernel, validated tasks, stack bounds and synchronization objects."),
+        ("insight_fault", "Read trap/fault status registers, faulting instruction, source and stopped call stack."),
+        ("insight_diagnose", "Inspect the current stop for stack range violations, thread list integrity and active exceptions."),
     ] {
-        add(name, description, "stopId", &[]);
+        add(name, description, "stopId", &[], false);
     }
     if control {
         add(
+            "insight_control",
+            "Basic target execution control: halt, resume, or reset the attached target.",
+            "action",
+            &["halt", "resume", "reset"],
+            true,
+        );
+        add(
             "insight_step",
-            "Execute one step on the attached halted target. Returns caller, key registers and up to eight raw locals. Inspect before another action. Never retry on timeout.",
+            "Execute one step on the attached halted target. Returns caller, key registers and up to eight raw locals.",
             "mode",
-            &["inst","sourceInto","over","out"]);
+            &["inst","sourceInto","over","out"],
+            true,
+        );
         let step = result.last().unwrap()["inputSchema"]["properties"].clone();
         result.push(json!({
             "name":"insight_until",
-            "description":"Bounded source stepping. line: step over until file.c:line. function: step into until exact function entry. changed: compare a top-frame local by name after each source step over. Inspect reason; never retry blindly.",
+            "description":"Bounded execution to a line (file.c:line), function entry, or changed top-frame local. Defaults to maxSteps=16.",
             "inputSchema":{"type":"object","additionalProperties":false,
-                "required":["purpose","stopId","kind","target","maxSteps"],
+                "required":["kind","target"],
                 "properties":{"purpose":step["purpose"],"stopId":step["stopId"],
                     "kind":{"type":"string","enum":["line","function","changed"]},
-                    "target":{"type":"string","minLength":1,"maxLength":120},
-                    "maxSteps":{"type":"integer","minimum":1,"maximum":16}}}
+                    "target":{"type":"string","minLength":1,"maxLength":160},
+                    "maxSteps":{"type":"integer","minimum":1,"maximum":64}}}
         }));
         result.push(json!({
             "name":"insight_plan",
-            "description":"Execute 1-6 guarded steps. Supply a known destination PC per step. Inspect stops and reason before continuing. Never retry on timeout.",
-            "inputSchema":{"type":"object","additionalProperties":false,"required":["purpose","stopId","steps"],
+            "description":"Execute 1-6 sequential steps. Optionally supply expectedPc per step to pause early on divergence.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],
             "properties":{"purpose":step["purpose"],"stopId":step["stopId"],
             "steps":{"type":"array","minItems":1,"maxItems":6,"items":{
-                "type":"object","additionalProperties":false,"required":["purpose","mode","expectedPc"],
+                "type":"object","additionalProperties":false,"required":["mode"],
                 "properties":{"purpose":step["purpose"],"mode":step["mode"],
                 "expectedPc":{"type":"string","pattern":"^0x[0-9a-fA-F]{7}[02468aAcCeE]$"}}}}}}
         }));
@@ -210,7 +267,7 @@ fn authorized_tools(control: bool, hardware: bool) -> Vec<Value> {
         .iter_mut()
         .find(|t| t["name"] == "insight_report")
         .unwrap()["inputSchema"]["properties"];
-    report["finding"]["maxLength"] = json!(1024);
+    report["finding"]["maxLength"] = json!(2048);
     report["category"] = json!({"type":"string","enum":["observation","hypothesis","verification","limitation","conclusion"]});
     let common = &catalog
         .iter()
@@ -219,66 +276,65 @@ fn authorized_tools(control: bool, hardware: bool) -> Vec<Value> {
     let purpose = common["purpose"].clone();
     let stop = common["stopId"].clone();
     catalog.push(json!({
-        "name":"insight_compare", "description":"Compare current stop with a retained stopId. Use fromStopId=current to save a baseline. run_until retains both stops automatically. Missing data is not evidence of deletion.",
-        "inputSchema":{"type":"object","additionalProperties":false,"required":["purpose","stopId","fromStopId"],
-        "properties":{"purpose":purpose,"stopId":stop,"fromStopId":stop}}
+        "name":"insight_compare", "description":"Compare current stop with a retained stopId (fromStopId=current saves a baseline), or compare historical evidence IDs (fromEvidence & toEvidence).",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":[],
+        "properties":{"purpose":purpose,"stopId":stop,"fromStopId":stop,"fromEvidence":{"type":"string","maxLength":64},"toEvidence":{"type":"string","maxLength":64}}}
     }));
-    // Read-only tools share the stop contract, including on listeners without run access.
     catalog
         .iter_mut()
         .find(|t| t["name"] == "insight_snapshot")
         .unwrap()["inputSchema"]["properties"]["stopId"] = stop.clone();
     for (name,description) in [
-        ("insight_stack_usage","Per-task saved/live SP and stack bounds, sampled usage and fill estimates when available. Not peak guarantees."),
+        ("insight_stack_usage","Per-task saved/live SP and stack bounds, sampled usage and fill estimates when available."),
         ("insight_batch","Read kernel, exception, diagnostics and call chain together at one stop.")
     ] {
-        catalog.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"required":["purpose","stopId"],"properties":{"purpose":purpose,"stopId":stop}}}));
+        catalog.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"required":[],"properties":{"purpose":purpose,"stopId":stop}}}));
     }
     let limit = json!({"type":"integer","minimum":1,"maximum":512});
     let offset = json!({"type":"integer","minimum":0,"maximum":1000000});
     catalog.push(json!({
         "name":"insight_source",
-        "description":"Browse mounted source and ELF. target: files, symbols:substring, pc, function name, 0xPC or file:line. Page with offset and limit (1-512 lines, default 40). Returns line addresses, direct calls and inline context. mixed includes disassembly.",
-        "inputSchema":{"type":"object","additionalProperties":false,"required":["purpose","stopId","target"],
+        "description":"Browse mounted source and ELF. target: files, symbols:substring, pc, function name, 0xPC or file:line. Page with offset and limit (1-512 lines, default 40). mixed includes disassembly.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["target"],
         "properties":{"purpose":purpose,"stopId":stop,"target":stop,"offset":offset,"limit":limit,"format":{"type":"string","enum":["source","mixed"]}}}
     }));
     catalog.push(json!({
         "name":"insight_evaluate",
-        "description":"Evaluate 1-8 expressions at one stop. Globals, struct.field, array[i], top frame expressions and registers. Pass a thread ID from insight_rtos and zero-based frame to inspect saved locals. Use a struct name for its layout.",
-        "inputSchema":{"type":"object","additionalProperties":false,"required":["purpose","stopId","expressions"],
+        "description":"Evaluate 1-8 expressions at the current stop. Globals, struct.field, array[i], top frame expressions and registers. Pass thread ID and zero-based frame for saved locals, or a struct name for layout.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["expressions"],
         "properties":{"purpose":purpose,"stopId":stop,"thread":stop,"frame":{"type":"integer","minimum":0,"maximum":63},
         "expressions":{"type":"array","minItems":1,"maxItems":8,"items":stop}}}
     }));
     catalog.push(json!({
         "name":"insight_inspect",
-        "description":"Resolve 0xADDRESS, pc, ELF symbol or global field. format memory: halted RAM, hex, ASCII and typed LE data (length in bytes). code: ELF disassembly around address. resolve: owners, layout and source only.",
-        "inputSchema":{"type":"object","additionalProperties":false,"required":["purpose","stopId","target","format"],
+        "description":"Resolve 0xADDRESS, pc, ELF symbol or global field. format memory: halted RAM, hex, ASCII and typed LE data (1-4096 bytes). code: ELF disassembly around address. resolve: owners, layout and source.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["target","format"],
         "properties":{"purpose":purpose,"stopId":stop,"target":stop,"format":{"type":"string","enum":["memory","code","resolve"]},
-        "length":{"type":"integer","minimum":1,"maximum":256},"scalar":{"type":"string","enum":["u8","i8","u16","i16","u32","i32","f32","f64"]}}}
+        "length":{"type":"integer","minimum":1,"maximum":4096},"scalar":{"type":"string","enum":["u8","i8","u16","i16","u32","i32","f32","f64"]}}}
     }));
     if hardware && control {
-        catalog.push(json!({"name":"insight_health_monitor","description":"Monitor an exception entry function for one 1-90 second window. Set target to the exception function, counter to an aligned global RAM scalar. Compares halted samples and tick/task state. Sum runningMs across windows, exclude pauses. Reuse latest stopId only.","inputSchema":{"type":"object","additionalProperties":false,"required":["purpose","stopId","target","counter","timeoutMs"],"properties":{"purpose":purpose,"stopId":stop,"target":stop,"counter":stop,"timeoutMs":{"type":"integer","minimum":1000,"maximum":90000}}}}));
+        catalog.push(json!({"name":"insight_health_monitor","description":"Monitor an exception entry function for one 1-90 second window (default 10000 ms). Compares halted samples and tick/task state.","inputSchema":{"type":"object","additionalProperties":false,"required":["target","counter"],"properties":{"purpose":purpose,"stopId":stop,"target":stop,"counter":stop,"timeoutMs":{"type":"integer","minimum":1000,"maximum":90000}}}}));
         let unsigned = json!({"type":"integer","minimum":0,"maximum":4294967295u64});
         let point = json!({"type":"object","additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["write","function","line","exception"]},"target":stop}});
         catalog.push(json!({
-            "name":"insight_monitor","description":"Single native run. Optional also adds up to 3 concurrent hardware points. With a primary write use condition=count and maxEvents to retain ordered writes until an exception or limit. Filters only for primary kind=write, applied to all writes. value/mask test new value, task is TCB address, spBelow is exclusive. For write pass a stable aligned RAM scalar path or 0xADDRESS:SIZE directly (no token). Unsigned condition on each retired write, count stops at maxEvents (1-1000, default 1); any stops immediately. For function/line/exception pass function or file:line as appropriate. Timeout 1-30000 ms. Always inspect reason and stopId. Never retry blindly.",
-            "inputSchema":{"type":"object","additionalProperties":false,"required":["purpose","stopId","kind","target","timeoutMs"],
+            "name":"insight_monitor","description":"Single native run with optional concurrent hardware points (also, up to 3). For kind=write pass a RAM scalar path or 0xADDRESS:SIZE directly with optional condition/maxEvents/value/mask/task/spBelow filters. Timeout 1-30000 ms (default 5000).",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["kind","target"],
             "properties":{"purpose":purpose,"stopId":stop,"target":stop,"also":{"type":"array","minItems":1,"maxItems":3,"items":point},"value":unsigned,"mask":unsigned,"task":unsigned,"spBelow":unsigned,"kind":{"type":"string","enum":["line","function","exception","write"]},"timeoutMs":{"type":"integer","minimum":1,"maximum":30000},"maxEvents":{"type":"integer","minimum":1,"maximum":1000},"condition":{"type":"string","enum":["any","count","after < before","after > before","after != before","after == before"]}}}
         }));
         catalog.push(json!({
-            "name":"insight_watchpoint","description":"Prepare one write watchpoint for a scalar local, global, array element, struct member or 0xADDRESS:SIZE (1/2/4 bytes). Replaces your previous plan. Pass returned token to run_until at this stop. No hardware armed yet.",
-            "inputSchema":{"type":"object","additionalProperties":false,"required":["purpose","stopId","target"],
+            "name":"insight_watchpoint","description":"Prepare a write watchpoint token for a RAM scalar or 0xADDRESS:SIZE (optional; insight_run_until kind=write and insight_monitor also accept targets directly).",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["target"],
             "properties":{"purpose":purpose,"stopId":stop,"target":stop}}
         }));
         catalog.push(json!({
-            "name":"insight_run_until","description":"One temporary hardware run (timeoutMs 1-1200) to a line (file.c:line, first mapped address), function, exception handler (function name or file:line, verify synchronous trap), or watchpoint token. Retires a verified matching store once. Check reason. Never retry blindly.",
-            "inputSchema":{"type":"object","additionalProperties":false,"required":["purpose","stopId","kind","target","timeoutMs"],
-            "properties":{"purpose":purpose,"stopId":stop,"target":stop,"kind":{"type":"string","enum":["line","function","exception","watchpoint"]},"timeoutMs":{"type":"integer","minimum":1,"maximum":1200}}}
+            "name":"insight_run_until","description":"Temporary hardware run (timeoutMs 1-30000, default 5000) to a line (file.c:line), function, exception handler, write target (RAM scalar or 0xADDR:SIZE), or prepared watchpoint token.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["kind","target"],
+            "properties":{"purpose":purpose,"stopId":stop,"target":stop,"kind":{"type":"string","enum":["line","function","exception","write","watchpoint"]},"timeoutMs":{"type":"integer","minimum":1,"maximum":30000}}}
         }));
         if let Some(tool) = catalog.iter_mut().find(|t| t["name"] == "insight_until") {
-            tool["description"] = json!("Reach a line (file.c:line), function entry or changed top-frame local. Use strategy auto to select source stepping, breakpoint or write watchpoint. Inspect reason and current.method. Never retry blindly.");
+            tool["description"] = json!("Reach a line (file.c:line), function entry or changed top-frame local. Defaults to strategy=auto (picks stepping, breakpoint or write watchpoint automatically) and maxSteps=16.");
             tool["inputSchema"]["properties"]["strategy"] = json!({"type":"string","enum":["step","hardware","auto"],
-                "description":"Default step. auto chooses once. maxSteps bounds source steps only. Both auto and hardware may run freely once with a 1200 ms halt timeout. Explicit hardware requires maxSteps=1."});
+                "description":"Default auto when hardware run is available, otherwise step. maxSteps bounds source steps."});
         }
     }
     catalog
@@ -286,23 +342,19 @@ fn authorized_tools(control: bool, hardware: bool) -> Vec<Value> {
 
 fn endpoint_tools(control: bool, hardware: bool, ram: bool) -> Vec<Value> {
     let mut catalog = authorized_tools(control, hardware);
-    let compare = catalog
-        .iter_mut()
-        .find(|t| t["name"] == "insight_compare")
-        .unwrap();
-    compare["description"]=json!("Compare with fromStopId=current or retained stop. For cross-image comparison use fromEvidence and toEvidence IDs from monitor or stack results instead of fromStopId. Must pass current stopId.");
-    let schema = &mut compare["inputSchema"];
-    schema["required"] = json!(["purpose", "stopId"]);
-    for k in ["fromEvidence", "toEvidence"] {
-        schema["properties"][k] = json!({"type":"string","maxLength":64});
-    }
     if control && ram {
-        for (name,description) in [("insight_restart","Restore the current approved RAM image, verify and reach main. Requires current stopId and ramRestart permission from capabilities."),("insight_download","Load one GUI-approved RAM image by exact image SHA-256 from capabilities and verify. Imported Cortex-M images stay halted without starting; check started and refresh symbols and stopId.")]{
- let mut required=vec!["purpose","stopId"];
- let mut props=json!({"purpose":{"type":"string","maxLength":120},"stopId":{"type":"string","maxLength":120}});
- if name=="insight_download" {required.push("image");props["image"]=json!({"type":"string","maxLength":64});}
- catalog.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":required}}));
- }
+        for (name,description) in [
+            ("insight_restart","Reload the current RAM ELF image, verify and stop at main (Cortex-M images stay halted without starting)."),
+            ("insight_download","Load a RAM image (by current or pinned SHA-256 fingerprint from insight_capabilities) and verify. Imported Cortex-M images stay halted without starting.")
+        ] {
+            let mut required: Vec<&str> = vec![];
+            let mut props = json!({"purpose":{"type":"string","maxLength":240},"stopId":{"type":"string","maxLength":120}});
+            if name == "insight_download" {
+                required.push("image");
+                props["image"] = json!({"type":"string","maxLength":64});
+            }
+            catalog.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":required}}));
+        }
     }
     catalog
 }
@@ -312,8 +364,12 @@ fn validate_command(params: &Value, catalog: &[Value]) -> Result<Value, String> 
     let schema = &catalog
         .iter()
         .find(|t| t["name"] == name)
-        .ok_or("Unknown or disabled Desktop tool")?["inputSchema"];
-    let args = &params["arguments"];
+        .ok_or("Unknown or disabled Desktop tool (enable Full Debug mode in MCP settings if this is a control tool)")?["inputSchema"];
+    let default_args = json!({});
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => &default_args,
+        Some(other) => other,
+    };
     check_fields(args, schema)?;
     if name == "insight_compare"
         && !matches!(
@@ -337,9 +393,6 @@ fn validate_command(params: &Value, catalog: &[Value]) -> Result<Value, String> 
                 .is_some_and(|points| points.iter().any(|p| p["kind"] == "write")))
     {
         return Err("Event filters require kind=write".into());
-    }
-    if args["strategy"] == "hardware" && args["maxSteps"] != 1 {
-        return Err("Hardware strategy requires maxSteps=1".into());
     }
     Ok(json!({"name":name,"args":args}))
 }
@@ -416,10 +469,15 @@ fn check_value(key: &str, value: &Value, rule: &Value) -> Result<(), String> {
             return Err(format!("Invalid {key}; choose from {}", rule["enum"]));
         }
     }
-    let max = rule["maxLength"].as_u64().unwrap_or(120) as usize;
-    if value.trim().is_empty() || value.chars().count() > max || value.chars().any(char::is_control)
-    {
+    let max = rule["maxLength"].as_u64().unwrap_or(240) as usize;
+    let allow_newlines = matches!(key, "finding" | "purpose");
+    let invalid_control =
+        |c: char| c.is_control() && !(allow_newlines && matches!(c, '\n' | '\r' | '\t'));
+    if key != "purpose" && value.trim().is_empty() {
         return Err(format!("{key} requires 1–{max} printable characters"));
+    }
+    if value.chars().count() > max || value.chars().any(invalid_control) {
+        return Err(format!("{key} requires at most {max} printable characters"));
     }
     Ok(())
 }
@@ -448,18 +506,31 @@ async fn dispatch(request: Value, endpoint: &Endpoint, peer: IpAddr) -> Option<V
                 .unwrap_or("2025-06-18");
             json!({"protocolVersion":version,"capabilities":{"tools":{}},
                 "serverInfo":{"name":"probex-insight","version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Use insight_session first. Supply a short visible purpose for each action. Do not retry uncertain steps."})
+                "instructions":"Local ProbeX Insight debugger MCP. Start with insight_session to inspect the attached target and ELF. stopId and purpose are optional; omit stopId to target the current halted stop."})
         }
         "ping" => json!({}),
 
-        "tools/list" => json!({"tools":endpoint.catalog}),
+        "tools/list" => {
+            let catalog = endpoint
+                .catalog
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            json!({"tools": catalog})
+        }
         "tools/call" => {
-            let mut command = match validate_command(params, &endpoint.catalog) {
-                Ok(command) => command,
-                Err(message) => {
-                    return Some(
-                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message,"data":{"tool":params["name"],"executed":false,"schema":endpoint.catalog.iter().find(|v|v["name"]==params["name"]).map(|v|&v["inputSchema"])}}}),
-                    )
+            let mut command = {
+                let catalog = endpoint
+                    .catalog
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match validate_command(params, &catalog) {
+                    Ok(command) => command,
+                    Err(message) => {
+                        return Some(
+                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message,"data":{"tool":params["name"],"executed":false,"schema":catalog.iter().find(|v|v["name"]==params["name"]).map(|v|&v["inputSchema"])}}}),
+                        )
+                    }
                 }
             };
             command["peer"] = json!(peer);
@@ -475,7 +546,7 @@ async fn dispatch(request: Value, endpoint: &Endpoint, peer: IpAddr) -> Option<V
 fn stop_pause(reply: &Value, previous: &Value, expected: Option<&str>) -> Option<&'static str> {
     if reply["status"] != "halted"
         || reply["stopId"].as_str().is_none_or(str::is_empty)
-        || reply["stopId"] == *previous
+        || (!previous.is_null() && reply["stopId"] == *previous)
     {
         Some("unconfirmed_stop")
     } else if expected.is_some_and(|pc| reply["pc"] != pc) {
@@ -490,7 +561,7 @@ fn stop_pause(reply: &Value, previous: &Value, expected: Option<&str>) -> Option
 fn goal_stop(reply: &Value, previous: &Value, first: bool, last: bool) -> Option<&'static str> {
     if first
         && reply["already"] == true
-        && reply["stopId"] == *previous
+        && (previous.is_null() || reply["stopId"] == *previous)
         && reply["status"] == "halted"
     {
         return Some("already_at_target");
@@ -514,18 +585,30 @@ fn goal_stop(reply: &Value, previous: &Value, first: bool, last: bool) -> Option
 }
 
 impl Endpoint {
-    fn reserve_operation(&self, id: &str, answer: oneshot::Sender<Value>) -> bool {
+    fn reserve_operation(
+        &self,
+        id: &str,
+        answer: oneshot::Sender<Value>,
+        timeout_secs: u64,
+    ) -> bool {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pending.is_some() {
-            return false;
+        if let Some(existing) = pending.as_ref() {
+            // Reclaim a stuck orphaned operation whose caller already timed out
+            // and whose hard grace period has expired so the endpoint never wedges.
+            if existing.answer.is_closed() && Instant::now() >= existing.deadline {
+                pending.take();
+            } else {
+                return false;
+            }
         }
         *pending = Some(Pending {
             id: id.to_owned(),
             answer,
             claimed: false,
+            deadline: Instant::now() + Duration::from_secs(timeout_secs.saturating_add(5)),
         });
         true
     }
@@ -575,10 +658,17 @@ impl Endpoint {
         }
     }
 
+    fn update_catalog(&self, control: bool, hardware: bool, ram: bool) {
+        let mut catalog = self
+            .catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *catalog = endpoint_tools(control, hardware, ram);
+    }
+
     async fn call(&self, command: Value) -> Value {
-        // One reservation spans all stops, including gaps between IPC replies.
         let Ok(_lease) = self.gate.try_lock() else {
-            return json!({"error":"Desktop busy"});
+            return json!({"error":"Desktop busy with another MCP request; retry shortly."});
         };
         match command["name"].as_str() {
             Some("insight_until") => return self.until_goal(command).await,
@@ -589,64 +679,79 @@ impl Endpoint {
         let Some(steps) = args["steps"].as_array() else {
             return json!({"error":"Invalid plan"});
         };
-        let mut stop = args["stopId"].clone();
+        let mut stop = args.get("stopId").cloned().unwrap_or(Value::Null);
         let mut stops = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         for (index, step) in steps.iter().enumerate() {
-            let Some(expected) = step["expectedPc"].as_str() else {
+            let Some(mode) = step["mode"].as_str() else {
                 return json!({"error":"Invalid plan step","stops":stops});
             };
-            let expected = expected.to_ascii_lowercase();
+            let expected = step
+                .get("expectedPc")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase);
+            let mut step_args = json!({"mode": mode});
+            if let Some(p) = step.get("purpose").and_then(Value::as_str) {
+                step_args["purpose"] = json!(p);
+            }
+            if !stop.is_null() {
+                step_args["stopId"] = stop.clone();
+            }
             let request = json!({"name":"insight_step","peer":command["peer"],"lan":self.lan,
-                "plan":{"purpose":args["purpose"],"index":index+1,"total":steps.len(),"expectedPc":expected},
-                "args":{"purpose":step["purpose"],"mode":step["mode"],"stopId":stop}});
+                "plan":{"purpose":args.get("purpose").and_then(Value::as_str).unwrap_or(""),"index":index+1,"total":steps.len(),"expectedPc":expected},
+                "args":step_args});
             if tokio::time::Instant::now() >= deadline {
-                return json!({"error":"Plan deadline exceeded","stops":stops});
+                return json!({"error":"Plan deadline exceeded; call insight_session to inspect current state.","stops":stops});
             }
             let Ok(reply) = tokio::time::timeout_at(deadline, self.operation(request)).await else {
-                return json!({"error":"Plan timeout. Check Desktop. Do not retry.","stops":stops});
+                return json!({"error":"Plan timed out; call insight_session to inspect current state.","stops":stops});
             };
             if let Some(error) = reply.get("error") {
                 return json!({"error":error,"stops":stops});
             }
-            let reason = stop_pause(&reply, &stop, Some(&expected));
+            let reason = stop_pause(&reply, &stop, expected.as_deref());
             stop = reply["stopId"].clone();
             stops.push(reply);
             if let Some(reason) = reason {
-                return json!({"completed":false,"reason":reason,"expectedPc":expected,"stopId":stop,"stops":stops});
+                let mut out =
+                    json!({"completed":false,"reason":reason,"stopId":stop,"stops":stops});
+                if let Some(pc) = expected {
+                    out["expectedPc"] = json!(pc);
+                }
+                return out;
             }
         }
         json!({"completed":true,"stopId":stop,"stops":stops})
     }
 
     async fn until_goal(&self, mut command: Value) -> Value {
-        let Some(limit) = command["args"]["maxSteps"].as_u64() else {
-            return json!({"error":"Invalid goal limit"});
+        let limit = match command["args"].get("maxSteps") {
+            None | Some(Value::Null) => 16,
+            Some(v) => match v.as_u64() {
+                Some(n) if (1..=64).contains(&n) => n,
+                _ => return json!({"error":"Invalid goal limit (expected 1-64)"}),
+            },
         };
-        if !(1..=16).contains(&limit) {
-            return json!({"error":"Invalid goal limit"});
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut stops = Vec::new();
         for index in 1..=limit {
             if tokio::time::Instant::now() >= deadline {
-                return json!({"error":"Goal deadline exceeded","stops":stops});
+                return json!({"error":"Goal deadline exceeded; call insight_session to inspect current state.","stops":stops});
             }
             command["index"] = json!(index);
             let Ok(reply) =
                 tokio::time::timeout_at(deadline, self.operation(command.clone())).await
             else {
-                return json!({"error":"Goal timeout. Check Desktop. Do not retry.","stops":stops});
+                return json!({"error":"Goal timed out; call insight_session to inspect current state.","stops":stops});
             };
             if let Some(error) = reply.get("error") {
                 return json!({"error":error,"stops":stops});
             }
-            let reason = goal_stop(
-                &reply,
-                &command["args"]["stopId"],
-                index == 1,
-                index == limit,
-            );
+            let prev = command["args"]
+                .get("stopId")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let reason = goal_stop(&reply, &prev, index == 1, index == limit);
             command["args"]["stopId"] = reply["stopId"].clone();
             let already = reply["already"] == true;
             if !already {
@@ -661,30 +766,30 @@ impl Endpoint {
     }
 
     async fn operation(&self, mut command: Value) -> Value {
+        let timeout = match command["name"].as_str() {
+            Some("insight_health_monitor") => 110,
+            Some(
+                "insight_monitor" | "insight_run_until" | "insight_download" | "insight_restart",
+            ) => 50,
+            _ => 30,
+        };
         let (answer, rx) = oneshot::channel();
         let id = Uuid::new_v4().to_string();
-        if !self.reserve_operation(&id, answer) {
-            return json!({"error":"Desktop busy"});
+        if !self.reserve_operation(&id, answer, timeout) {
+            return json!({"error":"Desktop busy with another operation; retry shortly."});
         }
-        // Dropping this future (client disconnect, connection timeout or goal
-        // deadline) never releases a slot the workbench has already claimed.
         let _guard = PendingGuard {
             endpoint: self,
             id: id.clone(),
         };
         command["id"] = json!(id);
-        let timeout = match command["name"].as_str() {
-            Some("insight_health_monitor") => 110,
-            Some("insight_monitor" | "insight_download" | "insight_restart") => 50,
-            _ => 20,
-        };
         if self.events.send(command).is_err() {
             json!({"error":"Workbench unavailable"})
         } else {
             match tokio::time::timeout(Duration::from_secs(timeout), rx).await {
                 Ok(Ok(value)) => value,
                 _ => {
-                    json!({"error":"Outcome unknown. Check Desktop before continuing. Do not retry."})
+                    json!({"error":"Operation timed out; call insight_session to check current target state."})
                 }
             }
         }
@@ -692,16 +797,22 @@ impl Endpoint {
     fn authorize(&self, req: &Request<impl Sized>) -> Result<(), StatusCode> {
         let h = req.headers();
         if h.get_all("host").iter().count() != 1
-            || h.get("host").is_none_or(|s| s != self.authority.as_str())
-            || h.contains_key("origin")
+            || h.get("host")
+                .and_then(|s| s.to_str().ok())
+                .is_none_or(|s| !is_loopback_host(s, self.port))
+            || h.get_all("origin")
+                .iter()
+                .any(|o| !o.to_str().is_ok_and(is_loopback_origin))
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        if h.get_all("authorization").iter().count() != 1
-            || h.get("authorization")
-                .is_none_or(|s| !bool::from(s.as_bytes().ct_eq(self.bearer.as_bytes())))
-        {
-            return Err(StatusCode::UNAUTHORIZED);
+        if let Some(expected) = &self.bearer {
+            if h.get_all("authorization").iter().count() != 1
+                || h.get("authorization")
+                    .is_none_or(|s| !bool::from(s.as_bytes().ct_eq(expected.as_bytes())))
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
         }
         if req.uri().path() != "/mcp" {
             return Err(StatusCode::NOT_FOUND);
@@ -733,36 +844,16 @@ impl Endpoint {
         &self,
         req: &Request<impl Sized>,
         peer: IpAddr,
-        now: Instant,
+        _now: Instant,
     ) -> Result<(), StatusCode> {
-        let key = credential_key(req);
         let mut stats = self
             .stats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        stats
-            .failures
-            .retain(|_, (_, last)| now.duration_since(*last) < Duration::from_secs(300));
-        if let Some(&(count, last)) = stats.failures.get(&key) {
-            if count >= 3 && now.duration_since(last) < Duration::from_secs(1 << (count - 3)) {
-                stats.denied += 1;
-                return Err(StatusCode::TOO_MANY_REQUESTS);
-            }
-        }
         if let Err(code) = self.authorize(req) {
             stats.denied += 1;
-            if code == StatusCode::UNAUTHORIZED {
-                if stats.failures.len() >= 256 && !stats.failures.contains_key(&key) {
-                    if let Some((&oldest, _)) = stats.failures.iter().min_by_key(|(_, (_, t))| *t) {
-                        stats.failures.remove(&oldest);
-                    }
-                }
-                let entry = stats.failures.entry(key).or_insert((0, now));
-                *entry = ((entry.0 + 1).min(8), now);
-            }
             return Err(code);
         }
-        stats.failures.remove(&key);
         stats.requests += 1;
         stats.peer = Some(peer);
         Ok(())
@@ -857,30 +948,46 @@ pub async fn mcp_start(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Bridge>,
     control: bool,
-    lan: bool,
-    lan_control: bool,
+    lan: Option<bool>,
+    lan_control: Option<bool>,
     hardware: Option<bool>,
     ram: Option<bool>,
+    port: Option<u16>,
+    token: Option<String>,
     events: Channel<Value>,
 ) -> Result<Value, String> {
     if window.label() != "main" {
         return Err("Main window only".into());
     }
-    let ip = listener_ip(lan, lan_control)?;
-    let listener = TcpListener::bind((ip, 0))
+    let ip = listener_ip(lan.unwrap_or(false), lan_control.unwrap_or(false))?;
+    let desired_port = port.unwrap_or(DEFAULT_PORT);
+    let listener = TcpListener::bind((ip, desired_port))
         .await
-        .map_err(|e| e.to_string())?;
-    let authority = listener
-        .local_addr()
-        .map_err(|e| e.to_string())?
-        .to_string();
-    let bearer = format!("Bearer {}", Uuid::new_v4());
-    let config =
-        json!({"url":format!("http://{authority}/mcp"),"headers":{"Authorization":bearer}});
+        .map_err(|e| format!("Failed to bind 127.0.0.1:{desired_port}: {e}"))?;
+    let local = listener.local_addr().map_err(|e| e.to_string())?;
+    let authority = local.to_string();
+    let bearer = token
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            if t.starts_with("Bearer ") {
+                t
+            } else {
+                format!("Bearer {t}")
+            }
+        });
+    let config = match &bearer {
+        Some(header) => {
+            json!({"url": format!("http://{authority}/mcp"), "headers": {"Authorization": header}})
+        }
+        None => json!({"url": format!("http://{authority}/mcp")}),
+    };
+    let hw = hardware.unwrap_or(control);
+    let allow_ram = ram.unwrap_or(control);
     let endpoint = Arc::new(Endpoint {
-        authority,
+        port: local.port(),
         bearer,
-        catalog: endpoint_tools(control, hardware.unwrap_or(false), ram.unwrap_or(false)),
+        catalog: std::sync::RwLock::new(endpoint_tools(control, hw, allow_ram)),
         events,
         pending: Arc::default(),
         gate: Arc::default(),
@@ -894,7 +1001,31 @@ pub async fn mcp_start(
     running.clear();
     let task = tauri::async_runtime::spawn(serve(listener, endpoint.clone()));
     running.push(Running { endpoint, task });
-    Ok(json!({"configs":[config],"certificate":null}))
+    Ok(json!({"configs":[config],"certificate":null,"port":local.port()}))
+}
+
+#[tauri::command]
+pub fn mcp_update_policy(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Bridge>,
+    control: bool,
+    hardware: Option<bool>,
+    ram: Option<bool>,
+) -> bool {
+    if window.label() != "main" {
+        return false;
+    }
+    let running = state
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(server) = running.first() else {
+        return false;
+    };
+    server
+        .endpoint
+        .update_catalog(control, hardware.unwrap_or(control), ram.unwrap_or(control));
+    true
 }
 
 #[tauri::command]
@@ -977,9 +1108,9 @@ mod tests {
 
     fn test_endpoint() -> Endpoint {
         Endpoint {
-            authority: "127.0.0.1:8123".into(),
-            bearer: "Bearer example".into(),
-            catalog: tools(false),
+            port: 8123,
+            bearer: Some("Bearer example".into()),
+            catalog: std::sync::RwLock::new(tools(false)),
             events: Channel::new(|_| panic!("Unexpected workbench command")),
             pending: Arc::default(),
             gate: Arc::default(),
@@ -995,7 +1126,7 @@ mod tests {
         let check = |name: &str, args: Value, catalog: &[Value]| {
             validated(&json!({"name":name,"arguments":args}), catalog).is_some()
         };
-        let base = json!({"purpose":"check","stopId":"s"});
+        let base = json!({});
         for name in ["insight_batch", "insight_stack_usage"] {
             assert!(check(name, base.clone(), &read));
         }
@@ -1009,13 +1140,13 @@ mod tests {
         assert!(check("insight_compare", compare.clone(), &read));
         compare["fromStopId"] = json!("s");
         assert!(!check("insight_compare", compare, &read));
-        let mut health = json!({"purpose":"sample","stopId":"s","target":"handler","timeoutMs":62000,"counter":"counter"});
+        let mut health = json!({"target":"handler","timeoutMs":62000,"counter":"counter"});
         assert!(!check("insight_health_monitor", health.clone(), &read));
         assert!(check("insight_health_monitor", health.clone(), &run));
         health["timeoutMs"] = json!(90001);
         assert!(!check("insight_health_monitor", health, &run));
         let point = json!({"kind":"exception","target":"handler"});
-        let mut group = json!({"purpose":"watch","stopId":"s","target":"field","kind":"write","timeoutMs":1200,"also":[point],"value":0,"mask":4294967295u32});
+        let mut group = json!({"target":"field","kind":"write","timeoutMs":1200,"also":[point],"value":0,"mask":4294967295u32});
         assert!(check("insight_monitor", group.clone(), &run));
         assert!(!check("insight_monitor", group.clone(), &read));
         for bad in [
@@ -1031,8 +1162,8 @@ mod tests {
 
     #[test]
     fn scoped_ram_and_monitor() {
-        let dl = json!({"name":"insight_download","arguments":{"purpose":"x","stopId":"x","image":"abc"}});
-        let mut run = json!({"name":"insight_monitor","arguments":{"purpose":"x","stopId":"x","kind":"write","target":"state","timeoutMs":30000,"maxEvents":1000,"condition":"after < before"}});
+        let dl = json!({"name":"insight_download","arguments":{"image":"abc"}});
+        let mut run = json!({"name":"insight_monitor","arguments":{"kind":"write","target":"state","timeoutMs":30000,"maxEvents":1000,"condition":"after < before"}});
         for c in [true, false] {
             for h in [true, false] {
                 for r in [true, false] {
@@ -1046,10 +1177,10 @@ mod tests {
         assert!(validated(&run, &endpoint_tools(true, true, true)).is_none());
     }
     #[test]
-    fn diagnostics_are_read_only_and_bound_to_a_stop() {
+    fn diagnostics_are_read_only_and_stop_is_optional() {
         for name in ["insight_rtos", "insight_fault", "insight_diagnose"] {
-            let mut request = json!({"name":name,"arguments":{"purpose":"inspect"}});
-            assert!(validated(&request, &tools(false)).is_none());
+            let mut request = json!({"name":name,"arguments":{}});
+            assert!(validated(&request, &tools(false)).is_some());
             request["arguments"]["stopId"] = json!("1/0/3/1/2");
             assert!(validated(&request, &tools(false)).is_some());
             request["arguments"]["address"] = json!(128);
@@ -1059,44 +1190,43 @@ mod tests {
 
     #[test]
     fn permissions_and_parameters_are_checked_before_delivery() {
-        let mut report =
-            json!({"name":"insight_report","arguments":{"purpose":"Timer","finding":"300 ms"}});
+        let mut report = json!({"name":"insight_report","arguments":{"finding":"300 ms\nline 2"}});
         assert!(validated(&report, &tools(false)).is_some());
         report["arguments"]["finding"] = json!(" ");
         assert!(validated(&report, &tools(true)).is_none());
-        let mut step = json!({"name":"insight_step","arguments":{"purpose":"check PC","mode":"inst","stopId":"a"}});
+        let mut step = json!({"name":"insight_step","arguments":{"mode":"inst"}});
         assert!(validated(&step, &tools(false)).is_none());
         assert!(validated(&step, &tools(true)).is_some());
+        let control = json!({"name":"insight_control","arguments":{"action":"halt"}});
+        assert!(validated(&control, &tools(false)).is_none());
+        assert!(validated(&control, &tools(true)).is_some());
         step["arguments"]["mode"] = json!("reset");
         assert!(validated(&step, &tools(true)).is_none());
         step["arguments"]["mode"] = json!("inst");
-        step["arguments"]["purpose"] = json!("  ");
-        assert!(validated(&step, &tools(true)).is_none());
-        step["arguments"]["purpose"] = json!("check PC");
         step["arguments"]["repeat"] = json!("100");
         assert!(validated(&step, &tools(true)).is_none());
     }
 
     #[test]
-    fn plans_require_control_and_all_steps_are_checked_up_front() {
-        let step = json!({"mode":"over","purpose":"call site","expectedPc":"0x00002C48"});
-        let mut request = json!({"name":"insight_plan","arguments":{"purpose":"timer","stopId":"s","steps":[step,step]}});
+    fn plans_require_control_and_expected_pc_is_optional() {
+        let step = json!({"mode":"over"});
+        let guarded = json!({"mode":"over","purpose":"call site","expectedPc":"0x00002C48"});
+        let mut request = json!({"name":"insight_plan","arguments":{"steps":[step, guarded]}});
         assert!(validated(&request, &tools(false)).is_none());
         let catalog = tools(true);
         assert!(validated(&request, &catalog).is_some());
         for bad in [
             json!([]),
             json!(vec![step.clone(); 7]),
-            json!([step,{"mode":"inst"}]),
+            json!([step, {}]),
             json!("step"),
         ] {
             request["arguments"]["steps"] = bad;
             assert!(validated(&request, &catalog).is_none());
         }
-        request["arguments"]["steps"] = json!([step, step]);
+        request["arguments"]["steps"] = json!([step, guarded]);
         for (key, value) in [
             ("mode", "reset"),
-            ("purpose", " "),
             ("expectedPc", "0x00002c49"),
             ("expectedPc", "0x00000+42"),
             ("extra", "1"),
@@ -1108,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn queries_are_read_only_bounded_and_stop_bound() {
+    fn queries_are_read_only_bounded_and_stop_optional() {
         let catalog = authorized_tools(false, false);
         for (name, extra) in [
             (
@@ -1121,16 +1251,13 @@ mod tests {
             ),
             (
                 "insight_inspect",
-                json!({"target":"var","format":"memory","length":256}),
+                json!({"target":"var","format":"memory","length":4096}),
             ),
         ] {
-            let mut r = json!({"name":name,"arguments":extra});
-            r["arguments"]["purpose"] = json!("read");
-            assert!(validated(&r, &catalog).is_none());
-            r["arguments"]["stopId"] = json!("1");
+            let r = json!({"name":name,"arguments":extra});
             assert!(validated(&r, &catalog).is_some());
             for (key, bad) in [
-                ("length", json!(257)),
+                ("length", json!(4097)),
                 ("offset", json!(-1)),
                 ("expressions", json!(["bad\n"])),
                 ("expressions", json!(vec!["x"; 9])),
@@ -1145,9 +1272,9 @@ mod tests {
 
     #[test]
     fn trace_permissions_and_bounds() {
-        let mut run = json!({"name":"insight_run_until","arguments":{"purpose":"test","stopId":"x","kind":"watchpoint","target":"ticket","timeoutMs":1200}});
-        let watch = json!({"name":"insight_watchpoint","arguments":{"purpose":"test","stopId":"x","target":"a.b"}});
-        let compare = json!({"name":"insight_compare","arguments":{"purpose":"test","stopId":"x","fromStopId":"current"}});
+        let mut run = json!({"name":"insight_run_until","arguments":{"kind":"write","target":"counter","timeoutMs":5000}});
+        let watch = json!({"name":"insight_watchpoint","arguments":{"target":"a.b"}});
+        let compare = json!({"name":"insight_compare","arguments":{"fromStopId":"current"}});
         for (control, hardware) in [(false, false), (true, false), (false, true), (true, true)] {
             let catalog = authorized_tools(control, hardware);
             for tool in [&run, &watch] {
@@ -1155,23 +1282,23 @@ mod tests {
             }
             assert!(validated(&compare, &catalog).is_some());
         }
-        for bad in [json!(0), json!(1201), json!(1.5), json!("1")] {
+        for bad in [json!(0), json!(30001), json!(1.5), json!("1")] {
             run["arguments"]["timeoutMs"] = bad;
             assert!(validated(&run, &authorized_tools(true, true)).is_none());
         }
     }
 
     #[test]
-    fn hardware_goals_require_both_permissions_and_one_run() {
-        let mut request = json!({"name":"insight_until","arguments":{"purpose":"timer","kind":"changed","target":"hz","maxSteps":1,"stopId":"a","strategy":"hardware"}});
+    fn hardware_goals_require_both_permissions_and_relax_max_steps() {
+        let mut request = json!({"name":"insight_until","arguments":{"kind":"changed","target":"hz","strategy":"hardware"}});
         for (control, hardware) in [(false, false), (true, false), (false, true), (true, true)] {
             assert_eq!(
                 validated(&request, &authorized_tools(control, hardware)).is_some(),
                 control && hardware
             );
         }
-        request["arguments"]["maxSteps"] = json!(2);
-        assert!(validated(&request, &authorized_tools(true, true)).is_none());
+        request["arguments"]["maxSteps"] = json!(10);
+        assert!(validated(&request, &authorized_tools(true, true)).is_some());
         request["arguments"]["strategy"] = json!("auto");
         assert!(validated(&request, &authorized_tools(true, true)).is_some());
         assert!(validated(&request, &authorized_tools(true, false)).is_none());
@@ -1195,11 +1322,11 @@ mod tests {
 
     #[test]
     fn goals_are_bounded_and_require_control() {
-        let mut request = json!({"name":"insight_until","arguments":{"purpose":"timer","kind":"line","target":"main.c:20","maxSteps":16,"stopId":"a"}});
+        let mut request = json!({"name":"insight_until","arguments":{"kind":"line","target":"main.c:20","maxSteps":64}});
         assert!(validated(&request, &tools(false)).is_none());
         let catalog = tools(true);
         assert!(validated(&request, &catalog).is_some());
-        for bad in [json!(0), json!(17), json!(-1), json!(1.5), json!("3")] {
+        for bad in [json!(0), json!(65), json!(-1), json!(1.5), json!("3")] {
             request["arguments"]["maxSteps"] = bad;
             assert!(validated(&request, &catalog).is_none());
         }
@@ -1226,6 +1353,10 @@ mod tests {
             Some("already_at_target")
         );
         assert_eq!(
+            goal_stop(&already, &Value::Null, true, false),
+            Some("already_at_target")
+        );
+        assert_eq!(
             goal_stop(&already, &old, false, false),
             Some("unconfirmed_stop")
         );
@@ -1237,6 +1368,7 @@ mod tests {
         let pc = "0x00002c48";
         let mut reply = json!({"status":"halted","stopId":"b","pc":pc,"stepCompleted":true});
         assert_eq!(stop_pause(&reply, &previous, Some(pc)), None);
+        assert_eq!(stop_pause(&reply, &Value::Null, None), None);
         assert_eq!(
             stop_pause(&reply, &previous, Some("0x00002c4c")),
             Some("unexpected_pc")
@@ -1257,114 +1389,122 @@ mod tests {
         remote.gate = local.gate.clone();
         let _lease = local.gate.lock().await;
         let reply = remote.call(json!({"name":"insight_session"})).await;
-        assert_eq!(reply["error"], "Desktop busy");
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains("busy")));
     }
 
     #[test]
-    fn only_authenticated_native_requests_for_this_listener() {
+    fn loopback_hosts_and_optional_auth_work_cleanly() {
         let ep = test_endpoint();
         let mut request = Request::post("/mcp")
-            .header("host", &ep.authority)
+            .header("host", "127.0.0.1:8123")
             .header("content-type", "application/json")
             .body(())
             .unwrap();
         assert_eq!(ep.authorize(&request), Err(StatusCode::UNAUTHORIZED));
         request
             .headers_mut()
-            .insert("authorization", ep.bearer.parse().unwrap());
+            .insert("authorization", "Bearer example".parse().unwrap());
+        assert!(ep.authorize(&request).is_ok());
+        // localhost and loopback origins are allowed; external origins are blocked.
+        request
+            .headers_mut()
+            .insert("host", "localhost:8123".parse().unwrap());
         assert!(ep.authorize(&request).is_ok());
         request
             .headers_mut()
-            .insert("origin", "http://localhost".parse().unwrap());
+            .insert("origin", "http://localhost:3000".parse().unwrap());
+        assert!(ep.authorize(&request).is_ok());
+        request
+            .headers_mut()
+            .insert("origin", "https://evil.example".parse().unwrap());
         assert_eq!(ep.authorize(&request), Err(StatusCode::FORBIDDEN));
         request.headers_mut().remove("origin");
         request
             .headers_mut()
-            .insert("host", "localhost:8123".parse().unwrap());
+            .insert("host", "evil.example:8123".parse().unwrap());
         assert_eq!(ep.authorize(&request), Err(StatusCode::FORBIDDEN));
+
+        // When bearer is None (default loopback mode), Authorization is optional.
+        let mut open_ep = test_endpoint();
+        open_ep.bearer = None;
+        let open_req = Request::post("/mcp")
+            .header("host", "localhost:8123")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        assert!(open_ep.authorize(&open_req).is_ok());
     }
 
     #[test]
-    fn auth_backoff_is_credential_scoped_bounded_and_resets() {
+    fn hot_policy_update_switches_catalog_without_restart() {
         let ep = test_endpoint();
-        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let now = Instant::now();
-        let request = |key: &str| {
-            Request::post("/mcp")
-                .header("host", &ep.authority)
-                .header("content-type", "application/json")
-                .header("authorization", key)
-                .body(())
-                .unwrap()
-        };
-        let good = request(&ep.bearer);
-        let other = request("Bearer example2");
-        let mut bad = request("Bearer examplX");
-        for _ in 0..3 {
-            assert_eq!(ep.admit(&bad, ip, now), Err(StatusCode::UNAUTHORIZED));
-        }
-        // Backoff applies to the credential that failed, never to every
-        // localhost peer. A valid client is not locked out by bad guesses.
-        assert_eq!(ep.admit(&bad, ip, now), Err(StatusCode::TOO_MANY_REQUESTS));
-        assert!(ep.admit(&good, ip, now).is_ok());
-        assert_eq!(ep.admit(&other, ip, now), Err(StatusCode::UNAUTHORIZED));
-        let later = now + Duration::from_secs(1);
-        assert_eq!(ep.admit(&bad, ip, later), Err(StatusCode::UNAUTHORIZED));
-        assert!(ep.admit(&good, ip, later + Duration::from_secs(1)).is_ok());
-        bad.headers_mut()
-            .append("authorization", ep.bearer.parse().unwrap());
-        assert_eq!(ep.admit(&bad, ip, later), Err(StatusCode::UNAUTHORIZED));
-        assert!(ep.admit(&good, ip, later).is_ok());
-        for i in 1..300u32 {
-            let attempt = request(&format!("Bearer bad-{i}"));
-            assert_eq!(ep.admit(&attempt, ip, later), Err(StatusCode::UNAUTHORIZED));
-        }
-        assert_eq!(ep.stats.lock().unwrap().failures.len(), 256);
+        assert!(!ep
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "insight_step"));
+        ep.update_catalog(true, true, true);
         assert!(ep
-            .admit(&good, ip, later + Duration::from_secs(300))
-            .is_ok());
-        assert!(ep.stats.lock().unwrap().failures.is_empty());
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "insight_step"));
+        assert!(ep
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "insight_control"));
+        ep.update_catalog(false, false, false);
+        assert!(!ep
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "insight_step"));
     }
 
     #[tokio::test]
-    async fn claimed_work_keeps_the_slot_until_mcp_finish() {
+    async fn claimed_work_keeps_slot_until_finish_or_expired_orphan() {
         let ep = test_endpoint();
         let (answer, rx) = oneshot::channel();
-        assert!(ep.reserve_operation("first", answer));
+        assert!(ep.reserve_operation("first", answer, 30));
         let (second, _second_rx) = oneshot::channel();
-        assert!(!ep.reserve_operation("second", second));
+        assert!(!ep.reserve_operation("second", second, 30));
         assert!(ep.claim_operation("first"));
         assert!(!ep.claim_operation("first"));
-        // Timeout or disconnection after the workbench claimed the command must
-        // not free the slot while the GUI operation is still running.
         ep.abandon_operation("first");
         assert!(ep.pending.lock().unwrap().is_some());
         let (while_running, _while_rx) = oneshot::channel();
-        assert!(!ep.reserve_operation("while-running", while_running));
+        assert!(!ep.reserve_operation("while-running", while_running, 30));
         ep.finish_operation("first", json!({"ok":true}));
         assert_eq!(rx.await.unwrap()["ok"], true);
         assert!(ep.pending.lock().unwrap().is_none());
-        // An unclaimed request whose client vanished is released immediately.
-        let (unclaimed, unclaimed_rx) = oneshot::channel::<Value>();
-        assert!(ep.reserve_operation("unclaimed", unclaimed));
-        drop(unclaimed_rx);
-        assert!(!ep.claim_operation("unclaimed"));
-        ep.abandon_operation("unclaimed");
+
+        // An expired orphaned claimed slot (caller dropped + past deadline) is reclaimed.
+        let (orphan, orphan_rx) = oneshot::channel::<Value>();
+        assert!(ep.reserve_operation("orphan", orphan, 30));
+        assert!(ep.claim_operation("orphan"));
+        drop(orphan_rx);
+        ep.pending.lock().unwrap().as_mut().unwrap().deadline =
+            Instant::now() - Duration::from_secs(1);
+        let (reclaimed, _reclaimed_rx) = oneshot::channel();
+        assert!(ep.reserve_operation("reclaimed", reclaimed, 30));
+        ep.abandon_operation("reclaimed");
         assert!(ep.pending.lock().unwrap().is_none());
-        let (next, _next_rx) = oneshot::channel();
-        assert!(ep.reserve_operation("next", next));
-        ep.abandon_operation("next");
     }
 
     #[tokio::test]
     async fn malformed_nested_arguments_return_errors_without_panicking() {
         let ep = test_endpoint();
         for bad in [
-            json!({"name":"insight_plan","peer":"127.0.0.1","args":{"purpose":"x","steps":"bad"}}),
-            json!({"name":"insight_plan","peer":"127.0.0.1","args":{"purpose":"x","steps":[{}]}}),
-            json!({"name":"insight_until","peer":"127.0.0.1","args":{"purpose":"x","maxSteps":"bad"}}),
-            json!({"name":"insight_until","peer":"127.0.0.1","args":{"purpose":"x","maxSteps":0}}),
-            json!({"name":"insight_until","peer":"127.0.0.1","args":{"purpose":"x","maxSteps":17}}),
+            json!({"name":"insight_plan","peer":"127.0.0.1","args":{"steps":"bad"}}),
+            json!({"name":"insight_plan","peer":"127.0.0.1","args":{"steps":[{}]}}),
+            json!({"name":"insight_until","peer":"127.0.0.1","args":{"maxSteps":"bad"}}),
+            json!({"name":"insight_until","peer":"127.0.0.1","args":{"maxSteps":0}}),
+            json!({"name":"insight_until","peer":"127.0.0.1","args":{"maxSteps":65}}),
         ] {
             let reply = ep.call(bad).await;
             assert!(reply.get("error").is_some(), "{reply}");
@@ -1385,6 +1525,22 @@ mod tests {
         let parsed: Value = serde_json::from_str(&large).unwrap();
         assert_eq!(parsed["id"], 7);
         assert_eq!(parsed["error"]["code"], -32000);
+    }
+
+    #[tokio::test]
+    async fn catalogue_changes_are_visible_on_relist_not_push() {
+        let ep = test_endpoint();
+        let call = |method: &str| json!({"jsonrpc":"2.0","id":1,"method":method,"params":{}});
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let init = dispatch(call("initialize"), &ep, peer).await.unwrap();
+        assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
+        let before = dispatch(call("tools/list"), &ep, peer).await.unwrap();
+        ep.update_catalog(true, true, true);
+        let after = dispatch(call("tools/list"), &ep, peer).await.unwrap();
+        assert!(
+            after["result"]["tools"].as_array().unwrap().len()
+                > before["result"]["tools"].as_array().unwrap().len()
+        );
     }
 
     #[tokio::test]

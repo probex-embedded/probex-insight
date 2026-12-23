@@ -33,7 +33,7 @@ import { canReadSvdRegister, canWriteSvdRegister, extractFieldValue } from '../e
 import { decodeArmFault, decodeRiscvFault } from '../engine/faultEngine';
 import { stopLabel } from '../engine/codeNavigation';
 import { hardwareFrames } from '../engine/nativeDebug';
-import { armFrameStack, armStackLength, armUnwindContext, readArmFaultFrame } from '../engine/armFaultFrame';
+import { armFrameStack, armUnwindContext, readArmFaultFrame, snapshotStackLength } from '../engine/armFaultFrame';
 import { findArmStoreWriter } from '../engine/armStoreEvidence';
 import { cortexPointProfile, inCortexCode, targetProfile } from '../engine/targetProfile';
 import { readHardwareRtosSnapshot, readPausedContexts, type HaltedTaskReader, type RtosWalkEvidence } from '../engine/hardwareRtosParser';
@@ -282,7 +282,7 @@ export async function syncHardwareSnapshotOnHalt(
       view.rows.push(...executionRows(execution));
     }
     let lastSnap = cache.capture(effectivePc, view.rows, 1 + intermediate.length);
-    const stackLength = unwindContext?.armv8m ? armStackLength(chip, stackCore, frameSp) : 256;
+    const stackLength = snapshotStackLength(elf.header.architecture, chip, stackCore, frameSp);
     const sp = stackLength ? frameSp : 0;
     if (capture?.session && capture.session.generation === client.nativeSession?.generation) {
       cache.applyNative(capture.values ?? []);
@@ -878,7 +878,7 @@ export async function runHardwareGoal(address: number, revision: number, writeSi
           const frameSp = stopCore ? await armFrameStack(client, stopCore, unwindContext) : 0;
           const stopRa = ((stopCore?.LR ?? stopCore?.lr ?? 0) >>> 0);
           let stopFrames: ArmRawEvent['frames'] = [];
-          const length = unwindContext?.armv8m ? armStackLength(chip, core, frameSp) : 256;
+          const length = snapshotStackLength('ARM_CORTEX_M', chip, core, frameSp);
           const currentCore = () => client.getActiveCoreIndex() === core && useSessionStore.getState().selectedChipId === chip;
           if (stopCore && frameSp && length && currentCore()) {
             const stack = await client.readMemory(frameSp, length).catch(() => new Uint8Array());

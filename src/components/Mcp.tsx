@@ -2,22 +2,65 @@
 import { Investigation } from './Investigation';
 import { pinRam, clearRamImages, useRamImages } from '../controllers/mcpRam';
 import { useEffect, useState } from 'react';
-import { Check, ChevronDown, ChevronUp, Copy, LoaderCircle, PlugZap, Square, X } from 'lucide-react';
-import { configureMcp, mcpStats, type McpStats, useMcp } from '../controllers/mcpController';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  LoaderCircle,
+  PlugZap,
+  RefreshCw,
+  Square,
+  X,
+} from 'lucide-react';
+import {
+  configureMcp,
+  mcpStats,
+  updateMcpPolicy,
+  type McpStats,
+  useMcp,
+} from '../controllers/mcpController';
+import {
+  DEFAULT_MCP_PORT,
+  generateMcpToken,
+  loadMcpPrefs,
+  saveMcpPrefs,
+  type McpMode,
+  type McpPrefs,
+} from '../controllers/mcpState';
 import { useI18n } from '../i18n';
-import { Badge, Button, Checkbox, Dialog, IconButton, TextButton } from '../ui';
+import {
+  Badge,
+  Button,
+  Checkbox,
+  Dialog,
+  IconButton,
+  Input,
+  SegmentedControl,
+  TextButton,
+} from '../ui';
+
 export function McpSettings() {
   const zh = useI18n().locale === 'zh-CN';
-  const { endpoint, control, configuring, hardware: runEnabled } = useMcp();
+  const { endpoint, control, configuring } = useMcp();
   const [investigate, setInvestigate] = useState(false);
-  const [ram, setRam] = useState(false);
-  const [record, setRecord] = useState(false);
+  const [prefs, setPrefs] = useState<McpPrefs>(() => loadMcpPrefs());
+  const [portText, setPortText] = useState(() => String(loadMcpPrefs().port));
+  const [showImages, setShowImages] = useState(false);
   const images = useRamImages((s) => s.images);
   const [open, setOpen] = useState(false);
-  const [hardware, setHardware] = useState(false);
-  const [allow, setAllow] = useState(false);
   const [stats, setStats] = useState<McpStats[]>([]);
   const config = endpoint?.configs[0];
+  const activeMode: McpMode = endpoint ? (control ? 'full' : 'readonly') : prefs.mode;
+
+  const updatePrefs = (patch: Partial<McpPrefs>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveMcpPrefs(next);
+      return next;
+    });
+  };
+
   useEffect(() => {
     if (!open || !endpoint) return;
     let current = true;
@@ -36,35 +79,70 @@ export function McpSettings() {
       clearInterval(timer);
     };
   }, [open, endpoint]);
+
   const [copied, setCopied] = useState('');
   const [error, setError] = useState('');
   const [fallback, setFallback] = useState('');
+
   const dismiss = () => {
     setOpen(false);
     setError('');
     setCopied('');
     setFallback('');
   };
+
+  const handleModeChange = (mode: McpMode) => {
+    updatePrefs({ mode });
+    if (endpoint) {
+      setError('');
+      void updateMcpPolicy(mode === 'full').catch((e) => setError(String(e)));
+    }
+  };
+
+  const handleRecordChange = (checked: boolean) => {
+    updatePrefs({ record: checked });
+    if (endpoint) {
+      useMcp.setState({ record: checked });
+    }
+  };
+
+  const handleAuthToggle = (checked: boolean) => {
+    const token = checked && !prefs.token ? generateMcpToken() : prefs.token;
+    updatePrefs({ requireAuth: checked, token });
+  };
+
   const toggle = async () => {
     setError('');
     setFallback('');
     setCopied('');
     try {
-      await configureMcp(
-        endpoint ? null : allow,
-        allow && hardware,
-        ram && allow && images.length > 0,
-        record,
-      );
+      if (endpoint) {
+        await configureMcp(null);
+        setStats([]);
+        return;
+      }
+      const parsedPort = portText.trim() === '' ? DEFAULT_MCP_PORT : Number(portText.trim());
+      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+        setError(zh ? '端口需为 0–65535 的整数（0 表示自动分配）' : 'Port must be an integer in 0–65535 (0 for auto)');
+        return;
+      }
+      const token = prefs.requireAuth ? prefs.token || generateMcpToken() : '';
+      updatePrefs({ port: parsedPort, token });
+      setPortText(String(parsedPort));
+      const full = prefs.mode === 'full';
+      await configureMcp(full, {
+        hardware: full,
+        ram: full,
+        record: prefs.record,
+        port: parsedPort,
+        token: prefs.requireAuth ? token : undefined,
+      });
       setStats([]);
-      setAllow(false);
-      setHardware(false);
-      setRam(false);
-      setRecord(false);
     } catch (e) {
       setError(String(e));
     }
   };
+
   const copy = async (key: string, value: string) => {
     setFallback('');
     setCopied('');
@@ -75,6 +153,12 @@ export function McpSettings() {
       setFallback(value);
     }
   };
+
+  const clientJson = config
+    ? JSON.stringify({ mcpServers: { insight: { type: 'http', ...config } } }, null, 2)
+    : '';
+  const bearerToken = config?.headers?.Authorization?.replace(/^Bearer\s+/i, '') ?? '';
+
   return (
     <>
       <Button
@@ -88,138 +172,130 @@ export function McpSettings() {
       {investigate && <Investigation zh={zh} close={() => setInvestigate(false)} />}
       {open && (
         <Dialog title={zh ? 'AI 调试 · MCP' : 'AI debugging · MCP'} onDismiss={dismiss}>
-          <div className="space-y-3 leading-relaxed">
+          <div className="space-y-3 leading-relaxed text-xs">
             <div className="flex items-center justify-between">
-              <span className="font-mono">Streamable HTTP</span>
-              <Badge tone={endpoint ? 'success' : 'neutral'}>
-                {endpoint ? (zh ? '已启用' : 'Enabled') : zh ? '已关闭' : 'Off'}
-              </Badge>
+              <span className="font-mono text-oz-secondary">Streamable HTTP · 127.0.0.1</span>
+              <div className="flex items-center gap-2">
+                <TextButton
+                  onClick={() => {
+                    dismiss();
+                    setInvestigate(true);
+                  }}
+                >
+                  {zh ? 'AI 调试调查' : 'AI Investigation'}
+                </TextButton>
+                <Badge tone={endpoint ? 'success' : 'neutral'}>
+                  {endpoint ? (zh ? '运行中' : 'Running') : zh ? '已关闭' : 'Off'}
+                </Badge>
+              </div>
             </div>
-            <TextButton
-              onClick={() => {
-                dismiss();
-                setInvestigate(true);
-              }}
-            >
-              {zh ? 'AI 调试调查' : 'AI Investigation'}
-            </TextButton>
+
+            <div className="flex items-center justify-between gap-3 py-1">
+              <div>
+                <div className="font-medium text-oz-text">{zh ? '权限模式' : 'Permission mode'}</div>
+                <div className="text-oz-muted text-[11px]">
+                  {activeMode === 'full'
+                    ? zh
+                      ? '可查看现场、单步、断点/写监测、暂停/继续/复位及重载 RAM ELF'
+                      : 'Inspect, step, breakpoints/watchpoints, halt/resume/reset, and RAM reload'
+                    : zh
+                      ? '仅查看源码、符号、寄存器、变量、内存、调用栈和 RTOS 诊断'
+                      : 'Read-only source, symbols, registers, variables, memory, stack and RTOS'}
+                </div>
+              </div>
+              <SegmentedControl
+                value={activeMode}
+                onChange={handleModeChange}
+                options={[
+                  { id: 'full', label: zh ? '完整调试' : 'Full debug' },
+                  { id: 'readonly', label: zh ? '只读观测' : 'Read only' },
+                ]}
+              />
+            </div>
+
+            {endpoint && (
+              <p className="text-oz-muted text-[11px]">
+                {zh
+                  ? '切换模式后，若客户端仍显示旧工具，请刷新工具列表或重连。'
+                  : 'After switching modes, refresh the client’s tools or reconnect if the old list is still shown.'}
+              </p>
+            )}
+
             {!endpoint ? (
               <>
-                <p>
-                  {zh
-                    ? 'AI 可读取已加载的源码、符号及停机时的 RAM、变量、寄存器、调用栈和 RTOS 状态。工具栏下方显示操作目的和结果。'
-                    : 'AI can read loaded source, symbols and halted RAM, variables, registers, frames and RTOS state. The toolbar shows goals and results.'}
-                </p>
-                <label className="flex items-center gap-2">
-                  <Checkbox checked={allow} onChange={(e) => setAllow(e.target.checked)} />
-                  {zh ? '允许本机 AI 单步' : 'Allow local stepping'}
-                </label>
-                <label className="flex items-center gap-2">
-                  <Checkbox checked={record} onChange={(e) => setRecord(e.target.checked)} />
-                  {zh
-                    ? '在本机保存最近 512 次调查记录（含源码及内存摘要）'
-                    : 'Save last 512 records locally including source and memory excerpts'}
-                </label>
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    variant="secondary"
-                    onClick={() => {
-                      try {
-                        pinRam();
-                        setError('');
-                      } catch (e) {
-                        setError(String(e));
-                      }
-                    }}
-                  >
-                    {zh ? '添加当前 RAM 镜像' : 'Add current RAM image'}
-                  </Button>
-                  {images.length > 0 && (
-                    <TextButton
-                      onClick={() => {
-                        clearRamImages();
-                        setRam(false);
-                      }}
-                    >
-                      {zh ? '清空镜像' : 'Clear images'}
-                    </TextButton>
-                  )}
+                <div className="flex items-center justify-between gap-3">
+                  <label className="text-oz-secondary" htmlFor="mcp-port-input">
+                    {zh ? '本机端口（固定便于客户端免重配）' : 'Local port (fixed for stable client config)'}
+                  </label>
+                  <Input
+                    id="mcp-port-input"
+                    size="xs"
+                    className="w-24 text-right"
+                    value={portText}
+                    onChange={(e) => setPortText(e.target.value)}
+                    placeholder={String(DEFAULT_MCP_PORT)}
+                  />
                 </div>
-                {images.map((i) => (
-                  <div key={i.image} className="font-mono break-all">
-                    {i.name} · {i.target} · {i.image.slice(0, 12)} · {i.sources.length} files
+
+                <label className="flex items-center gap-2">
+                  <Checkbox checked={prefs.requireAuth} onChange={(e) => handleAuthToggle(e.target.checked)} />
+                  <span>
+                    {zh
+                      ? '需要 Bearer 令牌（本机回环默认免鉴权，开启后自动持久化）'
+                      : 'Require Bearer token (optional on localhost; persisted when enabled)'}
+                  </span>
+                </label>
+
+                {prefs.requireAuth && (
+                  <div className="flex items-center gap-2">
+                    <Input
+                      size="xs"
+                      className="flex-1"
+                      value={prefs.token}
+                      onChange={(e) => updatePrefs({ token: e.target.value.trim() })}
+                      placeholder={zh ? 'Bearer 令牌' : 'Bearer token'}
+                    />
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => updatePrefs({ token: generateMcpToken() })}
+                      title={zh ? '重新生成令牌' : 'Regenerate token'}
+                    >
+                      <RefreshCw className="size-3" />
+                    </Button>
                   </div>
-                ))}
-                {allow && images.length > 0 && (
-                  <label className="flex items-center gap-2">
-                    <Checkbox checked={ram} onChange={(e) => setRam(e.target.checked)} />
-                    {zh
-                      ? '允许本机 AI 重新下载以上 RAM 镜像并重启'
-                      : 'Allow local AI to reload listed RAM images and restart'}
-                  </label>
-                )}
-                <p className="text-oz-muted">
-                  {zh
-                    ? '仅监听 127.0.0.1，局域网访问已禁用。'
-                    : 'Listening on 127.0.0.1 only. LAN access is disabled.'}
-                </p>
-                {allow && (
-                  <label className="flex items-center gap-2">
-                    <Checkbox checked={hardware} onChange={(e) => setHardware(e.target.checked)} />
-                    {zh
-                      ? '允许已授权单步的入口运行到硬件断点或写观察点（事件监测最长 30 秒，健康监测最长 90 秒）'
-                      : 'Allow stepping clients to run to a hardware breakpoint or write watchpoint (events up to 30 s, health up to 90 s)'}
-                  </label>
-                )}
-                {allow && (
-                  <p className="text-oz-warning-text">
-                    {zh
-                      ? '单步会实际运行固件，可能改变外设状态。'
-                      : 'Stepping executes firmware and can change peripheral state.'}
-                  </p>
                 )}
               </>
             ) : (
               <>
-                <p className="font-mono break-all">{config!.url}</p>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <Badge tone={control ? 'warning' : 'neutral'}>
-                    {control
-                      ? runEnabled
-                        ? zh
-                          ? '单步与硬件运行'
-                          : 'Step and hardware run'
-                        : zh
-                          ? '已授权单步'
-                          : 'Stepping authorized'
-                      : zh
-                        ? '只读调试'
-                        : 'Read only'}
-                  </Badge>
+                <p className="font-mono break-all select-text bg-oz-canvas px-2.5 py-1.5 rounded border border-oz-border">
+                  {config!.url}
+                </p>
+                <div className="flex items-center gap-3 flex-wrap text-oz-secondary">
                   <span>
-                    {zh ? '请求' : 'Requests'} {stats[0]?.requests ?? 0}
+                    {zh ? '请求' : 'Requests'} <strong className="text-oz-text">{stats[0]?.requests ?? 0}</strong>
                   </span>
                   <span>
-                    {zh ? '已拒绝' : 'Denied'} {stats[0]?.denied ?? 0}
+                    {zh ? '拒绝' : 'Denied'} <strong className="text-oz-text">{stats[0]?.denied ?? 0}</strong>
                   </span>
                   <span>
-                    {zh ? '最近来源' : 'Last peer'} {stats[0]?.peer ?? '—'}
+                    {zh ? '认证' : 'Auth'}{' '}
+                    <strong className="text-oz-text">
+                      {bearerToken ? 'Bearer' : zh ? '本机免令牌' : 'Loopback open'}
+                    </strong>
+                  </span>
+                  <span className="text-oz-muted">
+                    {zh ? '切换权限模式实时生效，无需重连客户端' : 'Mode changes apply live without reconnecting'}
                   </span>
                 </div>
-                <p>
-                  {zh
-                    ? '在可信的 MCP 客户端中添加此服务。配置含本次访问令牌，请勿分享。关闭服务后令牌失效。'
-                    : 'Add this server in a trusted MCP client. The configuration contains a private token that expires when you stop the service.'}
-                </p>
                 <div className="flex gap-2 flex-wrap">
-                  {([
+                  {(
                     [
-                      zh ? '复制配置' : 'Copy JSON',
-                      JSON.stringify({ mcpServers: { insight: { type: 'http', ...config } } }, null, 2),
-                    ],
-                    [zh ? '复制地址' : 'Copy URL', config!.url],
-                    [zh ? '复制令牌' : 'Copy token', config!.headers.Authorization.slice(7)],
-                  ] as const).map(([key, value]) => (
+                      [zh ? '复制配置' : 'Copy JSON', clientJson],
+                      [zh ? '复制地址' : 'Copy URL', config!.url],
+                      ...(bearerToken ? ([[zh ? '复制令牌' : 'Copy token', bearerToken]] as const) : []),
+                    ] as const
+                  ).map(([key, value]) => (
                     <Button size="xs" key={key} onClick={() => void copy(key, value)}>
                       {copied === key ? <Check className="size-3" /> : <Copy className="size-3" />}
                       {key}
@@ -231,6 +307,63 @@ export function McpSettings() {
                 )}
               </>
             )}
+
+            <label className="flex items-center gap-2">
+              <Checkbox checked={prefs.record} onChange={(e) => handleRecordChange(e.target.checked)} />
+              <span>
+                {zh
+                  ? '保存最近 512 条 AI 调查记录到本地'
+                  : 'Save last 512 AI investigation records locally'}
+              </span>
+            </label>
+
+            <div className="border-t border-oz-border pt-2">
+              <TextButton
+                onClick={() => setShowImages((v) => !v)}
+                className="flex items-center gap-1 text-oz-muted"
+              >
+                {showImages ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                {zh
+                  ? `多 RAM 镜像切换（可选，已固定 ${images.length} 个）`
+                  : `Multi-RAM image switching (optional, ${images.length} pinned)`}
+              </TextButton>
+              {showImages && (
+                <div className="mt-2 space-y-2">
+                  <p className="text-oz-muted text-[11px]">
+                    {zh
+                      ? '完整调试模式下可直接重载当前已打开的 RAM ELF；如需让 AI 在多个镜像间切换对比，可在此固定。'
+                      : 'Full debug mode can reload the open RAM ELF directly. Pin extra images here only for A/B image switching.'}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => {
+                        try {
+                          pinRam();
+                          setError('');
+                        } catch (e) {
+                          setError(String(e));
+                        }
+                      }}
+                    >
+                      {zh ? '固定当前 RAM 镜像' : 'Pin current RAM image'}
+                    </Button>
+                    {images.length > 0 && (
+                      <TextButton onClick={() => clearRamImages()}>
+                        {zh ? '清空镜像' : 'Clear images'}
+                      </TextButton>
+                    )}
+                  </div>
+                  {images.map((i) => (
+                    <div key={i.image} className="font-mono break-all text-[11px] text-oz-secondary">
+                      {i.name} · {i.target} · {i.image.slice(0, 12)} · {i.sources.length} files
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {error && (
               <p role="alert" className="text-oz-danger-text break-all">
                 {error}
@@ -254,28 +387,32 @@ export function McpSettings() {
     </>
   );
 }
+
 export function McpActivity() {
-  const { cancelRun, endpoint, history, control, configuring, hardware } = useMcp();
+  const { cancelRun, endpoint, history, control, configuring } = useMcp();
   const zh = useI18n().locale === 'zh-CN';
   const [expanded, setExpanded] = useState(false);
   if (!endpoint) return null;
   const toggle = zh ? '调试时间线' : 'Debug timeline';
+  const switchMode = () => {
+    const next = !control;
+    const prefs = loadMcpPrefs();
+    saveMcpPrefs({ ...prefs, mode: next ? 'full' : 'readonly' });
+    void updateMcpPolicy(next);
+  };
   return (
     <section className="relative shrink-0 bg-oz-panel border-b border-oz-border text-xs" aria-label="MCP">
       <div className="flex items-center gap-3 h-8 px-3">
-        <Badge tone={control ? 'warning' : 'accent'}>
-          {control
-            ? hardware
-              ? zh
-                ? 'AI · 可运行'
-                : 'AI · Run'
-              : zh
-                ? 'AI · 可单步'
-                : 'AI · Step'
-            : zh
-              ? 'AI · 只读'
-              : 'AI · Read only'}
-        </Badge>
+        <button
+          type="button"
+          onClick={switchMode}
+          className="cursor-pointer"
+          title={zh ? '点击即时切换「完整调试 / 只读」' : 'Click to toggle Full debug / Read only live'}
+        >
+          <Badge tone={control ? 'warning' : 'accent'}>
+            {control ? (zh ? 'AI · 完整调试' : 'AI · Full') : zh ? 'AI · 只读' : 'AI · Read only'}
+          </Badge>
+        </button>
         {cancelRun && <TextButton onClick={cancelRun}>{zh ? '取消运行' : 'Cancel run'}</TextButton>}
         <TextButton
           title={toggle}
@@ -357,6 +494,7 @@ export function McpActivity() {
     </section>
   );
 }
+
 function ActivityRow({ row }: { row: ReturnType<typeof useMcp.getState>['history'][number] }) {
   const Icon = !row.result ? LoaderCircle : row.failed ? X : Check;
   const tone = !row.result
