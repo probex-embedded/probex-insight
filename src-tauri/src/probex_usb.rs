@@ -241,6 +241,16 @@ impl ProbeXUsbState {
             && h.threads.hart == hart
         {
             Some(h.threads.clone())
+        } else if h.engine.target == crate::debug_engine::Target::Halted
+            && h.engine.gdb_active()
+            && h.threads.hart == hart
+            && !h.threads.tasks.is_empty()
+        {
+            // GDB owns execution while its lease is active, so the workbench
+            // cannot republish task snapshots after GDB steps or continues.
+            // Keep the last validated IDs so stop replies do not fall back to
+            // the synthetic thread 1, which breaks GNU GDB's thread model.
+            Some(h.threads.clone())
         } else {
             Some(std::sync::Arc::new(Threads {
                 hart,
