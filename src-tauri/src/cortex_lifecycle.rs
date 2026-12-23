@@ -249,7 +249,7 @@ impl Lifecycle {
             // A responsive debug port alone is insufficient. Verify the MEM-AP
             // after SetupTarget and before publishing a new core to either UI.
             if let Err(error) = arm
-                .configure_debug_view(settings.security_state)
+                .configure_debug_view(settings.security_state, &settings.core)
                 .and_then(|_| arm.check_core(&settings.core))
             {
                 return arm
@@ -287,14 +287,14 @@ impl Lifecycle {
                     arm_reset_halt(&mut s.arm, std::time::Duration::from_secs(3))?;
                     s.hook("AfterResetTarget", report)?;
                 }
-                s.arm.configure_debug_view(s.settings.security_state)?;
+                s.arm.configure_debug_view(s.settings.security_state, &s.settings.core)?;
                 s.hook("AfterHalt", report)?;
                 let pc = confirmed_halt_pc(&mut s.arm)?;
                 s.halt_reported = true;
                 return Ok(pc);
             }
             Command::BeforeGo => {
-                s.arm.configure_debug_view(s.settings.security_state)?;
+                s.arm.configure_debug_view(s.settings.security_state, &s.settings.core)?;
                 s.hook("BeforeGo", report)?;
                 s.halt_reported = false;
             }
