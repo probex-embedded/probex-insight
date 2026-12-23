@@ -141,7 +141,11 @@ impl Bridge {
 
 fn tools(control: bool) -> Vec<Value> {
     let mut result = vec![];
-    let mut add = |name: &str, description: &str, field: &str, choices: &[&str], required_field: bool| {
+    let mut add = |name: &str,
+                   description: &str,
+                   field: &str,
+                   choices: &[&str],
+                   required_field: bool| {
         let mut props = json!({"purpose":{"type":"string","maxLength":240,
             "description":"Optional short user-facing goal shown in the workbench activity bar."}});
         let mut required: Vec<&str> = vec![];
@@ -161,7 +165,13 @@ fn tools(control: bool) -> Vec<Value> {
         result.push(json!({"name":name,"description":description,
             "inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":required}}));
     };
-    add("insight_capabilities","Inspect actual transport, target, available actions and RAM image fingerprints.","",&[], false);
+    add(
+        "insight_capabilities",
+        "Inspect actual transport, target, available actions and RAM image fingerprints.",
+        "",
+        &[],
+        false,
+    );
     add(
         "insight_session",
         "Check the visible workspace, target, attachment, ELF and current stop state.",
@@ -461,7 +471,8 @@ fn check_value(key: &str, value: &Value, rule: &Value) -> Result<(), String> {
     }
     let max = rule["maxLength"].as_u64().unwrap_or(240) as usize;
     let allow_newlines = matches!(key, "finding" | "purpose");
-    let invalid_control = |c: char| c.is_control() && !(allow_newlines && matches!(c, '\n' | '\r' | '\t'));
+    let invalid_control =
+        |c: char| c.is_control() && !(allow_newlines && matches!(c, '\n' | '\r' | '\t'));
     if key != "purpose" && value.trim().is_empty() {
         return Err(format!("{key} requires 1–{max} printable characters"));
     }
@@ -574,7 +585,12 @@ fn goal_stop(reply: &Value, previous: &Value, first: bool, last: bool) -> Option
 }
 
 impl Endpoint {
-    fn reserve_operation(&self, id: &str, answer: oneshot::Sender<Value>, timeout_secs: u64) -> bool {
+    fn reserve_operation(
+        &self,
+        id: &str,
+        answer: oneshot::Sender<Value>,
+        timeout_secs: u64,
+    ) -> bool {
         let mut pending = self
             .pending
             .lock()
@@ -697,7 +713,8 @@ impl Endpoint {
             stop = reply["stopId"].clone();
             stops.push(reply);
             if let Some(reason) = reason {
-                let mut out = json!({"completed":false,"reason":reason,"stopId":stop,"stops":stops});
+                let mut out =
+                    json!({"completed":false,"reason":reason,"stopId":stop,"stops":stops});
                 if let Some(pc) = expected {
                     out["expectedPc"] = json!(pc);
                 }
@@ -730,7 +747,10 @@ impl Endpoint {
             if let Some(error) = reply.get("error") {
                 return json!({"error":error,"stops":stops});
             }
-            let prev = command["args"].get("stopId").cloned().unwrap_or(Value::Null);
+            let prev = command["args"]
+                .get("stopId")
+                .cloned()
+                .unwrap_or(Value::Null);
             let reason = goal_stop(&reply, &prev, index == 1, index == limit);
             command["args"]["stopId"] = reply["stopId"].clone();
             let already = reply["already"] == true;
@@ -748,7 +768,9 @@ impl Endpoint {
     async fn operation(&self, mut command: Value) -> Value {
         let timeout = match command["name"].as_str() {
             Some("insight_health_monitor") => 110,
-            Some("insight_monitor" | "insight_run_until" | "insight_download" | "insight_restart") => 50,
+            Some(
+                "insight_monitor" | "insight_run_until" | "insight_download" | "insight_restart",
+            ) => 50,
             _ => 30,
         };
         let (answer, rx) = oneshot::channel();
@@ -1219,7 +1241,10 @@ mod tests {
     fn queries_are_read_only_bounded_and_stop_optional() {
         let catalog = authorized_tools(false, false);
         for (name, extra) in [
-            ("insight_source", json!({"target":"pc","offset":0,"limit":96})),
+            (
+                "insight_source",
+                json!({"target":"pc","offset":0,"limit":96}),
+            ),
             (
                 "insight_evaluate",
                 json!({"expressions":["a.b","x[1]"],"frame":0}),
@@ -1512,8 +1537,10 @@ mod tests {
         let before = dispatch(call("tools/list"), &ep, peer).await.unwrap();
         ep.update_catalog(true, true, true);
         let after = dispatch(call("tools/list"), &ep, peer).await.unwrap();
-        assert!(after["result"]["tools"].as_array().unwrap().len()
-            > before["result"]["tools"].as_array().unwrap().len());
+        assert!(
+            after["result"]["tools"].as_array().unwrap().len()
+                > before["result"]["tools"].as_array().unwrap().len()
+        );
     }
 
     #[tokio::test]
