@@ -207,7 +207,7 @@ ELF：<来源与 sha256>；是否带 DWARF：是/否
 
 ### 5.4 ProbeX Lite + Renesas R7KA8P1KF（EK-RA8P1）实板回归（2026-12-23/24）
 
-- 分支/后端：`fix/cortex-scriptless-targets`（含 `69a813b`、`3d7fe76`、`b478736` 及本次提交），`probex-backend` `5635e14`（含 `b4f60fe` 通用修复、`965244e` 目标 Bank 栈绑定、`e3c87eb` 目录过滤与 M55/M85 Flash 断点/缓存维护修复；`R7KA8P1KF` Code MRAM 工作栈 4096 B）。
+- 分支/后端：`fix/cortex-scriptless-targets`（含 `69a813b`、`3d7fe76`、`b478736` 及本次提交），`probex-backend` `4b1f640`（含 `b4f60fe` 通用修复、`965244e` 目标 Bank 栈绑定、`e3c87eb` 目录过滤与 M55/M85 Flash 断点/缓存维护修复；`R7KA8P1KF` Code MRAM 工作栈 4096 B）。
 - 探针：ProbeX Lite `PXLITE-2816AD38`，固件 `0.5.0`；目标：R7KA8P1KF（Cortex-M85，CPUID `0x411fd231`，CPU0/AP0，TrustZone disabled，Code MRAM 1 MiB @ `0x02000000`，SRAM @ `0x22000000`）；可见 Desktop（非无头）SWD 10 MHz。
 - 测试固件：`build/ra8p1-hil/fw/hil.elf`（1596 B，向量表/Reset_Handler/main/RTT/变量/fault 注入，DWARF + 源码），烧录后停在 `main 0x02000464`。
 - **Flash / 恢复**：内置 `ProbeX-RA8-Code-MRAM.FLM` 经可见 UI 烧录并校验成功；验证了 16 B 保留向量区测试镜像、1596 B HIL 固件、单扇区 32 KiB 恢复镜像与完整 1 MiB/32 扇区恢复镜像。修复缓存维护在 cache 关闭时仍写 `ICIALLU` 触发 AP sticky fault 的问题后，cache 关闭与开启状态下完整 1 MiB UI 烧录均通过；最终 MRAM 与测试前备份逐字节一致（备份 SHA-256 `bc853ef2252722cb3004035639f4c59137f3afb5545d0442c9f9b5d02fbd238f`），原厂固件恢复运行且 `CCR=0x000f0201`。
