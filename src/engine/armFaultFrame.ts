@@ -28,6 +28,12 @@ export function armStackLength(chip: string, core: number, sp: number, maximum =
   return ramPolicy(chip, sp, length, core) ? length : 0;
 }
 
+// Snapshot stack reads must never cross the target RAM boundary. A legal
+// full-descending SP can equal the end of RAM before the first push.
+export function snapshotStackLength(architecture: string, chip: string, core: number, sp: number) {
+  return architecture === 'ARM_CORTEX_M' ? armStackLength(chip, core, sp) : 256;
+}
+
 export async function armFrameStack(
   client: Pick<ProbeXSessionClient, 'armExecutionContext'>, regs: Record<string, number>, context: ReturnType<typeof armUnwindContext>,
   snapshot?: ArmExecutionContext | null,
