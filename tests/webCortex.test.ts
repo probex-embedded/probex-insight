@@ -107,6 +107,39 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   };
   wasm.catalog();
   const catalog = result as CortexCatalogDevice[];
+  // Check source pack profiles independently of the shipped script index.
+  const audit: { profiles: { vendor: string; device: string; core: string; processor: string | null; bundled: string }[] }[] =
+    JSON.parse(readFileSync('src-tauri/vendor/probex-backend/tools/dfp-script-audit.json', 'utf8'));
+  const sequences = new Set(audit.flatMap(pack => pack.profiles.filter(d => d.bundled === 'same_script').map(d =>
+    [d.vendor, d.device, d.core, d.processor].join('|'))));
+  const matchedSequences = new Set<string>();
+  for (const device of catalog) {
+    for (const core of [device, ...device.debugCores ?? []]) {
+      const key = [device.vendor, device.name, core.core, core.processor].join('|');
+      if (sequences.has(key)) {
+        assert.equal(core.hasScript, true, key);
+        matchedSequences.add(key);
+      }
+    }
+  }
+  assert.ok(matchedSequences.size > 0);
+  const f407 = catalog.find(d => d.name === 'STM32F407VE')!;
+  assert.ok(f407.hasScript && f407.canSkipScriptOnPassiveAttach);
+  for (const [vendor, part, core, processor, ap] of [
+    ['NXP', 'LPC55S69', 'Cortex-M33', 'cm33_core0', 0],
+    ['NXP', 'LPC55S69', 'Cortex-M33', 'cm33_core1', 1],
+    ['NXP', 'MIMXRT1166DVM6A', 'Cortex-M7', 'cm7', 0],
+    ['NXP', 'MIMXRT1166DVM6A', 'Cortex-M4', 'cm4', 1],
+    ['NXP', 'MIMXRT1186CVJ8C', 'Cortex-M33', 'cm33', 3],
+    ['NXP', 'MIMXRT1186CVJ8C', 'Cortex-M7', 'cm7', 2],
+    ['Renesas', 'R7KA8P1KF', 'Cortex-M85', 'CPU0', 0],
+  ] as const) {
+    const device = catalog.find(d => d.vendor === vendor && d.name === part);
+    assert.ok(device, part);
+    const profile = [device, ...device.debugCores ?? []].find(d => d.core === core && d.processor === processor && d.ap === ap);
+    assert.ok(profile?.hasScript, [part, processor, ap].join(' '));
+    assert.equal(profile.canSkipScriptOnPassiveAttach, false);
+  }
   assert.equal(catalog.length, 7192);
   for (const name of ['STM32F103ZE', 'STM32F407VG']) {
     const chip = catalog.find(d => d.name === name)!;

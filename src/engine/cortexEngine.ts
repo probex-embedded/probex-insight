@@ -37,7 +37,7 @@ export interface CortexCatalogBank {
 }
 
 export interface CortexCatalogDevice {
-  debugCores?: Array<Pick<CortexCatalogDevice, 'core' | 'processor' | 'ap' | 'hasScript'> & {coreProfile?: CortexCatalogDevice['coreProfile']}>;
+  debugCores?: Array<Pick<CortexCatalogDevice, 'core' | 'processor' | 'ap' | 'hasScript' | 'canSkipScriptOnPassiveAttach'> & {coreProfile?: CortexCatalogDevice['coreProfile']}>;
   /** Set only on a board selection, with banks restricted to that board. */
   board?: CortexBoard;
   vendor: string;
@@ -63,6 +63,8 @@ export interface CortexCatalogDevice {
   flashRegions?: Array<{ start: number; size: number }>;
   ramRegions?: Array<{ start: number; size: number }>;
   hasScript: boolean;
+  /** Built-in setup can be skipped when only polling a running core. */
+  canSkipScriptOnPassiveAttach?: boolean;
   hasDfpFlash: boolean;
   supportLevel?: 'verified' | 'model' | 'catalog';
   packId?: string;
