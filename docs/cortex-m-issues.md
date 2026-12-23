@@ -39,6 +39,12 @@
 | P1-13 | M7/M52/M55/M85/M42/STAR 缓存维护 | Fixed | `cache_clean_invalidate`（D-Cache DCCISW + I-Cache ICIALLU） |
 | P1-14 | M23 受限调试资源建模 | Fixed | `WatchpointSupport::Limited`、观察点槽位限制 |
 
+### NXP 和 Renesas 调试序列覆盖
+
+- 内置 LPC55S69、MIMXRT1166DVM6A 和 MIMXRT1186CVJ8C 已按处理器和 AP 绑定脚本。RT1166 的 M7/M4 分别使用 AP0/AP1，RT1186 的 M33/M7 分别使用 AP3/AP2。
+- NXP 26.09.00 DFP 中，RT1166 的 CVM5A、XVM5A 和 xxxxx 条目，以及 RT1186 的 XVJ8C 和 xxxxx 条目声明了调试序列。这些条目尚缺对应的内置脚本；开发板绑定的 FlexSPI Flash 参数仅适用于已核对的板卡。
+- Renesas RA 6.7.0 DFP 在 RA4M2、RA4M3、RA6M4、RA6M5 和 RA6T2 的 21 个条目中声明了调试或跟踪序列。这些序列尚未内置，仍需按设备状态验证实际使用的钩子。EK-RA8P1 的 R7KA8P1KF CPU0（Cortex-M85、AP0）已内置 Code MRAM 写入前的保护钩子。
+
 ## P2 — 调试路径统一、观测与验证
 
 | ID | 问题 | 状态 | 证据 |

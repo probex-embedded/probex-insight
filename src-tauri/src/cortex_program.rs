@@ -60,6 +60,7 @@ struct DebugCore {
     processor: Option<String>,
     ap: u8,
     has_script: bool,
+    can_skip_script_on_passive_attach: bool,
 }
 
 #[derive(Serialize)]
@@ -77,6 +78,7 @@ pub struct CortexCatalogDevice {
     jtag_bypass_ir_bits: Option<u8>,
     banks: Vec<CortexCatalogBank>,
     has_script: bool,
+    can_skip_script_on_passive_attach: bool,
     has_dfp_flash: bool,
     flash_regions: Vec<CortexCatalogRange>,
     ram_regions: Vec<CortexCatalogRange>,
@@ -153,6 +155,20 @@ fn usable_main_flash(catalog: &Catalog, device: &probex_cortex::catalog::Device)
         })
 }
 
+// STM32F407's bundled sequence enables debug during low-power modes and sets
+// peripheral freeze registers. A running core can be observed through MEM-AP
+// without making those writes. Keep the sequence for active debug and Flash.
+fn permits_passive_attach(device: &probex_cortex::catalog::Device) -> bool {
+    device.vendor == "STMicroelectronics"
+        && device.family == "STM32F407"
+        && device.core == "Cortex-M4"
+        && device.processor.is_none()
+        && device.ap == 0
+        && device.script_file.as_deref()
+            == Some("scripts/STMicroelectronics/STM32F405OE/Cortex-M4.hpscript")
+        && matches!(device.script, Some(Ok(_)))
+}
+
 pub(crate) fn catalog_devices_response(
     catalog: &Catalog,
     query: &str,
@@ -218,6 +234,8 @@ pub(crate) fn catalog_devices_response(
                     processor: d.processor.clone(),
                     ap: d.ap,
                     has_script: d.script.is_some(),
+                    can_skip_script_on_passive_attach: pack_id.is_none()
+                        && permits_passive_attach(d),
                 })
                 .collect(),
             vendor: device.vendor.clone(),
@@ -307,6 +325,7 @@ pub(crate) fn catalog_devices_response(
                 })
                 .collect(),
             has_script: device.script.is_some(),
+            can_skip_script_on_passive_attach: pack_id.is_none() && permits_passive_attach(device),
             // flashinfo describes geometry. Only an executable erase/program
             // sequence also qualifies as a DFP programming method.
             has_dfp_flash: !device.dfp_flash.is_empty()

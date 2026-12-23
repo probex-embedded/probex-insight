@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { createStore } from 'zustand/vanilla';
 import { useI18nStore, workspaceNotice } from '../i18n';
-import { importedCortexTarget } from '../engine/cortexPackRegistry';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
 import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
@@ -306,7 +305,7 @@ export async function disconnectProbeX(): Promise<void> {
 
 export const probeEntryBusy = createStore<boolean>(() => false);
 
-async function attachEntry(client: ProbeXSessionClient, download: boolean,
+async function attachEntry(client: ProbeXSessionClient, mode: 'debug' | 'passive',
   preview?: ProbeXDebugTransportRecord[], requested?: {kind: ProbeXDebugTransportKind; clockHz: number}) {
   const state = useSessionStore.getState();
   const chip = state.selectedChipId;
@@ -321,22 +320,18 @@ async function attachEntry(client: ProbeXSessionClient, download: boolean,
   try {
     if (targetProfile(chip).cortexEngine?.builtin) await syncBuiltinTransport(chip);
     if (!current()) return;
-    const selected = importedCortexTarget(chip);
     if (session.targetLost && (client.nativeSession || client.hasRvTriggers() || hasFlashRun(client)))
       throw Error('Previous debug resources require an explicit USB disconnect');
-    if (!download && selected && (selected.device.hasScript || selected.device.debugCores?.some(c => c.hasScript) ||
-        selected.securityState === 'secure' || selected.securityState === 'non-secure'))
-      throw Error('Target requires a debug script. Attach without halt or reset cannot be guaranteed.');
     const pref = preferredLink(state.selectedProbeSerial, chip, state.savedAttach);
 
     const attach = requested ?? resolveProbeLink(chip, preview ?? session.transports, pref);
     if (!attach || !supportsLink(session.transports, attach)) throw Error('Unsupported target interface or clock');
-    if (!download && (attach.kind === ProbeXDebugTransportKind.WchSdi || attach.kind === ProbeXDebugTransportKind.WchRvswd))
+    if (mode === 'passive' && (attach.kind === ProbeXDebugTransportKind.WchSdi || attach.kind === ProbeXDebugTransportKind.WchRvswd))
       throw Error('Passive attach is unavailable for this interface');
     await recoverFlashRun(client, state.selectedProbeSerial, true);
     if (!current()) return;
     useDebugStore.getState().setStatus('uncertain');
-    await client.attachTransport(attach.kind, attach.clockHz);
+    await client.attachTransport(attach.kind, attach.clockHz, mode);
     if (!current()) return;
     const core = targetProfile(chip).cores?.[0]?.[0] ?? client.getActiveCoreIndex();
     if (core !== client.getActiveCoreIndex()) await client.selectTargetCore(core);
@@ -370,7 +365,7 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
   if (sessState.probexSession) {
     const existing = telemetryBus.probexClient;
     if (existing && !sessState.probexSession.activeTransport && intent !== 'probe')
-      return attachEntry(existing, intent === 'download' || intent === 'halt');
+      return attachEntry(existing, intent === 'attach' ? 'passive' : 'debug');
     return;
   }
   if (link === 'tauri-usb' && !sessState.selectedProbeSerial) {
@@ -546,7 +541,7 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
       );
 
       if (intent !== 'probe' && client === telemetryBus.probexClient)
-        return await attachEntry(client, intent === 'download' || intent === 'halt', sessState.probeTransportsBySerial[sessState.selectedProbeSerial]);
+        return await attachEntry(client, intent === 'attach' ? 'passive' : 'debug', sessState.probeTransportsBySerial[sessState.selectedProbeSerial]);
     } catch (err) {
       await client.close().catch(() => undefined);
       if (telemetryBus.probexClient !== client) return;
@@ -583,7 +578,7 @@ export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number)
   }
   const attach = () => {
     if (client === telemetryBus.probexClient)
-      void attachEntry(client, !!targetProfile(client.targetId).wch, undefined, {kind, clockHz});
+      void attachEntry(client, targetProfile(client.targetId).wch ? 'debug' : 'passive', undefined, {kind, clockHz});
   };
   if (client.getSession()?.activeTransport) {
     if (waitForFlashRecovery(() => attachTransport(kind, clockHz))) return;

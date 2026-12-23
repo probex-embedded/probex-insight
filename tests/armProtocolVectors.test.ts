@@ -94,7 +94,7 @@ function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = 
   client.setAttachedArm();
   const reply = (frame: ProbeXFrame, payload = new Uint8Array(), flags = ProbeXFlags.RESP) =>
     client.receive({ ...frame, payload, flags });
-  return { client, sent, streamDepth, batches, errors, reply };
+  return { client, sent, streamDepth, batches, errors, reply, target };
 }
 
 test('Cortex-M WebUSB AP changes follow the firmware wire format and require a valid ACK', async () => {
@@ -520,15 +520,35 @@ test('failed WebUSB installation retains the dirty point ID until firmware confi
   assert.equal(sent.length, 3);
 });
 
-test('SWD attach selects the requested DP and waits for both power acknowledgements', async () => {
-  for (const target of [undefined, 0x12345677]) {
-    const { client, sent, reply } = mockCortexSession(Link.ArmSwd, target);
+test('passive attach requires a reviewed built-in script and the default security view', async () => {
+  for (const [builtin, reviewed, secure] of [[false, true, false], [true, false, false], [true, true, true]]) {
+    const { client, sent, target } = mockCortexSession(Link.ArmSwd, undefined, builtin, 'webusb', 'STM32F407VE');
+    Object.assign(target.device, {
+      vendor: 'STMicroelectronics', family: 'STM32F407', core: 'Cortex-M4', hasScript: true,
+      canSkipScriptOnPassiveAttach: reviewed,
+    });
+    if (secure) target.securityState = 'secure';
     client.setDetached();
-    const attached = client.attachTransport(Link.ArmSwd, 1_000_000);
+    await assert.rejects(client.attachTransport(Link.ArmSwd, 1_000_000, 'passive'), /Connect and Halt/);
+    assert.equal(sent.length, 0);
+  }
+});
+
+test('SWD attach selects the requested DP and waits for both power acknowledgements', async () => {
+  for (const target of [undefined, 0x12345677, 'STM32F407VE'] as const) {
+    const f407 = target === 'STM32F407VE';
+    const { client, sent, reply, target: profile } = f407
+      ? mockCortexSession(Link.ArmSwd, undefined, true, 'webusb', target)
+      : mockCortexSession(Link.ArmSwd, target);
+    if (f407) Object.assign(profile.device, {
+      vendor: 'STMicroelectronics', family: 'STM32F407', core: 'Cortex-M4', processor: null, hasScript: true, canSkipScriptOnPassiveAttach: true,
+    });
+    client.setDetached();
+    const attached = client.attachTransport(Link.ArmSwd, 1_000_000, 'passive');
     const tick = () => new Promise(resolve => setTimeout(resolve, 0));
     await tick();
     const first = sent[0]!;
-    if (target !== undefined) {
+    if (typeof target === 'number') {
       assert.equal(first.opcode, ProbeXArmOp.EXECUTE_DAP_BATCH);
       assert.equal(hex(first.payload), '40420f000300010007087756341201000000');
       reply(first, Buffer.from('0100ffff00000000010000007724a02b77563412', 'hex'));

@@ -35,7 +35,7 @@ Connect a ProbeX OB, Lite or Plus. In the toolbar, select the probe and your boa
 
 | What you want to debug | What to click |
 | --- | --- |
-| Firmware already on the board (HPMicro / Cortex-M) | **Attach to Target**. On supported targets, this leaves the firmware in place without resetting or halting the CPU. Some targets require setup scripts that prevent passive attachment. |
+| Firmware already on the board (HPMicro / Cortex-M) | **Attach to Target**. On supported targets, this leaves the firmware in place without resetting or halting the CPU. When a target has a debug script, **Connect and Halt** and **Download & Debug** run it automatically. Some scripts make passive attach unavailable. |
 | WCH RISC-V (experimental) | **Connect and Halt** (SDI / RVSWD). Initialization writes debug registers, so passive attach is unavailable; GDB, data watchpoints, reset and Flash breakpoints are not enabled. |
 | A new build | Open the ELF and click **Download & Debug** (`Ctrl+F5`). No prior attach is needed. The load addresses determine whether the image goes to RAM or Flash. Check the target and address range before confirming any Flash erase or write. |
 

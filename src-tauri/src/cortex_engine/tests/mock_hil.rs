@@ -537,7 +537,10 @@ impl ArmExchange for MockFirmware {
                 } else {
                     match (flags & 1, offset) {
                         (0, 8) => state.select = value,
-                        (1, 0) => state.csw = value,
+                        (1, 0) => {
+                            state.csw = value;
+                            state.csw_writes.push(value);
+                        }
                         (1, 4) => state.tar = value,
                         (1, 12) => {
                             let address = state.tar;
@@ -1514,6 +1517,7 @@ fn debug_only_pack_preserves_script_globals_and_overrides_reset() {
     <devices><family Dfamily="MOCK" Dvendor="Example:1"><device Dname="DEBUG">
     <processor Dcore="Cortex-M4" Dclock="1000000"/>
     <sequences>
+      <sequence name="DebugPortStart"><block>WriteAP(0, 100);</block></sequence>
       <sequence name="DebugCoreStart"><block>WriteAP(0, __connection);</block></sequence>
       <sequence name="ResetSystem"><block>WriteAP(0, ReadAP(0) + 1);</block></sequence>
       <sequence name="DebugCoreStop"><block>WriteAP(0, ReadAP(0) + 10);</block></sequence>
@@ -1543,9 +1547,15 @@ fn debug_only_pack_preserves_script_globals_and_overrides_reset() {
         )
     };
     for _ in 0..2 {
+        state.lock().unwrap().csw_writes.clear();
         run(json!({"action":"attach","target":{"deviceName":core.name,"vendor":core.vendor,"core":core.core,
             "processor":core.processor,"ap":core.ap,"clockHz":1000000,"link":"swd","packId":pack.id}})).unwrap();
-        assert_eq!(state.lock().unwrap().csw, 1);
+        let (csw, writes) = {
+            let state = state.lock().unwrap();
+            (state.csw, state.csw_writes.clone())
+        };
+        assert_eq!(csw, 1);
+        assert_eq!(writes, [100, 1], "DebugPortStart precedes DebugCoreStart");
         for expected in [2, 3] {
             run(json!({"action":"resetHalt"})).unwrap();
             let state = state.lock().unwrap();
@@ -1558,6 +1568,42 @@ fn debug_only_pack_preserves_script_globals_and_overrides_reset() {
         assert_eq!(state.lock().unwrap().csw, 13);
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bundled_stm32f407_debug_attaches_and_runs_lifecycle_hooks() {
+    use crate::cortex_lifecycle::Lifecycle;
+    use serde_json::json;
+
+    let state = Arc::new(Mutex::new(MockState::default()));
+    {
+        let mut mock = state.lock().unwrap();
+        mock.write_ram(0xe00f_efe8, &2u32.to_le_bytes());
+        mock.regs[15] = 0x0800_0101;
+    }
+    let mut session = None;
+    let mut run = |request| {
+        Lifecycle::execute(
+            &mut session,
+            serde_json::from_value(request).unwrap(),
+            None,
+            || MockFirmware {
+                state: state.clone(),
+            },
+            |_| panic!("unexpected DFP question"),
+        )
+    };
+    let attach = json!({"action":"attach","target":{
+        "deviceName":"STM32F407VG","vendor":"STMicroelectronics","core":"Cortex-M4",
+        "processor":null,"ap":0,"clockHz":1000000,"link":"swd"
+    }});
+
+    run(attach).unwrap();
+    assert_eq!(state.lock().unwrap().read_ram(0xe004_2004, 4), [7, 0, 0, 0]);
+    run(json!({"action":"beforeGo"})).unwrap();
+    run(json!({"action":"afterHalt"})).unwrap();
+    run(json!({"action":"disconnect"})).unwrap();
+    assert_eq!(state.lock().unwrap().program_calls, 0);
 }
 
 #[test]

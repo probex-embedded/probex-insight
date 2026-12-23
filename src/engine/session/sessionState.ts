@@ -71,12 +71,19 @@ export abstract class SessionState extends RequestQueue {
     }).finally(() => this.callbacks.onCortexQueryEnd?.());
   }
 
-  protected scriptAttach(kind: ProbeXDebugTransportKind, clockHz: number, ap: number) {
+  protected scriptAttach(kind: ProbeXDebugTransportKind, clockHz: number, ap: number,
+    mode: 'debug' | 'passive' = 'debug') {
     const selected = importedCortexTarget(this.targetId);
     if (!selected) return;
     const explicitView = selected.securityState === 'secure' || selected.securityState === 'non-secure';
     if (!explicitView && !selected.device.hasScript && !selected.device.debugCores?.some(d => d.hasScript)) return;
     const { device, packId, flashBank, swdTargetSel, supportPath, imagePath } = selected;
+    if (mode === 'passive') {
+      if (!explicitView && packId === BUILTIN_CORTEX && !supportPath && !imagePath &&
+          (!device.hasScript || device.canSkipScriptOnPassiveAttach) &&
+          !device.debugCores?.some(d => d.hasScript && !d.canSkipScriptOnPassiveAttach)) return;
+      throw Error('Passive attach cannot guarantee the target will keep running. Use Connect and Halt for scripted setup.');
+    }
     const core = ap === device.ap ? device : device.debugCores?.find(d => d.ap === ap);
     if (!core) throw Error('No matching Cortex-M script profile for AP' + ap);
     return this.scriptCommand({ action: 'attach', target: {

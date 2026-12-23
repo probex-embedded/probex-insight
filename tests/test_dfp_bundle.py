@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Audit the shipped resource archive without a network or vendor pack cache."""
+from collections import Counter
 import csv
 import hashlib
 import json
@@ -16,6 +17,41 @@ BUNDLE = ROOT / "src-tauri/vendor/probex-backend/assets/programmer-catalog.zip"
 def rows(name):
     with (REVIEW / name).open(encoding="utf-8") as source:
         return list(csv.DictReader(source, delimiter="\t"))
+
+
+class BuiltinScriptTests(unittest.TestCase):
+    def test_catalog_and_script_audit_exclude_cortex_a(self):
+        audit = BUNDLE.parents[1] / "tools/dfp-script-audit.json"
+        for pack in json.loads(audit.read_text(encoding="utf-8")):
+            for profile in pack["profiles"]:
+                self.assertFalse(profile["core"].lower().startswith("cortex-a"), profile)
+        with ZipFile(BUNDLE) as archive:
+            for entry in json.loads(archive.read("devices.json")):
+                device = entry["device"]
+                self.assertFalse(device["core"].lower().startswith("cortex-a"), device)
+
+    def test_scripts_ship_with_every_indexed_target(self):
+        with BUNDLE.with_suffix(".scripts.tsv").open(encoding="utf-8") as index:
+            expected = Counter(tuple(row[k] for k in ("Vendor", "Family", "Model", "Core", "Processor", "Script"))
+                               for row in csv.DictReader(index, delimiter="\t"))
+        with ZipFile(BUNDLE) as archive:
+            bindings = Counter()
+            scripts = set()
+            for entry in json.loads(archive.read("devices.json")):
+                path = entry["script"]
+                if not path:
+                    continue
+                device = entry["device"]
+                key = tuple(device[k] or "" for k in ("vendor", "family", "name", "core", "processor"))
+                bindings[key + (path,)] += 1
+                if path not in scripts:
+                    self.assertTrue(archive.read(path).decode("utf-8").strip(), path)
+                    scripts.add(path)
+                if key[:2] == ("STMicroelectronics", "STM32F407"):
+                    # Re-review passive attach if the bundled startup sequence changes.
+                    self.assertEqual(hashlib.sha256(archive.read(path)).hexdigest(),
+                                     "ccf2cdc58ee1cb0015970f5a871c21c038eaa6499c1d734cbb77cfe12d085d88")
+            self.assertEqual(bindings, expected)
 
 
 class ReviewedFlashTests(unittest.TestCase):

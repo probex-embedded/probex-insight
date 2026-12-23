@@ -231,7 +231,8 @@ export class ProbeXSessionClient extends RiscvDebug {
 
   public async attachTransport(
     kind: ProbeXDebugTransportKind,
-    clockHz: number
+    clockHz: number,
+    mode: 'debug' | 'passive' = 'debug'
   ): Promise<NonNullable<ProbeXDiscoveredSession['activeTransport']>> {
     this.assertScriptIdle();
     this.validateLink(kind, clockHz);
@@ -247,7 +248,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     let generation = 0;
     let idcodeOrDpidr: number;
 
-    const scripted = meta.arch === 'ARM_CORTEX_M' && this.scriptAttach(kind, clockHz, this.activeCoreIndex);
+    const scripted = meta.arch === 'ARM_CORTEX_M' && this.scriptAttach(kind, clockHz, this.activeCoreIndex, mode);
     if (scripted) {
       idcodeOrDpidr = await scripted;
     } else if (kind === ProbeXDebugTransportKind.ArmSwd) {
