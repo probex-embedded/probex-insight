@@ -5,6 +5,7 @@ import { supportedTarget } from '../engine/platform';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { useDebugStore } from '../stores/useDebugStore';
+import { useSessionStore } from '../stores/useSessionStore';
 import { useWorkspaceText } from '../i18n';
 import { useLinkSettings } from './ConnectionSettings';
 import { Button, Checkbox, Input, MiniSelect, Select } from '../ui';
@@ -214,6 +215,45 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
     setScriptDraft('');
     setScriptResults([]);
   }, [selectedChipId, arch]);
+
+  useEffect(() => {
+    if (!gdbServerStatus.running && !gdbServerStatus.recoveryRequired) return;
+    const invoke = (globalThis as {
+      __TAURI_INTERNALS__?: {
+        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    }).__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return;
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const status = await invoke<{
+          running: boolean;
+          port: number;
+          client_connected: boolean;
+          packets_handled: number;
+          thread_count?: number;
+        }>('probex_gdb_server_status');
+        if (cancelled) return;
+        useSessionStore.getState().setGdbServerStatus((prev) => ({
+          ...prev,
+          running: status.running,
+          port: status.port,
+          clientConnected: status.client_connected,
+          packetsHandled: status.packets_handled,
+          threadCount: status.thread_count ?? prev.threadCount,
+        }));
+      } catch {
+        // Status polling must not interrupt debugging or surface transient errors.
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [gdbServerStatus.running, gdbServerStatus.recoveryRequired]);
 
   const handleCopyVscodeLaunch = async () => {
     const port = Number.parseInt(gdbPortDraft, 10) || 3333;

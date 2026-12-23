@@ -112,6 +112,11 @@
 | P3-47 | 开启 D-cache 的 Cortex-M85 FLM 烧录时，调试器经 AP 写入页缓冲/恢复工作 RAM 绕过缓存，ProgramPage/Verify 读到旧页数据或恢复现场失败 | Fixed | `run_loader` 在 ProgramPage/Verify 页缓冲写入前做 cache clean/invalidate，恢复工作 RAM backup 前再次 clean/invalidate；RA8P1 开启缓存状态下实板烧录校验通过 |
 | P3-48 | 全局修改 `default_stack` 会破坏已审核 FLM 布局与目录测试；RA8P1 Code MRAM FLM 需要目标级 4 KiB 工作栈 | Fixed | `Bank.stack_bytes` 可选绑定目标 Bank，RA8 Code MRAM 设为 4096，其他 Bank 保持原默认栈；`probex-cortex` 121 项单测通过 |
 | P3-49 | `Registers & SVD` 顶部内联位域条长寄存器名（如 `DAUTHSTATUS`）与字段值重叠 | Fixed | `RightInspector.tsx` 位域条改为 `items-start`、名称自适应宽度、字段区 `min-w-0 flex-1 flex-wrap`；RA8P1 可见 UI 截图复核 |
+| P3-50 | Cortex-M85/M7 cache 关闭时仍无条件写 `ICIALLU`，在 RA8P1 上触发 AP sticky `IO_FAULT`，导致 1 MiB/多扇区 FLM 烧录在中途写出失败 | Fixed | `cache_clean_invalidate` 按 `CCR.DC/IC` 仅在对应 cache 启用时维护；关闭缓存的 1 MiB UI 烧录/校验通过 |
+| P3-51 | `Breakpoint policy = Software` 对 Cortex-M55/M85 返回 `No Flashloader context save` | Fixed | 扩展 debug context `Core::{M55,M85}`、Armv8.1-M 栈上限/FPB v1 检查与 `debug_patch` 核心列表；RA8P1 Software 断点命中 `0x0200046a` |
+| P3-52 | Fault Inspector 在处理函数已压栈时按当前 SP 解析硬件异常帧失败（`Exception frame unavailable`） | Fixed | `armFaultFrame.ts` 从当前 SP 向上扫描对齐的异常帧并校验 xPSR/PC；RA8P1 实板解码 `SP=0x2207ffb8`、`PC=0x020003ee` |
+| P3-53 | 只有 Flash hook 的内置脚本（如 RA8 `prepare-mram.hpscript`）阻止被动 Attach | Fixed | `permits_passive_attach` 允许仅含 Flash hooks 的内置脚本跳过；RA8P1 被动 Attach 实板通过 |
+| P3-54 | GDB Server 面板 `clientConnected/packetsHandled` 启动后不刷新，始终显示 0 帧 | Fixed | Desktop 面板在服务运行期间轮询 `probex_gdb_server_status` 更新状态；RA8P1 实板显示 `Processed 34 RSP frames` |
 
 ## P4 — 清理与健壮性
 

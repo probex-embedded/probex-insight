@@ -155,18 +155,51 @@ fn usable_main_flash(catalog: &Catalog, device: &probex_cortex::catalog::Device)
         })
 }
 
+const LIFECYCLE_HOOKS: [&str; 18] = [
+    "DfpConfigureLink",
+    "InitEMU",
+    "ConfigTargetSettings",
+    "DfpDebugPortSetup",
+    "DebugPortSetup",
+    "DebugDeviceUnlock",
+    "DFP_DebugDeviceUnlock",
+    "DebugCoreStart",
+    "InitTarget",
+    "DfpDebugPortStart",
+    "DebugPortStart",
+    "SetupTarget",
+    "OnDisconnectTarget",
+    "BeforeGo",
+    "AfterHalt",
+    "BeforeResetTarget",
+    "AfterResetTarget",
+    "ResetTarget",
+];
+
+fn flash_only_builtin_script(device: &probex_cortex::catalog::Device) -> bool {
+    let Some(Ok(source)) = device.script.as_ref() else {
+        return false;
+    };
+    let Ok(script) = probex_cortex::Script::parse(source) else {
+        return false;
+    };
+    !LIFECYCLE_HOOKS.iter().any(|hook| script.has(hook))
+}
+
 // STM32F407's bundled sequence enables debug during low-power modes and sets
 // peripheral freeze registers. A running core can be observed through MEM-AP
 // without making those writes. Keep the sequence for active debug and Flash.
+// Scripts that only expose Flash hooks likewise cannot affect passive attach.
 fn permits_passive_attach(device: &probex_cortex::catalog::Device) -> bool {
-    device.vendor == "STMicroelectronics"
+    (device.vendor == "STMicroelectronics"
         && device.family == "STM32F407"
         && device.core == "Cortex-M4"
         && device.processor.is_none()
         && device.ap == 0
         && device.script_file.as_deref()
             == Some("scripts/STMicroelectronics/STM32F405OE/Cortex-M4.hpscript")
-        && matches!(device.script, Some(Ok(_)))
+        && matches!(device.script, Some(Ok(_))))
+        || flash_only_builtin_script(device)
 }
 
 pub(crate) fn catalog_devices_response(

@@ -74,18 +74,32 @@ export async function readArmFaultFrame(
   const region = ramPolicy(chip, sp, 32, core);
   if (!region) return unknown;
   const maxFrame = 0x28 + 0x68 + 4;
-  const length = context.armv8m ? armStackLength(chip, core, sp, maxFrame) : Math.min(region.end - sp, maxFrame);
+  // A fault handler may push registers before it loops. Scan upward from the
+  // live SP for the hardware frame instead of assuming it starts at SP.
+  const scanLimit = 0x100;
+  const maxRead = maxFrame + scanLimit;
+  const length = context.armv8m
+    ? armStackLength(chip, core, sp, maxRead)
+    : Math.min(region.end - sp, maxRead);
   if (length < 32 || !ramPolicy(chip, sp, length, core)) return unknown;
   const bytes = await client.readMemory(sp, length).catch(() => null);
   if (!bytes || client.targetId !== chip || client.getActiveCoreIndex() !== core) return unknown;
-  const layout = armExceptionFrameLayout(lr, context, bytes);
-  if (!layout) return unknown;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const word = (offset: number) => view.getUint32(layout.stateOffset + offset, true);
-  const xpsr = word(28);
-  if (!(xpsr & 0x1000000) || Boolean(xpsr & 0x1ff) === Boolean(lr & 8)) return unknown;
-  return { excReturn: lr, stackedFrame: {
-    r0: word(0), r1: word(4), r2: word(8), r3: word(12), r12: word(16),
-    lr: word(20), pc: word(24), xpsr, sp,
-  } };
+  for (let offset = 0; offset <= scanLimit && offset + 32 <= bytes.length; offset += 4) {
+    const frameSp = (sp + offset) >>> 0;
+    if ((frameSp & 7) !== 0) continue;
+    const layout = armExceptionFrameLayout(lr, context, bytes.subarray(offset));
+    if (!layout) continue;
+    const xpsr = view.getUint32(offset + layout.xpsrOffset, true);
+    if (!(xpsr & 0x1000000) || Boolean(xpsr & 0x1ff) === Boolean(lr & 8)) continue;
+    const word = (field: number) => view.getUint32(offset + layout.stateOffset + field, true);
+    const pc = word(24);
+    const lrFault = word(20);
+    if ((pc & 1) !== 0 || lrFault === 0xffff_ffff) continue;
+    return { excReturn: lr, stackedFrame: {
+      r0: word(0), r1: word(4), r2: word(8), r3: word(12), r12: word(16),
+      lr: lrFault, pc, xpsr, sp: frameSp,
+    } };
+  }
+  return unknown;
 }
