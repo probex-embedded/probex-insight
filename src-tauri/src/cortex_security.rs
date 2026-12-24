@@ -326,19 +326,24 @@ fn read_view(
     };
     let (msp, psp) = match port {
         ApPort::AdiV5(ap) => {
-            let registers = wire.arm_core_registers_batch(
-                clock,
-                ap,
-                &[ArmCoreRegOp::Read(msp_sel), ArmCoreRegOp::Read(psp_sel)],
-            )?;
-            if registers.items.len() != 2
-                || registers.items.iter().any(|item| item.status.is_some())
-            {
-                return Err(protocol(
-                    "failed to read banked MSP/PSP for the selected AP view",
-                ));
+            let ops = [ArmCoreRegOp::Read(msp_sel), ArmCoreRegOp::Read(psp_sel)];
+            let limit = transport.core_register_limit(clock, &ops, wire)?;
+            let mut values = [0; 2];
+            for (chunk, dest) in ops.chunks(limit).zip(values.chunks_mut(limit)) {
+                let registers = wire.arm_core_registers_batch(clock, ap, chunk)?;
+                if registers.cleanup_status.is_some()
+                    || registers.items.len() != chunk.len()
+                    || registers.items.iter().any(|item| item.status.is_some())
+                {
+                    return Err(protocol(
+                        "failed to read banked MSP/PSP for the selected AP view",
+                    ));
+                }
+                for (out, item) in dest.iter_mut().zip(registers.items) {
+                    *out = item.value;
+                }
             }
-            (registers.items[0].value, registers.items[1].value)
+            (values[0], values[1])
         }
         ApPort::AdiV6(_) => (
             read_core_register_v2(wire, capabilities, transport, clock, port, msp_sel)?,
@@ -498,6 +503,7 @@ mod tests {
         fail_secure: bool,
         extended: bool,
         dcr_selector: u8,
+        batches: Vec<usize>,
     }
 
     impl FakeAp {
@@ -724,6 +730,7 @@ mod tests {
             _: u8,
             ops: &[ArmCoreRegOp],
         ) -> Result<ArmCoreRegBatchResult, ProberError> {
+            self.batches.push(ops.len());
             let secure = self.secure();
             if self.fail_secure && secure {
                 return Err(protocol("secure register read denied"));
@@ -808,37 +815,41 @@ mod tests {
 
     #[test]
     fn reads_both_views_and_restores_the_original_csw() {
-        let mut ap = FakeAp {
-            caps: caps(),
-            csw: 0x2300_0052,
-            idr: AHB5_IDR,
-            fail_secure: false,
-            extended: false,
-            dcr_selector: 0,
-        };
-        let snapshot = read_security_views(
-            &mut ap,
-            ArmDapBatchTransport::Swd,
-            1_000_000,
-            ApPort::AdiV5(0),
-        )
-        .unwrap();
-        assert_eq!(snapshot.secure.msp, 0x2000_1000);
-        assert_eq!(snapshot.non_secure.msp, 0x2000_2000);
-        assert_eq!(snapshot.secure.vtor, 0x0020_0000);
-        assert_eq!(snapshot.non_secure.vtor, 0x0021_0000);
-        assert_eq!(snapshot.secure.cfsr, 0x0002_0000);
-        assert_eq!(snapshot.non_secure.cfsr, 0x0000_0001);
-        assert_eq!(snapshot.secure.mmfar, 0x2000_1234);
-        assert_eq!(snapshot.non_secure.bfar, 0x4000_5678);
-        assert_eq!(snapshot.secure.sfsr, Some(0x48));
-        assert_eq!(snapshot.secure.sfar, Some(0x2000_4000));
-        assert_eq!(snapshot.non_secure.sfsr, None);
-        assert_eq!(
-            snapshot.current_security,
-            Some(ExecutionSecurityState::Secure)
-        );
-        assert_eq!(ap.csw, 0x2300_0052);
+        use ArmDapBatchTransport::{Jtag, Swd};
+        for (transport, flags, expected) in [
+            (Swd, 0x7ef5, &[2, 2][..]),
+            (Jtag, 0x7ef5, &[1, 1, 1, 1][..]),
+            (Jtag, 0xfef5, &[2, 2][..]),
+        ] {
+            let mut ap = FakeAp {
+                caps: ArmDfpCapabilities::from_wire(16, 20_000, 0x3bdb, flags),
+                csw: 0x2300_0052,
+                idr: AHB5_IDR,
+                fail_secure: false,
+                extended: false,
+                dcr_selector: 0,
+                batches: vec![],
+            };
+            let snapshot =
+                read_security_views(&mut ap, transport, 10_000_000, ApPort::AdiV5(0)).unwrap();
+            assert_eq!(snapshot.secure.msp, 0x2000_1000);
+            assert_eq!(snapshot.non_secure.msp, 0x2000_2000);
+            assert_eq!(snapshot.secure.vtor, 0x0020_0000);
+            assert_eq!(snapshot.non_secure.vtor, 0x0021_0000);
+            assert_eq!(snapshot.secure.cfsr, 0x0002_0000);
+            assert_eq!(snapshot.non_secure.cfsr, 0x0000_0001);
+            assert_eq!(snapshot.secure.mmfar, 0x2000_1234);
+            assert_eq!(snapshot.non_secure.bfar, 0x4000_5678);
+            assert_eq!(snapshot.secure.sfsr, Some(0x48));
+            assert_eq!(snapshot.secure.sfar, Some(0x2000_4000));
+            assert_eq!(snapshot.non_secure.sfsr, None);
+            assert_eq!(
+                snapshot.current_security,
+                Some(ExecutionSecurityState::Secure)
+            );
+            assert_eq!(ap.csw, 0x2300_0052);
+            assert_eq!(ap.batches, expected);
+        }
     }
 
     #[test]
@@ -850,6 +861,7 @@ mod tests {
             fail_secure: false,
             extended: true,
             dcr_selector: 0,
+            batches: vec![],
         };
         let snapshot = read_security_views(
             &mut ap,
@@ -876,6 +888,7 @@ mod tests {
             fail_secure: true,
             extended: false,
             dcr_selector: 0,
+            batches: vec![],
         };
         let error = read_security_views(
             &mut ap,

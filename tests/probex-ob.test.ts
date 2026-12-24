@@ -434,6 +434,8 @@ test('Tauri Channel orders asynchronous responses and unregisters the callback o
       }
       assert.equal(name, 'probex_v2_close');
       assert.equal(data.sessionId, 7);
+      assert.equal(callbacks.get(45), deliver);
+      deliver({ index: 2, end: true });
     },
   };
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: internals } });

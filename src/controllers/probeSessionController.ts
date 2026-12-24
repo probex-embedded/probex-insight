@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { createStore } from 'zustand/vanilla';
 import { useI18nStore, workspaceNotice } from '../i18n';
-import { deviceCapabilities } from '../engine/deviceCapabilities';
+import { cortexGdbFlashProfile, deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
 import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { memoryProfile } from '../engine/targetRegions';
@@ -217,7 +217,8 @@ export function scanProbes(): void {
       }
       setDiscoveredProbes(list);
       setSelectedProbeSerial((old) => selectProbe(list, old));
-      appendRttInfo(`ProbeX USB 扫描完成：发现 ${list.length} 台设备`);
+      const tcp = list.filter((device) => device.serialNumber.startsWith('tcp://')).length;
+      appendRttInfo(`ProbeX · USB × ${list.length - tcp} · TCP × ${tcp}`);
     })
     .catch((err) => {
       setProbe((prev) => ({
@@ -1451,13 +1452,20 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
         return;
       }
       const hardwareOnly = arch === 'ARM_CORTEX_M' && (!cortexPoints || !!cortexPoints.generic) && pointMode === 'Auto';
-      const needsXpi = allowFlash || (!hardwareOnly && !cortexPoints && pointMode !== 'HW');
+      const canDownload = deviceCapabilities(state.selectedChipId, state.probexSession, currentCore).gdbFlash;
+      const armFlashProfile = allowFlash && canDownload
+        ? cortexGdbFlashProfile(profile.cortexEngine, activeTransport)
+        : undefined;
+      if (allowFlash && arch === 'ARM_CORTEX_M' && !armFlashProfile) {
+        useUiStore.getState().setErrorBanner('GDB Flash requires a supported Cortex-M Flash algorithm on the active AP.');
+        return;
+      }
+      const needsXpi = arch === 'RISCV_RV32' && (allowFlash || pointMode !== 'HW');
       if (needsXpi && overrides.enabled === 'none') {
         useUiStore.getState().setErrorBanner('请重新选择并保存 XPI Flash 地址窗口。');
         return;
       }
-      const flash = needsXpi && arch === 'RISCV_RV32' &&
-        deviceCapabilities(state.selectedChipId, state.probexSession, currentCore).gdbFlash
+      const flash = needsXpi && canDownload
         ? { board: state.selectedChipId, options: overrides.xpi0, secondaryOptions: overrides.xpi1, enabled: overrides.enabled }
         : undefined;
       if (needsXpi && !flash) {
@@ -1490,6 +1498,9 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
         memory,
         ap,
         armJtag: activeTransport?.kind === ProbeXDebugTransportKind.ArmJtag,
+        armJtagFlags: activeTransport?.jtagFlags,
+        armFlashProfile,
+        psoc6: profile.cortexEngine?.builtin && profile.cortexEngine.deviceName === 'CY8C624ABZI-S2D44',
         armFlash: arch === 'ARM_CORTEX_M' && profile.cortexEngine?.ap === ap ? profile.cortexEngine.flashWindows : undefined,
         armRam: arch === 'ARM_CORTEX_M' ? cortexGdbRamRanges(profile, ap) : undefined,
         dwtV2: cortexDebugProfile(state.selectedChipId, ap)?.architecture.replaceAll('-', '').startsWith('armv8') ?? false,

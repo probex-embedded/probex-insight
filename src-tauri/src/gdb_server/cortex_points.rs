@@ -191,7 +191,7 @@ async fn debug_patch(
     request: crate::cortex_patch::Request,
 ) -> Result<(), String> {
     use crate::cortex_bridge::{ArmExchange, CortexWireBridge, ExchangeReply, FrameRequest};
-    use probex_cortex::programmer::{Arm, ArmLink};
+    use probex_cortex::programmer::Arm;
     struct Bridge(tokio::sync::mpsc::UnboundedSender<FrameRequest>);
     impl ArmExchange for Bridge {
         fn exchange(
@@ -220,13 +220,9 @@ async fn debug_patch(
         .ok_or("Mismatched Cortex Flash AP")?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::task::spawn_blocking(move || {
-        let link = if cfg.jtag {
-            ArmLink::Jtag { bypass_ir_bits: 0 }
-        } else {
-            ArmLink::Swd
-        };
+        let link = cfg.link();
         let mut arm = Arm::from_wire(
-            Box::new(CortexWireBridge::new(Bridge(tx))),
+            Box::new(CortexWireBridge::borrowed(Bridge(tx))),
             cfg.clock_hz,
             link,
             cfg.ap,

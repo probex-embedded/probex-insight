@@ -6,6 +6,7 @@ import { chrome, desktop, wait } from './ui-driver.mjs';
 
 async function check({ js, reload }) {
   const click = selector => js('document.querySelector(arguments[0]).click()', selector);
+  const chips = () => js(`[...document.querySelectorAll('[data-target-dialog] button')].find(b=>/^(芯片|Chip)/.test(b.innerText)).click()`);
   const checked = () => js('return [...document.querySelectorAll("[data-xpi-enable]:checked")].map(el=>el.dataset.xpiEnable)');
   const toggle = name => click('[data-xpi-enable="' + name + '"]');
   const choose = name => click('[data-xpi-bank="' + name + '"]');
@@ -28,6 +29,7 @@ async function check({ js, reload }) {
   const id = 'hpm6750xvmx';
   await open();
   await change('[data-target-search]', 'HPM6750xVMx');
+  await chips();
   await wait('both controllers', () => js('return document.querySelectorAll("[data-xpi-bank]").length===2'));
   assert.deepEqual(await checked(), ['xpi0']);
   await choose('xpi1');
@@ -101,7 +103,7 @@ async function check({ js, reload }) {
   await open();
   assert.deepEqual(await checked(), ['xpi0_hybrid']);
   await change('[data-target-search]', 'HPM5E31xGNx');
-  await js(`[...document.querySelectorAll('[data-target-dialog] button')].find(b=>/^(芯片|Chip)/.test(b.innerText)).click()`);
+  await chips();
   assert.deepEqual(await checked(), ['xpi0', 'xpi0_hybrid']);
   assert.equal(await value('[data-xpi-freq]'), '5');
   await confirm();

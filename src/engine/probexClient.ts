@@ -50,7 +50,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     this, this.transport, this.callbacks, session => { this.session = session; },
     () => this.allocTag(), (address, length) => this.sbaAddress(address, length),
   );
-  private readonly rtt = new RttChannel(this, this.transport, (...args) => this.rvRttBuffer(...args));
+  private readonly rtt: RttChannel = new RttChannel(this, this.transport, (...args) => this.rvRttBuffer(...args));
 
   // ==========================================================================
   // High-Level Target & Debug Operations Mapped to ProbeX V2.0 Opcodes
@@ -245,6 +245,16 @@ export class ProbeXSessionClient extends RiscvDebug {
     else if (this.session.activeTransport) await this.releaseTransport();
     this.activeCoreIndex = meta.arch === 'ARM_CORTEX_M' ? cortexTargetAp(targetProfile(this.targetId)) : 0;
     this.rvCaps = { caps0: 0, caps1: 0 };
+    let jtagFlags: number | undefined;
+    if (kind === ProbeXDebugTransportKind.ArmJtag && clockHz > 1_000_000) {
+      try {
+        const { payload } = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.GET_DFP_CAPS);
+        if (payload.length === 12 && payload[0] === 1 && !payload[2] && !payload[3])
+          jtagFlags = new DataView(payload.buffer, payload.byteOffset).getUint16(6, true);
+      } catch (error) {
+        if (!(error instanceof ProbeXResponseError && error.frame.aux === ProbeXStatus.UNSUPPORTED_OPCODE)) throw error;
+      }
+    }
     let generation = 0;
     let idcodeOrDpidr: number;
 
@@ -309,6 +319,7 @@ export class ProbeXSessionClient extends RiscvDebug {
       clockHz,
       generation,
       idcodeOrDpidr,
+      jtagFlags,
       ...(wchTargetId && {wchTargetId}),
       rv: meta.arch === 'RISCV_RV32' ? this.features : undefined,
     };

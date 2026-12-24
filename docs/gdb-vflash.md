@@ -1,12 +1,27 @@
 # GDB Flash downloads
 
+In Desktop, attach over USB or ProbeX Ethernet TCP and halt the target. Probe Bridge enables GDB Flash downloads by default on supported targets
+with Hardware breakpoints. Start the server. In GDB, use `target remote 127.0.0.1:3333` and `load`. Uncheck downloads before starting the server to block Flash programming. Loading an image can erase affected sectors.
+
+## Cortex-M (experimental)
+
+Select a Cortex-M device with Flash support and its matching AP.
+Bundled profiles support both manual and automatic bank selection.
+For imported CMSIS packs, select a specific FLM on a device without a target
+script. Desktop verifies the installed pack ID and resolves the algorithm
+by name and address in that pack. A missing or changed pack prevents server
+startup. JTAG chains requiring nonzero bypass bits are unsupported.
+Flash download and software breakpoint support are independent.
+
+## HPM XPI
+
 ProbeX Insight Desktop supports GDB Flash downloads with the bundled HPM XPI
 NOR backend. The RSP memory map and erase/write staging use the adapter's
 address range and erase size, not a specific board. Insight resolves the
 controller, option words and usable onboard NOR size from the selected board
 profile. It confirms the real NOR capacity and erase size before any erase.
 
-GDB Flash downloads are off by default. HPM5100EVK has passed hardware
+HPM5100EVK has passed hardware
 validation. Probe Bridge marks the remaining profiles as experimental,
 including HPM5301EVK-Lite, HPM5300EVK, HPM6800EVK and the dual-XPI boards.
 
@@ -43,8 +58,13 @@ Use the SDK's complete XIP image, including any boot configuration and
 headers required by the board. An erased sector is rebuilt from the bytes
 GDB sends; gaps in an erased sector become `0xff`. Sectors not requested
 for erase are not changed. On success Insight verifies all affected sectors
-and leaves the target halted; it does not reset or run it automatically.
-Reinstall any GDB breakpoints after download.
+and leaves the target halted when the download completes. Reinstall any
+GDB breakpoints after download.
+
+On a single-core HPM target, an explicit GDB detach resumes execution at
+the current PC after breakpoint cleanup. For a data-only download, restore
+the application PC before detaching. Losing the connection or stopping the
+server does not request a resume.
 
 If GDB reports a Flash error or disconnects during programming, do not
 assume the original firmware is intact. A disconnect before `vFlashDone`

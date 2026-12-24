@@ -196,12 +196,14 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   );
   const flashFileInputRef = useRef<HTMLInputElement | null>(null);
   const [gdbPortDraft, setGdbPortDraft] = useState<string>(String(gdbServerStatus.port || 3333));
-  const [allowGdbFlash, setAllowGdbFlash] = useState(false);
+  const [flashRequested, setFlashRequested] = useState(true);
   const [pointMode, setPointMode] = useState<'Auto' | 'SW' | 'HW'>('HW');
-  const canGdbFlash = caps.gdbFlash;
+  const xpiDisabled = useSessionStore(s => s.xpiFlashOverrides[selectedChipId]?.enabled === 'none');
+  const canGdbFlash = caps.gdbFlash && !(probexSession?.activeTransport?.arch === 'RISCV_RV32' && xpiDisabled);
+  const allowGdbFlash = canGdbFlash && flashRequested && pointMode === 'HW';
   const arch = probexSession?.activeTransport?.arch;
   const cortexPoints = arch === 'ARM_CORTEX_M' && cortexPointProfile(selectedChipId);
-  const canFlashPoints = canGdbFlash || !!cortexPoints;
+  const canFlashPoints = (arch === 'RISCV_RV32' && canGdbFlash) || !!cortexPoints;
   const presets = useMemo(() => initPresets(selectedChipId,arch), [selectedChipId, arch]);
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [scriptDraft, setScriptDraft] = useState('');
@@ -209,12 +211,15 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const [isRunningScript, setIsRunningScript] = useState(false);
 
   useEffect(() => {
-    setAllowGdbFlash(false);
-    setPointMode('HW');
     setSelectedPresetId('');
     setScriptDraft('');
     setScriptResults([]);
   }, [selectedChipId, arch]);
+
+  useEffect(() => {
+    setFlashRequested(true);
+    setPointMode('HW');
+  }, [selectedChipId, arch, activeCoreIndex]);
 
   useEffect(() => {
     if (!gdbServerStatus.running && !gdbServerStatus.recoveryRequired) return;
@@ -821,25 +826,23 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                         disabled={!gdbServerStatus.running && !gdbServerStatus.recoveryRequired && (!caps.gdb || !halted || isFlashing)}
                         onClick={() => {
                           onToggleGdbServer(Number.parseInt(gdbPortDraft, 10) || 3333,
-                            canGdbFlash && allowGdbFlash, canFlashPoints ? pointMode : 'HW');
-                          setPointMode('HW');
-                          setAllowGdbFlash(false);
+                            allowGdbFlash, canFlashPoints ? pointMode : 'HW');
                         }}
                       >
                         {gdbServerStatus.recoveryRequired ? tr("重试清理断点") : gdbServerStatus.running ? tr("停止服务") : tr("启动 GDB Server")}
                       </Button>
                     </div>
-                    {!canFlashPoints && arch === 'ARM_CORTEX_M' && !gdbServerStatus.running && (
+                    {!canFlashPoints && !canGdbFlash && arch === 'ARM_CORTEX_M' && !gdbServerStatus.running && (
                       <span className="text-xs text-oz-muted">{cortexPointFailure(selectedChipId)}</span>
                     )}
-                    {canFlashPoints && !gdbServerStatus.running && (
+                    {(canFlashPoints || canGdbFlash) && !gdbServerStatus.running && (
                       <div className="flex flex-col gap-1.5 text-[11px] text-oz-muted">
                         {canGdbFlash && <label className="flex items-start gap-2">
                           <input type="checkbox" checked={allowGdbFlash}
-                            onChange={(event) => { setAllowGdbFlash(event.target.checked); setPointMode('HW'); }} />
+                            onChange={(event) => { setFlashRequested(event.target.checked); setPointMode('HW'); }} />
                           {tr("允许 GDB 下载 Flash（会擦除镜像涉及的扇区）")}
                         </label>}
-                        <label className="flex items-center justify-between gap-2">
+                        {canFlashPoints && <label className="flex items-center justify-between gap-2">
                           {tr('GDB 断点策略')}
                           <select aria-label="GDB breakpoint policy" value={pointMode} disabled={allowGdbFlash}
                             className="bg-oz-canvas border border-oz-border rounded p-1"
@@ -848,7 +851,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                             <option value="Auto">Auto</option>
                             <option value="SW">Software</option>
                           </select>
-                        </label>
+                        </label>}
                         {cortexPoints && cortexPoints.generic && pointMode === 'SW' && (
                           <strong className="text-oz-warning-text">{tr('通用 Flashloader 可能改变时钟和看门狗状态，请确认芯片和 Flash 区域。')}</strong>
                         )}

@@ -490,7 +490,7 @@ export abstract class RiscvDebug extends SessionState {
       const check = () => { if (!current()) throw Error('Cortex-M session changed'); };
       const reset = 1 << 25;
       const halted = 1 << 17;
-      const settleJtag = async (requireHalt: boolean) => {
+      const settleJtag = async () => {
         // The boot core can restart CM4 again after the first reset latch clears.
         // In background tabs Chrome can coalesce timers to one tick per second.
         // Keep the USB status checks independent of the number of timer ticks.
@@ -513,7 +513,7 @@ export abstract class RiscvDebug extends SessionState {
             const status = await this.armWord(0xe000edf0);
             check();
             detail = 'DHCSR=0x' + status.toString(16);
-            if (!(status & reset) && (!requireHalt || (status & halted))) {
+            if (!(status & reset) && (status & halted)) {
               if (++stable === 3) return;
             } else {
               stable = 0;
@@ -535,7 +535,7 @@ export abstract class RiscvDebug extends SessionState {
       if (engine) {
         const { pc } = await engine;
         if (dualTap) {
-          await settleJtag(true);
+          await settleJtag();
           const stop = await this.pollTargetHalted();
           check();
           if (!stop.halted) throw Error('PSoC 6 lost halt after reset');
@@ -566,22 +566,26 @@ export abstract class RiscvDebug extends SessionState {
         await write(0xe000edfc, demcr | 1);
         if (!((await read(0xe000edfc)) & 1)) throw Error('Cortex-M vector catch unavailable');
         await write(0xe000ed30, 0x1f);
-        if (((await read(0xe000edf0)) & reset) && ((await read(0xe000edf0)) & reset))
-          throw Error('Cortex-M reset already active');
+        let before = await read(0xe000edf0);
+        if (before & reset) before = await read(0xe000edf0);
+        if (before & reset) throw Error('Cortex-M reset already active');
+        if (psoc6 && !(before & 1)) await write(0xe000edf0, 0xa05f0001);
         // A reset may interrupt the write response. Only retry reads.
         let lastError: unknown;
         try { await write(0xe000ed0c, 0x05fa0004); }
         catch (error) { lastError = error; }
         const until = performance.now() + 3000;
         let observed = false;
-        let reconnect = false;
+        let reconnect = !!psoc6;
+        let status = 0;
         while (current()) {
           try {
             if (reconnect) {
               await this.reconnectPsoc6();
               reconnect = false;
             }
-            if ((await read(0xe000edf0)) & reset) observed = true;
+            status = await read(0xe000edf0);
+            if (status & reset) observed = true;
             else if (observed) break;
           } catch (error) {
             lastError = error;
@@ -594,7 +598,8 @@ export abstract class RiscvDebug extends SessionState {
           await new Promise(resolve => setTimeout(resolve, 5));
         }
         check();
-        if (dualTap) await settleJtag(false);
+        if (psoc6 && !(status & halted)) throw Error('PSoC 6 missed reset vector catch');
+        if (dualTap) await settleJtag();
         stop = await this.halt();
       } catch (error) {
         try { await restore(); }
@@ -695,59 +700,34 @@ export abstract class RiscvDebug extends SessionState {
     const out: Record<string, number> = {};
     if (active.arch === 'ARM_CORTEX_M') {
       const checkTarget = this.pinArmTarget();
-      const engine = this.desktopCortexDebug<number[]>('registers');
-      if (engine) {
-        const values = await engine;
-        checkTarget();
-        const names = [
-          'R0', 'R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11', 'R12',
-          'SP', 'LR', 'PC', 'xPSR', 'MSP', 'PSP', 'PRIMASK',
-        ];
-        if (values.length !== names.length) throw new Error('Incomplete Cortex-M register reply');
-        names.forEach((name, index) => { out[name] = values[index]! >>> 0; });
-        out.PRIMASK = values[19]! & 1;
-        return out;
-      }
-      const batch1Names = [
-        'R0', 'R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7',
-        'R8', 'R9', 'R10', 'R11', 'R12', 'SP', 'LR', 'PC',
+      const names = [
+        'R0', 'R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11', 'R12',
+        'SP', 'LR', 'PC', 'xPSR', 'MSP', 'PSP', 'PRIMASK',
       ];
-      const res1 = await this.request(
-        ProbeXTunnel.ArmCoreSight,
-        ProbeXArmOp.CORE_REGISTER_BATCH,
-        buildArmCoreRegBatchPayload(
-          active.clockHz,
-          batch1Names.map((_, sel) => ({ kind: 0 as const, selector: sel })),
-          checkTarget()
-        )
-      );
-      const vals1 = parseArmCoreRegBatchResponse(res1.payload);
-      if (vals1.length !== batch1Names.length) throw new Error('Incomplete Cortex-M core register reply');
-      batch1Names.forEach((n, i) => {
-        if (vals1[i]!.status !== ProbeXStatus.OK) throw new Error(`Cortex-M register ${n} read failed`);
-        out[n] = vals1[i]!.value >>> 0;
-      });
-      const res2 = await this.request(
-        ProbeXTunnel.ArmCoreSight,
-        ProbeXArmOp.CORE_REGISTER_BATCH,
-        buildArmCoreRegBatchPayload(active.clockHz, [
-          { kind: 0, selector: 0x10 }, // xPSR
-          { kind: 0, selector: 0x11 }, // MSP
-          { kind: 0, selector: 0x12 }, // PSP
-          { kind: 0, selector: 0x14 }, // SPECIAL/PRIMASK
-        ], checkTarget())
-      );
+      const engine = this.desktopCortexDebug<number[]>('registers');
+      const values: number[] = engine ? await engine : [];
+      if (!engine) {
+        // Legacy probes cannot recover WAIT on a pipelined JTAG register read.
+        const limit = active.kind === ProbeXDebugTransportKind.ArmJtag && active.clockHz > 1_000_000 &&
+          !((active.jtagFlags ?? 0) & 0x8000) ? 1 : 16;
+        const ops = names.map((_, i) => ({ kind: 0 as const, selector: i === 19 ? 0x14 : i }));
+        for (let i = 0; i < ops.length; i += limit) {
+          const batch = ops.slice(i, i + limit);
+          const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.CORE_REGISTER_BATCH,
+            buildArmCoreRegBatchPayload(active.clockHz, batch, checkTarget()));
+          const items = parseArmCoreRegBatchResponse(reply.payload);
+          if (items.length !== batch.length) throw new Error('Incomplete Cortex-M register reply');
+          items.forEach((item, index) => {
+            if (item.status !== ProbeXStatus.OK)
+              throw new Error(`Cortex-M register read failed at selector ${batch[index]!.selector}`);
+            values.push(item.value);
+          });
+        }
+      }
       checkTarget();
-      const vals2 = parseArmCoreRegBatchResponse(res2.payload);
-      const special = ['xPSR', 'MSP', 'PSP', 'PRIMASK'];
-      if (vals2.length !== special.length) throw new Error('Incomplete Cortex-M special register reply');
-      special.forEach((name, i) => {
-        if (vals2[i]!.status !== ProbeXStatus.OK) throw new Error(`Cortex-M register ${name} read failed`);
-        // CFBP packs CONTROL in the high byte and PRIMASK in bit 0.
-        out[name] = name === 'PRIMASK'
-          ? vals2[i]!.value & 1
-          : vals2[i]!.value >>> 0;
-      });
+      if (values.length !== names.length) throw new Error('Incomplete Cortex-M register reply');
+      names.forEach((name, index) => { out[name] = values[index]! >>> 0; });
+      out.PRIMASK = values[19]! & 1;
       return out;
     }
 

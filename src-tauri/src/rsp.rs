@@ -29,18 +29,27 @@ pub fn number(s: &str) -> Option<u32> {
     u32::from_str_radix(s, 16).ok()
 }
 
-pub fn span(meta: &str) -> Option<(u32, usize)> {
+// Each byte in an m reply consumes two hex characters.
+pub fn read_span(meta: &str) -> Option<(u32, usize)> {
+    span(meta, LIMIT / 2)
+}
+
+fn span(meta: &str, max: usize) -> Option<(u32, usize)> {
     let (addr, len) = meta.split_once(',')?;
     let (addr, len) = (number(addr)?, number(len)?);
-    if !(1..=1024).contains(&len) || addr.checked_add(len - 1).is_none() {
+    if !(1..=max).contains(&(len as usize)) || addr.checked_add(len - 1).is_none() {
         return None;
     }
     Some((addr, len as usize))
 }
 
 pub fn write(packet: &[u8]) -> Option<(u32, Vec<u8>)> {
+    // PacketSize is the encoded RSP payload size, not the probe transfer limit.
+    if packet.len() > LIMIT {
+        return None;
+    }
     let split = packet.iter().position(|&b| b == b':')?;
-    let (addr, len) = span(std::str::from_utf8(packet.get(1..split)?).ok()?)?;
+    let (addr, len) = span(std::str::from_utf8(packet.get(1..split)?).ok()?, LIMIT)?;
     let body = &packet[split + 1..];
     let data = match packet[0] {
         b'M' => hex(body)?,
@@ -167,6 +176,20 @@ mod tests {
         over.extend(vec![b'g'; LIMIT + 1]);
         over.extend_from_slice(b"\x03$g#67");
         assert_eq!(parse(&over), [Event::Invalid, Event::Packet(vec![b'g'])]);
+    }
+    #[test]
+    fn memory_packets_fit_advertised_size() {
+        assert_eq!(read_span("800ff000,800"), Some((0x800ff000, 2048)));
+        assert_eq!(read_span("fffff800,800"), Some((0xfffff800, 2048)));
+        for bad in ["0,0", "0,801", "fffff801,800", "0,ffffffff"] {
+            assert_eq!(read_span(bad), None);
+        }
+        let mut packet = b"X0,ff9:".to_vec();
+        packet.resize(LIMIT, 0);
+        assert_eq!(write(&packet), Some((0, vec![0; LIMIT - 7])));
+        packet.push(0);
+        packet[5] = b'a';
+        assert_eq!(write(&packet), None);
     }
     #[test]
     fn writes_require_exact_counts_and_valid_bytes() {

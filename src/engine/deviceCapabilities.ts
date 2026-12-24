@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { ProbeXDebugTransportKind } from './protocol/frame';
+import type { CortexEngineProfile } from './targetProfile';
 import { matchesWchId } from './wch';
 import type { ProbeXDiscoveredSession } from './probexClient';
 import { supportedTarget, supportsTransport } from './platform';
@@ -18,6 +20,21 @@ const hpmGdbFlashBoards = new Set<string>(
 );
 
 type Session = Pick<ProbeXDiscoveredSession, 'activeTransport' | 'link' | 'streaming'>;
+
+export function cortexGdbFlashProfile(engine: CortexEngineProfile | undefined, active: Session['activeTransport'] | undefined) {
+  if (!engine?.flashAvailable || active?.arch !== 'ARM_CORTEX_M') return;
+  if (!engine.builtin && (!engine.flashBank || engine.hasScript)) return;
+  const jtag = active.kind === ProbeXDebugTransportKind.ArmJtag;
+  // GDB currently uses a zero-bit JTAG bypass.
+  if (jtag && engine.jtagBypassIrBits) return;
+  return {
+    ...(!engine.builtin && { packId: engine.packId }),
+    device: engine.deviceName, vendor: engine.vendor, core: engine.core,
+    processor: engine.processor, ap: engine.ap, securityState: engine.securityState,
+    bankStart: engine.flashBank?.start, bankName: engine.flashBank?.name,
+    dpidr: jtag ? undefined : active.idcodeOrDpidr,
+  };
+}
 
 // Resolve once per session change. Never query USB from a renderer or a store selector.
 export function deviceCapabilities(id: string, session: Session | null, core = 0) {
@@ -56,8 +73,8 @@ export function deviceCapabilities(id: string, session: Session | null, core = 0
       rv.fenceI &&
       core === 0 &&
       !session?.streaming;
-  const gdbFlash = attached && session?.link === 'tauri-usb' && !!rv?.sba && !!rv.progbufMethod &&
-    canDownload && hpmGdbFlashBoards.has(id);
+  const gdbFlash = attached && session?.link === 'tauri-usb' && canDownload &&
+    (engine ? !!cortexGdbFlashProfile(engine, active) : !!rv?.sba && !!rv.progbufMethod && hpmGdbFlashBoards.has(id));
   return {
     attached,
     loader,

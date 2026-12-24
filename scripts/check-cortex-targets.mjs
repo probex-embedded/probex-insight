@@ -53,7 +53,7 @@ async function check({js, reload}) {
       window.firstTargetList = JSON.stringify({
         ms: Math.round(performance.now() - start), vendors: vendors.length,
         st: dialog.querySelector('button[title="STMicroelectronics"] span:last-child')?.textContent,
-        totals: dialog.textContent.includes('7376') && dialog.textContent.includes('572'),
+        totals: dialog.textContent.includes('7376') && dialog.textContent.includes('585'),
       });
     });
     observer.observe(document.body, {childList: true, subtree: true});
@@ -170,8 +170,8 @@ async function check({js, reload}) {
   async function boardList() {
     await wait('board selector', () => js(`const b=document.querySelector('[data-target-model]');
       if (!b || b.disabled) return false; b.click();return true;`));
-    await wait('572 boards', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
-      .find(b=>/^(开发板|Board).*572/.test(b.innerText)); b?.click();return !!b;`));
+    await wait('585 boards', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
+      .find(b=>/^(开发板|Board).*585/.test(b.innerText)); b?.click();return !!b;`));
     await wait('board vendors', () => js('return document.querySelectorAll("[data-target-col=vendor] button").length===14'));
   }
   async function board(name, core, expected) {
@@ -301,7 +301,7 @@ async function replayInDir(js, dir) {
     assert(result.verified);
     console.log('PASS native and browser Flash exchanges including verification and cleanup',part,frames.length);
     const invalid=await run({...request,ap:9},[]);
-    assert.match(invalid.error,/Unknown built-in/);
+    assert.match(invalid.error,/absent from the selected catalog/);
     assert.equal(invalid.count,0);
     console.log('PASS invalid AP rejected before I/O');
   }

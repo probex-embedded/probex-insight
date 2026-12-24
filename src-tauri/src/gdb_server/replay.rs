@@ -3,6 +3,8 @@ use super::*;
 
 #[derive(Default)]
 struct Hart {
+    memory: &'static str,
+    writes: Mutex<Vec<Vec<u8>>>,
     points: Mutex<Vec<Vec<Point>>>,
     triggers: Mutex<Vec<(bool, Vec<u8>)>>,
     steps: Mutex<u32>,
@@ -10,6 +12,9 @@ struct Hart {
 }
 
 impl Target for Hart {
+    fn resume_on_detach(&self) -> bool {
+        hpm_vflash::single_core(self.memory)
+    }
     async fn current(&self) -> bool {
         true
     }
@@ -86,6 +91,10 @@ impl Target for Hart {
                 }
                 Ok(data)
             }
+            rv32::WRITE_CPU => {
+                self.writes.lock().unwrap().push(body.to_vec());
+                Ok(Vec::new())
+            }
             rv32::READ_CPU => {
                 let len =
                     usize::from(body[0]) * usize::from(u16::from_le_bytes([body[1], body[2]]));
@@ -93,6 +102,41 @@ impl Target for Hart {
             }
             _ => panic!("unexpected operation {op}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn rv32_only_clean_single_core_detach_resumes() {
+    for (memory, pending, resumed) in [
+        ("hpm5151xpex", false, true),
+        ("hpm5151xpex", true, false),
+        ("hpm6280xepx", false, false),
+    ] {
+        let hart = Hart {
+            memory,
+            ..Default::default()
+        };
+        let mut ctx = GdbSessionContext::default();
+        if pending {
+            ctx.flash.reject();
+        }
+        assert!(ctx.clean_points(&hart).await);
+        assert!(!hart.switched.load(Ordering::Relaxed));
+        assert_eq!(handle_gdb_command("D", b"D", &hart, &mut ctx).await, "OK");
+        assert_eq!(hart.switched.load(Ordering::Relaxed), resumed);
+    }
+}
+
+#[tokio::test]
+async fn rv32_large_binary_download_respects_probe_transfer_limit() {
+    let hart = Hart::default();
+    let data: Vec<u8> = (0..4080).map(|n| (n % 251) as u8).collect();
+    hart.write_memory(0x4f0, &data).await.unwrap();
+    let writes = hart.writes.lock().unwrap();
+    assert_eq!(writes.len(), 4);
+    for (i, chunk) in data.chunks(1024).enumerate() {
+        let expected = rv32::memory(0x4f0 + (i * 1024) as u32, chunk.len(), Some(chunk));
+        assert_eq!(Some(&writes[i]), expected.as_ref());
     }
 }
 
@@ -276,6 +320,7 @@ r +$OK#9a",
 }
 
 struct ArmReplayTarget {
+    jtag_flags: Option<u16>,
     fail_final_read: AtomicBool,
     wire: Option<Mutex<Box<dyn crate::cortex_bridge::ArmExchange>>>,
     cortex: Option<cortex_points::Options>,
@@ -299,6 +344,7 @@ impl Default for ArmReplayTarget {
             events: Default::default(),
             fail_go: AtomicBool::new(false),
             regs: Mutex::new(regs),
+            jtag_flags: None,
             cortex: None,
             wire: None,
             fail_final_read: AtomicBool::new(false),
@@ -366,11 +412,16 @@ impl Target for ArmReplayTarget {
     }
     fn arm_config(&self) -> Option<ArmGdb> {
         Some(ArmGdb {
-            jtag: false,
+            jtag_flags: self.jtag_flags,
+            psoc6: false,
             epoch: 1,
             dwt_v2: false,
             ap: if self.wire.is_some() { 0 } else { 3 },
-            clock_hz: 1_000_000,
+            clock_hz: if self.jtag_flags.is_some() {
+                10_000_000
+            } else {
+                1_000_000
+            },
         })
     }
     async fn transact_v2_frame(
@@ -403,7 +454,11 @@ impl Target for ArmReplayTarget {
             0x09 => {
                 assert_eq!(body[4], 3);
                 let count = body[5] as usize;
-                assert!((1..=16).contains(&count));
+                if let Some(flags) = self.jtag_flags {
+                    assert_eq!(count, if flags == 0xc000 { 17 } else { 1 });
+                } else {
+                    assert!((1..=16).contains(&count));
+                }
                 let mut reply = vec![count as u8];
                 for index in 0..count {
                     let at = 6 + index * 6;
@@ -556,6 +611,19 @@ async fn send_rsp_command(stream: &mut tokio::io::DuplexStream, command: &str) -
         format!("{expected:02x}")
     );
     String::from_utf8(body).unwrap()
+}
+
+#[tokio::test]
+async fn fast_jtag_batches_gdb_snapshot_only_with_wait_recovery() {
+    for flags in [0x4000, 0xc000] {
+        let target = ArmReplayTarget {
+            jtag_flags: Some(flags),
+            ..Default::default()
+        };
+        let bytes = arm_registers(&target).await.unwrap();
+        assert_eq!(bytes.len(), 17 * 4);
+        assert_eq!(&bytes[60..64], &0x0800_0100u32.to_le_bytes());
+    }
 }
 
 #[tokio::test]

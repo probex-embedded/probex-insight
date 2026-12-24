@@ -136,7 +136,7 @@ ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**Pr
 | **SEGGER SystemView** | 原生 USB（Desktop）或 WebUSB（支持双向 SBA RTT 的 HPM 目标）+ 已声明目标内存映射 + 停止内置 GDB 服务 + 固件含 `SysView` RTT 通道 |
 | **SWO / ITM 与 Semihosting** | 仅 Cortex-M 目标（`supportsSwo`）：支持目标侧 SWO 初始化脚本及经串口/Semihosting 字节流进入 SWO/ITM 解码链路 |
 | **RTOS Awareness** | 目标已连接且目标档案配置 `rtosAbi`（HPMicro 全系列 `andes-rv32`）或为 `ARM_CORTEX_M` 会话（支持 FreeRTOS / ThreadX / µC/OS-III / RT-Thread / Zephyr） |
-| **内置 GDB RSP 服务** | Desktop 原生 USB + 运行控制 + 已声明目标内存映射（或 Cortex-M 引擎），目标暂停后可启动；支持 `RISCV_RV32`（HPMicro）与 `ARM_CORTEX_M`，暂不支持 WCH RISC-V。HPMicro 单核/双 XPI 板卡可显式勾选开启 `vFlash` 烧录（除 `hpm5100evk` 外标为实验性）与 XPI 软件断点，见 [gdb-vflash.md](gdb-vflash.md) |
+| **内置 GDB RSP 服务** | Desktop 原生 USB 或 Ethernet TCP + 运行控制 + 已声明目标内存映射（或 Cortex-M 引擎），目标暂停后可启动；支持 `RISCV_RV32`（HPMicro）与 `ARM_CORTEX_M`，暂不支持 WCH RISC-V。支持的 Cortex-M 和 HPM XPI 配置（含手动选择且无需目标脚本的外部 DFP 算法）默认启用 `vFlash` 烧录（除 `hpm5100evk` 外标为实验性）。使用 Flash 软件断点前需关闭下载，见 [gdb-vflash.md](gdb-vflash.md) |
 | **固件下载（RAM）** | HPMicro：目标档案支持 + 真实硬件链路 + 固件支持复位事务与 `FENCE.I` + 当前选中核 0 + 未处于波形采集中；Cortex-M：当前选中目标 AP、未处于采样中且具备已解析的 SRAM 范围；WCH RISC-V：核验芯片身份 + 寄存器批量访问 / Progbuf / `FENCE.I` + 匹配核且未处于采样中 |
 | **Flash 烧录** | HPMicro：在 RAM 下载条件基础上具备显式 XPI Bank 参数（统一加载器 `xpi-v1`，支持 HPM6300/6700 双 XPI 与 HPM5E00 混合窗口）；Cortex-M：目标具备可用 Flash 算法且选中对应 AP（Desktop 支持内置目录与外部 DFP，WebUSB 支持内置目录）；WCH RISC-V：实验性 Code Flash（见 [wch-riscv.md](wch-riscv.md)，部分 CH5xx 需本地构建 ISP 加载器） |
 | **多核切换** | 目标配置包含多核拓扑 + 未处于周期波形采集中 |
@@ -147,7 +147,7 @@ ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**Pr
 
 | 功能 | 浏览器 WebUSB | Desktop |
 | --- | --- | --- |
-| 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与会话管理，支持原生单步采集 |
+| 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与通过 `PROBEX_TCP` 指定的以太网连接，支持原生单步采集 |
 | Cortex-M 烧录 | 内置 7,192 条器件/处理器记录，使用 `probex-cortex.wasm`（WebAssembly JSPI）与 WebUSB | 同一套内置算法与多区域规划，另支持导入外部 CMSIS DFP / J-Link 包 |
 | ELF 与源码 | 授权挂载本地源码目录一次即可按需自动加载（也支持手动 `+ 源码`），`npm run build:web` 使用共享 `probex-debug.wasm`（Rust/WASM）索引，保留 TypeScript 回退 | 使用原生 `object` 与 `gimli`，支持授权目录内按需关联源码及优化变量求值 |
 | 调用栈 | 共享 Rust/WASM 回溯，回退模式使用基础 CFI | 原生回溯与任务上下文解析 |

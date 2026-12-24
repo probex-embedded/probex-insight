@@ -74,7 +74,7 @@ function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = 
   class TestSession extends ProbeXSessionClient {
     setDetached() {
       this.session = { ...this.session!, activeTransport: null, transports: [
-        { kind, available: true, supportedFrequenciesHz: [1_000_000] },
+        { kind, available: true, supportedFrequenciesHz: [1_000_000, 10_000_000] },
       ] } as ProbeXDiscoveredSession;
     }
     setAttachedArm() {
@@ -331,28 +331,37 @@ test('PSoC 6 WebUSB recovers a lost port without repeating SYSRESETREQ', async (
   for (const kind of [Link.ArmSwd, Link.ArmJtag]) {
     const { client } = mockCortexSession(kind, undefined, true, 'webusb', 'CY8C624ABZI-S2D44');
     const reset = 1 << 25;
-    const reads = [0, new Error('lost port'), reset, 0];
-    if (kind === Link.ArmJtag) reads.push(0, new Error('IoFault'), 0, reset, 0, 0, 0);
+    const reads: (number | Error)[] = [0, reset, 1 << 17];
+    if (kind === Link.ArmJtag) reads.push(0, new Error('IoFault'), 0, reset, 1 << 17, 1 << 17, 1 << 17);
     reads.push(1 << 17);
     let demcr = 0;
     let requests = 0;
     let reconnects = 0;
+    let enabled = false;
+    let prematureReads = 0;
     Object.assign(client, {
       armWord: async (addr: number) => {
         if (addr === 0xe000edfc) return demcr;
+        if (requests && !reconnects) prematureReads++;
         const next = reads.shift();
         if (next instanceof Error) throw next;
         return next;
       },
       armWriteWord: async (addr: number, data: number) => {
         if (addr === 0xe000edfc) demcr = data;
-        if (addr === 0xe000ed0c) requests++;
+        if (addr === 0xe000edf0) enabled = data === 0xa05f0001;
+        if (addr === 0xe000ed0c) {
+          requests++;
+          throw Error('IO_FAULT');
+        }
       },
       reconnectPsoc6: async () => { reconnects++; },
       halt: async () => ({ pc: 0x101c0000 }),
     });
     assert.equal((await client.resetHalt()).pc, 0x101c0000);
     assert.equal(reconnects, kind === Link.ArmJtag ? 3 : 1);
+    assert.ok(enabled);
+    assert.equal(prematureReads, 0);
     assert.equal(requests, 1);
     assert.equal(demcr, 0);
     assert.equal(reads.length, 0);
@@ -518,6 +527,30 @@ test('failed WebUSB installation retains the dirty point ID until firmware confi
   await cleanup;
   await client.clearCortexDebugPoints();
   assert.equal(sent.length, 3);
+});
+
+test('a scriptless M85 with TrustZone disabled uses the Cortex view through reset and release', async () => {
+  for (const mode of ['passive', 'debug'] as const) {
+    const { client, target } = mockCortexSession();
+    Object.assign(target.device, { core: 'Cortex-M85', processor: 'CPU0' });
+    target.device.coreProfile.trustZone = 'optional';
+    target.securityState = 'disabled';
+    client.setDetached();
+    const actions: string[] = [];
+    Object.assign(client, { async scriptCommand(request: import('../src/engine/webCortex').ScriptRequest) {
+      actions.push(request.action);
+      if (request.action === 'attach') {
+        assert.equal(request.target.securityState, 'disabled');
+        assert.equal(request.target.packId, target.packId);
+        return 0x2ba01477;
+      }
+      return 0;
+    } });
+    await client.attachTransport(Link.ArmSwd, 1_000_000, mode);
+    await client.resetHalt();
+    await client.releaseTransport();
+    assert.deepEqual(actions, ['attach', 'resetHalt', 'disconnect']);
+  }
 });
 
 test('passive attach requires a reviewed built-in script and the default security view', async () => {
@@ -901,6 +934,38 @@ test('Slow JTAG polls on host and drops outstanding reads on stop', async () => 
   await stopped;
   assert.equal(sent.length + batches.length, 0);
   assert.equal(client.getSession()?.streaming, false);
+});
+
+test('fast JTAG batches only after the probe advertises WAIT recovery', async () => {
+  for (const flags of [undefined, 0x4000, 0xc000]) {
+    const { client, sent, reply } = mockCortexSession(Link.ArmJtag);
+    client.setDetached();
+    const attached = client.attachTransport(Link.ArmJtag, 10_000_000);
+    assert.equal(sent[0]!.opcode, ProbeXArmOp.GET_DFP_CAPS);
+    if (flags === undefined) {
+      client.receive({ ...sent[0]!, flags: ProbeXFlags.RESP | ProbeXFlags.ERROR, aux: ProbeXStatus.UNSUPPORTED_OPCODE });
+    } else {
+      reply(sent[0]!, Uint8Array.of(1, 16, 0, 0, 0, 0, 0, flags >> 8, 32, 78, 0, 0));
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sent[1]!.opcode, ProbeXArmOp.ATTACH_JTAG);
+    reply(sent[1]!, Uint8Array.of(0x77, 0x14, 0xa0, 0x2b));
+    await attached;
+    const registers = client.readCoreRegisters();
+    for (const count of flags === 0xc000 ? [16, 4] : Array(20).fill(1)) {
+      await new Promise(resolve => setImmediate(resolve));
+      const frame = sent.at(-1)!;
+      assert.equal(frame.payload[5], count);
+      const data = new Uint8Array(1 + count * 5);
+      data[0] = count;
+      for (let i = 0; i < count; i++) data[i * 5 + 2] = frame.payload[7 + i * 6]!;
+      reply(frame, data);
+    }
+    const result = await registers;
+    assert.equal(result.PC, 15);
+    assert.equal(result.PSP, 18);
+    assert.equal(result.PRIMASK, 0);
+  }
 });
 
 test('fast JTAG reads core registers individually, preserves selector order and stops on failure', async () => {

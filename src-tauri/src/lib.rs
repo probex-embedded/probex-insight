@@ -16,6 +16,7 @@ mod debug_image;
 mod gdb_server;
 pub(crate) use probex_step::hpm_step;
 mod mcp;
+mod probe_link;
 mod probex_usb;
 mod rv32;
 mod serial;

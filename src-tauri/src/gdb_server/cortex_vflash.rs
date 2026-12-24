@@ -1,25 +1,21 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Cortex-M GDB `vFlash*` staging, memory map, and attached FLM/DFP execution.
-//! Mirrors `probex-gdbserver/src/cortex_gdb/gdb_flash.rs` using `probex-cortex`.
 use super::{rsp, ArmGdb, FlashFailure, Target};
 use probex_cortex::{
+    catalog::Catalog,
+    gdb_flash as flash,
     image::Segment,
     profile::Profile,
-    programmer::{
-        self, batch, dfp_flash, Arm, ArmLink, CortexSecurityState, FlashMethod, Settings,
-        MAX_WORK_BYTES,
-    },
+    programmer::{batch, Arm, CortexSecurityState, Settings},
     Range,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
-
-const MAX_FRAGMENTS: usize = 65_536;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
+    pub pack_id: Option<String>,
     pub device: String,
     #[serde(default)]
     pub vendor: Option<String>,
@@ -46,9 +42,8 @@ pub struct Request {
 }
 
 pub(super) struct Config {
-    bindings: Vec<batch::Binding>,
+    flash: flash::Profile,
     settings: Settings,
-    groups: Vec<(Range, u32)>,
     rom: Vec<Range>,
     dpidr: Option<u32>,
 }
@@ -58,27 +53,19 @@ impl Config {
         req: Request,
         arm: ArmGdb,
         arm_flash: &[crate::arm_context::Window],
+        catalog: std::sync::Arc<Catalog>,
     ) -> Result<Self, String> {
-        let catalog = probex_cortex::catalog::Catalog::bundled_shared();
-        let mut matches = catalog.devices.iter().filter(|d| {
-            d.name == req.device
-                && req.vendor.as_deref().is_none_or(|v| d.vendor == v)
-                && req.core.as_deref().is_none_or(|c| d.core == c)
-                && req
-                    .processor
-                    .as_deref()
-                    .is_none_or(|p| d.processor.as_deref() == Some(p))
-                && req.ap.is_none_or(|ap| d.ap == ap)
-                && !d.banks.is_empty()
-        });
-        let device = matches
-            .next()
-            .ok_or_else(|| format!("Unknown Cortex-M Flash device '{}'", req.device))?;
-        if matches.next().is_some() {
-            return Err(format!(
-                "Ambiguous Cortex-M Flash device '{}'; specify vendor/core/processor/ap",
-                req.device
-            ));
+        let profile = Profile::from_selection(
+            catalog,
+            &req.device,
+            req.vendor.as_deref(),
+            req.core.as_deref(),
+            req.processor.as_deref(),
+            req.ap,
+        )?;
+        let device = profile.device();
+        if device.banks.is_empty() {
+            return Err(format!("No Flash bank for {}", device.name));
         }
         if device.ap != arm.ap {
             return Err(format!(
@@ -86,18 +73,18 @@ impl Config {
                 device.ap, arm.ap
             ));
         }
-        let profile = Profile::bundled_flash(
-            &device.name,
-            &device.vendor,
-            &device.core,
-            device.processor.as_deref(),
-            device.ap,
-        )?;
-        let link = if arm.jtag {
-            ArmLink::Jtag { bypass_ir_bits: 0 }
-        } else {
-            ArmLink::Swd
-        };
+        if req.pack_id.is_some() {
+            if device.script.is_some() || req.bank_start.is_none() || req.bank_name.is_none() {
+                return Err("Select a DFP Flash algorithm without a target script for GDB".into());
+            }
+            crate::cortex_program::validate_security_state(
+                &device.name,
+                &device.core,
+                req.ap,
+                req.security_state.as_deref(),
+            )?;
+        }
+        let link = arm.link();
         let mut settings = profile.settings("gdb".into(), arm.clock_hz, link, None, None)?;
         if let Some(sec) = req.security_state.as_deref() {
             settings.security_state = Some(match sec {
@@ -133,66 +120,28 @@ impl Config {
                 binding.stack_bytes = stack;
             }
         }
-        let groups = collect_groups(&bindings, &settings)?;
+        let flash = flash::Profile::from_bindings(bindings, &settings)?;
         let rom = arm_flash
             .iter()
             .filter_map(|&[start, len, _]| Range::new(start, len).ok())
             .collect();
         Ok(Self {
-            bindings,
+            flash,
             settings,
-            groups,
             rom,
             dpidr: req.dpidr,
         })
     }
 
-    pub(super) fn memory_map(&self) -> String {
-        memory_map(&self.rom, &self.groups)
-    }
-
-    #[cfg(test)]
-    pub(super) fn groups(&self) -> &[(Range, u32)] {
-        &self.groups
-    }
-
-    fn work_limit(&self) -> u64 {
-        if self.bindings.len() > 1 {
-            return MAX_WORK_BYTES;
-        }
-        match &self.bindings[0].method {
-            FlashMethod::Flm(_, bank) => programmer::flash_transaction_limit(bank),
-            FlashMethod::Sequence(_) => MAX_WORK_BYTES,
-        }
-    }
-
-    pub(super) fn check_span(&self, range: Range, aligned: bool) -> Result<(), String> {
-        let mut position = u64::from(range.start);
-        for &(group, size) in &self.groups {
-            if position >= group.end() {
-                continue;
-            }
-            let start = u64::from(group.start);
-            if position < start {
-                break;
-            }
-            let end = range.end().min(group.end());
-            if aligned
-                && [position, end]
-                    .iter()
-                    .any(|&address| (address - start) % u64::from(size) != 0)
-            {
-                return Err("GDB erase must start and end on Flash sector boundaries".into());
-            }
-            if end == range.end() {
-                return Ok(());
-            }
-            position = end;
-        }
-        Err(format!(
-            "GDB Flash range at {:#010x} is outside the selected geometry",
-            range.start
-        ))
+    pub(super) fn memory_map(&self, ram: &[(u32, u64)]) -> String {
+        let ram: Vec<_> = ram
+            .iter()
+            .filter_map(|&(start, end)| {
+                let size = end.checked_sub(u64::from(start))?.try_into().ok()?;
+                Range::new(start, size).ok()
+            })
+            .collect();
+        self.flash.memory_map(&self.rom, &ram)
     }
 
     pub(super) fn prepare<'a>(
@@ -200,145 +149,19 @@ impl Config {
         image: &'a [Segment],
         erase: &[Range],
     ) -> Result<batch::Prepared<'a>, String> {
-        batch::prepare(&self.bindings, image, erase, &self.settings)
+        self.flash.prepare(image, erase, &self.settings)
     }
-}
-
-fn collect_groups(
-    bindings: &[batch::Binding],
-    settings: &Settings,
-) -> Result<Vec<(Range, u32)>, String> {
-    let mut groups = Vec::new();
-    let mut local = settings.clone();
-    for binding in bindings {
-        binding.configure(&mut local);
-        match &binding.method {
-            FlashMethod::Flm(loader, bank) => {
-                let bank = programmer::flm_geometry(loader, bank, &local)?;
-                for (i, &(offset, size)) in loader.regions.iter().enumerate() {
-                    let base = u64::from(loader.flash.start) + u64::from(offset);
-                    let end = loader
-                        .regions
-                        .get(i + 1)
-                        .map_or(loader.flash.end(), |&(next, _)| {
-                            u64::from(loader.flash.start) + u64::from(next)
-                        });
-                    let width = u64::from(size);
-                    let first =
-                        base + u64::from(bank.start).saturating_sub(base).div_ceil(width) * width;
-                    let last = base + bank.end().min(end).saturating_sub(base) / width * width;
-                    if first < last {
-                        groups.push((Range::new(first as u32, (last - first) as u32)?, size));
-                    }
-                }
-            }
-            FlashMethod::Sequence(flash) => {
-                dfp_flash::check_script(settings.script.as_ref())?;
-                if flash.page_size == 0 {
-                    return Err("DFP Flash has no program page geometry".into());
-                }
-                for block in &flash.blocks {
-                    let length = block
-                        .size
-                        .checked_mul(block.count)
-                        .ok_or("DFP Flash block overflow")?;
-                    let range = Range::new(block.start, length)?;
-                    if !flash.region.contains(range) {
-                        return Err("DFP erase block exceeds its Flash region".into());
-                    }
-                    groups.push((range, block.size));
-                }
-            }
-        }
-    }
-    groups.sort_unstable_by_key(|(range, _)| range.start);
-    if groups.is_empty() || groups.windows(2).any(|p| p[0].0.overlaps(p[1].0)) {
-        return Err(
-            "The selected Flash profile needs complete, non-overlapping erase blocks".into(),
-        );
-    }
-    Ok(groups)
-}
-
-pub(super) fn memory_map(rom: &[Range], flash: &[(Range, u32)]) -> String {
-    let mut spans: Vec<_> = rom.iter().map(|r| (u64::from(r.start), r.end())).collect();
-    spans.sort_unstable();
-    let mut union: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in spans {
-        if let Some(last) = union.last_mut().filter(|last| start <= last.1) {
-            last.1 = last.1.max(end);
-        } else {
-            union.push((start, end));
-        }
-    }
-    // GDB requires disjoint regions. Expose unused Flash as ROM, with holes
-    // for the sectors backed by the selected programming algorithm.
-    let mut regions = Vec::new();
-    for (mut start, end) in union {
-        for &(group, _) in flash {
-            let group_start = u64::from(group.start);
-            if group_start >= end {
-                break;
-            }
-            if group.end() > start {
-                if group_start > start {
-                    regions.push((start, group_start - start, 0));
-                }
-                start = group.end();
-            }
-        }
-        if start < end {
-            regions.push((start, end - start, 0));
-        }
-    }
-    regions.extend(
-        flash
-            .iter()
-            .map(|&(r, size)| (u64::from(r.start), u64::from(r.size), size)),
-    );
-    regions.sort_unstable_by_key(|r| r.0);
-    let mut xml = String::from("<?xml version=\"1.0\"?><memory-map>");
-    for (start, length, size) in regions {
-        if size == 0 {
-            write!(
-                xml,
-                "<memory type=\"rom\" start=\"{start:#x}\" length=\"{length:#x}\"/>"
-            )
-            .unwrap();
-        } else {
-            write!(
-                xml,
-                "<memory type=\"flash\" start=\"{start:#x}\" length=\"{length:#x}\"><property name=\"blocksize\">{size:#x}</property></memory>"
-            )
-            .unwrap();
-        }
-    }
-    xml.push_str("</memory-map>");
-    xml
 }
 
 #[derive(Default)]
-pub(super) struct Stage {
-    rejected: bool,
-    erase: Vec<Range>,
-    image: Vec<Segment>,
-    erase_bytes: u64,
-    image_bytes: u64,
-}
+pub(super) struct Stage(flash::Transaction);
 
 impl Stage {
     pub(super) fn reject(&mut self) {
-        self.erase.clear();
-        self.image.clear();
-        self.erase_bytes = 0;
-        self.image_bytes = 0;
-        self.rejected = true;
+        self.0.reject();
     }
 
     pub(super) fn stage(&mut self, config: &Config, cmd: &str, raw: &[u8]) -> Result<(), String> {
-        if self.rejected {
-            return Err("Earlier vFlash packet was rejected".into());
-        }
         let result = if let Some(range) = cmd.strip_prefix("vFlashErase:") {
             self.erase(config, range)
         } else if cmd == "vFlashWrite" {
@@ -353,15 +176,7 @@ impl Stage {
     }
 
     pub(super) fn finish(&mut self) -> Result<(Vec<Segment>, Vec<Range>), String> {
-        let mut state = std::mem::take(self);
-        if state.rejected {
-            return Err("Earlier vFlash packet was rejected".into());
-        }
-        if state.erase.is_empty() && state.image.is_empty() {
-            return Err("Empty vFlash transaction".into());
-        }
-        state.validate_coverage()?;
-        Ok((state.image, state.erase))
+        self.0.finish()
     }
 
     fn erase(&mut self, config: &Config, range: &str) -> Result<(), String> {
@@ -369,19 +184,7 @@ impl Stage {
             .split_once(',')
             .and_then(|(s, l)| rsp::number(s).zip(rsp::number(l)))
             .ok_or("Expected vFlashErase address and length")?;
-        let region = Range::new(start, len)?;
-        config.check_span(region, true)?;
-        if self.erase.last() == Some(&region) {
-            return Ok(());
-        }
-        if self.erase.len() == MAX_FRAGMENTS
-            || self.erase_bytes + u64::from(region.size) > config.work_limit()
-        {
-            return Err("GDB erase transaction exceeds the Flash work limit".into());
-        }
-        self.erase.push(region);
-        self.erase_bytes += u64::from(region.size);
-        Ok(())
+        self.0.erase(&config.flash, Range::new(start, len)?)
     }
 
     fn write(&mut self, config: &Config, raw: &[u8]) -> Result<(), String> {
@@ -397,54 +200,7 @@ impl Stage {
             .and_then(rsp::number)
             .ok_or("Invalid vFlashWrite address")?;
         let bytes = rsp::unescape(&data[split + 1..]).ok_or("Invalid vFlashWrite escape")?;
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let region = Range::new(address, bytes.len() as u32)?;
-        config.check_span(region, false)?;
-        if self.image_bytes + u64::from(region.size) > config.work_limit() {
-            return Err("GDB write transaction exceeds the Flash work limit".into());
-        }
-        if let Some(last) = self.image.last_mut() {
-            let start = u64::from(region.start);
-            if last.region.end() > start {
-                return Err("GDB Flash writes must be ordered and non-overlapping".into());
-            }
-            if last.region.end() == start {
-                last.region.size += region.size;
-                last.bytes.extend_from_slice(&bytes);
-                self.image_bytes += u64::from(region.size);
-                return Ok(());
-            }
-        }
-        if self.image.len() == MAX_FRAGMENTS {
-            return Err("GDB write transaction has too many disjoint regions".into());
-        }
-        self.image.push(Segment { region, bytes });
-        self.image_bytes += u64::from(region.size);
-        Ok(())
-    }
-
-    fn validate_coverage(&mut self) -> Result<(), String> {
-        if self.erase.is_empty() {
-            return Ok(());
-        }
-        self.erase.sort_unstable_by_key(|r| r.start);
-        let mut ranges = self.erase.iter();
-        let mut covered = 0;
-        for segment in &self.image {
-            let mut cursor = u64::from(segment.region.start).max(covered);
-            while cursor < segment.region.end() {
-                let Some(range) = ranges.next().filter(|r| u64::from(r.start) <= cursor) else {
-                    return Err(format!(
-                        "GDB write outside declared erase ranges at {cursor:#010x}"
-                    ));
-                };
-                cursor = cursor.max(range.end());
-            }
-            covered = cursor;
-        }
-        Ok(())
+        self.0.write(&config.flash, address, bytes)
     }
 }
 
@@ -487,13 +243,9 @@ pub(super) async fn program(
         let plan = config
             .prepare(&image, &erase)
             .map_err(FlashFailure::Rejected)?;
-        let link = if cfg.jtag {
-            ArmLink::Jtag { bypass_ir_bits: 0 }
-        } else {
-            ArmLink::Swd
-        };
+        let link = cfg.link();
         let mut arm = Arm::from_wire(
-            Box::new(CortexWireBridge::new(Bridge(tx))),
+            Box::new(CortexWireBridge::borrowed(Bridge(tx))),
             cfg.clock_hz,
             link,
             cfg.ap,
@@ -527,9 +279,47 @@ pub(super) async fn program(
 mod tests {
     use super::*;
 
+    #[test]
+    fn imported_flm_resolves_in_its_own_catalog_on_the_selected_ap() {
+        let bytes = crate::cortex_engine::pack_fixture::mock_pack_bytes();
+        let mut catalog = Catalog::open_bytes("mock.pack", &bytes).unwrap();
+        let mut other = catalog.devices[0].clone();
+        other.processor = Some("secondary".into());
+        catalog.devices.push(other);
+        let catalog = std::sync::Arc::new(catalog);
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "packId": "f".repeat(64), "device": "MOCKM4", "vendor": "Example",
+            "core": "Cortex-M4", "ap": 0, "bankStart": 0x0800_0000, "bankName": "mock.flm",
+            "securityState": "disabled"
+        }))
+        .unwrap();
+        let arm = ArmGdb {
+            jtag_flags: None,
+            psoc6: false,
+            epoch: 0,
+            dwt_v2: false,
+            ap: 0,
+            clock_hz: 10_000_000,
+        };
+        let config = Config::resolve(req.clone(), arm, &[], catalog.clone()).unwrap();
+        assert_eq!(
+            config.flash.groups()[0],
+            (Range::new(0x0800_0000, 0x80000).unwrap(), 2048)
+        );
+        assert!(
+            Config::resolve(req.clone(), ArmGdb { ap: 1, ..arm }, &[], catalog.clone()).is_err()
+        );
+        let wrong = Request {
+            bank_name: Some("other.flm".into()),
+            ..req
+        };
+        assert!(Config::resolve(wrong, arm, &[], catalog).is_err());
+    }
+
     fn stm32f1_config() -> Config {
         Config::resolve(
             Request {
+                pack_id: None,
                 device: "STM32F103C8".into(),
                 vendor: None,
                 core: None,
@@ -544,13 +334,15 @@ mod tests {
                 dpidr: Some(0x1ba0_1477),
             },
             ArmGdb {
-                jtag: false,
+                jtag_flags: None,
+                psoc6: false,
                 epoch: 0,
                 dwt_v2: false,
                 ap: 0,
                 clock_hz: 1_000_000,
             },
             &[[0x0800_0000, 0x1_0000, 0x0800_0000]],
+            Catalog::bundled_shared(),
         )
         .unwrap()
     }
@@ -558,7 +350,14 @@ mod tests {
     #[test]
     fn memory_map_and_staging_handle_binary_writes_and_reject_bad_packets() {
         let cfg = stm32f1_config();
-        let xml = cfg.memory_map();
+        let xml = cfg.memory_map(&[
+            (0x2200_0000, 0x221a_0000),
+            (0x2201_0000, 0x2202_0000),
+            (0x07ff_f000, 0x0800_1000),
+        ]);
+        assert_eq!(xml.matches(r#"type="ram""#).count(), 2);
+        assert!(xml.contains(r#"type="ram" start="0x7fff000" length="0x1000""#));
+        assert!(xml.contains(r#"type="ram" start="0x22000000" length="0x1a0000""#));
         assert!(xml.contains("type=\"flash\" start=\"0x8000000\" length=\"0x10000\""));
         assert!(xml.contains("<property name=\"blocksize\">0x400</property>"));
 
@@ -599,7 +398,7 @@ mod tests {
     fn memory_map_exposes_unused_rom_holes_disjointly() {
         let rom = [Range::new(0x0800_0000, 0x4000).unwrap()];
         let flash = [(Range::new(0x0800_1000, 0x1000).unwrap(), 0x400)];
-        let xml = memory_map(&rom, &flash);
+        let xml = flash::memory_map(&rom, &[], &flash);
         assert_eq!(
             xml,
             "<?xml version=\"1.0\"?><memory-map>\
@@ -614,6 +413,7 @@ mod tests {
     fn psoc6_config_resolves_with_512b_sectors() {
         let cfg = Config::resolve(
             Request {
+                pack_id: None,
                 device: "CY8C624ABZI-S2D44".into(),
                 vendor: None,
                 core: Some("Cortex-M0+".into()),
@@ -628,17 +428,19 @@ mod tests {
                 dpidr: Some(0x6ba0_2477),
             },
             ArmGdb {
-                jtag: false,
+                jtag_flags: None,
+                psoc6: false,
                 epoch: 0,
                 dwt_v2: false,
                 ap: 1,
                 clock_hz: 1_000_000,
             },
             &[],
+            Catalog::bundled_shared(),
         )
         .unwrap();
         assert_eq!(
-            cfg.groups()[0],
+            cfg.flash.groups()[0],
             (Range::new(0x1000_0000, 0x20_0000).unwrap(), 512)
         );
     }
@@ -692,7 +494,8 @@ mod tests {
         }
         fn arm_config(&self) -> Option<ArmGdb> {
             Some(ArmGdb {
-                jtag: false,
+                jtag_flags: None,
+                psoc6: false,
                 epoch: 0,
                 dwt_v2: false,
                 ap: 0,

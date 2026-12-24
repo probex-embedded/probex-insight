@@ -4,6 +4,7 @@ pub const CORE: usize = 33;
 pub const STOP: usize = 42;
 pub const REG_BATCH: u8 = 0x1c;
 pub const WRITE_REGS: u8 = 0x1d;
+pub const MEMORY_LIMIT: usize = 1024;
 pub const READ_CPU: u8 = 0x1e;
 pub const WRITE_CPU: u8 = 0x1f;
 
@@ -54,7 +55,7 @@ pub fn write_register(index: usize, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn memory(address: u32, length: usize, data: Option<&[u8]>) -> Option<Vec<u8>> {
-    if !(1..=1024).contains(&length) || address.checked_add((length - 1) as u32).is_none() {
+    if !(1..=MEMORY_LIMIT).contains(&length) || address.checked_add((length - 1) as u32).is_none() {
         return None;
     }
     let width = if (address as usize | length) & 3 == 0 {
