@@ -1259,6 +1259,25 @@ export abstract class RiscvDebug extends SessionState {
     return this.readRvMemory(this.sbaAddress(addr, byteLen), byteLen, ProbeXRiscvOp.READ_MEMORY_SBA);
   }
 
+  // One aligned access only. Never fall back to Program Buffer or rewrite
+  // adjacent bytes while firmware may be updating them.
+  public async writeLiveScalar(addr: number, data: Uint8Array): Promise<void> {
+    const active = this.session?.activeTransport;
+    const width = data.length;
+    if (!active || this.session?.streaming || this.session?.targetLost || this.session?.reconnectRequired ||
+        (width !== 1 && width !== 2 && width !== 4) || addr % width ||
+        !ramPolicy(this.targetId, addr, width, this.activeCoreIndex)) throw Error('Invalid live RAM write');
+    if (active.arch === 'ARM_CORTEX_M') {
+      if (width !== 4) throw Error('Live Cortex-M writes require an aligned word');
+      return this.writeMemory(addr, data);
+    }
+    if (!active.rv?.sba || (width !== 4 && !active.rv.exact)) throw Error('Unsupported SBA write width');
+    const payload = buildRiscvWriteMemoryPayload(this.sbaAddress(addr, width), data, width);
+    if (active.rv.exact) payload[0] = width | 0x80;
+    const reply = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.WRITE_MEMORY_SBA, payload);
+    if (active.rv.exact) parseRvExact(reply.payload, 1, true);
+  }
+
   // Caller has confirmed a halted RV hart. Never fall back to SBA on failure.
   public readProgbuf(address: number, length: number) {
     return this.readRvMemory(address, length, ProbeXRiscvOp.READ_MEMORY_PROGBUF);

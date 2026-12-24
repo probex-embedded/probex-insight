@@ -61,6 +61,8 @@ export const WatchLocalsView: React.FC<Props> = ({
   onToggleWatchPlot,
   onChangeWatchType,
   onEditWatchValue,
+  liveEdits,
+  onBeginLiveEdit,
   onRemoveWatch,
   onAddWatchSymbol,
   onClearSamples,
@@ -532,6 +534,8 @@ export const WatchLocalsView: React.FC<Props> = ({
                 onToggleWatchPlot={onToggleWatchPlot}
                 onChangeWatchType={onChangeWatchType}
                 onEditWatchValue={onEditWatchValue}
+                liveEdits={liveEdits}
+                onBeginLiveEdit={onBeginLiveEdit}
                 onRemoveWatch={onRemoveWatch}
                 onEditWatchField={onEditWatchField}
                 format={format}

@@ -3647,3 +3647,83 @@ test('WCH confirmation binds the erase range, exact bytes and transport before t
     useUiStore.setState(ui);useFirmwareStore.setState(fw);useSessionStore.setState(sess);
   }
 });
+
+test('Live Watch writes once without halting, survives refresh and rejects stale or busy edits', async t => {
+  const { beginLiveWatchEdit } = await import('../src/controllers/liveWatchEdit');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const { ProbeXDebugTransportKind } = await import('../src/engine/probexProtocol');
+  const previous = { ...telemetryBus };
+  const debug = useDebugStore.getState(), firmware = useFirmwareStore.getState();
+  const session = useSessionStore.getState(), ui = useUiStore.getState();
+  t.after(() => {
+    Object.assign(telemetryBus, previous);
+    useDebugStore.setState(debug);
+    useFirmwareStore.setState(firmware);
+    useSessionStore.setState(session);
+    useUiStore.setState(ui);
+  });
+  const elf = { ...emptyElf, header: { ...emptyElf.header, architecture: 'ARM_CORTEX_M' as const } };
+  const chip = 'stm32f103zet6';
+  const address = 0x20000000;
+  const conn = { activeTransport: { arch: 'ARM_CORTEX_M', kind: ProbeXDebugTransportKind.ArmSwd }, streaming: false };
+  const writes: number[][] = [];
+  const cache = telemetryBus.resetSnapshotCache(elf);
+  telemetryBus.probexClient = {
+    targetId: chip, isConnected: () => true, getSession: () => conn, getActiveCoreIndex: () => 0,
+    writeLiveScalar: async (addr: number, bytes: Uint8Array) => { writes.push([addr, ...bytes]); },
+    readPhysicalMemory: async () => Uint8Array.of(12, 0, 0, 0),
+  } as unknown as NonNullable<typeof telemetryBus.probexClient>;
+  useFirmwareStore.setState({ elf, offlineCrashDump: null });
+  useSessionStore.setState({ selectedChipId: chip, activeCoreIndex: 0, isFlashing: false });
+  cache.addWatchVariable('counter', address, 'u32', 0);
+  cache.addWatchVariable('small', address + 4, 'u16', 0);
+  cache.addWatchVariable('wide', address + 8, 'f64', 0);
+  cache.addWatchVariable('peripheral', 0x40000000, 'u32', 0);
+  cache.addWatchVariable('unaligned', address + 17, 'u32', 0);
+  useDebugStore.setState({ status: 'running', liveRunningWatch: true, selectedFrame: null, snapshot: cache.getSnapshot() });
+  const [word, ...blocked] = cache.getSnapshot().watchVariables;
+  for (const w of blocked) assert.equal(beginLiveWatchEdit(w), undefined, w.name);
+  const commit = beginLiveWatchEdit(word!);
+  assert.ok(commit);
+  useDebugStore.getState().setSnapshot(cache.cache(address, Uint8Array.of(2, 0, 0, 0)));
+  await commit(11);
+  assert.deepEqual(writes, [[address, 11, 0, 0, 0]]);
+  assert.equal(useDebugStore.getState().snapshot.watchVariables[0]!.value, 12);
+  assert.match(useUiStore.getState().errorBanner ?? '', /回读|Readback/);
+  assert.equal(useDebugStore.getState().status, 'running');
+  const stale = beginLiveWatchEdit(word!);
+  assert.ok(stale);
+  telemetryBus.controlEpoch++;
+  await stale(15);
+  conn.streaming = true;
+  assert.equal(beginLiveWatchEdit(word!), undefined);
+  conn.streaming = false;
+  useSessionStore.setState({ isFlashing: true });
+  assert.equal(beginLiveWatchEdit(word!), undefined);
+  useSessionStore.setState({ isFlashing: false });
+  useDebugStore.getState().setSnapshot(cache.toggleHaltOnly(word!.id, false));
+  assert.equal(beginLiveWatchEdit(word!), undefined);
+  assert.equal(writes.length, 1);
+});
+
+test('live writes honor RAM, ELF width, local lifetime and exact SBA limits', async () => {
+  const { writableLiveWatch } = await import('../src/controllers/liveWatchEdit');
+  const { WorkbenchSnapshot } = await import('../src/engine/workbenchSnapshot');
+  const { stoppedWatches } = await import('../src/engine/watchTypes');
+  const address = 0x80000;
+  const watch = new WorkbenchSnapshot(emptyElf).addWatchVariable('v', address, 'u16').watchVariables[0]!;
+  const canWrite = (elf: typeof emptyElf, exact = true) =>
+    writableLiveWatch(watch, 'hpm6450', 0, elf, stoppedWatches([watch], 'hpm6450', elf), exact);
+  assert.equal(canWrite(emptyElf), true);
+  assert.equal(canWrite(emptyElf, false), false);
+  assert.equal(canWrite({ ...emptyElf, dwarfVariables: [
+    { scope: 'local', name: 'v', typeName: 'short', byteSize: 2, frameOffset: 8 },
+  ] }), false);
+  assert.equal(canWrite({ ...emptyElf, dwarfVariables: [
+    { scope: 'global', name: 'v', typeName: 'char', byteSize: 1, address },
+  ] }), false);
+  for (const flags of [2, 7]) {
+    const section = { flags, addr: address, size: 4 } as typeof emptyElf.sections[number];
+    assert.equal(canWrite({ ...emptyElf, sections: [section] }), false);
+  }
+});

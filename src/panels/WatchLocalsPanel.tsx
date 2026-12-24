@@ -18,6 +18,7 @@ import {
 } from '../controllers';
 import { openSignalDockPanel, openWatchWaveform } from '../controllers/watchWaveform';
 import { evaluateCurrentFrameLocals, formatTypedScalar } from '../engine/dwarfInfoParser';
+import { beginLiveWatchEdit, writableLiveWatch } from '../controllers/liveWatchEdit';
 import { stoppedWatches } from '../engine/watchTypes';
 import { telemetryBus } from '../services/telemetryBus';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
@@ -70,6 +71,16 @@ export const WatchLocalsPanel: React.FC<IDockviewPanelProps> = () => {
   const hardwareAttachedNow = Boolean(
     probexSession?.activeTransport && telemetryBus.probexClient?.isConnected()
   );
+
+  const busy = useSessionStore(s => s.isFlashing || s.gdbServerStatus.running);
+  const liveEdits = useMemo(() => {
+    const active = probexSession?.activeTransport;
+    if (!hardwareAttachedNow || status !== 'running' || busy || !liveRunningWatch || !caps.liveWatch ||
+        !active || active.arch !== elf.header.architecture || probexSession.streaming || !stopped) return;
+    return new Set(snapshot.watchVariables.filter(w =>
+      writableLiveWatch(w, watchChip, watchHart, elf, stopped, !!active.rv?.exact)).map(w => w.id));
+  }, [hardwareAttachedNow, status, busy, liveRunningWatch, caps.liveWatch, probexSession, stopped,
+      snapshot.watchVariables, watchChip, watchHart, elf]);
 
   const displayedPc = offlineCrashDump ? offlineCrashDump.bundle.pc : snapshot.pc;
   const displayedCycle = offlineCrashDump ? offlineCrashDump.bundle.cycle : snapshot.cycle;
@@ -173,6 +184,8 @@ export const WatchLocalsPanel: React.FC<IDockviewPanelProps> = () => {
       onDockWaveform={caps.periodic && !offlineCrashDump ? openSignalDockPanel : undefined}
       onChangeWatchType={changeWatchType}
       onEditWatchValue={editWatchValue}
+      liveEdits={liveEdits}
+      onBeginLiveEdit={beginLiveWatchEdit}
       onRemoveWatch={removeWatch}
       onAddWatchSymbol={addWatchSymbol}
       onClearSamples={clearSamples}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { Activity, ChevronDown, ChevronRight, CornerDownRight, History, PanelBottomOpen, Trash2 } from 'lucide-react';
+import { Activity, ChevronDown, ChevronRight, CornerDownRight, History, PanelBottomOpen, Pencil, Trash2 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import {
   bitsOf,
@@ -33,6 +33,8 @@ export interface WatchTableProps {
   onDockWaveform?: (id: string) => void;
   onToggleWatchPlot: (id: string) => void;
   onChangeWatchType: (id: string, type: WatchValueType, layout?: string) => void;
+  liveEdits?: ReadonlySet<string>;
+  onBeginLiveEdit?: (watch: WatchVariable) => ((value: number) => Promise<void>) | undefined;
   onEditWatchValue: (id: string, val: number) => void;
   onRemoveWatch: (id: string) => void;
   onJumpToMemory: (addr: number) => void;
@@ -69,6 +71,8 @@ export function WatchTable({
   onToggleWatchPlot,
   onChangeWatchType,
   onEditWatchValue,
+  liveEdits,
+  onBeginLiveEdit,
   onRemoveWatch,
   onEditWatchField,
   format,
@@ -110,9 +114,15 @@ export function WatchTable({
     [types]
   );
   const chip = useSessionStore((s) => s.selectedChipId);
-  const [editingWatchId, setEditingWatchId] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{
+    watch: WatchVariable;
+    live?: (value: number) => Promise<void>;
+  } | null>(null);
   const [watchDraft, setWatchDraft] = useState('');
-  React.useEffect(() => setEditingWatchId(null), [cycle, isHalted]);
+  React.useEffect(() => setEditing(null), [isHalted, isHalted ? cycle : undefined, chip]);
+  React.useEffect(() => {
+    if (editing?.live && !liveEdits?.has(editing.watch.id)) setEditing(null);
+  }, [editing, liveEdits]);
   return (
     <table
       data-watch-table={isCompact ? 'compact' : 'normal'}
@@ -146,7 +156,10 @@ export function WatchTable({
           const history = w.history?.map((h) =>
             displayValue(h.value, w.type, format, undefined, h.bits, h.bitsHigh)
           );
-          const isEditing = editingWatchId === w.id;
+          const live = !isHalted && !!onBeginLiveEdit && liveEdits?.has(w.id);
+          const editable = isHalted || live;
+          const isEditing = editing?.watch.id === w.id && editing.watch.address === w.address &&
+            editing.watch.type === w.type && (editing.live ? live : isHalted);
           const channelColor = getThemeChannelColor(activeTheme, idx);
           const array = arrays.get(w.name + ':' + w.address);
           const arrayOpen = !!openArrays?.ids.has(w.id) && openArrays.cycle === cycle;
@@ -274,25 +287,29 @@ export function WatchTable({
                         autoFocus
                         type="text"
                         value={watchDraft}
+                        onFocus={e => e.currentTarget.select()}
+                        aria-label={w.name + ' · ' + (live ? tr('运行中修改，Enter 直接写入 RAM') : tr('Enter 写入'))}
                         onChange={(e) => setWatchDraft(e.target.value)}
-                        title={tr('Enter 写入') + ' ' + w.type + tr('，Esc 取消')}
+                        title={live ? tr('运行中修改，Enter 直接写入 RAM') : tr('Enter 写入') + ' ' + w.type + tr('，Esc 取消')}
                         aria-invalid={parseWatchInput(watchDraft, w.type) === undefined}
-                        onBlur={() => setEditingWatchId(null)}
+                        onBlur={() => setEditing(null)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && isHalted && !e.repeat) {
+                          if (e.key === 'Enter' && editable && !e.repeat && !e.nativeEvent.isComposing) {
                             const v = parseWatchInput(watchDraft, w.type);
                             if (v === undefined) return;
-                            onEditWatchValue(w.id, v);
-                            setEditingWatchId(null);
+                            if (editing.live) void editing.live(v);
+                            else onEditWatchValue(w.id, v);
+                            setEditing(null);
                           }
-                          if (e.key === 'Escape') setEditingWatchId(null);
+                          if (e.key === 'Escape') setEditing(null);
                         }}
                       />
                     ) : (
                       <TextButton
                         type="button"
-                        disabled={!isHalted || (w.bits === undefined && !Number.isFinite(w.value))}
+                        disabled={!editable || (w.bits === undefined && !Number.isFinite(w.value))}
                         data-watch-value={w.address}
+                        data-live-edit={live || undefined}
                         data-changed={changed}
                         title={
                           displayValue(w.value, w.type, format, undefined, w.bits, w.bitsHigh) +
@@ -310,19 +327,21 @@ export function WatchTable({
                               ) +
                               ' · '
                             : '') +
-                          (isHalted
+                          (live ? tr('运行中修改，Enter 直接写入 RAM') : isHalted
                             ? tr('按') + ' ' + w.type + ' ' + tr('修改 RAM 变量值')
                             : tr('暂停目标后可直接修改变量'))
                         }
                         onClick={() => {
-                          if (!isHalted) return;
-                          setEditingWatchId(w.id);
+                          const commit = live ? onBeginLiveEdit?.(w) : undefined;
+                          if (!isHalted && !commit) return;
+                          setEditing({ watch: w, live: commit });
                           setWatchDraft(displayValue(w.value, w.type, 'auto', undefined, w.bits, w.bitsHigh));
                         }}
                         className={`min-w-0 truncate ${
                           changed ? 'bg-oz-warning-soft text-oz-warning-text font-semibold' : 'text-oz-text'
-                        } ${isHalted ? 'hover:text-oz-accent-text cursor-pointer' : 'cursor-default'}`}
+                        } ${editable ? 'hover:text-oz-accent-text cursor-pointer' : 'cursor-default'}`}
                       >
+                        {live && <Pencil className="inline size-3 text-oz-accent-text mr-1" aria-hidden />}
                         {displayValue(w.value, w.type, format, undefined, w.bits, w.bitsHigh)}
                         {w.unit ? <span className="text-oz-faint ml-1">{w.unit}</span> : null}
                       </TextButton>
