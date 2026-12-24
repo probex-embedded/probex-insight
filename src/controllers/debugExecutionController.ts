@@ -77,7 +77,8 @@ export function requireHardware(): void {
 export function appendRttInfo(
   message: string,
   level: RttLogEntry['level'] = 'INFO',
-  channel: RttLogEntry['channel'] = 'RTT0'
+  channel: RttLogEntry['channel'] = 'RTT0',
+  terminalText?: string
 ): void {
   useDebugStore.getState().setRttLogs((prev) => [
     ...prev.slice(-(MAX_LOGS - 1)),
@@ -87,6 +88,7 @@ export function appendRttInfo(
       channel,
       level,
       message,
+      terminalText,
     },
   ]);
 }
@@ -1270,9 +1272,9 @@ export async function writeBytes(addr: number, bytes: Uint8Array, valid?: () => 
   }
 }
 
-export function sendTerminal(cmd: string, channel: 0 | 1): void {
+export function sendTerminal(cmd: string, channel: 0 | 1, raw = false): void {
   if (channel !== 0 && channel !== 1) return;
-  if (dispatchPopoutRpc({ op: 'sendTerminal', cmd, channel })) return;
+  if (dispatchPopoutRpc({ op: 'sendTerminal', cmd, channel, raw })) return;
   const c = telemetryBus.probexClient;
   const { offlineCrashDump } = useFirmwareStore.getState();
   const { rttCtrlAddr } = useSessionStore.getState();
@@ -1280,8 +1282,8 @@ export function sendTerminal(cmd: string, channel: 0 | 1): void {
   if (!c || !isHardwareAttachedNow() || offlineCrashDump) return requireHardware();
   if (c.getSession()?.streaming) return setErrorBanner('请先停止采集再使用 RTT');
   void c
-    .writeRttDown(rttCtrlAddr, cmd, channel)
-    .then(() => appendRttInfo('> ' + cmd, 'CMD', channel ? 'RTT1' : 'RTT0'))
+    .writeRttDown(rttCtrlAddr, cmd, channel, raw)
+    .then(() => { if (!raw) appendRttInfo('> ' + cmd, 'CMD', channel ? 'RTT1' : 'RTT0'); })
     .catch((err) => setErrorBanner(String(err)));
 }
 

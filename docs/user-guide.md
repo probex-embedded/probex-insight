@@ -133,7 +133,7 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 ## 7. SignalWave 高速实时波形
 
 - 点击 Watch 标量行旁的波形图标，或切换至 **Live Scope / SignalWave** 面板，最多可同时配置 **8 路** 4 字节对齐 RAM 通道（支持 `u32 / i32 / f32` 与变量名/地址添加）。
-- **Live Scope** 支持 **100 Hz / 1 kHz / 2 kHz / 5 kHz / 10 kHz** 等可选采样率（`Probe & Flash` 折叠工具内的旧周期采样入口提供 500 Hz / 1 kHz / 2 kHz / 4 kHz）。Cortex-M 可由探针采样或主机轮询。实际速率请看面板统计。环形缓存可保存 65,536 组数据。
+- **Live Scope** 和 **Probe & Flash** 的周期采样可选 **100 Hz 至 200 kHz**，默认 1 kHz。最高档 200 kHz 对应 5 µs 周期。界面将 1,000 Hz 及以上的采样率显示为 KHz，例如 12,500 Hz 显示为 12.5 KHz。Cortex-M 可由探针采样或主机轮询。实际速率请看面板统计。环形缓存可保存 65,536 组数据。
 - **纵向分轨（Split Tracks）**：工具栏可在叠加模式与分轨模式间切换；分轨模式为每个通道渲染独立纵向车道、独立 Y 轴刻度与通道级触发参考线，共享时基、光标、IRQ 标记与十字准星，设置随界面持久化。
 - **按信号分窗**：Watch 行支持一键将单个信号弹出为独立 Dockview 面板（不占用主示波器页签），也可将多通道按纵向拆分并弹出独立 OS 窗口；通道地址必须对齐且位于目标非缓存 RAM（Cortex-M 目标由内置器件 SRAM 范围表提供 WebUI 与 Desktop 实时采样与 Live Watch 地址范围）。
 - 支持上升沿 / 下降沿触发（`off / auto / normal / single` 模式与单次触发 Single-Shot）、A/B 双光标时间差（Δt）与幅值测量、波形冻结缩放，以及当前窗口 **CSV / VCD** 导出。
@@ -165,6 +165,12 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 
 - **SEGGER RTT**：加载含 `_SEGGER_RTT` 符号的 ELF 后自动定位控制块（也支持手动输入地址），支持多通道切换（`ALL / RTT0 / RTT1 / SWO / SERIAL`）、关键词过滤、轮询周期与自动轮询开关、时间戳开关、命令历史、日志导出与清空。
 - **原生串口（UART）**：Desktop 版内置 Rust `serialport` 原生串口终端（WebUI 版自动回退 WebSerial），支持扫描系统串口、波特率配置与双向交互。
+
+### 交互式终端
+
+选择 **RTT0 / RTT1** 并开启自动轮询，或选择 **SERIAL** 并打开串口，然后打开 **终端模式**。点击终端即可输入。方向键、退格、Ctrl+C、Ctrl+D 和回车（CR）直接发给目标，输入不会额外追加换行。终端解析 ANSI 控制序列，回显和行编辑默认由目标端 shell 处理。关闭终端模式可恢复日志过滤、时间戳和按行发送。
+
+在 Linux 和 macOS 桌面端，选择 **SERIAL** 后可在连接前配置本机 termios。与运行 shell 的板卡交互时建议使用默认 **Raw**，避免双重回显或等待整行。勾选 ICANON 可让本机按行读取，ECHO 会把收到的字符回送到串口，ICRNL 将输入 CR 转为 LF，ONLCR 将输出 LF 转为 CRLF，ISIG 启用信号字符处理，IXON/IXOFF 启用软件流控。更改设置前请先断开串口。RTT、WebSerial 和 Windows 串口不提供本机 POSIX termios 设置。
 
 ---
 

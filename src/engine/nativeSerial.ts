@@ -11,7 +11,12 @@ interface TauriInternalsLike {
   unregisterCallback?: (id: number) => void;
 }
 
+export const rawTermios = {
+  canonical: false, echo: false, icrnl: false, onlcr: false, isig: false, xonXoff: false,
+};
+
 export interface SerialPortDescriptor {
+  supportsTermios: boolean;
   portName: string;
   label: string;
   vid?: number;
@@ -35,6 +40,7 @@ export async function listNativeSerialPorts(): Promise<SerialPortDescriptor[]> {
   const raw = await tauri.invoke<
     Array<{
       port_name: string;
+      supports_termios: boolean;
       label: string;
       vid: number | null;
       pid: number | null;
@@ -44,6 +50,7 @@ export async function listNativeSerialPorts(): Promise<SerialPortDescriptor[]> {
   >('probex_serial_list');
   return raw.map((p) => ({
     portName: p.port_name,
+    supportsTermios: p.supports_termios,
     label: p.label,
     vid: p.vid ?? undefined,
     pid: p.pid ?? undefined,
@@ -60,7 +67,8 @@ export class NativeSerialSession {
     portName: string,
     baudRate: number,
     onData: (chunk: Uint8Array) => void,
-    onClose?: () => void
+    onClose?: () => void,
+    line?: typeof rawTermios
   ): Promise<string> {
     const tauri = getTauri();
     if (!tauri || !tauri.transformCallback) {
@@ -93,6 +101,7 @@ export class NativeSerialSession {
       const summary = await tauri.invoke<string>('probex_serial_open', {
         portName,
         baudRate,
+        line,
         onData: `__CHANNEL__:${id}`,
       });
       this.openFlag = true;

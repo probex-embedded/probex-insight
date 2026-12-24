@@ -151,7 +151,7 @@ export class RttChannel {
     return { cpuBuf, ctrlSba, bufSba: bus(cpuBuf, cap), cap };
   }
 
-  public async pollRttUp(ctrlAddr: number, channel = 0, current = () => true): Promise<string> {
+  public async pollRttUp(ctrlAddr: number, channel = 0, current = () => true, decoder?: TextDecoder): Promise<string> {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
@@ -170,7 +170,7 @@ export class RttChannel {
       );
       const parsed = parseArmRttResponse(res.payload);
       if (parsed.confirmed !== parsed.data.length || parsed.confirmed > 512) throw Error('Invalid RTT read length');
-      return new TextDecoder().decode(parsed.data);
+      return (decoder ?? new TextDecoder()).decode(parsed.data, { stream: !!decoder });
     }
     if (!active.rv?.rttRead) throw Error('调试器不支持 RTT 上行');
     const buffer = await this.resolveBuffer(ctrlAddr, channel, false, false, current);
@@ -186,13 +186,30 @@ export class RttChannel {
     );
     const parsed = parseRiscvRttSbaResponse(res.payload);
     if (parsed.confirmed !== parsed.data.length || parsed.confirmed > 512) throw new Error('Invalid RTT read length');
-    return new TextDecoder().decode(parsed.data);
+    return (decoder ?? new TextDecoder()).decode(parsed.data, { stream: !!decoder });
   }
 
-  public async writeRttDown(ctrlAddr: number, text: string, channel = 0): Promise<void> {
+  private pendingWrite?: Promise<void>;
+
+  public async writeRttDown(ctrlAddr: number, text: string, channel = 0, raw = false): Promise<void> {
+    // A second keystroke must not reuse the first write's ring offset.
     const active = this.session?.activeTransport;
     if (!active) return;
-    const data = new TextEncoder().encode(text.endsWith('\n') ? text : `${text}\n`);
+    const core = this.client.getActiveCoreIndex();
+    const send = () => {
+      if (this.session?.activeTransport !== active || this.client.getActiveCoreIndex() !== core ||
+          this.session.streaming) throw Error('RTT session changed');
+      return this.sendDown(ctrlAddr, text, channel, raw);
+    };
+    const pending = this.pendingWrite ? this.pendingWrite.then(send) : send();
+    this.pendingWrite = pending;
+    try { await pending; }
+    finally { if (this.pendingWrite === pending) this.pendingWrite = undefined; }
+  }
+
+  private async sendDown(ctrlAddr: number, text: string, channel: number, raw: boolean) {
+    const active = this.session!.activeTransport!;
+    const data = new TextEncoder().encode(raw || text.endsWith('\n') ? text : `${text}\n`);
     if (active.arch === 'ARM_CORTEX_M') {
       const ap = cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex());
       const res = await this.client.request(

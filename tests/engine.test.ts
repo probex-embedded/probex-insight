@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { formatScopeRate, scopePeriodsUs } from '../src/engine/scopeRates';
+import { buildArmStrictDumpPayload } from '../src/engine/protocol/arm';
+import { buildRiscvPeriodicDumpPayload } from '../src/engine/protocol/riscv';
 import { readFileSync } from 'node:fs';
 import { parseElfBinary } from '../src/engine/elfParser';
 import { unwindFrameWithCfi } from '../src/engine/cfiUnwinder';
@@ -54,6 +57,21 @@ import {
   relocateWatchVariablesOnElf,
   resolveBreakpointSymbolAnchor,
 } from '../src/engine/projectWorkspace';
+
+test('Scope labels preserve measured rates and both protocols encode 200 KHz as 5 µs', () => {
+  assert.deepEqual([0, 999, 1000, 12500, 199999, 200000].map(formatScopeRate),
+    ['0 Hz', '999 Hz', '1 KHz', '12.5 KHz', '199.999 KHz', '200 KHz']);
+  const periodUs = Math.min(...scopePeriodsUs);
+  assert.equal(periodUs, 5);
+  assert.ok(scopePeriodsUs.every((p, i) => Number.isInteger(p) && (!i || p < scopePeriodsUs[i - 1]!)));
+  const addr = 0x20000000;
+  const arm = buildArmStrictDumpPayload({ clockHz: 30_000_000, periodUs, samples: 20000,
+    samplesPerFrame: 16, regions: [{ addr, bytes: 4 }] });
+  const rv = buildRiscvPeriodicDumpPayload({ periodUs, sampleCount: 0,
+    samplesPerFrame: 16, regions: [{ addr, len: 4 }] });
+  assert.equal(new DataView(arm.buffer, arm.byteOffset).getUint32(7, true), 5);
+  assert.equal(new DataView(rv.buffer, rv.byteOffset).getUint32(3, true), 5);
+});
 
 test('ProbeX V2.0 8-byte frame codec round-trips payload and header fields', () => {
   const payload = new Uint8Array([0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb]);

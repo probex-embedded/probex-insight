@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { formatScopeRate, scopePeriodsUs } from '../engine/scopeRates';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { ExternalLink, LayoutGrid, Play, Plus, Square, X } from 'lucide-react';
@@ -132,7 +133,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             {probexSession?.streaming && !telemetryBus.traceCapture && (
               <Badge tone="accent">
                 {probexSession.sampleSource === 'host' ? 'Host · ' : probexSession.sampleSource === 'burst' ? 'Probe bursts · ' : 'Probe · '}
-              {telemetryBus.waveformRing.getCaptureCount()} 组 · {sampleHealth.rate} Hz · 断序{' '}
+              {telemetryBus.waveformRing.getCaptureCount()} 组 · {formatScopeRate(sampleHealth.rate)} · 断序{' '}
                 {sampleHealth.gaps} · 迟到 {sampleHealth.late}
               </Badge>
             )}
@@ -214,9 +215,9 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             value={samplePeriod}
             onChange={(e) => setSamplePeriod(+e.target.value)}
           >
-            {[10000, 1000, 500, 200, 100].map((n) => (
+            {scopePeriodsUs.map((n) => (
               <option key={n} value={n}>
-                {1e6 / n} Hz
+                {formatScopeRate(1_000_000 / n)}
               </option>
             ))}
           </Select>
@@ -244,7 +245,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
           {probexSession?.streaming && !telemetryBus.traceCapture && (
             <Badge tone="accent">
               {probexSession.sampleSource === 'host' ? 'Host · ' : probexSession.sampleSource === 'burst' ? 'Probe bursts · ' : 'Probe · '}
-              {telemetryBus.waveformRing.getCaptureCount()} 组 · {sampleHealth.rate} Hz · 断序{' '}
+              {telemetryBus.waveformRing.getCaptureCount()} 组 · {formatScopeRate(sampleHealth.rate)} · 断序{' '}
               {sampleHealth.gaps} · 迟到 {sampleHealth.late}
             </Badge>
           )}

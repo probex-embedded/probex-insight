@@ -8,12 +8,15 @@ import { Input, TextButton } from '../ui';
 
 import {
   isNativeSerialAvailable,
+  rawTermios,
   listNativeSerialPorts,
   NativeSerialSession,
   SerialPortDescriptor,
 } from '../engine/nativeSerial';
 import { useI18n } from '../i18n';
 import { IconButton, Select } from '../ui';
+
+const TerminalScreen = React.lazy(() => import('./TerminalScreen'));
 
 function LogTime({ ms }: { ms: number }) {
   return (
@@ -26,7 +29,7 @@ function LogTime({ ms }: { ms: number }) {
 interface Props {
   density: UiDensity;
   rttLogs: RttLogEntry[];
-  onSendRttCommand?: (cmd: string, channel: 0 | 1) => void;
+  onSendRttCommand?: (cmd: string, channel: 0 | 1, raw?: boolean) => void;
   onClearRttLogs: () => void;
   terminalChannel: 0 | 1;
   onRttChannel: (channel: 0 | 1) => void;
@@ -71,6 +74,8 @@ export const RttTerminalView: React.FC<Props> = ({
   const historyIndex = React.useRef(0);
   const [rttSearch, setRttSearch] = useState('');
   const [showTimestamps, setShowTimestamps] = useState(true);
+  const [terminalMode, setTerminalMode] = useState(false);
+  const terminal = terminalMode && rttChannel !== 'SWO' && rttChannel !== 'ALL';
   const [cmdInput, setCmdInput] = useState('');
 
   // Built-in Native OS (Tauri Rust serialport) & WebSerial UART console state
@@ -78,18 +83,45 @@ export const RttTerminalView: React.FC<Props> = ({
   const nativeSerialMode = isNativeSerialAvailable();
   const [nativePorts, setNativePorts] = useState<SerialPortDescriptor[]>([]);
   const [selectedNativePort, setSelectedNativePort] = useState<string>('');
+  const [line, setLine] = useState(rawTermios);
+  const supportsTermios = nativePorts.some(p => p.portName === selectedNativePort && p.supportsTermios);
   const [serialBaud, setSerialBaud] = useState<number>(115200);
   const [serialConnected, setSerialConnected] = useState<boolean>(false);
   const [swoSerialDecode, setSwoSerialDecode] = useState<boolean>(false);
   const swoSerialDecodeRef = React.useRef(false);
   React.useEffect(() => { swoSerialDecodeRef.current = swoSerialDecode; }, [swoSerialDecode]);
-  const [serialLines, setSerialLines] = useState<Array<{ id: number; ts: string; text: string }>>([]);
+  const [serialLines, setSerialLines] = useState<Array<{ id: number; ts: string; text: string; terminalText?: string }>>([]);
   const nativeSerialRef = React.useRef<NativeSerialSession | null>(null);
   const serialPortRef = React.useRef<{
     close: () => Promise<void>;
     writable?: WritableStream<Uint8Array>;
   } | null>(null);
   const serialReaderRef = React.useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
+
+  const serialId = React.useRef(0);
+  const serialWrites = React.useRef(Promise.resolve());
+  const [writeError, setWriteError] = useState('');
+  const receiveSerial = (chunk: Uint8Array, decoder: TextDecoder) => {
+    if (swoSerialDecodeRef.current) onSwoBytes?.(chunk);
+    const terminalText = decoder.decode(chunk, { stream: true });
+    if (!terminalText) return;
+    const ts = new Date().toTimeString().slice(0, 8);
+    const entry = { id: ++serialId.current, ts, text: terminalText.replace(/\r?\n$/, ''), terminalText };
+    setSerialLines(prev => [...prev.slice(-180), entry]);
+  };
+  const sendSerial = (text: string) => {
+    const native = nativeSerialRef.current;
+    const port = serialPortRef.current;
+    const data = new TextEncoder().encode(text);
+    // A WebSerial stream permits only one writer at a time.
+    serialWrites.current = serialWrites.current.then(async () => {
+      if (native && native === nativeSerialRef.current) await native.write(data);
+      else if (port?.writable && port === serialPortRef.current) {
+        const writer = port.writable.getWriter();
+        try { await writer.write(data); } finally { writer.releaseLock(); }
+      }
+    }).catch(err => setWriteError(String(err)));
+  };
 
   const refreshNativePorts = React.useCallback(async () => {
     if (!nativeSerialMode) return;
@@ -113,10 +145,18 @@ export const RttTerminalView: React.FC<Props> = ({
   React.useEffect(() => {
     return () => {
       void nativeSerialRef.current?.close();
+      const port = serialPortRef.current;
+      const reader = serialReaderRef.current;
+      serialPortRef.current = null;
+      void (async () => {
+        await reader?.cancel().catch(() => {});
+        await port?.close().catch(() => {});
+      })();
     };
   }, []);
 
   const handleToggleWebSerial = async () => {
+    setWriteError('');
     if (serialConnected) {
       if (nativeSerialRef.current) {
         await nativeSerialRef.current.close();
@@ -140,6 +180,7 @@ export const RttTerminalView: React.FC<Props> = ({
 
     if (nativeSerialMode) {
       if (!selectedNativePort) {
+        setWriteError(t('serial.noPorts'));
         setSerialLines((prev) => [
           ...prev.slice(-150),
           {
@@ -156,19 +197,9 @@ export const RttTerminalView: React.FC<Props> = ({
         const summary = await sess.open(
           selectedNativePort,
           serialBaud,
-          (chunk) => {
-            if (swoSerialDecodeRef.current) onSwoBytes?.(chunk);
-            const textChunk = decoder.decode(chunk, { stream: true });
-            const lines = textChunk.replace(/\r\n/g, '\n').split('\n').filter(Boolean);
-            if (lines.length > 0) {
-              const ts = new Date().toTimeString().slice(0, 8);
-              setSerialLines((prev) => [
-                ...prev.slice(-180),
-                ...lines.map((text, idx) => ({ id: Date.now() + idx, ts, text })),
-              ]);
-            }
-          },
-          () => setSerialConnected(false)
+          chunk => receiveSerial(chunk, decoder),
+          () => setSerialConnected(false),
+          supportsTermios ? line : undefined,
         );
         nativeSerialRef.current = sess;
         setSerialConnected(true);
@@ -181,6 +212,7 @@ export const RttTerminalView: React.FC<Props> = ({
           },
         ]);
       } catch (err) {
+        setWriteError(String(err));
         setSerialLines((prev) => [
           ...prev.slice(-150),
           {
@@ -204,6 +236,7 @@ export const RttTerminalView: React.FC<Props> = ({
       };
     };
     if (!nav.serial) {
+      setWriteError(tr('[WebSerial] 当前浏览器不支持 WebSerial API，请使用 Chrome / Edge 打开。'));
       setSerialLines((prev) => [
         ...prev.slice(-150),
         {
@@ -238,27 +271,18 @@ export const RttTerminalView: React.FC<Props> = ({
             while (true) {
               const { value, done } = await reader.read();
               if (done) break;
-              if (value && value.byteLength > 0) {
-                if (swoSerialDecodeRef.current) onSwoBytes?.(value);
-                const chunk = decoder.decode(value, { stream: true });
-                const lines = chunk.replace(/\r\n/g, '\n').split('\n').filter(Boolean);
-                if (lines.length > 0) {
-                  const ts = new Date().toTimeString().slice(0, 8);
-                  setSerialLines((prev) => [
-                    ...prev.slice(-180),
-                    ...lines.map((text, idx) => ({ id: Date.now() + idx, ts, text })),
-                  ]);
-                }
-              }
+              if (value?.byteLength) receiveSerial(value, decoder);
             }
           } catch {
             // port closed
           } finally {
+            reader.releaseLock();
             setSerialConnected(false);
           }
         })();
       }
     } catch (err) {
+      setWriteError(String(err));
       setSerialLines((prev) => [
         ...prev.slice(-150),
         {
@@ -285,13 +309,7 @@ export const RttTerminalView: React.FC<Props> = ({
     const trimmed = cmdInput.trim();
     if (!trimmed) return;
     if (rttChannel === 'SERIAL' && serialConnected) {
-      const encoded = new TextEncoder().encode(trimmed + '\r\n');
-      if (nativeSerialRef.current) {
-        void nativeSerialRef.current.write(encoded);
-      } else if (serialPortRef.current?.writable) {
-        const writer = serialPortRef.current.writable.getWriter();
-        void writer.write(encoded).finally(() => writer.releaseLock());
-      }
+      sendSerial(trimmed + '\r\n');
       setSerialLines((prev) => [
         ...prev.slice(-180),
         { id: Date.now(), ts: new Date().toTimeString().slice(0, 8), text: `> ${trimmed}` },
@@ -341,6 +359,8 @@ export const RttTerminalView: React.FC<Props> = ({
                 type="button"
                 onClick={() => {
                   setRttChannel(ch);
+                  setWriteError('');
+                  if (ch === 'ALL' || ch === 'SWO') setTerminalMode(false);
                   if (ch === 'RTT0' || ch === 'RTT1') onRttChannel(ch === 'RTT1' ? 1 : 0);
                 }}
                 className={`px-1.5 py-0.5 text-[10px] font-mono rounded cursor-pointer ${
@@ -353,6 +373,22 @@ export const RttTerminalView: React.FC<Props> = ({
               </TextButton>
             ))}
           </div>
+          {rttChannel !== 'SWO' && (
+            <TextButton
+              type="button"
+              aria-pressed={terminal}
+              onClick={() => {
+                if (rttChannel === 'ALL') setRttChannel(selectedRtt);
+                setTerminalMode(!terminal);
+              }}
+              className={`px-2 py-0.5 text-[11px] rounded border cursor-pointer whitespace-nowrap shrink-0 ${
+                terminal ? 'border-oz-accent-border text-oz-accent-text bg-oz-accent-soft'
+                  : 'border-oz-border text-oz-muted hover:text-oz-text'
+              }`}
+            >
+              {tr('终端模式')}
+            </TextButton>
+          )}
           {rttChannel === 'SERIAL' ? (
             <div className="flex items-center gap-1.5 shrink-0">
               {nativeSerialMode && (
@@ -428,7 +464,7 @@ export const RttTerminalView: React.FC<Props> = ({
                     : t('serial.webConnect')}
               </TextButton>
             </div>
-          ) : (
+          ) : terminal ? null : (
             <div className="relative shrink-0">
               <Search className="w-3 h-3 text-oz-faint absolute left-2 top-1/2 -translate-y-1/2" />
               <Input
@@ -469,7 +505,7 @@ export const RttTerminalView: React.FC<Props> = ({
               {rttAutoPoll ? tr('自动轮询: 开') : tr('自动轮询')}
             </TextButton>
           )}
-          <TextButton
+          {!terminal && <TextButton
             type="button"
             aria-pressed={showTimestamps}
             onClick={() => setShowTimestamps((v) => !v)}
@@ -480,7 +516,7 @@ export const RttTerminalView: React.FC<Props> = ({
             }`}
           >
             {tr('时间戳')}
-          </TextButton>
+          </TextButton>}
           <TextButton
             type="button"
             onClick={handleExportRtt}
@@ -503,8 +539,32 @@ export const RttTerminalView: React.FC<Props> = ({
           </TextButton>
         </div>
       </div>
+      {rttChannel === 'SERIAL' && supportsTermios && (
+        <fieldset disabled={serialConnected} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1 text-[11px] font-mono border-b border-oz-border">
+          <span>termios</span>
+          {(['canonical', 'echo', 'icrnl', 'onlcr', 'isig', 'xonXoff'] as const).map(key => (
+            <label key={key} className="inline-flex gap-1 items-center">
+              <input type="checkbox" checked={line[key]}
+                onChange={e => setLine({ ...line, [key]: e.target.checked })} />
+              {key === 'canonical' ? 'ICANON' : key === 'xonXoff' ? 'IXON/IXOFF' : key.toUpperCase()}
+            </label>
+          ))}
+          <TextButton type="button" onClick={() => setLine(rawTermios)}>Raw</TextButton>
+        </fieldset>
+      )}
       <div className="flex-1 flex flex-col min-h-0 bg-oz-code-bg">
-        <div
+        {terminal && writeError && rttChannel === 'SERIAL' && <div role="alert" className="text-oz-danger-text">{writeError}</div>}
+        {terminal ? (
+          <React.Suspense fallback={null}>
+            <TerminalScreen
+              key={rttChannel}
+              chunks={rttChannel === 'SERIAL' ? serialLines : rttLogs.filter(entry => entry.channel === rttChannel)}
+              onInput={rttChannel === 'SERIAL'
+                ? serialConnected ? sendSerial : undefined
+                : isHardwareAttached && onSendRttCommand ? data => onSendRttCommand(data, terminalChannel, true) : undefined}
+            />
+          </React.Suspense>
+        ) : <div
           data-terminal-log=""
           className={`flex-1 min-h-0 overflow-auto grid content-start items-start gap-x-2 font-mono ${
             isCompact ? 'px-2.5 py-1 text-[11px] leading-[17px] gap-y-0.5' : 'px-3 py-2 text-xs leading-5 gap-y-1'
@@ -570,9 +630,9 @@ export const RttTerminalView: React.FC<Props> = ({
               </div>
             ))
           )}
-        </div>
+        </div>}
 
-        {(rttChannel === 'SERIAL' || (rttMode && onSendRttCommand)) && <form
+        {!terminal && (rttChannel === 'SERIAL' || (rttMode && onSendRttCommand)) && <form
           onSubmit={handleSendCmd}
           className={`${
             isCompact ? 'h-8 px-2.5' : 'h-9 px-3'

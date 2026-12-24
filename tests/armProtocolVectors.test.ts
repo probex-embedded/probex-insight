@@ -448,6 +448,35 @@ test('ARM RTT rejects channel wrap, truncated reads and partial writes without r
   await full;
 });
 
+test('RTT terminal preserves control bytes and UTF-8 split across reads', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const address = 0x20000100;
+  const keys = ' a\x1b[A\r\x03\x04\x7f';
+  const written = client.writeRttDown(address, keys, 1, true);
+  assert.deepEqual(sent[0]!.payload.slice(12), new TextEncoder().encode(keys));
+  const receipt = new Uint8Array(12);
+  receipt[0] = keys.length;
+  reply(sent[0]!, receipt);
+  await written;
+  const first = client.writeRttDown(address, 'a', 1, true);
+  const second = client.writeRttDown(address, 'b', 1, true);
+  assert.equal(sent.length, 2);
+  receipt[0] = 1;
+  reply(sent[1]!, receipt);
+  await first;
+  assert.equal(sent[2]!.payload[12], 98);
+  reply(sent[2]!, receipt);
+  await second;
+  const decoder = new TextDecoder();
+  const bytes = new TextEncoder().encode('中\r\n');
+  for (const [part, expected] of [[bytes.slice(0, 2), ''], [bytes.slice(2), '中\r\n']] as const) {
+    const read = client.pollRttUp(address, 1, () => true, decoder);
+    receipt[0] = part.length;
+    reply(sent.at(-1)!, Uint8Array.of(...receipt, ...part));
+    assert.equal(await read, expected);
+  }
+});
+
 test('ARM sampling rejects excess regions and never publishes partial or wrong-width frames', async () => {
   const { client, sent, reply, batches, errors } = mockCortexSession();
   const region = { addr: 0x20000000, bytes: 4 };

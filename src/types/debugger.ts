@@ -558,6 +558,7 @@ export interface RttLogEntry {
   timestampMs: number;
   channel: 'RTT0' | 'RTT1';
   level: 'INFO' | 'WARN' | 'ERR' | 'CMD';
+  terminalText?: string;
   message: string;
 }
 

@@ -14,6 +14,7 @@ export function createRttPoll(
   current: () => boolean,
   publish: (text: string) => void,
 ) {
+  const decoder = new TextDecoder();
   let active = true;
   const valid = () => active && current();
   return {
@@ -22,7 +23,7 @@ export function createRttPoll(
       if (!valid() || pending.has(client)) return;
       pending.add(client);
       try {
-        const text = await client.pollRttUp(address, channel, valid);
+        const text = await client.pollRttUp(address, channel, valid, decoder);
         if (text && valid()) publish(text);
       } catch {
         // Target startup and transport changes can temporarily invalidate RTT.
