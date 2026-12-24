@@ -112,13 +112,21 @@ struct Bank {
     options: Options,
 }
 
-pub(super) fn resolve(memory: &str, request: Request) -> Result<Config, String> {
+fn catalog() -> &'static std::collections::HashMap<String, Part> {
     use std::{collections::HashMap, sync::OnceLock};
     static CATALOG: OnceLock<HashMap<String, Part>> = OnceLock::new();
-    let parts = CATALOG.get_or_init(|| {
+    CATALOG.get_or_init(|| {
         serde_json::from_str(include_str!("../hpm-catalog.json"))
             .expect("bundled HPM board catalog")
-    });
+    })
+}
+
+pub(super) fn single_core(memory: &str) -> bool {
+    catalog().get(memory).is_some_and(|part| part.cores == 1)
+}
+
+pub(super) fn resolve(memory: &str, request: Request) -> Result<Config, String> {
+    let parts = catalog();
     let board = parts
         .get(memory)
         .and_then(|part| {

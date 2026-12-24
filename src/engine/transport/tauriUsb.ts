@@ -49,7 +49,7 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
         this.unregister();
         if (this.openFlag) {
           this.openFlag = false;
-          onClosed('ProbeX USB 接收通道已关闭');
+          onClosed('ProbeX 接收通道已关闭');
         }
         return;
       }
@@ -99,7 +99,8 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
       if (sessionId !== undefined) this.delivery = new StepDelivery(sessionId, () =>
         tauri.invoke<ObStepCapture | null>('probex_native_snapshot', { sessionId }));
       this.revision = 0;
-      this.label = product ? `${product} (Tauri nusb)` : 'ProbeX USB V2.0 (Tauri nusb)';
+      this.label = this.preferredSerialNumber?.startsWith('tcp://')
+        ? product : `${product || 'ProbeX USB V2.0'} (Tauri nusb)`;
       this.openFlag = true;
     } catch (error) {
       this.unregister();
@@ -274,8 +275,12 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
   public async close(): Promise<void> {
     await this.drainTemporaryRuns();
     this.openFlag = false;
-    this.unregister();
-    if (this.internals) await this.internals.invoke('probex_v2_close', { sessionId: this.sessionId });
+    // Native close sends the final channel event while dropping the reader.
+    try {
+      if (this.internals) await this.internals.invoke('probex_v2_close', { sessionId: this.sessionId });
+    } finally {
+      this.unregister();
+    }
   }
 
   public isOpen(): boolean {

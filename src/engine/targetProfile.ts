@@ -30,6 +30,7 @@ export type CortexMProfile = {
 export type CortexEngineProfile = {
   packId: string;
   builtin: boolean;
+  hasScript?: boolean;
   flashAvailable: boolean;
   autoBanks?: ReturnType<typeof automaticBanks>;
   flashBank?: { name: string; start: number; size: number | null; jtagBypassIrBits?: number };
@@ -169,6 +170,7 @@ export function targetProfile(chip = ''): TargetProfile {
       cortexEngine: {
         packId,
         builtin: packId === BUILTIN_CORTEX,
+        hasScript: device.hasScript,
         flashAvailable: device.hasDfpFlash || device.banks.some(bank => bank.size && bank.size > 0),
         flashBank: imported.flashBank,
         autoBanks: imported.autoFlash ? automaticBanks(device, imported.securityState) : undefined,

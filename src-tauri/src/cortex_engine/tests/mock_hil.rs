@@ -65,6 +65,7 @@ struct MockState {
     reset_st: bool,
     hold_reset: bool,
     fail_dfsr: bool,
+    jtag_flags: u16,
     register_batches: Vec<usize>,
     change_flash_on_read: Option<u32>,
     reset_on_init: bool,
@@ -114,6 +115,7 @@ impl Default for MockState {
             reset_st: false,
             hold_reset: false,
             fail_dfsr: false,
+            jtag_flags: 0x3ef5,
             register_batches: Vec::new(),
             change_flash_on_read: None,
             reset_on_init: false,
@@ -165,6 +167,7 @@ impl MockState {
             reset_st: false,
             hold_reset: false,
             fail_dfsr: false,
+            jtag_flags: 0x3ef5,
             register_batches: Vec::new(),
             change_flash_on_read: None,
             reset_on_init: false,
@@ -603,7 +606,7 @@ impl ArmExchange for MockFirmware {
             0x0a => {
                 out.extend_from_slice(&[1, 16, 0, 0]);
                 out.extend_from_slice(&0x3bdbu16.to_le_bytes());
-                out.extend_from_slice(&0x3ef5u16.to_le_bytes());
+                out.extend_from_slice(&state.jtag_flags.to_le_bytes());
                 put32(&mut out, 20_000);
             }
             0x0b => {
@@ -1488,7 +1491,9 @@ fn scripted_lpc_lifecycle_reconnects_and_rejects_closed_cpu1() {
     let before = frames.lock().unwrap().len();
     let mut wrong = attach(1);
     wrong["target"]["ap"] = json!(0);
-    assert!(run(wrong).unwrap_err().contains("Unknown"));
+    assert!(run(wrong)
+        .unwrap_err()
+        .contains("absent from the selected catalog"));
     assert_eq!(frames.lock().unwrap().len(), before);
     state.lock().unwrap().csw = 0;
     let error = run(attach(1)).unwrap_err();
@@ -3477,16 +3482,18 @@ fn fixed_service_relocates_work_ram_away_from_vtor_and_stack() {
 }
 
 #[test]
-fn fast_jtag_avoids_banked_reads_without_lowering_tck() {
+fn fast_jtag_register_batch_size_follows_wait_support_without_lowering_tck() {
     use probex_core::ArmCoreRegOp::Read;
     let jtag = ArmLink::Jtag { bypass_ir_bits: 5 };
-    for (link, hz, expected) in [
-        (jtag, 10_000_000, vec![1, 1]),
-        (jtag, 20_000_000, vec![1, 1]),
-        (jtag, 1_000_000, vec![2]),
-        (ArmLink::Swd, 20_000_000, vec![2]),
+    for (link, hz, flags, expected) in [
+        (jtag, 10_000_000, 0x7ef5, vec![1; 20]),
+        (jtag, 10_000_000, 0xfef5, vec![20]),
+        (jtag, 20_000_000, 0x3ef5, vec![1; 20]),
+        (jtag, 1_000_000, 0x3ef5, vec![16, 4]),
+        (ArmLink::Swd, 20_000_000, 0x3ef5, vec![16, 4]),
     ] {
         let state = Arc::new(Mutex::new(MockState::default()));
+        state.lock().unwrap().jtag_flags = flags;
         state.lock().unwrap().regs[1] = 42;
         let mut arm = probex_cortex::programmer::Arm::from_wire(
             Box::new(CortexWireBridge::new(MockFirmware {
@@ -3497,7 +3504,7 @@ fn fast_jtag_avoids_banked_reads_without_lowering_tck() {
             0,
             None,
         );
-        assert_eq!(arm.regs(&[Read(1), Read(1)]).unwrap(), vec![42, 42]);
+        assert_eq!(arm.regs(&[Read(1); 20]).unwrap(), vec![42; 20]);
         assert_eq!(state.lock().unwrap().register_batches, expected);
     }
 }
@@ -3524,9 +3531,10 @@ fn psoc6_reset_reconnects_before_polling_ap2_without_replaying_reset() {
                     body: vec![1, 0, 0, 0, 0x77, 0x24, 0xa0, 0x6b],
                 });
             }
-            if self.disconnected {
-                return Err("debug port lost".into());
-            }
+            assert!(
+                !self.disconnected,
+                "reselect SWD before reading the reset latch"
+            );
             if op == 3 && le32(body, 4) == 0x1600_0000 {
                 return Ok(ExchangeReply {
                     status: 0,
@@ -3535,8 +3543,14 @@ fn psoc6_reset_reconnects_before_polling_ap2_without_replaying_reset() {
             }
             if op == 4 && le32(body, 4) == 0xe000_ed0c {
                 assert!(!self.reset_sent);
+                assert!(self.probe.state.lock().unwrap().debug_enabled);
                 self.reset_sent = true;
                 self.disconnected = true;
+                self.probe.exchange(tunnel, op, body, timeout)?;
+                return Ok(ExchangeReply {
+                    status: 8,
+                    body: vec![],
+                });
             }
             self.probe.exchange(tunnel, op, body, timeout)
         }

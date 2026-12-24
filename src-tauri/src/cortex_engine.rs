@@ -4,11 +4,13 @@
 use crate::cortex_bridge::{
     exchange_channel, ChannelExchange, CortexWireBridge, ExchangeReply, FrameRequest,
 };
-use crate::cortex_lifecycle::{arm_pc, arm_reset_halt, Command, Lifecycle};
+#[cfg(test)]
+use crate::cortex_lifecycle::arm_reset_halt;
+use crate::cortex_lifecycle::{arm_pc, Command, Lifecycle};
 #[cfg(test)]
 use crate::cortex_program::validate_security_state;
 use crate::cortex_program::{
-    catalog_devices_response, run_program, CortexCatalogDevice, CortexProgramRequest,
+    catalog_devices_response, pack_catalog, run_program, CortexCatalogDevice, CortexProgramRequest,
 };
 use crate::cortex_security::{read_security_views, ApPort, SecurityViewSnapshot};
 use crate::probex_usb::ProbeXUsbState;
@@ -267,20 +269,22 @@ pub(crate) async fn generic_gdb_reset(
     app: AppHandle,
     session: u32,
     owner: Weak<()>,
-    clock: u32,
-    ap: u8,
+    config: crate::gdb_server::ArmGdb,
 ) -> Result<u32, String> {
     tokio::task::spawn_blocking(move || {
         let exchange = ScriptExchange(app, session, Arc::new(Mutex::new(Some(owner))));
-        // Only MEM-AP and register operations. Never renegotiate the live link.
         let mut arm = probex_cortex::programmer::Arm::from_wire(
-            Box::new(CortexWireBridge::new(exchange)),
-            clock,
-            ArmLink::Swd,
-            ap,
+            Box::new(CortexWireBridge::borrowed(exchange)),
+            config.clock_hz,
+            config.link(),
+            config.ap,
             None,
         );
-        arm_reset_halt(&mut arm, std::time::Duration::from_secs(3))
+        crate::cortex_lifecycle::reset_halt_with_reconnect(
+            &mut arm,
+            std::time::Duration::from_secs(3),
+            config.psoc6,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -848,7 +852,7 @@ pub async fn cortex_debug_arm(
         .spawn(move || {
             let result = (|| -> Result<(serde_json::Value, Option<crate::debug_engine::Target>), String> {
                 use crate::debug_engine::Target;
-                let wire = Box::new(CortexWireBridge::new(exchange));
+                let wire = Box::new(CortexWireBridge::borrowed(exchange));
                 let mut arm = Arm::from_wire(wire, clock_hz, link, ap, None);
                 let value = match action.as_str() {
                     "debug_patch" if programming => {
@@ -1270,7 +1274,7 @@ fn install_pack_into(
                 return Ok(record);
             }
         }
-        let catalog = Catalog::open(&final_path)?;
+        let catalog = pack_catalog(&final_path)?;
         let record = pack_record(&id, file_name, bytes.len() as u64, &catalog);
         write_pack_record(&record_path, &record)?;
         return Ok(record);
@@ -1288,7 +1292,7 @@ fn install_pack_into(
             .and_then(|_| staging.sync_all())
             .map_err(|error| format!("Unable to save DFP pack: {error}"))?;
         drop(staging);
-        let catalog = Catalog::open(&staging_path)?;
+        let catalog = pack_catalog(&staging_path)?;
         let record = pack_record(&id, file_name, bytes.len() as u64, &catalog);
         match fs::rename(&staging_path, &final_path) {
             Ok(()) => {}
@@ -1567,6 +1571,16 @@ pub async fn cortex_pack_delete(app: AppHandle, id: String) -> Result<(), String
     Ok(())
 }
 
+pub(crate) fn target_catalog(
+    app: &AppHandle,
+    pack_id: Option<&str>,
+) -> Result<Arc<Catalog>, String> {
+    match pack_id {
+        Some(id) => pack_catalog(&installed_pack_path(app, id)?),
+        None => Ok(Catalog::bundled_shared()),
+    }
+}
+
 #[tauri::command]
 pub async fn cortex_catalog_search(
     app: AppHandle,
@@ -1575,10 +1589,7 @@ pub async fn cortex_catalog_search(
     pack_id: Option<String>,
 ) -> Result<Vec<CortexCatalogDevice>, String> {
     tokio::task::spawn_blocking(move || {
-        let catalog = match pack_id.as_deref() {
-            Some(id) => Catalog::open(&installed_pack_path(&app, id)?)?.into(),
-            None => Catalog::bundled_shared(),
-        };
+        let catalog = target_catalog(&app, pack_id.as_deref())?;
         let limit = limit.unwrap_or(100).min(500);
         Ok(catalog_devices_response(
             &catalog, &query, limit, pack_id, false,
@@ -1613,7 +1624,7 @@ pub async fn cortex_catalog_search_all(
             if devices.len() >= limit {
                 break;
             }
-            let Ok(imported) = Catalog::open(&installed_pack_path(&app, &record.id)?) else {
+            let Ok(imported) = pack_catalog(&installed_pack_path(&app, &record.id)?) else {
                 continue;
             };
             let remaining = limit - devices.len();
@@ -1692,7 +1703,7 @@ pub(crate) mod tests {
         ));
         let record = install_pack_into(&dir, "mock.pack".into(), bytes).unwrap();
         assert_eq!(record.device_count, 1);
-        let catalog = Catalog::open(&dir.join(format!("{}.pack", record.id))).unwrap();
+        let catalog = pack_catalog(&dir.join(format!("{}.pack", record.id))).unwrap();
         assert!(catalog.devices.iter().any(|device| device.name == "MOCKM4"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1816,7 +1827,7 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
-mod pack_fixture {
+pub(crate) mod pack_fixture {
     use std::io::{Cursor, Write};
 
     pub fn mock_pack_bytes() -> Vec<u8> {

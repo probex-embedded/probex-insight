@@ -41,6 +41,7 @@ export interface ProbeXDiscoveredSession {
     clockHz: number;
     generation: number;
     idcodeOrDpidr: number;
+    jtagFlags?: number;
     wchTargetId?: string;
     rv?: ReturnType<typeof rvCapabilities>;
   } | null;

@@ -299,7 +299,10 @@ pub(crate) fn catalog_devices_response(
                         .into_iter()
                         .flatten()
                         .filter(|board| {
-                            board.matches(device) && board.programs_on(device) && board.allows(bank)
+                            // The built-in PSoC 6 loader uses CM0+ even when the session targets CM4.
+                            board.matches(device)
+                                && (board.programs_on(device) || bank.is_psoc6())
+                                && board.allows(bank)
                         })
                         .map(|board| BoardBinding {
                             name: board.name,
@@ -447,6 +450,14 @@ pub(crate) fn configure_script_inputs(
     Ok(())
 }
 
+// Keep installed packs separate. A selection includes its pack id and must
+// never resolve to a same-named part from the built-in catalog.
+pub(crate) fn pack_catalog(path: &Path) -> Result<std::sync::Arc<Catalog>, String> {
+    let mut store = probex_cortex::pack_store::PackStore::empty();
+    store.load_path(path)?;
+    Ok(store.catalog)
+}
+
 pub(crate) fn run_program(
     request: CortexProgramRequest,
     pack_path: Option<&Path>,
@@ -461,12 +472,13 @@ pub(crate) fn run_program(
         return Err("DFP pack is unavailable".into());
     }
     let profile = match pack_path {
-        Some(path) => Profile::load_with_ap(
+        Some(path) => Profile::from_selection(
+            pack_catalog(path)?,
             &request.device_name,
             request.vendor.as_deref(),
+            request.core.as_deref(),
             request.processor.as_deref(),
             request.ap,
-            Some(path),
         )?,
         None => {
             if request.support_path.is_some() || request.image_path.is_some() {
@@ -482,14 +494,6 @@ pub(crate) fn run_program(
         }
     };
     let device = profile.device();
-    if let Some(core) = request.core.as_deref() {
-        if !device.core.eq_ignore_ascii_case(core) {
-            return Err(format!(
-                "{} is a {}, not a {core}",
-                device.name, device.core
-            ));
-        }
-    }
     validate_security_state(
         &device.name,
         &device.core,

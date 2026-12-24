@@ -280,7 +280,7 @@ function toFlashProgress(progress: CortexProgramProgress, bytesTotal: number): F
     ? 100
     : stage === 'error'
       ? 0
-      : stage === 'program' || stage === 'verify'
+      : stage === 'program'
         ? Math.max(stagePercent, bytePercent)
         : stagePercent;
   const stageMessage =

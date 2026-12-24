@@ -6,7 +6,8 @@
 
 use crate::debug_engine::{Control, DebugEngine};
 use crate::gdb_server::threads::Threads;
-use crate::usb_bulk::{device_key, UsbBulk};
+use crate::probe_link;
+use crate::usb_bulk::device_key;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
@@ -106,7 +107,7 @@ struct ActiveUsbHandle {
     desktop_points: std::collections::HashMap<(u32, u8), ([u8; 14], Vec<u8>)>,
     external: Option<tokio::sync::watch::Sender<(u64, crate::debug_engine::Target, bool)>>,
     trace: Option<TraceReader>,
-    bulk: UsbBulk,
+    bulk: probe_link::Sender,
     reader: tauri::async_runtime::JoinHandle<()>,
     rx_broadcast: broadcast::Sender<Vec<u8>>,
 }
@@ -770,14 +771,7 @@ impl ProbeXUsbState {
             .map_err(|_| "Cortex script worker stopped")?;
             rx.await.map_err(|_| "Cortex script worker terminated")?
         } else if reset {
-            crate::cortex_engine::generic_gdb_reset(
-                app.clone(),
-                session,
-                owner,
-                arm.clock_hz,
-                arm.ap,
-            )
-            .await
+            crate::cortex_engine::generic_gdb_reset(app.clone(), session, owner, arm).await
         } else {
             return Ok(());
         };
@@ -924,9 +918,8 @@ impl ProbeXUsbState {
         frame.push(aux);
         frame.extend_from_slice(payload);
 
-        bulk.send(frame).await?;
-
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        bulk.send(frame, deadline).await?;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -1061,7 +1054,7 @@ pub async fn probex_ob_capture(
 
 #[tauri::command]
 pub async fn probex_v2_list_devices(vid: u16, pid: u16) -> Result<Vec<ProbeXDeviceDesc>, String> {
-    let list = nusb::list_devices()
+    let mut list: Vec<_> = nusb::list_devices()
         .map_err(|e| format!("Failed to enumerate USB devices: {e}"))?
         .filter(|d| d.vendor_id() == vid && d.product_id() == pid)
         .map(|d| ProbeXDeviceDesc {
@@ -1078,6 +1071,15 @@ pub async fn probex_v2_list_devices(vid: u16, pid: u16) -> Result<Vec<ProbeXDevi
                 .unwrap_or_else(|| "ProbeX".to_string()),
         })
         .collect();
+    if let Some(serial_number) = probe_link::endpoint() {
+        list.push(ProbeXDeviceDesc {
+            vid,
+            pid,
+            serial_number,
+            product_name: "ProbeX Ethernet".into(),
+            manufacturer_name: "ProbeX".into(),
+        });
+    }
     Ok(list)
 }
 
@@ -1118,14 +1120,12 @@ pub async fn probex_v2_open(
         .lock()
         .map_err(|_| "Debug worker unavailable")?
         .take();
-    let bulk = UsbBulk::open(vid, pid, serial_number)?;
+    let (product_label, bulk, mut rx_queue) = probe_link::open(vid, pid, serial_number).await?;
     let worker = worker::open(packed_steps.unwrap_or(false))?;
     *state
         .worker
         .lock()
         .map_err(|_| "Debug worker unavailable")? = Some((session_id, worker));
-    let product_label = bulk.label.clone();
-    let reader_bulk = bulk.clone();
     let (rx_broadcast, _) = broadcast::channel::<Vec<u8>>(128);
     let reader_tx = rx_broadcast.clone();
     // IPC delivery has its own bounded queue. If the consumer disappears or
@@ -1141,7 +1141,6 @@ pub async fn probex_v2_open(
     });
     let reader = tauri::async_runtime::spawn(async move {
         let mut webview = Some(frames);
-        let mut rx_queue = reader_bulk.open_in_queue(8);
         while let Ok(data) = rx_queue.next().await {
             if data.is_empty() {
                 continue;
@@ -1462,7 +1461,8 @@ pub async fn probex_v2_send(
         }
         handle.snapshot = None;
     }
-    handle.bulk.send(frame).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(3500);
+    handle.bulk.send(frame, deadline).await?;
     Ok(None)
 }
 
@@ -1698,8 +1698,9 @@ pub async fn trace_rtt(
             let mut req = vec![1, 0, 255, 255, 27, 0, 0x31, 0];
             req.extend(route);
             loop {
-                bulk.send(req.clone()).await?;
-                let pkt = tokio::time::timeout(Duration::from_secs(2), async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                bulk.send(req.clone(), deadline).await?;
+                let pkt = tokio::time::timeout_at(deadline, async {
                     loop {
                         let pkt = rx.recv().await.map_err(|e| e.to_string())?;
                         if is_trace_reply(&pkt) {

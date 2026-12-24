@@ -134,11 +134,25 @@ fn bytes_to_hex(data: &[u8]) -> String {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArmGdb {
-    jtag: bool,
+    jtag_flags: Option<u16>,
+    pub(crate) psoc6: bool,
     dwt_v2: bool,
     pub(crate) epoch: u64,
     pub(crate) ap: u8,
     pub(crate) clock_hz: u32,
+}
+
+impl ArmGdb {
+    pub(crate) fn link(self) -> probex_cortex::programmer::ArmLink {
+        use probex_cortex::programmer::ArmLink;
+        if self.jtag_flags.is_some() {
+            ArmLink::Jtag {
+                bypass_ir_bits: if self.psoc6 { 18 } else { 0 },
+            }
+        } else {
+            ArmLink::Swd
+        }
+    }
 }
 
 // A TCP connection cannot follow a reopened probe.
@@ -182,6 +196,9 @@ trait Target {
     fn cortex_flash(&self) -> Option<&cortex_vflash::Config> {
         None
     }
+    fn arm_ram(&self) -> &[(u32, u64)] {
+        &[]
+    }
     async fn program_cortex_flash(
         &self,
         _image: Vec<probex_cortex::image::Segment>,
@@ -207,6 +224,9 @@ trait Target {
         Err(FlashFailure::Rejected("No vFlash backend".into()))
     }
 
+    fn resume_on_detach(&self) -> bool {
+        false
+    }
     async fn current(&self) -> bool;
     async fn threads(&self) -> Option<Arc<Threads>>;
     async fn writable(&self, addr: u32, len: usize) -> bool;
@@ -269,32 +289,45 @@ trait Target {
         if self.arm_config().is_some() {
             return arm_read_memory(self, addr, len).await;
         }
-        let Some(body) = rv32::memory(addr, len, None) else {
-            return Err("Invalid RV32 memory read".into());
-        };
-        match self
-            .transact_v2_frame(1, rv32::READ_CPU, 0, &body, 1500)
-            .await
-        {
-            Ok(data) if data.len() == len => Ok(data),
-            _ => Err("Memory read failed".into()),
+        // A full RSP hex reply can span multiple READ_CPU transactions.
+        let mut data = Vec::with_capacity(len);
+        while data.len() < len {
+            let count = (len - data.len()).min(rv32::MEMORY_LIMIT);
+            let cursor = addr
+                .checked_add(data.len() as u32)
+                .ok_or("RV32 address overflow")?;
+            let body = rv32::memory(cursor, count, None).ok_or("Invalid RV32 memory read")?;
+            let chunk = self
+                .transact_v2_frame(1, rv32::READ_CPU, 0, &body, 1500)
+                .await?;
+            if chunk.len() != count {
+                return Err("Short RV32 memory read".into());
+            }
+            data.extend_from_slice(&chunk);
         }
+        Ok(data)
     }
 
     async fn write_memory(&self, addr: u32, data: &[u8]) -> Result<(), String> {
         if self.arm_config().is_some() {
             return arm_write_memory(self, addr, data).await;
         }
-        let Some(body) = rv32::memory(addr, data.len(), Some(data)) else {
-            return Err("Invalid RV32 memory write".into());
-        };
-        match self
-            .transact_v2_frame(1, rv32::WRITE_CPU, 0, &body, 1500)
-            .await
-        {
-            Ok(reply) if reply.is_empty() => Ok(()),
-            _ => Err("Memory write failed".into()),
+        // GDB sends up to PacketSize bytes. The complete RAM range was
+        // checked by the dispatcher before the first probe transaction.
+        for (index, chunk) in data.chunks(rv32::MEMORY_LIMIT).enumerate() {
+            let cursor = addr
+                .checked_add((index * rv32::MEMORY_LIMIT) as u32)
+                .ok_or("RV32 address overflow")?;
+            let body = rv32::memory(cursor, chunk.len(), Some(chunk))
+                .ok_or("Invalid RV32 memory write")?;
+            let reply = self
+                .transact_v2_frame(1, rv32::WRITE_CPU, 0, &body, 1500)
+                .await?;
+            if !reply.is_empty() {
+                return Err("Memory write failed".into());
+            }
         }
+        Ok(())
     }
 
     async fn arm_event(&self, event: ScriptCommand) -> Result<(), String> {
@@ -328,12 +361,27 @@ trait Target {
 }
 
 async fn arm_registers(usb: &(impl Target + ?Sized)) -> Result<Vec<u8>, String> {
-    let ops: Vec<(bool, u8, u32)> = (0..17u8).map(|selector| (false, selector, 0)).collect();
-    let mut values = Vec::with_capacity(17);
-    for batch in ops.chunks(16) {
+    Ok(thumb_snapshot(usb)
+        .await?
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect())
+}
+
+async fn arm_core_reads(
+    usb: &(impl Target + ?Sized),
+    ops: &[(bool, u8, u32)],
+) -> Result<Vec<u32>, String> {
+    let config = usb.arm_config().ok_or("Not an ARM target")?;
+    let limit = config
+        .link()
+        .batch_transport()
+        .core_read_limit(config.clock_hz, config.jtag_flags.unwrap_or_default());
+    let mut values = Vec::with_capacity(ops.len());
+    for batch in ops.chunks(limit) {
         values.extend(arm_core_batch(usb, batch).await?);
     }
-    Ok(values.into_iter().flat_map(u32::to_le_bytes).collect())
+    Ok(values)
 }
 
 async fn arm_core_batch(
@@ -614,11 +662,17 @@ impl Target for GdbUsb<'_> {
         result.map_err(FlashFailure::EnteredLoader)
     }
 
+    fn resume_on_detach(&self) -> bool {
+        self.arm.is_none() && self.memory.is_some_and(hpm_vflash::single_core)
+    }
     async fn current(&self) -> bool {
         self.usb.gdb_session_current(self.session).await
     }
     async fn threads(&self) -> Option<Arc<Threads>> {
         self.usb.gdb_threads(Some(self.session)).await
+    }
+    fn arm_ram(&self) -> &[(u32, u64)] {
+        self.arm_ram
     }
     async fn writable(&self, addr: u32, len: usize) -> bool {
         if self.arm.is_some() {
@@ -1127,7 +1181,7 @@ fn reject_ambiguous_run_requests() {
 async fn arm_ap_snapshot(usb: &impl Target) -> Option<[u32; 2]> {
     let config = usb.arm_config()?;
     let mut body = config.clock_hz.to_le_bytes().to_vec();
-    body.extend_from_slice(&[if config.jtag { 4 } else { 3 }, 0, 2, 0]);
+    body.extend_from_slice(&[if config.jtag_flags.is_some() { 4 } else { 3 }, 0, 2, 0]);
     for offset in [0xfc, 0] {
         probex_core::ArmDapBatchOp::Register {
             ap: Some(config.ap),
@@ -1182,7 +1236,7 @@ async fn arm_context_report(usb: &impl Target) -> Result<String, String> {
                 .iter()
                 .map(|&v| (false, v as u8, 0))
                 .collect();
-            match arm_core_batch(usb, &ops).await {
+            match arm_core_reads(usb, &ops).await {
                 Ok(words) => input.samples.extend(words.into_iter().map(Some)),
                 Err(_) => input.samples.extend(vec![None; n]),
             }
@@ -1204,13 +1258,11 @@ async fn thumb_core(usb: &impl Target) -> Result<crate::thumb_step::Core, String
     Ok(core)
 }
 
-async fn thumb_snapshot(usb: &impl Target) -> Result<[u32; 17], String> {
-    let mut regs = Vec::new();
+async fn thumb_snapshot(usb: &(impl Target + ?Sized)) -> Result<[u32; 17], String> {
     let reads: Vec<_> = (0..17).map(|i| (false, i, 0)).collect();
-    for batch in reads.chunks(16) {
-        regs.extend(arm_core_batch(usb, batch).await?);
-    }
-    regs.try_into()
+    arm_core_reads(usb, &reads)
+        .await?
+        .try_into()
         .map_err(|_| "Incomplete Thumb snapshot".into())
 }
 
@@ -1386,8 +1438,10 @@ async fn handle_gdb_command(
                 .split(';')
                 .any(|feature| feature == "QThreadEvents+");
         }
-        let mut features =
-            "PacketSize=1000;vContSupported+;QStartNoAckMode+;qXfer:features:read+".to_string();
+        let mut features = format!(
+            "PacketSize={:x};vContSupported+;QStartNoAckMode+;qXfer:features:read+",
+            rsp::LIMIT
+        );
         if usb.point_options().is_none()
             && (!usb.flash_regions().is_empty() || usb.cortex_flash().is_some())
         {
@@ -1409,7 +1463,7 @@ async fn handle_gdb_command(
     if let Some(rest) = cmd.strip_prefix("qXfer:memory-map:read::") {
         let Some(xml) = usb
             .cortex_flash()
-            .map(cortex_vflash::Config::memory_map)
+            .map(|config| config.memory_map(usb.arm_ram()))
             .or_else(|| usb.flash_memory_map())
         else {
             return String::new();
@@ -1432,12 +1486,18 @@ async fn handle_gdb_command(
     }
     if cmd == "D" {
         ctx.awaiting_stop = false;
-        return if ctx.clean_points(usb).await {
-            "OK"
-        } else {
-            "E0E"
+        if !ctx.clean_points(usb).await {
+            return "E0E".into();
         }
-        .into();
+        // Only an explicit detach requests execution. A dropped socket only cleans up.
+        if usb.resume_on_detach() && !ctx.flash.pending() {
+            match usb.control(6).await {
+                Ok(false) => {}
+                Ok(true) if matches!(usb.control(2).await, Ok(false)) => {}
+                _ => return "E01".into(),
+            }
+        }
+        return "OK".into();
     }
     let Some(threads) = usb.threads().await else {
         return "E01".into();
@@ -1646,7 +1706,7 @@ async fn handle_gdb_command(
         .into();
     }
     if let Some(rest) = cmd.strip_prefix('m') {
-        let Some((addr, len)) = rsp::span(rest) else {
+        let Some((addr, len)) = rsp::read_span(rest) else {
             return "E01".into();
         };
         return match usb.read_memory(addr, len).await {
@@ -2221,6 +2281,8 @@ pub async fn probex_gdb_server_start(
     arm_flash: Option<Vec<crate::arm_context::Window>>,
     arm_flash_profile: Option<cortex_vflash::Request>,
     arm_jtag: Option<bool>,
+    arm_jtag_flags: Option<u16>,
+    psoc6: Option<bool>,
     clock_hz: Option<u32>,
     app: AppHandle,
 ) -> Result<GdbServerStatus, String> {
@@ -2252,7 +2314,10 @@ pub async fn probex_gdb_server_start(
             return Err("GDB requires a nonzero SWD clock".into());
         }
         Some(ArmGdb {
-            jtag: arm_jtag.unwrap_or(false),
+            jtag_flags: arm_jtag
+                .unwrap_or(false)
+                .then_some(arm_jtag_flags.unwrap_or_default()),
+            psoc6: psoc6 == Some(true) && matches!(ap, Some(1 | 2)),
             epoch: app
                 .state::<ProbeXUsbState>()
                 .script_epoch(expected_session)
@@ -2275,9 +2340,19 @@ pub async fn probex_gdb_server_start(
     if is_arm && arm_flash_profile.is_some() && point_policy.is_some() {
         return Err("Cortex-M vFlash cannot be combined with point-only mode".into());
     }
-    let cortex_flash = arm_flash_profile
-        .map(|req| cortex_vflash::Config::resolve(req, arm.unwrap(), &arm_flash).map(Arc::new))
-        .transpose()?;
+    let cortex_flash = if let (Some(req), Some(arm)) = (arm_flash_profile, arm) {
+        let app = app.clone();
+        let windows = arm_flash.clone();
+        let config = tokio::task::spawn_blocking(move || {
+            let catalog = crate::cortex_engine::target_catalog(&app, req.pack_id.as_deref())?;
+            cortex_vflash::Config::resolve(req, arm, &windows, catalog)
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+        Some(Arc::new(config))
+    } else {
+        None
+    };
     let flash = flash
         .map(|request| {
             hpm_vflash::resolve(memory.as_deref().ok_or("Missing memory profile")?, request)

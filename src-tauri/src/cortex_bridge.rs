@@ -72,6 +72,7 @@ pub trait ArmExchange: Send {
 
 pub struct CortexWireBridge<E: ArmExchange> {
     exchange: E,
+    owns_transport: bool,
     dfp_capabilities: Option<Option<ArmDfpCapabilities>>,
 }
 
@@ -79,7 +80,17 @@ impl<E: ArmExchange> CortexWireBridge<E> {
     pub fn new(exchange: E) -> Self {
         Self {
             exchange,
+            owns_transport: true,
             dfp_capabilities: None,
+        }
+    }
+
+    // A temporary Arm may reconnect after SYSRESETREQ. Its caller still owns
+    // the probe link when the temporary programmer is dropped.
+    pub fn borrowed(exchange: E) -> Self {
+        Self {
+            owns_transport: false,
+            ..Self::new(exchange)
         }
     }
 
@@ -593,50 +604,45 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
             });
         }
         let mut items = Vec::with_capacity(ops.len());
-        for chunk in ops.chunks(16) {
-            let mut body = Vec::with_capacity(6 + chunk.len() * 6);
-            body.extend_from_slice(&clock_hz.to_le_bytes());
-            body.extend_from_slice(&[ap, chunk.len() as u8]);
-            for op in chunk {
-                match *op {
-                    ArmCoreRegOp::Read(selector) => {
-                        body.extend_from_slice(&[0, selector, 0, 0, 0, 0])
-                    }
-                    ArmCoreRegOp::Write(selector, value) => {
-                        body.extend_from_slice(&[1, selector]);
-                        body.extend_from_slice(&value.to_le_bytes());
-                    }
+        // Arm::regs already sized this request for the negotiated probe capabilities.
+        let mut body = Vec::with_capacity(6 + ops.len() * 6);
+        body.extend_from_slice(&clock_hz.to_le_bytes());
+        body.extend_from_slice(&[ap, ops.len() as u8]);
+        for op in ops {
+            match *op {
+                ArmCoreRegOp::Read(selector) => body.extend_from_slice(&[0, selector, 0, 0, 0, 0]),
+                ArmCoreRegOp::Write(selector, value) => {
+                    body.extend_from_slice(&[1, selector]);
+                    body.extend_from_slice(&value.to_le_bytes());
                 }
             }
-            let reply = self.arm(OP_CORE_REGISTER_BATCH, &body, FRAME_TIMEOUT_MS)?;
-            if reply.is_empty()
-                || usize::from(reply[0]) != chunk.len()
-                || reply.len() < 1 + chunk.len() * 5
-            {
-                return Err(protocol("invalid Cortex-M core register batch reply"));
-            }
-            for (index, op) in chunk.iter().enumerate() {
-                let offset = 1 + index * 5;
-                let code = reply[offset];
-                let status = if code == 0 {
-                    None
-                } else {
-                    Some(FirmwareStatus::from_u8(code).unwrap_or(FirmwareStatus::InternalFault))
-                };
-                let value = u32::from_le_bytes(
-                    reply[offset + 1..offset + 5]
-                        .try_into()
-                        .expect("four bytes"),
-                );
-                items.push(ArmCoreRegItemResult {
-                    selector: match *op {
-                        ArmCoreRegOp::Read(s) | ArmCoreRegOp::Write(s, _) => s,
-                    },
-                    write: matches!(op, ArmCoreRegOp::Write(..)),
-                    status,
-                    value,
-                });
-            }
+        }
+        let reply = self.arm(OP_CORE_REGISTER_BATCH, &body, FRAME_TIMEOUT_MS)?;
+        if reply.is_empty() || usize::from(reply[0]) != ops.len() || reply.len() < 1 + ops.len() * 5
+        {
+            return Err(protocol("invalid Cortex-M core register batch reply"));
+        }
+        for (index, op) in ops.iter().enumerate() {
+            let offset = 1 + index * 5;
+            let code = reply[offset];
+            let status = if code == 0 {
+                None
+            } else {
+                Some(FirmwareStatus::from_u8(code).unwrap_or(FirmwareStatus::InternalFault))
+            };
+            let value = u32::from_le_bytes(
+                reply[offset + 1..offset + 5]
+                    .try_into()
+                    .expect("four bytes"),
+            );
+            items.push(ArmCoreRegItemResult {
+                selector: match *op {
+                    ArmCoreRegOp::Read(s) | ArmCoreRegOp::Write(s, _) => s,
+                },
+                write: matches!(op, ArmCoreRegOp::Write(..)),
+                status,
+                value,
+            });
         }
         Ok(ArmCoreRegBatchResult {
             cleanup_status: None,
@@ -645,6 +651,9 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
     }
 
     fn release_transport(&mut self) -> Result<(), ProberError> {
+        if !self.owns_transport {
+            return Ok(());
+        }
         let reply = self
             .exchange
             .exchange(TUNNEL_CONTROL, OP_RELEASE, &[], FRAME_TIMEOUT_MS)
@@ -772,6 +781,17 @@ mod tests {
             self.seen.push((tunnel, opcode, body.to_vec()));
             Ok(self.replies.remove(0))
         }
+    }
+
+    #[test]
+    fn reconnect_keeps_a_borrowed_debug_link_open() {
+        let mut bridge = CortexWireBridge::borrowed(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 0, 0, 0, 0x77, 0x24, 0xa0, 0x6b])],
+        });
+        bridge.arm_swd_probe(10_000_000).unwrap();
+        bridge.release_transport().unwrap();
+        assert_eq!(bridge.exchange.seen.len(), 1);
     }
 
     #[test]

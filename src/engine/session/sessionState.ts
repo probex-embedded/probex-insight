@@ -75,10 +75,14 @@ export abstract class SessionState extends RequestQueue {
     mode: 'debug' | 'passive' = 'debug') {
     const selected = importedCortexTarget(this.targetId);
     if (!selected) return;
-    const explicitView = selected.securityState === 'secure' || selected.securityState === 'non-secure';
-    if (!explicitView && !selected.device.hasScript && !selected.device.debugCores?.some(d => d.hasScript)) return;
     const { device, packId, flashBank, swdTargetSel, supportPath, imagePath } = selected;
-    if (mode === 'passive') {
+    const explicitView = selected.securityState === 'secure' || selected.securityState === 'non-secure';
+    const scripted = device.hasScript || device.debugCores?.some(d => d.hasScript);
+    // Even with TrustZone disabled, the MEM-AP can power up in the wrong view.
+    // Let the Cortex lifecycle select it on attach/reset and restore it on release.
+    const defaultView = selected.securityState === 'disabled' && ['optional', 'yes'].includes(device.coreProfile.trustZone);
+    if (!explicitView && !scripted && !defaultView) return;
+    if (mode === 'passive' && (explicitView || scripted)) {
       if (!explicitView && packId === BUILTIN_CORTEX && !supportPath && !imagePath &&
           (!device.hasScript || device.canSkipScriptOnPassiveAttach) &&
           !device.debugCores?.some(d => d.hasScript && !d.canSkipScriptOnPassiveAttach)) return;

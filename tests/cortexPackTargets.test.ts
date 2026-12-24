@@ -9,7 +9,7 @@ import { supportedTarget, supportsTransport } from '../src/engine/platform';
 import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
 import { filterCortexTargets, type CortexCatalogDevice } from '../src/engine/cortexEngine';
 import { useSessionStore } from '../src/stores/useSessionStore';
-import { deviceCapabilities } from '../src/engine/deviceCapabilities';
+import { cortexGdbFlashProfile, deviceCapabilities } from '../src/engine/deviceCapabilities';
 import { extractElfFlashSegments } from '../src/engine/flashProgrammer';
 import { inspectFirmware, inspectSegments } from '../src/engine/hardwareSession';
 import { emptyElf } from '../src/engine/workbenchSnapshot';
@@ -331,12 +331,35 @@ test('built-in algorithms keep same-address banks distinct across both USB backe
   const activeTransport = { kind: Link.ArmSwd, arch: 'ARM_CORTEX_M', clockHz: 1000000, generation: 1, idcodeOrDpidr: 0, name: 'SWD' } as const;
   for (const link of ['tauri-usb', 'webusb'] as const) {
     const session = { link, streaming: false, activeTransport };
+    assert.equal(deviceCapabilities(small, session, 3).gdbFlash, link === 'tauri-usb');
+    assert.equal(deviceCapabilities(small, session, 0).gdbFlash, false);
+    assert.equal(deviceCapabilities(small, { ...session, streaming: true }, 3).gdbFlash, false);
     assert.equal(deviceCapabilities(small, session, 3).canDownload, true);
     assert.equal(deviceCapabilities(small, session, 0).canDownload, false);
     assert.equal(deviceCapabilities(small, { ...session, streaming: true }, 3).canDownload, false);
   }
+  const engine = targetProfile(small).cortexEngine!;
+  assert.deepEqual(cortexGdbFlashProfile(engine, { ...activeTransport, idcodeOrDpidr: 0x2ba01477 }), {
+    device: device.name, vendor: device.vendor, core: device.core, processor: engine.processor,
+    ap: 3, securityState: 'disabled', bankStart: first.start, bankName: first.name, dpidr: 0x2ba01477,
+  });
+  const jtag = { ...activeTransport, kind: Link.ArmJtag };
+  assert.equal(cortexGdbFlashProfile({ ...engine, jtagBypassIrBits: 1 }, jtag), undefined);
+  assert.equal(cortexGdbFlashProfile(engine, jtag)?.dpidr, undefined);
   const imported = registerImportedCortexTarget('f'.repeat(64), device);
+  assert.equal(deviceCapabilities(imported.id, { link: 'tauri-usb', streaming: false, activeTransport }, 3).gdbFlash, false);
   assert.equal(deviceCapabilities(imported.id, { link: 'webusb', streaming: false, activeTransport }, 3).canDownload, false);
+  const flm = registerImportedCortexTarget(imported.packId, { ...device, hasScript: false }, 'disabled', { flashBank: first });
+  const native = { link: 'tauri-usb', streaming: false, activeTransport } as const;
+  assert.equal(deviceCapabilities(flm.id, native, 3).gdbFlash, true);
+  assert.equal(deviceCapabilities(flm.id, native, 0).gdbFlash, false);
+  assert.equal(deviceCapabilities(flm.id, { ...native, link: 'webusb' }, 3).gdbFlash, false);
+  const selected = targetProfile(flm.id).cortexEngine!;
+  assert.deepEqual(cortexGdbFlashProfile(selected, activeTransport), {
+    ...cortexGdbFlashProfile(engine, activeTransport), packId: imported.packId,
+  });
+  assert.equal(cortexGdbFlashProfile({ ...selected, hasScript: true }, activeTransport), undefined);
+  assert.equal(cortexGdbFlashProfile({ ...selected, flashBank: undefined }, activeTransport), undefined);
 });
 
 test('automatic Flash routing persists independently and accepts sparse writes but rejects gaps and aliases', () => {

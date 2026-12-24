@@ -15,7 +15,7 @@ function checkBoardSelections(catalog: CortexCatalogDevice[], rows: ReturnType<t
   assert.deepEqual(Object.fromEntries([...boards].map(([vendor, list]) => [vendor, list.length])), {
     HPMicro: 12, STMicroelectronics: 242, NXP: 112, GigaDevice: 23,
     ArteryTek: 4, Microchip: 5, NSING: 63, Nuvoton: 1, Renesas: 64, XHSC: 10,
-    "Nordic Semiconductor": 19, "Infineon (Cypress)": 13, "Texas Instruments": 1, "Silicon Labs": 3,
+    "Nordic Semiconductor": 19, "Infineon (Cypress)": 26, "Texas Instruments": 1, "Silicon Labs": 3,
   });
   const all = [...boards.values()].flat().filter(b => b.builtin);
   assert.equal(new Set(all.map(b => b.name)).size, 543);
@@ -27,6 +27,7 @@ function checkBoardSelections(catalog: CortexCatalogDevice[], rows: ReturnType<t
   assert.deepEqual(all.filter(b => b.name === 'LPCXpresso55S06CP').map(b => b.package),
     ['LPC5502JHI48', 'LPC5504JHI48', 'LPC5506JHI48']);
   assert.deepEqual(all.filter(b => b.name === 'STM32H747I-DISCO').map(b => b.builtin!.ap), [3, 0]);
+  assert.deepEqual(all.filter(b => b.name === 'CY8CKIT-062S2-43012').map(b => b.builtin!.ap), [1, 2]);
   const expectedPatch = new Map([
     ['Blue Pill F103C8', true], ['WeAct Black Pill F411CE', true],
     ['GD32103B-EVAL', true], ['GD32E230C-EVAL', true],
@@ -56,7 +57,7 @@ function checkBoardSelections(catalog: CortexCatalogDevice[], rows: ReturnType<t
     }
   }
   assert.equal(expectedPatch.size, 0);
-  assert.equal(boardIds.size, 608);
+  assert.equal(boardIds.size, 621);
   // KE15Z exposes Data Flash by chip, but its board only qualifies Program Flash.
   const ke15 = all.find(b => b.name === 'FRDM-KE15Z')!.builtin!;
   assert.equal(automaticBanks(catalog.find(d => d.name === ke15.name)!, 'disabled').length, 2);
@@ -332,7 +333,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   assert.equal(new Set(rows.map(r => r.target.id)).size, rows.length);
   const chips = pickerGroups(rows, '', 'chip');
   assert.equal(chips.vendors.size, 22);
-  assert.deepEqual(chips.counts, {chip: 7262 + 114, board: 572});
+  assert.deepEqual(chips.counts, {chip: 7262 + 114, board: 585});
   assert.equal(chips.vendors.get('HPMicro')?.length, 69);
   const cm4 = pickerGroups(rows, ' STM32H747XIHx  cm4 ', 'chip');
   assert.equal(cm4.category, 'chip');
@@ -478,7 +479,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   assert.match(preflight('GD32F450VG', { autoFlash: true }), /Multiple Flash algorithms/);
   assert.match(preflight('STM32F407VG', { autoFlash: true }), /cancelled/);
   assert.match(preflight(part, { flashBank: { ...flashBank, name: 'missing' } }), /Unknown built-in Flash algorithm/);
-  assert.match(preflight(part, { flashBank, ap: 7 }), /Unknown built-in/);
+  assert.match(preflight(part, { flashBank, ap: 7 }), /absent from the selected catalog/);
   assert.match(preflight(part, { flashBank, packId: 'other' }), /pack is unavailable/);
   assert.match(preflight(part, { flashBank, sessionId: 2 }), /Unexpected native session/);
   assert.match(preflight(part, { flashBank, segments: [{ address: 0x10ffffff, data: [1, 2] }] }), /outside/);

@@ -43,6 +43,7 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 默认工作台面向实体 ProbeX 硬件调试器。未连接硬件时，可离线浏览 ELF、反汇编、符号表与 DWARF 源码映射；寄存器、内存、调用栈与观察值仅在连接并停机后从目标硬件实时读取。
 
 1. **选择调试器**：启动后工作台自动扫描 USB 调试器（仅发现一台时自动选中），也可在顶栏点击刷新按钮重新枚举。已选调试器暂时拔出时会保留序列号并显示离线状态。
+   - 使用 ProbeX Ethernet 时，在启动 Desktop 前将环境变量 `PROBEX_TCP` 设为探针的 IP 地址和端口，例如 `192.0.2.10:7799`。请换成实际地址，省略 `tcp://`。在调试器列表选择 **ProbeX Ethernet**，附加时才会建立连接。
 2. **选择目标型号**：在顶栏直接选择芯片或开发板，或前往 **Hardware & Flash → 目标设置** 按路径筛选：
    - **HPMicro 芯片路径**：`厂商 → 芯片家族 → 芯片型号 → XPI Flash 参数（HPMicro）`，支持按自定义板卡修改 `Header`（`0xFCF90001` / `0xFCF90002`）、`Option 0` 与 `Option 1`；
    - **开发板路径**：`厂商 → 开发板 → 开发板列表`，自动加载该 EVK 的默认接口与板载 Flash 参数；
@@ -171,10 +172,10 @@ ProbeX Insight 采用基于 Dockview 的自由可停靠多面板工作台，支�
 
 在 Desktop 的 **Hardware & Flash → GDB 服务、初始化脚本与 GPIO** 中可一键启动内置本机 GDB RSP TCP 服务（默认 `127.0.0.1:3333`）：
 
-- 复用当前主窗口的 ProbeX USB 会话，支持 **RISC-V（RV32）** 与 **ARM Cortex-M（`ARM_CORTEX_M`）** 会话，并与工作台共享硬件断点/观察点池（RV32 触发器或 Cortex-M FPB/DWT），无需额外开启 OpenOCD 或抢占 USB 接口。
+- 复用当前主窗口的 ProbeX USB 或 Ethernet TCP 会话，支持 **RISC-V（RV32）** 与 **ARM Cortex-M（`ARM_CORTEX_M`）** 会话，并与工作台共享硬件断点/观察点池（RV32 触发器或 Cortex-M FPB/DWT），无需额外开启 OpenOCD 或抢占 USB 接口。
 - 支持 **RTOS 线程感知**：在 GNU GDB 中执行 `info threads` / `thread <n>` 可直接查看工作台识别出的全部 RTOS 任务及保存现场（非运行任务仅只读，禁止误单步）。
 - 面板内提供一键 **复制 VS Code RISC-V launch.json** 按钮（生成 `cppdbg` + `riscv-none-elf-gdb` 配置），快速接入 VS Code 调试工作流。
-- **可选 `vFlash` 烧录与断点策略**：内置 GDB 服务仅监听本机回环，默认关闭 `vFlash` 烧录并使用 `Hardware` 断点策略。如需通过 GNU GDB `load` 烧录 HPM XPI Flash 或启用 XPI 软件断点，请在 Probe Bridge 中显式勾选 **允许 GDB Flash 下载** 或调整 **GDB 断点策略**（两者互斥），详见 [GDB Flash 下载与 HPM XPI 断点](gdb-vflash.md)。
+- **GDB 下载与断点策略**。内置 GDB 服务仅监听本机回环。支持的 HPM XPI 和 Cortex-M 配置（含手动选择且无需目标脚本的外部 DFP 算法）默认勾选 **允许 GDB 下载 Flash**，使用 `Hardware` 断点策略。执行 GNU GDB `load` 时可能擦除镜像涉及的扇区。若只需调试或要选择 `Auto` / `Software` 断点策略，请在启动服务前取消勾选。详见 [GDB Flash 下载与 HPM XPI 断点](gdb-vflash.md)。
 
 ---
 

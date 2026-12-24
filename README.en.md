@@ -53,16 +53,16 @@ Check [target capabilities](docs/targets.md) for interfaces and programming opti
 
 ## Choose Desktop or WebUI
 
-Both clients use the same debug and programming algorithms. Each manages its own USB connection.
+Both clients use the same debug and programming algorithms. Each manages its own probe connection.
 
 | Feature | Desktop | WebUI |
 | --- | --- | --- |
-| Probe access | Native USB on Windows, macOS and Linux | WebUSB with Rust/WASM. Grant device access in a compatible browser over HTTPS or localhost |
+| Probe access | Native USB on Windows, macOS and Linux, or ProbeX Ethernet TCP. Set `PROBEX_TCP` to the probe’s IP address and port (for example, `192.0.2.10:7799`) before launching Desktop. | WebUSB with Rust/WASM. Grant device access in a compatible browser over HTTPS or localhost |
 | Cortex-M programming | Built-in algorithms and external CMSIS DFP / J-Link pack import | Built-in algorithms in browsers with WebAssembly JSPI |
 | Source files | On-demand lookup in authorized directories | Mount a local source directory once for on-demand lookup, or add files manually |
 | GDB / MCP | Live local services | The [optional bridge](docs/web-parity.md) exposes read-only snapshots of halted RV32 targets. No execution control or writes |
 
-- **GDB downloads**. Desktop [`vFlash`](docs/gdb-vflash.md) is off by default. It works only with supported HPM XPI profiles and cannot be combined with GDB XPI software breakpoints. HPM5100EVK has passed hardware tests. Other supported profiles are experimental.
+- **GDB downloads**. Desktop [`vFlash`](docs/gdb-vflash.md) is enabled by default for GDB `load` on eligible HPM XPI and Cortex-M Flash profiles, including explicitly selected FLMs from imported packs without target scripts. Disable downloads before selecting Auto or Software breakpoints. HPM5100EVK has passed hardware tests. Other supported profiles are experimental.
 - **Shared sessions**. Panels share the workbench’s probe session. Some operations require exclusive access. Stop GDB before starting SystemView capture. Stopping [MCP](docs/desktop-mcp.md) or cancelling a run cannot halt hardware in an emergency or undo commands already sent.
 
 ## Debugging and capture

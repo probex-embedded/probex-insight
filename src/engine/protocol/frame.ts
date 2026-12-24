@@ -223,6 +223,7 @@ export enum ProbeXArmOp {
   ATTACH_JTAG = 0x06,
   RTT = 0x08,
   CORE_REGISTER_BATCH = 0x09,
+  GET_DFP_CAPS = 0x0a,
   EXECUTE_DAP_BATCH = 0x0b,
   NATIVE_DEBUG = 0x0e,
   STRICT_DUMP = 0x0f,

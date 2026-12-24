@@ -34,63 +34,10 @@ pub(crate) fn reset_halt_with_reconnect(
     timeout: std::time::Duration,
     psoc6: bool,
 ) -> Result<u32, String> {
-    let demcr = arm.word(0xe000_edfc)?;
-    let reset = (|| -> Result<(), String> {
-        const RESET: u32 = 1 << 25;
-        arm.write_word(0xe000_edfc, demcr | 1)?;
-        if arm.word(0xe000_edfc)? & 1 == 0 {
-            return Err("Cortex-M vector catch unavailable".into());
-        }
-        arm.write_word(0xe000_ed30, 0x1f)?;
-        // S_RESET_ST is sticky. A second high sample could indicate the
-        // target is still held in reset, so do not issue SYSRESETREQ.
-        if arm.word(0xe000_edf0)? & RESET != 0 && arm.word(0xe000_edf0)? & RESET != 0 {
-            return Err("Cortex-M reset already active".into());
-        }
-        // The write can lose its ACK during reset. Never retry the write.
-        let mut last_error = arm.write_word(0xe000_ed0c, 0x05fa_0004).err();
-        let deadline = probex_core::clock::Instant::now() + timeout;
-        let mut saw_reset = false;
-        let mut reconnect = false;
-        loop {
-            let status = if reconnect {
-                probex_core::clock::sleep(std::time::Duration::from_millis(20));
-                arm.reconnect_psoc6_debug()
-                    .and_then(|_| arm.word(0xe000_edf0))
-            } else {
-                arm.word(0xe000_edf0)
-            };
-            reconnect = psoc6 && status.is_err();
-            match status {
-                Ok(dhcsr) if dhcsr & RESET != 0 => saw_reset = true,
-                Ok(_) if saw_reset => break,
-                Ok(_) => {}
-                Err(error) => last_error = Some(error),
-            }
-            if probex_core::clock::Instant::now() >= deadline {
-                let detail = last_error.as_deref().unwrap_or(if saw_reset {
-                    "DHCSR.S_RESET_ST did not clear"
-                } else {
-                    "DHCSR.S_RESET_ST did not assert"
-                });
-                return Err(format!("Cortex reset did not complete: {detail}"));
-            }
-            probex_core::clock::sleep(std::time::Duration::from_millis(5));
-        }
-        arm.halt()
-    })();
-    let restore = arm.write_word(0xe000_edfc, demcr).and_then(|_| {
-        if (arm.word(0xe000_edfc)? ^ demcr) & 1 != 0 {
-            return Err("DEMCR vector catch restore failed".into());
-        }
-        Ok(())
-    });
-    match (reset, restore) {
-        (Err(primary), Err(cleanup)) => {
-            return Err(format!("{primary}; DEMCR restore failed: {cleanup}"))
-        }
-        (Err(error), _) | (_, Err(error)) => return Err(error),
-        _ => {}
+    if psoc6 {
+        arm.reset_psoc6(true, timeout)?;
+    } else {
+        arm.reset_halt(timeout)?;
     }
     confirmed_halt_pc(arm)
 }
@@ -150,12 +97,13 @@ impl DebugTarget {
                     self.ap,
                 )?
             }
-            Some(path) => Profile::load_with_ap(
+            Some(path) => Profile::exact(
+                crate::cortex_program::pack_catalog(path)?,
                 &self.device_name,
-                Some(&self.vendor),
+                &self.vendor,
+                &self.core,
                 self.processor.as_deref(),
-                Some(self.ap),
-                Some(path),
+                self.ap,
             )?,
         };
         let d = profile.device();

@@ -9,7 +9,6 @@ import {
   isSessionFaultFrame,
   ProbeXArmOp,
   ProbeXControlOp,
-  ProbeXDebugTransportKind,
   ProbeXFlags,
   ProbeXFrame,
   ProbeXRiscvOp,
@@ -147,28 +146,6 @@ export abstract class RequestQueue {
   ): Promise<ProbeXFrame> {
     this.assertScriptIdle();
     if (this.webProgramming) throw Error('Cortex-M programming in progress');
-    // Match Arm::regs. A pipelined banked read can lose the JTAG link
-    // when TCK outruns the target core. Keep writes and SWD batches intact.
-    const link = this.session?.activeTransport;
-    if (tunnelId === ProbeXTunnel.ArmCoreSight && opcode === ProbeXArmOp.CORE_REGISTER_BATCH &&
-        link?.kind === ProbeXDebugTransportKind.ArmJtag && link.clockHz > 1_000_000 &&
-        payload[5]! > 1 && payload[5]! <= 32 && payload.length === 6 + 6 * payload[5]! &&
-        payload.every((v, i) => i < 6 || i % 6 !== 0 || v === 0)) {
-      const result = new Uint8Array(1 + 5 * payload[5]!);
-      result[0] = payload[5]!;
-      const single = payload.slice(0, 12);
-      single[5] = 1;
-      let reply: ProbeXFrame | undefined;
-      for (let i = 0; i < result[0]!; i++) {
-        if (this.session?.activeTransport !== link) throw Error('JTAG link changed during register read');
-        single.set(payload.subarray(6 + i * 6, 12 + i * 6), 6);
-        reply = await this.sendRequest(tunnelId, opcode, single, aux, timeoutMs);
-        if (reply.payload.length !== 6 || reply.payload[0] !== 1 || reply.payload[1] !== 0)
-          throw Error('Cortex-M register read failed at selector ' + single[7]);
-        result.set(reply.payload.subarray(1), 1 + i * 5);
-      }
-      return { ...reply!, payload: result };
-    }
     return this.sendRequest(tunnelId, opcode, payload, aux, timeoutMs);
   }
 
