@@ -2668,6 +2668,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nix 0.26.4",
  "nusb",
  "object",
  "probex-core",

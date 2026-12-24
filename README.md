@@ -69,7 +69,7 @@ Desktop 和 WebUI 都能调试 HPMicro RV32、Arm Cortex-M 与实验性的 WCH R
 
 - **源码与变量**。在 Source、Mixed、Split 和 Disassembly 间切换。变量和调用栈能显示多少，取决于 DWARF 信息、编译优化和当前停点。Trace 保留最近 256 个停点或单步采集的 PC 值，无法还原连续指令流。
 - **断点**。支持条件断点和日志点。部分 HPM XPI 和 Cortex-M 配置还支持 Flash 软件断点（详见 [Cortex-M Flash 软件断点审核](docs/cortex-debug-flash.md)）。
-- **Watch 与波形**。Live Watch 目标刷新率为 20 Hz。SignalWave 最多 8 通道，Live Scope 可选采样率最高 10 kHz（100 Hz / 1 kHz / 2 kHz / 5 kHz / 10 kHz），支持上升沿/下降沿触发和 CSV / VCD 导出。Cortex-M 可由探针采样或主机轮询，实际速率取决于探针、链路和采样配置。RV32 上观察缓存数据时，请核对 SBA 读取与停机刷新的差别。
+- **Watch 与波形**。Live Watch 目标刷新率为 20 Hz。SignalWave 最多 8 通道，Live Scope 可选采样率最高 200 kHz（5 µs），支持上升沿/下降沿触发和 CSV / VCD 导出。Cortex-M 可由探针采样或主机轮询，实际速率取决于探针、链路和采样配置。RV32 上观察缓存数据时，请核对 SBA 读取与停机刷新的差别。
 - **RTOS**。暂停后可查看 FreeRTOS、ThreadX、µC/OS-III、RT-Thread 等系统的任务。识别 NuttX 需要 ELF 提供 `g_tcbinfo`，还要有 `g_running_tasks` 或 `g_readytorun`。只有能确定栈边界时才可估算栈水位。
 - **诊断**。可查看 SVD 外设寄存器、RTT 输出并解码 SWO/ITM 数据。解码功能不代表探针能直接采集 SWO 引脚信号。`.probex-dump` 离线回放目前仅支持 HPM RV32。
 - **多屏**。右键点击标签页分离面板，关闭独立窗口即可回挂。WebUI 需允许弹窗。操作步骤见[使用指南](docs/user-guide.md)。

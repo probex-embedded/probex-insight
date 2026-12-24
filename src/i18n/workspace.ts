@@ -367,6 +367,7 @@ export const workspaceEnglish = {
   '定时 经由 ProbeX V2.0 拉取 RTT 上行环形缓冲': 'Poll the RTT upstream buffer via ProbeX V2.0',
   '自动轮询: 开': 'Auto poll on',
   自动轮询: 'Auto poll',
+  终端模式: 'Terminal mode',
   时间戳: 'Timestamp',
   导出日志: 'Export logs',
   清空日志: 'Clear logs',

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { formatScopeRate } from '../engine/scopeRates';
 import { Activity, Cpu, Radio, ShieldAlert, Usb } from 'lucide-react';
 import React, { useMemo, useSyncExternalStore } from 'react';
 import { findChipById } from '../engine/chipDatabase';
@@ -99,7 +100,7 @@ export const StatusBar: React.FC = () => {
             <Radio className="w-3 h-3 animate-pulse" />
             {telemetryBus.traceCapture
               ? `Trace ${telemetryBus.traceCapture.total} evts`
-              : `Scope ${sampleHealth.rate} Hz · gaps ${sampleHealth.gaps}`}
+              : `Scope ${formatScopeRate(sampleHealth.rate)} · gaps ${sampleHealth.gaps}`}
           </span>
         )}
 

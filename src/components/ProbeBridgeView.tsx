@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { formatScopeRate, scopePeriodsUs } from '../engine/scopeRates';
 import { asyncCallback } from '../engine/asyncCallback';
 import { TargetPicker } from './TargetPicker';
 import { supportedTarget } from '../engine/platform';
@@ -1138,10 +1139,11 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                         aria-label={tr("采样周期")}
                         className="h-7 px-2 text-xs font-mono bg-oz-canvas text-oz-text border border-oz-border rounded"
                       >
-                        <option value={250}>250 µs (4 kHz)</option>
-                        <option value={500}>500 µs (2 kHz)</option>
-                        <option value={1000}>1000 µs (1 kHz)</option>
-                        <option value={2000}>2000 µs (500 Hz)</option>
+                        {scopePeriodsUs.map(period => (
+                          <option key={period} value={period}>
+                            {period} µs ({formatScopeRate(1_000_000 / period)})
+                          </option>
+                        ))}
                       </select>
                       {probexSession?.streaming ? (
                         <button

@@ -36,12 +36,12 @@ test('detached Scope and RTT share the owning workbench state and fence other pa
   const originalSession = useSessionStore.getState();
   const originalUi = useUiStore.getState();
   const conn = { activeTransport: { arch: 'ARM_CORTEX_M' }, streaming: false };
-  const writes: Array<[number, string, number]> = [];
+  const writes: Array<[number, string, number, boolean]> = [];
   telemetryBus.probexClient = {
     getSession: () => conn,
     isConnected: () => true,
     getActiveStreamTag: () => null,
-    writeRttDown: async (addr: number, cmd: string, ch: number) => { writes.push([addr, cmd, ch]); },
+    writeRttDown: async (addr: number, cmd: string, ch: number, raw: boolean) => { writes.push([addr, cmd, ch, raw]); },
   } as unknown as ProbeXSessionClient;
   useFirmwareStore.setState({ elf: {
     ...originalFirmware.elf,
@@ -87,7 +87,8 @@ test('detached Scope and RTT share the owning workbench state and fence other pa
     // An in-flight UI command must use its own explicitly displayed channel,
     // even if the authoritative polling route has already switched.
     rpc(rttFull, { op: 'sendTerminal', cmd: 'qx42', channel: 0 });
-    assert.deepEqual(writes, [[0x200000f0, 'qx42', 0]]);
+    rpc(rttFull, { op: 'sendTerminal', cmd: '\x03', channel: 1, raw: true });
+    assert.deepEqual(writes, [[0x200000f0, 'qx42', 0, false], [0x200000f0, '\x03', 1, true]]);
     rpc(rttFull, { op: 'setRttPolling', enabled: false, period: -1 });
     assert.equal(useSessionStore.getState().rttAutoPoll, false);
     assert.equal(useUiStore.getState().terminalPeriod, 50);

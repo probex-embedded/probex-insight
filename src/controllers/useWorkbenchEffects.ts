@@ -201,7 +201,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
       client.getSession()?.activeTransport === transport && !client.getSession()?.streaming &&
       !telemetryBus.backgroundPaused && useDebugStore.getState().status === 'running' &&
       !useSessionStore.getState().isFlashing && !useFirmwareStore.getState().offlineCrashDump,
-      text => appendRttInfo(text.replace(/\r?\n$/, ''), 'INFO', terminalChannel ? 'RTT1' : 'RTT0'),
+      text => appendRttInfo(text.replace(/\r?\n$/, ''), 'INFO', terminalChannel ? 'RTT1' : 'RTT0', text),
     );
     const timer = window.setInterval(asyncCallback(poll.tick), terminalPeriod);
     return () => {

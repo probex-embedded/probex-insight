@@ -81,7 +81,7 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
       requestHardwareMemoryPage(cmd.baseAddr, cmd.explicit);
       break;
     case 'sendTerminal':
-      sendTerminal(cmd.cmd, cmd.channel);
+      sendTerminal(cmd.cmd, cmd.channel, cmd.raw === true);
       break;
     case 'clearTerminalLogs':
       return clearTerminalLogs(cmd.source);

@@ -32,7 +32,7 @@ export type PopoutRpcCommand =
   | { op: 'writeBytes'; addr: number; bytes: number[] }
   | { op: 'requestHardwareMemoryPage'; baseAddr: number; explicit?: boolean }
   | { op: 'clearTerminalLogs'; source: 'RTT' | 'SWO' }
-  | { op: 'sendTerminal'; cmd: string; channel: 0 | 1 }
+  | { op: 'sendTerminal'; cmd: string; channel: 0 | 1; raw?: boolean }
   | { op: 'setRttPolling'; enabled?: boolean; channel?: 0 | 1; period?: number }
   | { op: 'jumpToAddress'; addr: number; isData: boolean }
   | { op: 'runProbeQuickAction'; action: ProbeXQuickAction }
