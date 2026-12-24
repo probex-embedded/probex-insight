@@ -186,20 +186,100 @@ fn flash_only_builtin_script(device: &probex_cortex::catalog::Device) -> bool {
     !LIFECYCLE_HOOKS.iter().any(|hook| script.has(hook))
 }
 
-// STM32F407's bundled sequence enables debug during low-power modes and sets
-// peripheral freeze registers. A running core can be observed through MEM-AP
-// without making those writes. Keep the sequence for active debug and Flash.
-// Scripts that only expose Flash hooks likewise cannot affect passive attach.
+// These bundled sequences check the vendor and/or configure debug, trace,
+// low-power and freeze registers. An already accessible MEM-AP needs none of
+// that for observation. Never run setup or disconnect hooks on this path.
+// tests/test_dfp_bundle.py pins the reviewed script contents.
+fn reviewed_stm32_script(device: &probex_cortex::catalog::Device) -> bool {
+    if device.vendor != "STMicroelectronics" || !matches!(device.script, Some(Ok(_))) {
+        return false;
+    }
+    let Some(path) = device
+        .script_file
+        .as_deref()
+        .and_then(|p| p.strip_prefix("scripts/STMicroelectronics/"))
+        .and_then(|p| p.strip_suffix(".hpscript"))
+    else {
+        return false;
+    };
+    let profile = (device.core.as_str(), device.processor.as_deref(), device.ap);
+    if path == "common/coresight-vendor-check" {
+        return matches!(
+            (device.family.get(..7), profile),
+            (Some("STM32U3"), ("Cortex-M33", None, 0))
+                | (Some("STM32WB"), ("Cortex-M4", None, 0))
+                | (Some("STM32WL"), ("Cortex-M4", None | Some("CM4"), 0))
+                | (Some("STM32WL"), ("Cortex-M0+", Some("CM0P"), 0))
+        );
+    }
+    let Some((model, entry)) = path.split_once('/') else {
+        return false;
+    };
+    if model.get(..7) != device.family.get(..7) || entry != profile.1.unwrap_or(profile.0) {
+        return false;
+    }
+    matches!(
+        (model, profile),
+        ("STM32F030C6" | "STM32F031C4", ("Cortex-M0", None, 0))
+            | (
+                "STM32C011D6YxTR"
+                    | "STM32G030C6Tx"
+                    | "STM32G031C4Tx"
+                    | "STM32L010C6Tx"
+                    | "STM32L011D3Px"
+                    | "STM32U031C6Tx",
+                ("Cortex-M0+", None, 0)
+            )
+            | (
+                "STM32F205RB" | "STM32L100C6" | "STM32L151C6",
+                ("Cortex-M3", None, 0)
+            )
+            | (
+                "STM32F301C6"
+                    | "STM32F302C6"
+                    | "STM32F302VB"
+                    | "STM32F303C6"
+                    | "STM32F303VB"
+                    | "STM32F334C4"
+                    | "STM32F373C8"
+                    | "STM32F373V8"
+                    | "STM32F401CB"
+                    | "STM32F405OE"
+                    | "STM32F410C8"
+                    | "STM32F412CE"
+                    | "STM32G411C6Tx"
+                    | "STM32G414CBTx"
+                    | "STM32L412C8Tx"
+                    | "STM32L471QEIx"
+                    | "STM32L475RCTx"
+                    | "STM32L4P5AEIx",
+                ("Cortex-M4", None, 0)
+            )
+            | (
+                "STM32F722IC"
+                    | "STM32F745IE"
+                    | "STM32F765BG"
+                    | "STM32H723VEHx"
+                    | "STM32H742AGIx"
+                    | "STM32H7A3AGIxQ",
+                ("Cortex-M7", None, 0)
+            )
+            | (
+                "STM32H745BGTx",
+                ("Cortex-M7", Some("CM7"), 0) | ("Cortex-M4", Some("CM4"), 3)
+            )
+            | ("STM32H7R3A8Ix", ("Cortex-M7", None, 1))
+            | (
+                "STM32H503CBTx" | "STM32H523CCTx" | "STM32H543CETx",
+                ("Cortex-M33", None, 1)
+            )
+            | ("STM32L552CCTx" | "STM32U535CBTx", ("Cortex-M33", None, 0))
+            | ("STM32N645A0HxQ", ("Cortex-M55", None, 1))
+    )
+}
+
 fn permits_passive_attach(device: &probex_cortex::catalog::Device) -> bool {
-    (device.vendor == "STMicroelectronics"
-        && device.family == "STM32F407"
-        && device.core == "Cortex-M4"
-        && device.processor.is_none()
-        && device.ap == 0
-        && device.script_file.as_deref()
-            == Some("scripts/STMicroelectronics/STM32F405OE/Cortex-M4.hpscript")
-        && matches!(device.script, Some(Ok(_))))
-        || flash_only_builtin_script(device)
+    reviewed_stm32_script(device) || flash_only_builtin_script(device)
 }
 
 pub(crate) fn catalog_devices_response(

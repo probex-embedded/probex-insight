@@ -12,6 +12,14 @@ The Desktop and WebUI **Cortex-M / DFP…** picker uses the same Rust catalog. T
 
 See the [229-pack review](dfp-229-review.md) and [algorithm notices](../public/dfp-flash-NOTICE.txt) for the 1,514 entries added in batches 05–08. ADuCM410.FLM is licensed solely for use with processors manufactured by or for ADI.
 
+## STM32 passive attach
+
+For [#38](https://github.com/probex-embedded/probex-insight/issues/38), select **STM32H750VBTx** for the STM32H750VBT6, choose **SWD** and attach to the running target. This uses AP0 for the Cortex-M7 and skips the shared STM32H742AGIx sequence that writes DBGMCU registers through AP2. Active debug and Flash operations retain the vendor sequences.
+
+The default security view covers 3,602 built-in STM32 device/processor records across 22 series. Of these, 684 have no script and 2,918 use 45 reviewed scripts. The catalog test checks each core, including both APs on dual-core H7 devices. The bundle test pins the script paths and contents. Review changes to vendor checks, debug setup and disconnect hooks before updating the digest.
+
+These checks establish software eligibility. A locked device, a sleeping core or an inaccessible MEM-AP can still prevent observation. Explicit secure and non-secure views and external scripts retain their existing restrictions. For a board check, monitor a running firmware counter independently through attach and disconnect, verify that it keeps advancing without a reset, and confirm that the debugger reports a running core.
+
 ## Board selector
 
 The picker includes 543 distinct Cortex-M board names. Counting processor and part variants gives 560 Cortex-M choices plus 12 HPMicro choices. The following counts use bundled catalog records and selectable board variants. A Flash breakpoint still requires runtime checks.

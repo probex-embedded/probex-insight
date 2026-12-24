@@ -568,13 +568,14 @@ test('passive attach requires a reviewed built-in script and the default securit
 });
 
 test('SWD attach selects the requested DP and waits for both power acknowledgements', async () => {
-  for (const target of [undefined, 0x12345677, 'STM32F407VE'] as const) {
+  for (const target of [undefined, 0x12345677, 'STM32F407VE', 'STM32H750VBTx'] as const) {
     const f407 = target === 'STM32F407VE';
-    const { client, sent, reply, target: profile } = f407
+    const { client, sent, reply, target: profile } = typeof target === 'string'
       ? mockCortexSession(Link.ArmSwd, undefined, true, 'webusb', target)
       : mockCortexSession(Link.ArmSwd, target);
-    if (f407) Object.assign(profile.device, {
-      vendor: 'STMicroelectronics', family: 'STM32F407', core: 'Cortex-M4', processor: null, hasScript: true, canSkipScriptOnPassiveAttach: true,
+    if (typeof target === 'string') Object.assign(profile.device, {
+      vendor: 'STMicroelectronics', family: f407 ? 'STM32F407' : 'STM32H750',
+      core: f407 ? 'Cortex-M4' : 'Cortex-M7', processor: null, hasScript: true, canSkipScriptOnPassiveAttach: true,
     });
     client.setDetached();
     const attached = client.attachTransport(Link.ArmSwd, 1_000_000, 'passive');
