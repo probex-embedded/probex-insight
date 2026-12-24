@@ -58,6 +58,8 @@ class TelemetryBus {
     return this.executingStep || this.controlPending > 0;
   }
 
+  liveWritePending = false;
+  liveWriteRevision = 0;
   liveSequence = 0;
   lastLivePublish = 0;
   streamLayout = scopeLayout([]);

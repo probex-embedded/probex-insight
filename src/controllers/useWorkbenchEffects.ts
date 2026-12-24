@@ -139,13 +139,14 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
     let active = true;
     let busy = false;
     const timer = window.setInterval(() => {
-      if (busy || !useDebugStore.getState().snapshot.watchVariables.length || telemetryBus.backgroundPaused || client.getSession()?.streaming || !client.isConnected()) return;
+      if (busy || telemetryBus.liveWritePending || !useDebugStore.getState().snapshot.watchVariables.length || telemetryBus.backgroundPaused || client.getSession()?.streaming || !client.isConnected()) return;
       busy = true;
       void (async () => {
         try {
           const epoch = telemetryBus.controlEpoch;
           const hart = client.getActiveCoreIndex();
-          const current = () => active && hart === client.getActiveCoreIndex() && epoch === telemetryBus.controlEpoch && !telemetryBus.backgroundPaused &&
+          const revision = telemetryBus.liveWriteRevision;
+          const current = () => active && revision === telemetryBus.liveWriteRevision && hart === client.getActiveCoreIndex() && epoch === telemetryBus.controlEpoch && !telemetryBus.backgroundPaused &&
             useDebugStore.getState().liveRunningWatch && !client.getSession()?.streaming &&
             client === telemetryBus.probexClient && useDebugStore.getState().status === 'running' &&
             !useSessionStore.getState().isFlashing;

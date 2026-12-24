@@ -2638,3 +2638,37 @@ test('WCH SDI and RVSWD check DMI before halt, then require core identity on the
     } finally {await client.close();}
   }
 });
+
+test('running Watch uses one exact SBA write at the selected hart alias and never retries', async () => {
+  const transport = new ProbeXVirtualTransport(() => new McuSimulator(buildRiscvRv32gcbDemoElf()));
+  const client = new ProbeXSessionClient(transport, { ...callbacks, targetChipId: () => 'hpm6450' });
+  await client.connectAndDiscover();
+  const request = client.request;
+  try {
+    await client.attachTransport(ProbeXDebugTransportKind.RiscvJtag, 20_000_000);
+    const active = client.getSession()!.activeTransport!;
+    const sent: Uint8Array[] = [];
+    let receipt = bytes('0000 0100 0000');
+    client.request = async (tunnelId, opcode, payload) => {
+      assert.equal(tunnelId, ProbeXTunnel.RiscvDebug);
+      assert.equal(opcode, 0x28);
+      sent.push(payload!);
+      return { tunnelId, opcode, tag: 1, flags: ProbeXFlags.RESP, aux: 0, payload: receipt };
+    };
+    Object.assign(active.rv!, { sba: true, exact: true });
+    await client.writeLiveScalar(0x80002, bytes('1234'));
+    assert.deepEqual(sent[0], bytes('82 0100 0200040100000000 00 1234'));
+    receipt = bytes('0000 0000 0000');
+    await assert.rejects(client.writeLiveScalar(0x80000, bytes('ff')), /Exact SBA/);
+    Object.assign(active.rv!, { exact: false });
+    await assert.rejects(client.writeLiveScalar(0x80000, bytes('ff')), /width/);
+    await assert.rejects(client.writeLiveScalar(0x80001, bytes('12345678')), /Invalid/);
+    await assert.rejects(client.writeLiveScalar(0xf4001800, bytes('12345678')), /Invalid/);
+    assert.equal(sent.length, 2);
+    await client.writeLiveScalar(0x80004, bytes('12345678'));
+    assert.deepEqual(sent[2], bytes('04 0100 0400040100000000 00 12345678'));
+  } finally {
+    client.request = request;
+    await client.close();
+  }
+});
