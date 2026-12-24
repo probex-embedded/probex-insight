@@ -124,8 +124,20 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     }
   }
   assert.ok(matchedSequences.size > 0);
-  const f407 = catalog.find(d => d.name === 'STM32F407VE')!;
-  assert.ok(f407.hasScript && f407.canSkipScriptOnPassiveAttach);
+  const stm32 = catalog.filter(d => d.vendor === 'STMicroelectronics' && d.name.startsWith('STM32'));
+  assert.equal(stm32.length, 3602);
+  assert.equal(new Set(stm32.map(d => d.name.slice(0, 7))).size, 22);
+  assert.equal(stm32.filter(d => d.hasScript).length, 2918);
+  for (const device of stm32) {
+    assert.ok(device.banks.some(b => b.securityStates?.includes('disabled')), device.name);
+    for (const profile of [device, ...device.debugCores ?? []]) {
+      assert.equal(profile.canSkipScriptOnPassiveAttach, profile.hasScript,
+        [device.name, profile.core, profile.ap].join(' '));
+    }
+  }
+  for (const name of ['STM32H750VBTx', 'STM32F407VE']) {
+    assert.ok(stm32.find(d => d.name === name)?.hasScript, name);
+  }
   for (const [vendor, part, core, processor, ap, skippable] of [
     ['NXP', 'LPC55S69', 'Cortex-M33', 'cm33_core0', 0, false],
     ['NXP', 'LPC55S69', 'Cortex-M33', 'cm33_core1', 1, false],

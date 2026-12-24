@@ -37,6 +37,7 @@ class BuiltinScriptTests(unittest.TestCase):
         with ZipFile(BUNDLE) as archive:
             bindings = Counter()
             scripts = set()
+            stm32 = set()
             for entry in json.loads(archive.read("devices.json")):
                 path = entry["script"]
                 if not path:
@@ -47,10 +48,15 @@ class BuiltinScriptTests(unittest.TestCase):
                 if path not in scripts:
                     self.assertTrue(archive.read(path).decode("utf-8").strip(), path)
                     scripts.add(path)
-                if key[:2] == ("STMicroelectronics", "STM32F407"):
-                    # Re-review passive attach if the bundled startup sequence changes.
-                    self.assertEqual(hashlib.sha256(archive.read(path)).hexdigest(),
-                                     "ccf2cdc58ee1cb0015970f5a871c21c038eaa6499c1d734cbb77cfe12d085d88")
+                if key[0] == "STMicroelectronics" and key[2].startswith("STM32"):
+                    stm32.add(path)
+            # Re-review passive attach if any bundled STM32 sequence changes.
+            digest = hashlib.sha256()
+            for path in sorted(stm32):
+                digest.update(path.encode() + b"\0" + hashlib.sha256(archive.read(path)).digest())
+            self.assertEqual(len(stm32), 45)
+            self.assertEqual(digest.hexdigest(),
+                             "90a1040c7c6e1f510bab801cdee7de5807453bcc7ad4843a81f5be0bac6fae77")
             self.assertEqual(bindings, expected)
 
 
