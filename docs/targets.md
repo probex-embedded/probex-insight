@@ -41,7 +41,7 @@ ProbeX Insight 在桌面端与浏览器 WebUSB 中内置了统一的 Rust `probe
 
 ### 1.2 内置 Cortex-M 烧录流程
 
-4 MiB Pico 2 可直接搜索 `Pico2-RP2350`，选择 SWD、AP0 和 Secure。先暂停核 1，再暂停核 0，确保 DMA 空闲，保留 0x20070000 起的 8 KiB RAM。内置算法通过 Boot ROM 擦写 Flash，无需导入 DFP。
+4 MiB Pico 2 可直接搜索 `Pico2-RP2350`，选择 SWD、AP0 和 Secure。烧录和改写 Flash 软件断点时自动暂停核 1，结束后恢复原运行状态。设置断点时将核 0 暂停在 Secure 特权线程模式，关闭跟踪，避免核 1 执行断点所在指令。确保 DMA 空闲，保留 0x20070000 起的 8 KiB RAM。内置算法通过 Boot ROM 擦写 Flash，无需导入 DFP。
 
 在 WebUI 或 Desktop 的目标选择器中打开 **Cortex-M / DFP…**，可直接选择内置器件或开发板（多核器件按处理器分别计数），无需另行提供 DFP：
 

@@ -168,7 +168,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     if (device.banks.some(b => b.debugPatch)) continue;
     const flashBank = device.banks.find(b => b.flashloader && 'Ok' in b.flashloader);
     if (!flashBank) continue;
-    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', { flashBank });
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, device, device === pico ? 'secure' : 'disabled', { flashBank });
     const p = cortexPointProfile(id);
     assert.ok(p?.generic, device.name);
     assert.equal(p.generic.ap, device.ap);
@@ -176,7 +176,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     assert.ok(!inCortexCode(p, p.generic.base + p.generic.size));
     downloads++;
   }
-  assert.equal(downloads, 6049);
+  assert.equal(downloads, 6050);
   const single = catalog.filter(d => d.banks.some(b => b.flashloader && 'Err' in b.flashloader && b.flashloader.Err.includes('Single erase sector')));
   assert.equal(single.length, 16);
   for (const device of single) {
