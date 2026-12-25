@@ -178,7 +178,7 @@ pub extern "C" fn thumb_access() -> usize {
 struct ThumbStepInput {
     #[serde(flatten)]
     stop: thumb_step::Stop,
-    pico2: Option<thumb_step::Pico2View>,
+    flash: Option<thumb_step::FlashView>,
     #[serde(default)]
     memory: Option<Vec<(u32, u32)>>,
 }
@@ -189,8 +189,8 @@ pub extern "C" fn thumb_step() -> usize {
         let Ok(input) = serde_json::from_slice::<ThumbStepInput>(&s.input) else {
             return 0;
         };
-        if let Some(view) = input.pico2 {
-            let Some(plan) = input.stop.plan_pico2(view) else {
+        if let Some(view) = input.flash {
+            let Some(plan) = input.stop.plan_flash(&view) else {
                 return 0;
             };
             s.output = serde_json::to_vec(&plan).unwrap_or_default();

@@ -11,6 +11,9 @@ export interface CortexBoard {
 }
 
 export interface GenericFlashloader {
+  secure?: boolean;
+  scratch?: number | null;
+  ram?: [number, number][];
   ap: number;
   erased: number;
   part: number;

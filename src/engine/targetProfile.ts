@@ -315,7 +315,7 @@ export function cortexPointProfile(chip: string): CortexPointProfile | undefined
   if (
     !target ||
     target.packId !== BUILTIN_CORTEX ||
-    target.securityState !== (target.device.name === 'Pico2-RP2350' ? 'secure' : 'disabled') ||
+    target.securityState !== (target.flashBank?.flashloader && 'Ok' in target.flashBank.flashloader && target.flashBank.flashloader.Ok.secure ? 'secure' : 'disabled') ||
     !target.flashBank
   )
     return;

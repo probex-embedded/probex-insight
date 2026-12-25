@@ -172,8 +172,8 @@ async function displace(c: Client, run: Run, current: () => boolean) {
   if (pc === undefined || !run.matches(useDebugStore.getState().breakpoints,
     useSessionStore.getState().xpiFlashOverrides[c.targetId] ?? {})) return;
   try {
-    const next = run instanceof CortexFlashRun && cortexPointProfile(c.targetId)?.device === 'Pico2-RP2350'
-      ? await run.stepPico(pc, current, task => program(c, task))
+    const next = run instanceof CortexFlashRun && cortexPointProfile(c.targetId)?.generic
+      ? await run.stepFlash(pc, current, task => program(c, task))
       : await run.displace(pc, current);
     if (next !== undefined) stopped.delete(c);
     return next;
