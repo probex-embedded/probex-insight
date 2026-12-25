@@ -283,7 +283,7 @@ export function resumeFlashRun(c: Client, current: () => boolean) {
     try {
       if (run instanceof CortexFlashRun) {
         await run.allocate(points, addresses => current() && window.confirm(
-          `Hardware breakpoints are full. Allow Flash erase and reprogramming for ${addresses.length} automatic breakpoint(s)? Automatic points may swap hardware slots within these sectors.\n${addresses.map(a => '0x' + a.toString(16)).join(', ')}`
+          `Hardware breakpoints are full. Allow Flash erase and reprogramming in the sectors containing these addresses? Automatic breakpoints may move between these sectors.\n${addresses.map(a => '0x' + a.toString(16)).join(', ')}`
         ));
       } else await run.allocate(points);
       if (run.software.size) await program(c, () => run.arm());
