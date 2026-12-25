@@ -535,26 +535,39 @@ export class CortexFlashRun {
       const context = !(j.identity[4]! & 0x8000) && (!g.secure || !((await this.word(0xe002ed94)) & 1))
         ? await this.c.thumbDataContext(!!g.secure, v81 || core.pfr1 === 0x200 || core.pfr1 === 0x210, stack)
         : undefined;
-      let fp;
-      if (((instruction >= 0xec00 && instruction < 0xef00) || (instruction & 0xff00) === 0xfe00) && wide !== undefined &&
-          ((wide & 0xe00) === 0xa00 || (v81 && (instruction & 0xff20) === 0xed00 && (wide & 0xf00) === 0x900))) {
+      const vector = v81 && wide !== undefined && ((instruction >>> 8) === 0xef || (instruction >>> 8) === 0xff ||
+        ((instruction & 0xffc0) === 0xf000 && wide === 0xe801) ||
+        ((instruction & 0xff81) === 0xfe01 && (wide & 0xf00) === 0xf00) ||
+        ((instruction & 0xff60) === 0xed00 && (wide & 0x1e00) === 0x1e00));
+      const loopEnd = v81 && (instruction === 0xf00f || instruction === 0xf02f) &&
+        wide !== undefined && (wide & 0xf001) === 0xc001;
+      const cpacr = vector || loopEnd ? await this.word(0xe000ed88) : undefined;
+      const mvfr1 = v81 && context ? await this.word(0xe000ef44) : undefined;
+      let fp, vpr;
+      const floatingInstruction = ((instruction >= 0xec00 && instruction < 0xef00) || (instruction & 0xff00) === 0xfe00) && wide !== undefined &&
+          ((wide & 0xe00) === 0xa00 || (v81 && (instruction & 0xff20) === 0xed00 && (wide & 0xf00) === 0x900));
+      if (vector || floatingInstruction || (loopEnd && ((cpacr ?? 0) & 0xf00000))) {
         const active = g.secure ? 0x0c000000 : 0x04000000;
         if (!['Cortex-M4', 'Cortex-M7', 'Cortex-M33', 'Cortex-M35P'].includes(g.core) && !v81) return;
         if (!context?.simulate_memory || (context.special & active) !== active ||
             ((await this.word(0xe000ed88)) & 0xf00000) !== 0xf00000 || ((await this.word(0xe000ef34)) & 1)) return;
         const mvfr0 = await this.word(0xe000ef40);
         if ((mvfr0 & 255) !== 0x21) return;
+        if (vector) {
+          if (!mvfr1 || ![1, 2].includes((mvfr1 >>> 8) & 15)) return;
+          vpr = await this.c.thumbVectorPredicate();
+        }
         const [fpscr, ...singles] = await this.c.thumbFpRegisters();
         fp = { mvfr0, fpscr, singles };
       }
       input.flash = {
-        fp,
+        fp, cpacr, vpr,
         ...context,
         exact_store: typeof this.c.thumbStore === 'function',
         auth: baseline || (v81 && g.secure) ? await this.word(0xe000efb8) : undefined,
         isar3: (instruction >= 0xfa00 && instruction <= 0xfbff) || (instruction >= 0xeac0 && instruction <= 0xeacf) || (instruction >= 0xf300 && instruction <= 0xf3af)
           ? await this.word(0xe000ed6c) : undefined,
-        scalar: v81 && context ? [await this.word(0xe000ef44), context.special] : undefined,
+        scalar: v81 && context ? [mvfr1, context.special] : undefined,
         live, secure: !!g.secure, ram: g.ram ?? [], scratch: g.scratch,
         code: [start, g.base + g.size - start],
         guards: ((await this.word(0xe000ed94)) & 1) | ((await this.word(0xe000edfc)) & (1 << 24)),
@@ -627,6 +640,12 @@ export class CortexFlashRun {
           throw Error('Unconfirmed floating-point register write');
       }
       for (const [i, value] of regWrites) {
+        if (i === 36) {
+          this.guard();
+          await this.c.writeCoreRegister('VPR', value);
+          if (await this.c.thumbVectorPredicate() !== value) throw Error('Unconfirmed vector predicate write');
+          continue;
+        }
         if (i === 33 || (i >= 64 && i < 96)) continue;
         if (i > 16) throw Error('Invalid core register write');
         this.guard();
