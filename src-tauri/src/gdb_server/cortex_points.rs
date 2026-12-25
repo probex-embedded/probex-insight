@@ -190,7 +190,8 @@ async fn debug_patch(
     usb: &impl Target,
     request: crate::cortex_patch::Request,
 ) -> Result<(), String> {
-    use crate::cortex_bridge::{AsyncBridge, CortexWireBridge};
+    use crate::cortex_async::AsyncBridge;
+    use crate::cortex_bridge::CortexWireBridge;
     use probex_cortex::programmer::Arm;
     let cfg = usb
         .arm_config()

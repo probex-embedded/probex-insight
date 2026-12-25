@@ -546,7 +546,8 @@ impl ProbeXUsbState {
         lease: &std::sync::Arc<()>,
         arm: crate::gdb_server::ArmGdb,
     ) -> Result<Option<probex_core::ArmCoreStatus>, String> {
-        use crate::cortex_bridge::{AsyncBridge, CortexWireBridge, ExchangeReply};
+        use crate::cortex_async::AsyncBridge;
+        use crate::cortex_bridge::{CortexWireBridge, ExchangeReply};
         use crate::debug_engine::Target;
         let mut guard = self.active.lock().await;
         self.order()?.verify(session)?;

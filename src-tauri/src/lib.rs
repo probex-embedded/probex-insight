@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 mod arm_context;
+mod cortex_async;
 mod cortex_bridge;
 mod cortex_core;
 mod cortex_engine;
