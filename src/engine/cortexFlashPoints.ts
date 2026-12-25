@@ -539,10 +539,12 @@ export class CortexFlashRun {
         ((instruction & 0xffc0) === 0xf000 && (wide === 0xe801 || wide === 0xe001 ||
           ((wide & 0xf001) === 0xc001 && ![0xf00f, 0xf02f].includes(instruction)))) ||
         ((instruction & 0xffc0) === 0xfc80 && (wide & 0x1e1e) === 0x1e00) ||
-        ((instruction & 0xfe71) === 0xfc30 && (wide & 0x1ff1) === 0x840) ||
+        (((instruction & 0xfe61) === 0xfc20 || (instruction & 0xfee1) === 0xfc80) && (wide & 0x1ff1) === 0x840) ||
         ((instruction & 0xffb1) === 0xeea0 && [0xb10, 0xb30].includes(wide & 0xfff)) ||
         ((instruction & 0xef00) === 0xee00 && (wide & 0xe00) === 0xe00) ||
         ((instruction & 0xff81) === 0xfe01 && (wide & 0xf00) === 0xf00) ||
+        ((instruction & 0xffe0) === 0xeee0 && [2, 12, 13, 14, 15].includes(instruction & 15) && (wide & 0xfff) === 0xa10) ||
+        ((instruction & 0xefb1) === 0xee31 && (wide & 0xf10) === 0xf00) ||
         ((instruction & 0xff00) === 0xee00 && (wide & 0xf9f) === 0xb10 &&
           (!(instruction & 128) || !!(instruction & 16))) ||
         ((instruction & 0xfe00) === 0xec00 && !!(instruction & 0x120) && (wide & 0x1f80) === 0xf80) ||
