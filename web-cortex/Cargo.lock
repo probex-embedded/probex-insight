@@ -228,6 +228,7 @@ dependencies = [
  "probex-core",
  "probex-proto",
  "probex-script",
+ "probex-step",
  "probex-targets",
  "roxmltree",
  "serde",
@@ -262,6 +263,13 @@ name = "probex-script"
 version = "0.2.1"
 dependencies = [
  "probex-clock",
+]
+
+[[package]]
+name = "probex-step"
+version = "0.2.1"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

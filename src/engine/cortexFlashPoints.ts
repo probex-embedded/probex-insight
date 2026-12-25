@@ -324,6 +324,10 @@ export class CortexFlashRun {
     if (!journal || this.guard().device !== 'Pico2-RP2350') return;
     const stop = await this.c.pollTargetHalted();
     if (!stop.halted || stop.pc !== pc || !current()) throw Error('Stale Pico 2 breakpoint stop');
+    if (stop.dfsr === 2) {
+      const next = await this.displace(pc, current);
+      if (next !== undefined) return next;
+    }
     await program(() => this.restore());
     if (!current()) throw Error('Pico 2 step cancelled');
     try {
@@ -347,6 +351,8 @@ export class CortexFlashRun {
     const page = j.original[this.baseOf(pc)]!;
     const off = pc - this.baseOf(pc);
     const instruction = page[off]! | (page[off + 1]! << 8);
+    const pico = this.guard().device === 'Pico2-RP2350';
+    if (pico && localStorage.getItem(this.key) !== await backup(j)) throw Error('Pico 2 backup changed');
     const r = await this.c.readCoreRegisters();
     const regs = [...Array.from({ length: 13 }, (_, i) => r['R' + i]!), r.SP!, r.LR!, r.PC!, r.xPSR!];
     const wide = instruction >= 0xe800 ? page[off + 2]! | (page[off + 3]! << 8) : undefined;
@@ -357,7 +363,7 @@ export class CortexFlashRun {
       reg_writes?: [number, number][];
       mem_writes?: MemWrite[];
     };
-    const readAddrs = thumbMemoryReadAddresses(pc, instruction, regs[13]!);
+    const readAddrs = pico ? null : thumbMemoryReadAddresses(pc, instruction, regs[13]!);
     let memory: [number, number][] | undefined;
     if (readAddrs !== null) {
       memory = [];
@@ -388,6 +394,18 @@ export class CortexFlashRun {
       dfsr: await this.word(0xe000ed30),
       ...(memory !== undefined ? { memory } : {}),
     };
+    if (pico) {
+      const half = async (address: number) => (await this.word(address & ~3) >>> ((address & 2) * 8)) & 0xffff;
+      const live = await half(pc);
+      if (live !== 0xbe00 || (wide !== undefined && await half(pc + 2) !== wide))
+        throw Error('Pico 2 Flash instruction changed');
+      const core = input.core as { cpuid: number; pfr1?: number };
+      if (core.cpuid !== j.identity[2] || input.ccr !== j.identity[3] || await this.word(0xe000ed0c) !== j.identity[4])
+        throw Error('Pico 2 target changed');
+      core.pfr1 = await this.word(0xe000ed44);
+      input.pico2 = { live, chip: await this.word(0x40000000), core_id: await this.word(0xd0000000),
+        dscsr: await this.word(0xe000ee08) };
+    }
     const invoke = desktopPlanner();
     const plan = invoke
       ? await invoke<Step | null>('plan_thumb_step', { input })
@@ -412,6 +430,12 @@ export class CortexFlashRun {
         await this.c.writeCoreRegister(name, value);
       }
       await this.write(0xe000ed30, 2);
+      if (pico) {
+        const after = await this.c.readCoreRegisters();
+        const values = [...Array.from({ length: 13 }, (_, i) => after['R' + i]!), after.SP!, after.LR!, after.PC!, after.xPSR!];
+        if (!same(values, plan.after) || (await this.word(0xe000ed30) & 31) !== 0)
+          throw Error('Pico 2 register readback failed');
+      }
     } catch (cause) {
       throw new FlashCommitUnknown('Unconfirmed Cortex register step. Reconnect before continuing.', {
         cause,
