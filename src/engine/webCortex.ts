@@ -16,6 +16,7 @@ export type WorkerCommand =
 
 export type PatchRequest = { device: string; journal: import('./cortexFlashPoints').Journal; restore: boolean; preflight: boolean };
 export type ScriptRequest =
+  | { action: 'thumbStore'; ap: number; patch: { part: number; address: number; data: number[] }; clockHz: number; jtag: boolean }
   | { action: 'debugPatch'; ap: number; patch: PatchRequest; clockHz: number; jtag: boolean }
   | { action: 'attach'; target: { vendor: string; deviceName: string; core: string; processor: string | null;
       ap: number; clockHz: number; link: string; packId?: string; securityState?: string; bypassIrBits?: number; swdTargetSel?: number;

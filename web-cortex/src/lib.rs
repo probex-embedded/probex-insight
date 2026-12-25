@@ -193,13 +193,23 @@ pub extern "C" fn lifecycle() {
 #[no_mangle]
 pub extern "C" fn patch() {
     #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Operation {
+        Patch(cortex_patch::Request),
+        Store {
+            part: u32,
+            address: u32,
+            data: Vec<u8>,
+        },
+    }
+    #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Input {
         clock_hz: u32,
         jtag: bool,
         #[serde(default)]
         ap: u8,
-        patch: cortex_patch::Request,
+        patch: Operation,
     }
     let result = serde_json::from_slice::<Input>(&INPUT.take())
         .map_err(|e| e.to_string())
@@ -217,7 +227,14 @@ pub extern "C" fn patch() {
                 req.ap,
                 None,
             );
-            cortex_patch::execute(&mut arm, req.patch)
+            match req.patch {
+                Operation::Patch(request) => cortex_patch::execute(&mut arm, request),
+                Operation::Store {
+                    part,
+                    address,
+                    mut data,
+                } => arm.thumb_store(part, address, &mut data),
+            }
         });
     emit(&json!({"complete":true,"value":0,"error":result.err()}));
 }

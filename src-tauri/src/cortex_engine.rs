@@ -790,6 +790,7 @@ pub async fn cortex_debug_arm(
     psoc6: Option<bool>,
     programming: Option<bool>,
     patch: Option<crate::cortex_patch::Request>,
+    part: Option<u32>,
     allow_sram: Option<bool>,
     selector: Option<u8>,
     value: Option<u32>,
@@ -872,7 +873,10 @@ pub async fn cortex_debug_arm(
             && register_ops
                 .as_ref()
                 .is_some_and(|ops| ops.iter().any(|op| matches!(op, ArmCoreRegOp::Write(..)))))
-        || matches!(action.as_str(), "write_register" | "write_memory");
+        || matches!(
+            action.as_str(),
+            "write_register" | "write_memory" | "thumb_store"
+        );
     let (exchange, requests) = exchange_channel();
     let transport_app = app.clone();
     std::thread::Builder::new()
@@ -971,6 +975,11 @@ pub async fn cortex_debug_arm(
                         let mut bytes = vec![0u8; length as usize];
                         arm.debug_memory(address, &mut bytes, true)?;
                         (serde_json::json!(bytes), None)
+                    }
+                    "thumb_store" => {
+                        let mut bytes = data.ok_or("Missing store data")?;
+                        arm.thumb_store(part.ok_or("Missing Flash bank")?, address.ok_or("Missing store address")?, &mut bytes)?;
+                        (serde_json::json!({}), None)
                     }
                     "write_memory" => {
                         let address = address.ok_or("Missing memory address")?;
