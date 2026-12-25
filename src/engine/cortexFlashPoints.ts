@@ -316,32 +316,39 @@ export class CortexFlashRun {
     return (page[off]! | (page[off + 1]! << 8) | (page[off + 2]! << 16) | (page[off + 3]! << 24)) >>> 0;
   }
 
-  // Pico 2 can execute the actual instruction, including Thumb-2 and MMIO.
+  // Cortex-M can execute the actual instruction, including Thumb-2 and MMIO.
   // Leave programming mode before stepping and reuse the saved original bytes.
-  async stepPico(pc: number, current: () => boolean, program: (task: () => Promise<void>) => Promise<void>) {
+  async stepFlash(pc: number, current: () => boolean, program: (task: () => Promise<void>) => Promise<void>) {
     if (!this.parked || this.stepped || !this.software.has(pc)) return;
     const journal = this.journal;
-    if (!journal || this.guard().device !== 'Pico2-RP2350') return;
+    if (!journal || !this.guard().generic) return;
     const stop = await this.c.pollTargetHalted();
-    if (!stop.halted || stop.pc !== pc || !current()) throw Error('Stale Pico 2 breakpoint stop');
+    if (!stop.halted || stop.pc !== pc || !current()) throw Error('Stale Cortex-M breakpoint stop');
     if (stop.dfsr === 2) {
       const next = await this.displace(pc, current);
       if (next !== undefined) return next;
     }
     await program(() => this.restore());
-    if (!current()) throw Error('Pico 2 step cancelled');
+    if (!current()) throw Error('Cortex-M step cancelled');
     try {
       await this.c.step();
       const after = await this.c.pollTargetHalted();
       if (!after.halted || after.pc === undefined || (after.dfsr! & 31) !== 1)
-        throw Error('Interrupted Pico 2 step');
+        throw Error('Interrupted Cortex-M step');
       await program(() => this.transaction(journal, false));
       await this.park(pc);
       this.stepped = true;
       return after.pc;
     } catch (cause) {
-      throw new FlashCommitUnknown('Unconfirmed Pico 2 step or breakpoint reinsert. Inspect target before continuing.', { cause });
+      throw new FlashCommitUnknown('Unconfirmed Cortex-M step or breakpoint reinsert. Inspect target before continuing.', { cause });
     }
+  }
+
+  private async restoreScratch(scratch: number, saved: number) {
+    this.guard();
+    if (!(await this.c.pollTargetHalted()).halted) throw Error('Core not halted for RAM restore');
+    await this.write(scratch, saved);
+    if (await this.word(scratch) !== saved) throw Error('RAM restore failed');
   }
 
   async displace(pc: number, current: () => boolean) {
@@ -351,19 +358,20 @@ export class CortexFlashRun {
     const page = j.original[this.baseOf(pc)]!;
     const off = pc - this.baseOf(pc);
     const instruction = page[off]! | (page[off + 1]! << 8);
-    const pico = this.guard().device === 'Pico2-RP2350';
-    if (pico && localStorage.getItem(this.key) !== await backup(j)) throw Error('Pico 2 backup changed');
+    const g = this.guard().generic;
+    if (g && localStorage.getItem(this.key) !== await backup(j)) throw Error('Cortex-M backup changed');
     const r = await this.c.readCoreRegisters();
     const regs = [...Array.from({ length: 13 }, (_, i) => r['R' + i]!), r.SP!, r.LR!, r.PC!, r.xPSR!];
     const wide = instruction >= 0xe800 ? page[off + 2]! | (page[off + 3]! << 8) : undefined;
     type MemWrite = { address: number; value: number };
     type Step = {
       after: number[];
+      scratch?: number; opcode?: number; next?: number;
       writes?: [number, number][];
       reg_writes?: [number, number][];
       mem_writes?: MemWrite[];
     };
-    const readAddrs = pico ? null : thumbMemoryReadAddresses(pc, instruction, regs[13]!);
+    const readAddrs = g ? null : thumbMemoryReadAddresses(pc, instruction, regs[13]!);
     let memory: [number, number][] | undefined;
     if (readAddrs !== null) {
       memory = [];
@@ -394,17 +402,22 @@ export class CortexFlashRun {
       dfsr: await this.word(0xe000ed30),
       ...(memory !== undefined ? { memory } : {}),
     };
-    if (pico) {
+    if (g) {
       const half = async (address: number) => (await this.word(address & ~3) >>> ((address & 2) * 8)) & 0xffff;
       const live = await half(pc);
       if (live !== 0xbe00 || (wide !== undefined && await half(pc + 2) !== wide))
-        throw Error('Pico 2 Flash instruction changed');
+        throw Error('Cortex-M Flash instruction changed');
       const core = input.core as { cpuid: number; pfr1?: number };
       if (core.cpuid !== j.identity[2] || input.ccr !== j.identity[3] || await this.word(0xe000ed0c) !== j.identity[4])
-        throw Error('Pico 2 target changed');
+        throw Error('Cortex-M target changed');
       core.pfr1 = await this.word(0xe000ed44);
-      input.pico2 = { live, chip: await this.word(0x40000000), core_id: await this.word(0xd0000000),
-        dscsr: await this.word(0xe000ee08) };
+      const start = this.guard().codeStart ?? g.base;
+      input.flash = {
+        live, secure: !!g.secure, ram: g.ram ?? [], scratch: g.scratch,
+        code: [start, g.base + g.size - start],
+        guards: ((await this.word(0xe000ed94)) & 1) | ((await this.word(0xe000edfc)) & (1 << 24)),
+        dscsr: g.secure ? await this.word(0xe000ee08) : 0,
+      };
     }
     const invoke = desktopPlanner();
     const plan = invoke
@@ -420,6 +433,27 @@ export class CortexFlashRun {
           journalPages.some((base) => w.address >= base && w.address < base + this.unit(w.address))) return;
     }
     try {
+      if (plan.scratch !== undefined) {
+        const { scratch, opcode, next } = plan;
+        if (scratch !== g?.scratch || opcode === undefined || next === undefined) throw Error('Invalid RAM step');
+        const saved = await this.word(scratch);
+        try {
+          await this.write(scratch, opcode);
+          if (await this.word(scratch) !== opcode || !current()) throw Error('RAM step verification failed');
+          await this.c.writeCoreRegister('PC', scratch);
+          if ((await this.c.readCoreRegisters()).PC !== scratch) throw Error('RAM PC mismatch');
+          await this.write(0xe000ed30, 2);
+          await this.c.step();
+          const stop = await this.c.pollTargetHalted();
+          if (!stop.halted || stop.dfsr !== 1 || stop.pc !== scratch + (next - pc)) throw Error('Interrupted RAM step');
+          await this.c.writeCoreRegister('PC', next);
+          if ((await this.c.readCoreRegisters()).PC !== next) throw Error('Return PC mismatch');
+        } finally {
+          await this.restoreScratch(scratch, saved);
+        }
+        this.stepped = true;
+        return next;
+      }
       for (const w of memWrites) {
         this.guard();
         await this.write(w.address, w.value);
@@ -430,11 +464,11 @@ export class CortexFlashRun {
         await this.c.writeCoreRegister(name, value);
       }
       await this.write(0xe000ed30, 2);
-      if (pico) {
+      if (g) {
         const after = await this.c.readCoreRegisters();
         const values = [...Array.from({ length: 13 }, (_, i) => after['R' + i]!), after.SP!, after.LR!, after.PC!, after.xPSR!];
         if (!same(values, plan.after) || (await this.word(0xe000ed30) & 31) !== 0)
-          throw Error('Pico 2 register readback failed');
+          throw Error('Cortex-M register readback failed');
       }
     } catch (cause) {
       throw new FlashCommitUnknown('Unconfirmed Cortex register step. Reconnect before continuing.', {
