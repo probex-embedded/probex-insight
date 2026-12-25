@@ -51,10 +51,148 @@ pub(super) fn execute(
     })
 }
 
+pub(super) fn extension(
+    wire: &mut impl CortexWire,
+    clock: u32,
+    ap: u8,
+    base: Option<u64>,
+    action: &str,
+    registers: Option<Vec<probex_core::ArmCoreRegOp>>,
+    point: Option<probex_core::ArmNativeOp>,
+) -> Result<(serde_json::Value, Option<crate::debug_engine::Target>), String> {
+    use crate::debug_engine::Target;
+    use probex_core::{ArmCoreRegOp as Reg, ArmNativeOp as Op};
+    match action {
+        "native_caps" => Ok((
+            serde_json::json!(wire
+                .arm_native_capabilities()
+                .map_err(|e| e.to_string())?
+                .map_or(0, |c| c.actions)),
+            None,
+        )),
+        "register_batch" => {
+            let ops = registers.ok_or("Missing register operations")?;
+            if ops.is_empty()
+                || ops.len() > 16
+                || ops.iter().any(|op| {
+                    let (Reg::Read(sel) | Reg::Write(sel, _)) = *op;
+                    !matches!(sel,0..=0x12|0x14|0x18..=0x1f|0x21..=0x24|0x40..=0x5f)
+                })
+            {
+                return Err("Invalid Cortex-M register batch".into());
+            }
+            let result = match base {
+                Some(base) => wire
+                    .arm_apv2_registers_batch(clock, base, &ops)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("APv2 register batch unavailable")?,
+                None => wire
+                    .arm_core_registers_batch(clock, ap, &ops)
+                    .map_err(|e| e.to_string())?,
+            };
+            Ok((serde_json::json!(result), None))
+        }
+        "native_point" => {
+            let op = point.ok_or("Missing point operation")?;
+            if !matches!(op, Op::Install { .. } | Op::Inventory | Op::Remove { .. }) {
+                return Err("Invalid point operation".into());
+            }
+            let r = match base {
+                Some(base) => wire.arm_apv2_point(clock, base, op),
+                None => wire.arm_native_command(clock, ap, op),
+            }
+            .map_err(|e| e.to_string())?;
+            let target = r.core.map(|c| {
+                if c.halted {
+                    Target::Halted
+                } else {
+                    Target::Running
+                }
+            });
+            Ok((
+                serde_json::json!({"primary":r.status as u8,"cleanup":r.cleanup as u8,"token":r.token,"detail":r.detail,"matches":r.observed_dwt_matches(),"slot":r.point_slot()}),
+                target,
+            ))
+        }
+        _ => Err("Unknown Cortex-M debug extension".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cortex_bridge::ExchangeReply;
+    #[test]
+    fn extended_registers_and_points_share_the_same_full_address() {
+        use probex_core::{ArmCoreRegOp as Reg, ArmNativeOp as Op, ArmPointKind};
+        struct Extended;
+        const BASE: u64 = 0x1_0000_9000;
+        impl ArmExchange for Extended {
+            fn exchange(
+                &mut self,
+                tunnel: u8,
+                opcode: u8,
+                body: &[u8],
+                _: u64,
+            ) -> Result<ExchangeReply, String> {
+                assert_eq!(tunnel, 3);
+                let data = match (opcode, body) {
+                    (14, [0]) => vec![1, 8, 16, 20, 254, 31, 0, 0],
+                    (9, _) => {
+                        assert_eq!(&body[4..8], &[0, 0x82, 0, 0x22]);
+                        assert_eq!(&body[12..14], &[0, 0x24]);
+                        assert_eq!(&body[18..], &BASE.to_le_bytes());
+                        vec![2, 13, 0, 0, 0, 0, 0, 0xab, 0, 0, 0]
+                    }
+                    (14, _) => {
+                        assert_eq!(&body[..2], &[11, 7]);
+                        assert_eq!(&body[16..24], &BASE.to_le_bytes());
+                        assert_eq!(&body[24..], &[4, 0, 32, 0]);
+                        let mut r = vec![0; 32];
+                        r[0] = 7;
+                        r[4] = 1;
+                        r[28..].copy_from_slice(&[4, 2, 8, 0]);
+                        r
+                    }
+                    _ => panic!("unexpected command"),
+                };
+                Ok(ExchangeReply {
+                    status: 0,
+                    body: data,
+                })
+            }
+        }
+        let mut wire = CortexWireBridge::borrowed(Extended).with_native(SharedNative::default());
+        let (batch, _) = extension(
+            &mut wire,
+            1_000_000,
+            0,
+            Some(BASE),
+            "register_batch",
+            Some(vec![Reg::Read(34), Reg::Read(36)]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(batch["items"][0]["status"], "Unavailable");
+        assert_eq!(batch["items"][1]["value"], 171);
+        let op = Op::Install {
+            kind: ArmPointKind::Access,
+            address: 0x20000000,
+            size: 32,
+        };
+        let (point, _) = extension(
+            &mut wire,
+            1_000_000,
+            0,
+            Some(BASE),
+            "native_point",
+            None,
+            Some(op),
+        )
+        .unwrap();
+        assert_eq!(point["slot"], 2);
+        assert_eq!(point["matches"], 8);
+    }
     struct Probe(u32);
     impl ArmExchange for &mut Probe {
         fn exchange(

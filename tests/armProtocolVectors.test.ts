@@ -1060,3 +1060,31 @@ test('target loss renews HELLO on the open probe before reattaching without repl
   await attached;
   assert.equal(client.getSession()?.targetLost, false);
 });
+
+test('native range ownership follows install tokens, never the MATCHED bitmap', async () => {
+  const { client } = mockCortexSession();
+  const requests: unknown[] = [];
+  let conflict = true;
+  Object.assign(client, { desktopCortexDebug: async (action: string, args: { pointOp: unknown }) => {
+    if (action === 'native_caps') return 0x1ffe;
+    assert.equal(action, 'native_point');
+    requests.push(args.pointOp);
+    return { primary: conflict ? 6 : 0, cleanup: 0, token: 17, detail: 0x40000 | (conflict ? 0 : 0x104) };
+  } });
+  await assert.rejects(client.installWatchpoint(0x20000001, 32, 'rw'));
+  await assert.rejects(client.installWatchpoint(0x20000000, 32, 'rw'), /install failed/);
+  await client.removeWatchpoint();
+  assert.equal(requests.length, 1);
+  conflict = false;
+  await client.installWatchpoint(0x20000000, 32, 'rw');
+  await client.removeWatchpoint();
+  assert.deepEqual(requests.slice(1), [
+    { Install: { kind: 'Access', address: 0x20000000, size: 32 } }, { Remove: { point_id: 17 } },
+  ]);
+});
+
+test('legacy probe refuses linked ranges before MMIO', async () => {
+  const { client, sent } = mockCortexSession();
+  await assert.rejects(client.installWatchpoint(0x20000000, 8, 'write'), /firmware/);
+  assert.equal(sent.length, 0);
+});

@@ -350,7 +350,7 @@ export interface Breakpoint {
 export interface Watchpoint {
   id: string;
   address: number;
-  size: 1 | 2 | 4;
+  size: number;
   access: 'write' | 'read' | 'rw';
   enabled: boolean;
   label?: string;
@@ -463,7 +463,7 @@ export interface WorkspaceProfile {
   }>;
   watchpoints: Array<{
     address: number;
-    size: 1 | 2 | 4;
+    size: number;
     access: 'write' | 'read' | 'rw';
     enabled: boolean;
     label?: string;

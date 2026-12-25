@@ -48,7 +48,7 @@ export type PopoutRpcCommand =
   | { op: 'clearFault' }
   | { op: 'editPeripheralRegister'; periphName: string; regName: string; newVal: number }
   | { op: 'refreshPeripheralFromHardware'; periphName: string; regName?: string }
-  | { op: 'addWatchpoint'; addr: number; size: 1 | 2 | 4; access: 'write' | 'read' | 'rw' };
+  | { op: 'addWatchpoint'; addr: number; size: number; access: 'write' | 'read' | 'rw' };
 
 type TraceSummary = Pick<TraceArchive, 'duration' | 'lanes' | 'channel' | 'total' | 'cached' | 'capacity' | 'path' | 'error' | 'lost' | 'gaps'>;
 export type TraceArchiveView = TraceSummary & Pick<TraceArchive, 'range' | 'exportCsv'>;

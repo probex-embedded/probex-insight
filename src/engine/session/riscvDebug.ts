@@ -50,6 +50,10 @@ import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
 import { SessionState } from './sessionState';
 import { ProbeXResponseError, ProbeXTimeout } from './requestQueue';
 
+type NativePointReply = { primary: number; cleanup: number; token: number; detail: number; slot: number | null; matches: number };
+type NativePointOp = 'Inventory' | { Install: { kind: 'Execute' | 'Read' | 'Write' | 'Access'; address: number; size: number } } | { Remove: { point_id: number } };
+type RegisterOp = { Read: number } | { Write: [number, number] };
+
 export class TriggerBankFull extends Error {}
 
 export abstract class RiscvDebug extends SessionState {
@@ -69,6 +73,7 @@ export abstract class RiscvDebug extends SessionState {
     this.fpbOwned.clear();
     this.pendingArmRemovals.clear();
     this.armWatches.clear();
+    this.nativeWatches.clear();
     this.watchTraceEnabled.clear();
   }
 
@@ -86,13 +91,14 @@ export abstract class RiscvDebug extends SessionState {
     this.watchTraceEnabled.delete(ap);
   }
 
+  private readonly nativeWatches = new Map<number, { token: number; desktop: boolean }>();
   private readonly armWatches = new Map<number, {
     address: number; mask: number; fn: number; before: number[]; v8: boolean;
   }>();
 
   // Firmware uses a monotonically increasing transaction token. For INSTALL
   // that token also becomes the point ID, independent of the UI slot.
-  private async webArmCommand(action: 1 | 2 | 3 | 4 | 7 | 8, argument = 0) {
+  private async webArmCommand(action: 1 | 2 | 3 | 4 | 7 | 8, argument = 0, descriptor = 0x00020001) {
     const active = this.session?.activeTransport;
     if (!active) throw Error('No active Cortex-M transport');
     const ap = this.armAp();
@@ -105,7 +111,7 @@ export abstract class RiscvDebug extends SessionState {
       response = await send(buildArmNativeDebugPayload({
         action, ap, clockHz, token, argument,
         option: action >= 2 && action <= 4 ? 20 : 0,
-        extraArg: action === 7 ? 0x00020001 : undefined, // execute, reserved, u16 width
+        extraArg: action === 7 ? descriptor : undefined,
       }));
     } catch (error) {
       if (!token || !(error instanceof ProbeXTimeout)) throw error;
@@ -119,7 +125,7 @@ export abstract class RiscvDebug extends SessionState {
       // Firmware retains the point ID if installation succeeded but resume
       // failed, or rollback left a dirty comparator. Only trust a matching receipt.
       if (action === 7 && error instanceof ArmDebugFailure && error.receipt.token === token &&
-          (error.receipt.detail & 0xff) === 1 && this.armAp() === ap && this.session?.activeTransport === active) {
+          (error.receipt.detail & 0xff) === (descriptor & 0xff) && this.armAp() === ap && this.session?.activeTransport === active) {
         try {
           await this.webArmCommand(8, token);
         } catch (cleanup) {
@@ -166,7 +172,7 @@ export abstract class RiscvDebug extends SessionState {
 
   protected async clearArmWatches() {
     const failures: unknown[] = [];
-    for (const key of this.armWatches.keys()) {
+    for (const key of [...this.armWatches.keys(), ...this.nativeWatches.keys()]) {
       if (key >> 8 === this.armAp()) {
         try { await this.removeWatchpoint(key & 255); } catch (error) { failures.push(error); }
       }
@@ -206,6 +212,33 @@ export abstract class RiscvDebug extends SessionState {
     }>('apv2', { apv2Base: base, apv2Action: operation });
     if (!request) throw Error('APv2 requires a desktop Cortex-M USB session');
     return request;
+  }
+
+  /** The native bridge preserves the complete APv2 address and shares mutation tokens with run control. */
+  async armRegisterBatch(registerOps: RegisterOp[], apv2Base?: number) {
+    const request = this.desktopCortexDebug<{
+      cleanup_status: string | null;
+      items: Array<{ selector: number; write: boolean; status: string | null; value: number }>;
+    }>('register_batch', { registerOps, apv2Base });
+    if (!request) throw Error('Register batches require a desktop Cortex-M USB session');
+    return request;
+  }
+
+  async armNativePoint(pointOp: NativePointOp, apv2Base?: number) {
+    const request = this.desktopCortexDebug<NativePointReply>('native_point', { pointOp, apv2Base });
+    if (!request) throw Error('Native points require a desktop Cortex-M USB session');
+    return request;
+  }
+
+  private async watchCapabilities() {
+    const desktop = this.desktopCortexDebug<number>('native_caps');
+    if (desktop) return { desktop: true, actions: await desktop };
+    const active = this.session?.activeTransport;
+    const flags = active?.kind === ProbeXDebugTransportKind.ArmJtag ? active.jtagFlags : active?.swdFlags;
+    if (!((flags ?? 0) & 0x2000)) return { desktop: false, actions: 0 };
+    const { payload } = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.NATIVE_DEBUG, new Uint8Array([0]));
+    if (payload.length !== 8 || payload[0] !== 1) throw Error('Invalid native Cortex-M capabilities');
+    return { desktop: false, actions: new DataView(payload.buffer, payload.byteOffset).getUint32(4, true) };
   }
 
   protected desktopCortexDebug<T>(action: string, args: Record<string, unknown> = {}): Promise<T> | undefined {
@@ -800,8 +833,14 @@ export abstract class RiscvDebug extends SessionState {
         R0: 0, R1: 1, R2: 2, R3: 3, R4: 4, R5: 5, R6: 6, R7: 7,
         R8: 8, R9: 9, R10: 10, R11: 11, R12: 12, SP: 13, LR: 14,
         PC: 15, xPSR: 16, MSP: 17, PSP: 18, PRIMASK: 0x14,
+        MSP_NS: 0x18, PSP_NS: 0x19, MSP_S: 0x1a, PSP_S: 0x1b,
+        MSPLIM_S: 0x1c, PSPLIM_S: 0x1d, MSPLIM_NS: 0x1e, PSPLIM_NS: 0x1f,
+        FPSCR: 0x21, SPECIAL_S: 0x22, SPECIAL_NS: 0x23, VPR: 0x24,
       };
-      const sel = armSelMap[regName];
+      const lane = /^Q([0-7])\.([0-3])$/i.exec(regName);
+      const single = /^S([0-9]|[12][0-9]|3[01])$/i.exec(regName);
+      const sel = lane ? 0x40 + 4 * Number(lane[1]) + Number(lane[2]) :
+        single ? 0x40 + Number(single[1]) : armSelMap[regName];
       if (sel === undefined) return;
       let writeValue = cleanVal;
       if (sel === 0x14) {
@@ -1585,7 +1624,7 @@ export abstract class RiscvDebug extends SessionState {
    */
   public async installWatchpoint(
     addr: number,
-    size: 1 | 2 | 4,
+    size: number,
     access: 'write' | 'read' | 'rw',
     slot = 0
   ): Promise<void> {
@@ -1595,8 +1634,9 @@ export abstract class RiscvDebug extends SessionState {
       if (!Number.isInteger(slot) || slot < 0 || slot > 3) {
         throw new Error('Cortex-M 硬件观察点槽位必须在 0–3 之间');
       }
-      if (size !== 1 && size !== 2 && size !== 4) {
-        throw new Error('Cortex-M DWT 观察点仅支持 1/2/4 字节');
+      if (!Number.isInteger(addr) || addr < 0 || addr > 0xffffffff ||
+          !Number.isInteger(size) || size < 1 || size > 32768 || (size & (size - 1))) {
+        throw Error('Invalid Cortex-M DWT address or range');
       }
       if ((addr & (size - 1)) !== 0) {
         throw new Error('Cortex-M DWT 观察点地址必须按访问宽度对齐');
@@ -1611,7 +1651,28 @@ export abstract class RiscvDebug extends SessionState {
         );
       }
       const key = (this.armAp() << 8) | slot;
-      if (this.armWatches.has(key)) await this.removeWatchpoint(slot);
+      const check = this.pinArmTarget();
+      const { desktop, actions } = await this.watchCapabilities();
+      check();
+      // Only extension firmware understands linked Armv8-M ranges and reports MATCHED separately.
+      const native = (actions & 0x1180) === 0x1180;
+      if (!native && size > 4) throw Error('DWT ranges require updated probe firmware');
+      if (this.armWatches.has(key) || this.nativeWatches.has(key)) await this.removeWatchpoint(slot);
+      check();
+      if (native) {
+        const kind = access === 'read' ? 2 : access === 'write' ? 3 : 4;
+        const receipt = desktop
+          ? await this.armNativePoint({ Install: { kind: access === 'read' ? 'Read' : access === 'write' ? 'Write' : 'Access', address: addr, size } })
+          : await this.webArmCommand(7, addr, (size << 16) | kind);
+        const owned = receipt.token !== 0 && (receipt.detail & 255) === kind;
+        if (owned) this.nativeWatches.set(key, { token: receipt.token, desktop });
+        check();
+        if (!owned || receipt.primary || receipt.cleanup) {
+          if (owned) await this.removeWatchpoint(slot);
+          throw Error(`DWT install failed (${receipt.primary}/${receipt.cleanup})`);
+        }
+        return;
+      }
       try {
         const demcr = await this.armWord(0xe000edfc);
         if (!(demcr & (1 << 24))) {
@@ -1652,6 +1713,7 @@ export abstract class RiscvDebug extends SessionState {
 
     // Breakpoints and watchpoints use the same physical trigger bank.
     const kind = access === 'read' ? 1 : access === 'write' ? 2 : 3;
+    if (size !== 1 && size !== 2 && size !== 4) throw Error('Invalid RV32 trigger size');
     await this.installRvTrigger('wp:' + slot, addr, kind, size);
   }
 
@@ -1661,6 +1723,15 @@ export abstract class RiscvDebug extends SessionState {
     if (active.arch === 'ARM_CORTEX_M') {
       if (!Number.isInteger(slot) || slot < 0 || slot > 3) return;
       const key = (this.armAp() << 8) | slot;
+      const native = this.nativeWatches.get(key);
+      if (native) {
+        const r = native.desktop ? await this.armNativePoint({ Remove: { point_id: native.token } })
+          : await this.webArmCommand(8, native.token);
+        if (r.cleanup || (r.primary && !(r.primary === ProbeXStatus.UNAVAILABLE && !(r.detail & 255))))
+          throw Error(`DWT removal failed (${r.primary}/${r.cleanup})`);
+        this.nativeWatches.delete(key);
+        return;
+      }
       const point = this.armWatches.get(key);
       if (!point) return;
       const base = 0xe0001020 + slot * 16;

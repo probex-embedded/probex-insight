@@ -264,6 +264,37 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
             .map_err(|_| protocol("ARM session unavailable"))?;
         state.command(clock, ap, op, |frame| self.native_exchange(frame))
     }
+    fn arm_apv2_point(
+        &mut self,
+        clock: u32,
+        base: u64,
+        op: probex_core::ArmNativeOp,
+    ) -> Result<probex_core::ArmNativeReceipt, ProberError> {
+        let state = self
+            .native
+            .clone()
+            .ok_or_else(|| protocol("Missing ARM session"))?;
+        let mut state = state
+            .lock()
+            .map_err(|_| protocol("ARM session unavailable"))?;
+        state.apv2_point(clock, base, op, |frame| self.native_exchange(frame))
+    }
+
+    fn arm_apv2_registers_batch(
+        &mut self,
+        clock: u32,
+        base: u64,
+        ops: &[ArmCoreRegOp],
+    ) -> Result<Option<ArmCoreRegBatchResult>, ProberError> {
+        let Some(state) = self.native.clone() else {
+            return Ok(None);
+        };
+        let mut state = state
+            .lock()
+            .map_err(|_| protocol("ARM session unavailable"))?;
+        state.try_apv2_registers(clock, base, ops, 4092, |frame| self.native_exchange(frame))
+    }
+
     fn arm_step_registers(
         &mut self,
         clock: u32,

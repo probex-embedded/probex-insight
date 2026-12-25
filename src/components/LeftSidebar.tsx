@@ -81,7 +81,7 @@ interface LeftSidebarProps {
   onResetBreakpointHits?: () => void;
   onDeleteBreakpoint: (id: string) => void;
   onAddBreakpointByAddress: (addr: number) => void;
-  onAddWatchpoint: (addr: number, size: 1 | 2 | 4, access: 'write' | 'read' | 'rw') => void;
+  onAddWatchpoint: (addr: number, size: number, access: 'write' | 'read' | 'rw') => void;
   onToggleWatchpoint: (id: string) => void;
   onDeleteWatchpoint: (id: string) => void;
 }
@@ -310,7 +310,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [hitCondDraft, setHitCondDraft] = useState('');
   const [logMsgDraft, setLogMsgDraft] = useState('');
   const [wpAddrInput, setWpAddrInput] = useState('');
-  const [wpSize, setWpSize] = useState<1 | 2 | 4>(4);
+  const [wpSize, setWpSize] = useState(4);
   const [wpAccess, setWpAccess] = useState<'write' | 'read' | 'rw'>('write');
   const folderInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1182,12 +1182,14 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 <select
                   aria-label={tr("Watchpoint 宽度")}
                   value={wpSize}
-                  onChange={(e) => setWpSize(Number(e.target.value) as 1 | 2 | 4)}
+                  onChange={(e) => setWpSize(Number(e.target.value))}
                   className="flex-1 h-5 px-1 bg-oz-canvas text-oz-secondary border border-oz-border rounded"
                 >
                   <option value={1}>1B (Byte)</option>
                   <option value={2}>2B (Half)</option>
                   <option value={4}>4B (Word)</option>
+                  {architecture === 'ARM_CORTEX_M' && Array.from({ length: 13 }, (_, i) => 8 << i).map(bytes =>
+                    <option key={bytes} value={bytes}>{bytes} B</option>)}
                 </select>
                 <select
                   aria-label={tr("Watchpoint 触发方式")}
