@@ -2711,6 +2711,7 @@ dependencies = [
 name = "probex-step"
 version = "0.2.1"
 dependencies = [
+ "rustc_apfloat",
  "rv32-breakpoint-step",
  "serde",
 ]
@@ -2944,6 +2945,16 @@ name = "rustc-hash"
 version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+
+[[package]]
+name = "rustc_apfloat"
+version = "0.2.3+llvm-462a31f5a5ab"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "486c2179b4796f65bfe2ee33679acf0927ac83ecf583ad6c91c3b4570911b9ad"
+dependencies = [
+ "bitflags 2.13.2",
+ "smallvec",
+]
 
 [[package]]
 name = "rustc_version"

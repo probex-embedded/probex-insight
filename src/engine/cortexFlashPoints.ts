@@ -97,35 +97,46 @@ export class CortexFlashRun {
     return this.configuration === config(points);
   }
 
-  async allocate(points: Breakpoint[]) {
+  async allocate(points: Breakpoint[], allowFlash?: (addresses: number[]) => boolean) {
     this.configuration = config(points);
     const seen = new Set<number>();
     const profile = this.guard();
+    const auto: {addr: number; priority: number}[] = [];
     for (const point of points.filter((p) => p.enabled)) {
       for (const addr of [point.address, ...(point.extraAddresses ?? [])]) {
         if (seen.has(addr)) throw Error('Duplicate Cortex breakpoint');
         seen.add(addr);
         if (point.type === 'HW') continue;
         if (!inCortexCode(profile, addr)) throw Error('Outside selected Cortex-M code Flash');
-        if (point.type === 'Auto') {
-          const ctrl = await this.word(0xe0002000);
-          const count = ((ctrl >>> 8) & 112) | ((ctrl >>> 4) & 15);
-          let free = false;
-          for (let i = 0; i < count; i++)
-            if (!((await this.word(0xe0002008 + 4 * i)) & 1)) {
-              free = true;
-              break;
-            }
-          if (free) {
-            const token = 0x70000000 + this.tokens.length;
-            await this.c.installBreakpoint(addr, token);
-            this.tokens.push(token);
-            continue;
-          }
-          if (profile.generic) throw Error('No hardware slots left. Select Software explicitly to use the download Flashloader');
-        }
-        this.software.add(addr);
+        if (point.type === 'Auto') auto.push({ addr, priority: 0 });
+        else this.software.add(addr);
       }
+    }
+    if (!auto.length) return;
+    const ctrl = await this.word(0xe0002000);
+    const count = ((ctrl >>> 8) & 112) | ((ctrl >>> 4) & 15);
+    let free = 0;
+    for (let i = 0; i < count && free < auto.length; i++)
+      if (!((await this.word(0xe0002008 + 4 * i)) & 1)) free++;
+    if (free < auto.length) {
+      for (const p of auto) {
+        const h = (await this.word(p.addr & ~3) >>> ((p.addr & 2) * 8)) & 0xffff;
+        p.priority = Number((h >= 0xb660 && h <= 0xb67f) || (h & 0xff00) === 0xbe00 ||
+          [0xbf20, 0xbf30, 0xbf40, 0xe97f].includes(h) || (h & 0xfe00) === 0xde00 ||
+          (h & 0xff60) === 0xe840 || (h & 0xfc00) === 0xec00 ||
+          (h & 0xff80) === 0xf380 || (h & 0xfff0) === 0xf7f0 || h >= 0xfc00);
+      }
+      auto.sort((a, b) => b.priority - a.priority);
+      // A generic loader may erase a full sector. Ask before installing any points.
+      if (profile.generic && !allowFlash?.(auto.slice(free).map(p => p.addr)))
+        throw Error('No hardware slots left. Select Software explicitly to use the download Flashloader');
+      this.guard();
+    }
+    for (const [i, { addr }] of auto.entries()) {
+      if (i >= free) { this.software.add(addr); continue; }
+      const token = 0x70000000 + this.tokens.length;
+      await this.c.installBreakpoint(addr, token);
+      this.tokens.push(token);
     }
   }
 
@@ -431,7 +442,7 @@ export class CortexFlashRun {
         ? await this.c.thumbDataContext(!!g.secure, core.pfr1 === 0x200 || core.pfr1 === 0x210, stack)
         : undefined;
       let fp;
-      if (instruction >= 0xec00 && instruction < 0xef00 && wide !== undefined && (wide & 0xe00) === 0xa00) {
+      if (((instruction >= 0xec00 && instruction < 0xef00) || (instruction & 0xff00) === 0xfe00) && wide !== undefined && (wide & 0xe00) === 0xa00) {
         const active = g.secure ? 0x0c000000 : 0x04000000;
         if (!['Cortex-M4', 'Cortex-M7', 'Cortex-M33', 'Cortex-M35P'].includes(g.core) && !v81) return;
         if (!context?.simulate_memory || (context.special & active) !== active ||
