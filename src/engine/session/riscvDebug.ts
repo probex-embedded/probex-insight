@@ -261,6 +261,21 @@ export abstract class RiscvDebug extends SessionState {
     });
   }
 
+  async thumbStore(part: number, address: number, bytes: Uint8Array) {
+    const active = this.session?.activeTransport;
+    if (active?.arch !== 'ARM_CORTEX_M') throw Error('Expected Cortex-M target');
+    const data = Array.from(bytes);
+    const native = this.desktopCortexDebug<void>('thumb_store', { part, address, data });
+    if (native) return native;
+    const worker = new WebScript();
+    try {
+      await this.withScriptWire(exchange => worker.run({
+        action: 'thumbStore', ap: this.armAp(), patch: { part, address, data },
+        clockHz: active.clockHz, jtag: active.kind === ProbeXDebugTransportKind.ArmJtag,
+      }, exchange));
+    } finally { worker.close(); }
+  }
+
   async debugPatch(patch: import('../webCortex').PatchRequest) {
     const active = this.session?.activeTransport;
     if (active?.arch !== 'ARM_CORTEX_M') throw Error('Expected Cortex-M target');
@@ -802,6 +817,16 @@ export abstract class RiscvDebug extends SessionState {
       const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.EXECUTE_DAP_BATCH, request);
       return parseArmApSnapshot(reply.payload);
     });
+  }
+
+  /** Read CONTROL and, for a stack update, the currently selected bank limit. */
+  public async thumbDataContext(secure: boolean, v8: boolean, stack: boolean) {
+    const special = await this.armContextRegister(20);
+    const privileged = !(special & (1 << 24));
+    const limit = privileged && stack && v8
+      ? await this.armContextRegister((secure ? 28 : 30) + ((special >>> 25) & 1))
+      : undefined;
+    return { special, simulate_memory: privileged, stack_limit: v8 ? limit : 0 };
   }
 
   private async armContextRegister(selector: number): Promise<number> {

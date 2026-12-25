@@ -366,6 +366,8 @@ export class CortexFlashRun {
     type MemWrite = { address: number; value: number };
     type Step = {
       after: number[];
+      store?: number; width?: number; value?: number;
+      read?: number; count?: number;
       scratch?: number; opcode?: number; next?: number;
       writes?: [number, number][];
       reg_writes?: [number, number][];
@@ -410,20 +412,43 @@ export class CortexFlashRun {
       const core = input.core as { cpuid: number; pfr1?: number };
       if (core.cpuid !== j.identity[2] || input.ccr !== j.identity[3] || await this.word(0xe000ed0c) !== j.identity[4])
         throw Error('Cortex-M target changed');
-      core.pfr1 = await this.word(0xe000ed44);
+      core.pfr1 = g.core === 'Cortex-M23' ? undefined : await this.word(0xe000ed44);
       const start = this.guard().codeStart ?? g.base;
+      const baseline = g.core === 'Cortex-M23';
+      const v81 = ['Cortex-M52', 'Cortex-M55', 'Cortex-M85'].includes(g.core);
+      if (v81 && (off < 34 || page.slice(off - 34, off).some((b, i) => i % 2 === 1 && b >= 0xe8))) return;
+      const stack = (instruction >= 0x4400 && instruction < 0x4700) ||
+        (instruction >= 0xe800 && instruction < 0xfa00) || (instruction & 0xff00) === 0xb000 || (instruction & 0xf600) === 0xb400;
+      const context = !(j.identity[4]! & 0x8000) && (!g.secure || !((await this.word(0xe002ed94)) & 1))
+        ? await this.c.thumbDataContext(!!g.secure, core.pfr1 === 0x200 || core.pfr1 === 0x210, stack)
+        : undefined;
       input.flash = {
+        ...context,
+        exact_store: typeof this.c.thumbStore === 'function',
+        auth: baseline ? await this.word(0xe000efb8) : undefined,
+        isar3: (instruction >= 0xfa80 && instruction <= 0xfadf) || (instruction >= 0xf300 && instruction <= 0xf3af)
+          ? await this.word(0xe000ed6c) : undefined,
+        scalar: v81 && context ? [await this.word(0xe000ef44), context.special] : undefined,
         live, secure: !!g.secure, ram: g.ram ?? [], scratch: g.scratch,
         code: [start, g.base + g.size - start],
         guards: ((await this.word(0xe000ed94)) & 1) | ((await this.word(0xe000edfc)) & (1 << 24)),
-        dscsr: g.secure ? await this.word(0xe000ee08) : 0,
+        dscsr: g.secure || baseline || v81 ? await this.word(0xe000ee08) : 0,
       };
     }
     const invoke = desktopPlanner();
-    const plan = invoke
+    const compute = async () => invoke
       ? await invoke<Step | null>('plan_thumb_step', { input })
       : await webStepPlan<Step>('thumb_step', input);
-    if (!plan) return;
+    let plan = await compute();
+    if (g && plan?.read !== undefined) {
+      const { read, count } = plan;
+      if (!count || count > 16 || !current() || j.addresses.some(a => a >= read && a < read + count * 4)) return;
+      const bytes = await this.read(read, count * 4);
+      const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+      Object.assign(input.flash as object, { words: [read, Array.from({ length: count }, (_, i) => data.getUint32(i * 4, true))] });
+      plan = await compute();
+    }
+    if (!plan || plan.read !== undefined) return;
     const regWrites = plan.reg_writes ?? plan.writes ?? [];
     const memWrites = plan.mem_writes ?? [];
     if (!current()) throw Error('Thumb step cancelled');
@@ -454,9 +479,16 @@ export class CortexFlashRun {
         this.stepped = true;
         return next;
       }
+      if (plan.store !== undefined) {
+        if (!g || (plan.width !== 1 && plan.width !== 2) || plan.value === undefined) throw Error('Invalid Thumb store');
+        this.guard();
+        const bytes = Uint8Array.of(plan.value, plan.value >>> 8).subarray(0, plan.width);
+        await this.c.thumbStore(g.part, plan.store, bytes);
+      }
       for (const w of memWrites) {
         this.guard();
         await this.write(w.address, w.value);
+        if (g && await this.word(w.address) !== w.value) throw Error('Unconfirmed Cortex-M store');
       }
       for (const [i, value] of regWrites) {
         this.guard();
