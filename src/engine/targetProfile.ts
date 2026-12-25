@@ -312,14 +312,12 @@ export function inCortexCode(profile: CortexPointProfile, address: number) {
 }
 export function cortexPointProfile(chip: string): CortexPointProfile | undefined {
   const target = importedCortexTarget(chip);
-  if (
-    !target ||
-    target.packId !== BUILTIN_CORTEX ||
-    target.securityState !== (target.flashBank?.flashloader && 'Ok' in target.flashBank.flashloader && target.flashBank.flashloader.Ok.secure ? 'secure' : 'disabled') ||
-    !target.flashBank
-  )
-    return;
+  if (!target || target.packId !== BUILTIN_CORTEX || !target.flashBank) return;
   const { device, flashBank: bank } = target;
+  // S_SDE can also be set for a bank used with TrustZone disabled.
+  const disabledOnly = bank.securityStates?.length === 1 && bank.securityStates[0] === 'disabled';
+  const secure = bank.flashloader && 'Ok' in bank.flashloader && bank.flashloader.Ok.secure;
+  if (target.securityState !== (secure && !disabledOnly ? 'secure' : 'disabled')) return;
   const patch = bank.debugPatch;
   if ((bank.physicalStart ?? bank.start) !== bank.start) return;
   if (patch) {

@@ -998,9 +998,9 @@ impl ProbeXUsbState {
         Ok(packet[8..].to_vec())
     }
 
-    // A logical Cortex block can span two 4092-byte TCP bodies. Only code
+    // A logical Cortex block can span two 4092-byte frames. Only code
     // and RAM reads can run ahead. Keep writes and MMIO strictly ordered.
-    async fn tcp_arm_block(
+    async fn split_arm_block(
         &self,
         handle: &ActiveUsbHandle,
         opcode: u8,
@@ -1037,15 +1037,16 @@ impl ProbeXUsbState {
             }
             Ok(true)
         };
-        let (a, b) = if read && last < 0x4000_0000 {
-            tokio::join!(biased;send(&first),send(&second))
-        } else {
-            let a = send(&first).await?;
-            if !valid(&a, 1020)? {
-                return Ok(a);
-            }
-            (Ok(a), send(&second).await)
-        };
+        let (a, b) =
+            if read && last < 0x4000_0000 && matches!(handle.bulk, probe_link::Sender::Tcp(_)) {
+                tokio::join!(biased;send(&first),send(&second))
+            } else {
+                let a = send(&first).await?;
+                if !valid(&a, 1020)? {
+                    return Ok(a);
+                }
+                (Ok(a), send(&second).await)
+            };
         let mut a = a?;
         let b = b?;
         if !valid(&a, 1020)? {
@@ -1073,11 +1074,10 @@ impl ProbeXUsbState {
             && aux == 0
             && payload.len() >= 12
             && payload[11] == 0
-            && matches!(handle.bulk, probe_link::Sender::Tcp(_))
             && u16::from_le_bytes([payload[8], payload[9]]) > 1020
         {
             return self
-                .tcp_arm_block(handle, opcode, payload, timeout_ms)
+                .split_arm_block(handle, opcode, payload, timeout_ms)
                 .await;
         }
         let native;
