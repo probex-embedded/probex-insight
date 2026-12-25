@@ -46,7 +46,7 @@ Desktop 和 WebUI 都能调试 HPMicro RV32、Arm Cortex-M 与实验性的 WCH R
 ## 我的板子能做什么？
 
 - **HPMicro RV32** 支持 JTAG / cJTAG、RAM 下载和 XPI Flash 烧录。HPM6300 / HPM6700 可分别配置 XPI0 和 XPI1。HPM5E00 可选 XPI0 和 Hybrid 窗口。
-- **Arm Cortex-M** 按芯片选择 SWD 或 JTAG。烧录前核对处理器、安全域和 Flash 区域。内置目录涵盖 21 家厂商、7,192 条器件/处理器记录、8,085 个 Flash Bank 和 543 个去重后的开发板名称。多核芯片可能占多条记录，多个型号也能共用同一算法。
+- **Arm Cortex-M** 按芯片选择 SWD 或 JTAG。烧录前核对处理器、安全域和 Flash 区域。内置目录涵盖 22 家厂商、7,193 条器件/处理器记录、8,086 个 Flash Bank 和 543 个去重后的开发板名称。多核芯片可能占多条记录，多个型号也能共用同一算法。
 - **WCH RISC-V（实验性）** 通过 SDI 或 RVSWD 连接，目录包含 114 条查阅项，其中 106 条实验性支持调试和 RAM 下载（103 条随包提供 Flash 加载器，另 3 条需本地构建）。ProbeX OB 暂未启用 WCH。详见 [WCH RISC-V 目录与验证边界](docs/wch-riscv.md)。
 
 查[目标能力](docs/targets.md)确认接口和烧录方式，查[目录说明](docs/cortex-catalog-coverage.md)了解算法选择。目录记录数不等于算法数，也不等于通过[实板验证](docs/hardware-verification.md)的型号数。

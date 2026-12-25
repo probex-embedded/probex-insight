@@ -46,7 +46,7 @@ When attaching, you can open an ELF for symbols and source mapping. **Unverified
 ## Check your board
 
 - **HPMicro RV32** supports JTAG / cJTAG, RAM downloads and XPI Flash programming. Configure XPI0 and XPI1 separately on HPM6300 and HPM6700. HPM5E00 offers XPI0 and Hybrid windows.
-- **Arm Cortex-M** uses SWD or JTAG depending on the chip. Check the processor, security state and Flash region before programming. The catalog covers 21 vendors, 7,192 device/processor records, 8,085 Flash banks and 543 distinct board names. A multicore chip can have several records, and many chips can share one algorithm.
+- **Arm Cortex-M** uses SWD or JTAG depending on the chip. Check the processor, security state and Flash region before programming. The catalog covers 22 vendors, 7,193 device/processor records, 8,086 Flash banks and 543 distinct board names. A multicore chip can have several records, and many chips can share one algorithm.
 - **WCH RISC-V (experimental)** connects over SDI or RVSWD. The catalog lists 114 entries, including 106 experimental entries with debug and RAM download (103 with bundled Flash loaders, 3 requiring a local build). WCH is not enabled on ProbeX OB. See [WCH RISC-V catalog and limits (Chinese)](docs/wch-riscv.md).
 
 Check [target capabilities](docs/targets.md) for interfaces and programming options. [Catalog counts](docs/cortex-catalog-coverage.md) do not measure algorithm count or [hardware test coverage](docs/hardware-verification.md).

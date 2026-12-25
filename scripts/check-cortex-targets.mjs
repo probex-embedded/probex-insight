@@ -16,7 +16,7 @@ async function check({js, reload}) {
     assert(await js(`const b=document.querySelector('[data-target-model]');if(!b||b.disabled)return false;
       b.click();return true`));
     await wait('Cortex-M selector', async () => await js('return !!document.querySelector("input[placeholder=TARGETSEL]")') || await click('Cortex-M / DFP'));
-    await wait('7,192 built-in targets', () => js('return [...document.querySelectorAll("[data-target-dialog]")].some(e=>e.textContent.includes("7192"))'));
+    await wait('7,193 built-in targets', () => js('return [...document.querySelectorAll("[data-target-dialog]")].some(e=>e.textContent.includes("7193"))'));
   }
   async function search(value) {
     await js(`const el=document.querySelector('[data-target-dialog] input[placeholder*="Cortex-M"]');

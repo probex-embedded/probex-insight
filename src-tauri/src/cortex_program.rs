@@ -1005,13 +1005,13 @@ mod tests {
             std::fs::write(path, report).unwrap();
         }
         println!("{counts:?}");
-        assert_eq!(counts, [1110, 6049, 33]);
+        assert_eq!(counts, [1110, 6049, 34]);
     }
 
     #[test]
     fn every_bundled_target_resolves_and_plans_a_flash_write() {
         let targets = bundled_targets(&Catalog::bundled_shared());
-        assert_eq!(targets.len(), 7192);
+        assert_eq!(targets.len(), 7193);
         let mut seen = HashSet::new();
         let mut failed = Vec::new();
         for target in &targets {

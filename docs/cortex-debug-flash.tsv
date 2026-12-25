@@ -3008,6 +3008,7 @@ Nordic Semiconductor	nRF5340_xxAA	Cortex-M33	0	nrf53xx_application.flm	0x0	10485
 Nordic Semiconductor	nRF5340_xxAA	Cortex-M33	1	nrf53xx_network.flm	0x1000000	262144	2048	1	57a6e0a95506d821e6ba03c5a8cfd1fe1860e80e4efefc6a1681fe3a1f2c5ed8	processor-selection
 Nordic Semiconductor	nRF9160_xxAA	Cortex-M33	0	nrf91xx.flm	0x0	1048576	4096	1	e732dcf577e9a13216104fcce52f9e7d6d3eace5f6ab6a15ba78346e9b6eb8e9	extended-context
 Nuvoton	M467HJHAE	Cortex-M4	0	Main Flash	0x0	1048576	4096	1	876d0991915c1b691f9111bfa42261d00172880e5ca58b2bb54e66a09ffca7b5	fixed-work-area
+RaspberryPi	Pico2-RP2350	Cortex-M33	0	Pico2.FLM	0x10000000	4194304	4096	1	523077561384c1430d21bd3bc7d76d9d6b1ebfda4242cc648e7da62a9b11c12f	extended-context
 Renesas	R7FA0E103	Cortex-M23	0	Code Flash	0x0	16384	128	1	7a5f93868fd12ccf0b7c0a412b5a25e2ec834af73a7a368b11dc0efbbab658ce	extended-context
 Renesas	R7FA0E105	Cortex-M23	0	Code Flash	0x0	32768	128	1	7a5f93868fd12ccf0b7c0a412b5a25e2ec834af73a7a368b11dc0efbbab658ce	extended-context
 Renesas	R7FA0E107	Cortex-M23	0	Code Flash	0x0	65536	128	1	7a5f93868fd12ccf0b7c0a412b5a25e2ec834af73a7a368b11dc0efbbab658ce	extended-context

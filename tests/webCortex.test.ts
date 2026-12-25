@@ -153,7 +153,10 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     assert.ok(profile?.hasScript, [part, processor, ap].join(' '));
     assert.equal(profile.canSkipScriptOnPassiveAttach, skippable);
   }
-  assert.equal(catalog.length, 7192);
+  assert.equal(catalog.length, 7193);
+  const pico = catalog.find(d => d.name === 'Pico2-RP2350')!;
+  assert.equal(pico.ap, 0);
+  assert.deepEqual(pico.banks[0]!.securityStates, ['secure']);
   for (const name of ['STM32F103ZE', 'STM32F407VG']) {
     const chip = catalog.find(d => d.name === name)!;
     assert.equal(chip.jtagDebug, true);
@@ -344,8 +347,8 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   }
   assert.equal(new Set(rows.map(r => r.target.id)).size, rows.length);
   const chips = pickerGroups(rows, '', 'chip');
-  assert.equal(chips.vendors.size, 22);
-  assert.deepEqual(chips.counts, {chip: 7262 + 114, board: 585});
+  assert.equal(chips.vendors.size, 23);
+  assert.deepEqual(chips.counts, {chip: 7263 + 114, board: 585});
   assert.equal(chips.vendors.get('HPMicro')?.length, 69);
   const cm4 = pickerGroups(rows, ' STM32H747XIHx  cm4 ', 'chip');
   assert.equal(cm4.category, 'chip');
