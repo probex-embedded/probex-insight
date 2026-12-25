@@ -869,7 +869,7 @@ pub async fn cortex_debug_arm(
             "halt" | "step" | "resume" | "reset_halt" | "select_ap"
         );
     let mutated = controls
-        || (action == "register_batch"
+        || (matches!(action.as_str(), "register_batch" | "thumb_register_batch")
             && register_ops
                 .as_ref()
                 .is_some_and(|ops| ops.iter().any(|op| matches!(op, ArmCoreRegOp::Write(..)))))
@@ -957,6 +957,18 @@ pub async fn cortex_debug_arm(
                     "registers" => {
                         let selectors = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x11, 0x12, 0x14];
                         let ops: Vec<_> = selectors.iter().map(|selector| ArmCoreRegOp::Read(*selector)).collect();
+                        (serde_json::json!(arm.regs(&ops)?), None)
+                    }
+                    "thumb_register_batch" => {
+                        // Keep the complete snapshot under the session lock. Arm::regs
+                        // handles packet limits and transport-specific fallbacks.
+                        let ops = register_ops.ok_or("Missing step register batch")?;
+                        if ops.is_empty() || ops.len() > 34 || ops.iter().any(|op| {
+                            let (ArmCoreRegOp::Read(id) | ArmCoreRegOp::Write(id, _)) = *op;
+                            !matches!(id, 0..=16 | 33 | 36 | 64..=95)
+                        }) {
+                            return Err("Invalid step register batch".into());
+                        }
                         (serde_json::json!(arm.regs(&ops)?), None)
                     }
                     "thumb_fp_registers" => {
