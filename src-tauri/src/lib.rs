@@ -463,6 +463,7 @@ pub fn run() {
             trace::trace_io,
             probex_usb::trace_rtt,
             probex_usb::probex_ob_capture,
+            probex_usb::swd_check::probex_swd_check,
             probex_usb::probex_debug_state,
             probex_usb::probex_native_snapshot,
             probex_usb::probex_programming,

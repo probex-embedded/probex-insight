@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 export const workspaceEnglish = {
+  'SWD 链路检查': 'Check SWD link',
   'P6.4/P6.5 未配置为 JTAG，请检查 UART 复用。已保留 SWD 连接': 'P6.4/P6.5 are not configured for JTAG. Check UART pin routing. SWD remains connected.',
   'PSoC 6 JTAG 需要 P6.4/P6.5 用于调试。请检查 UART 复用和 TDI/TDO 接线。': 'PSoC 6 JTAG needs P6.4/P6.5 for debug. Check UART pin routing and TDI/TDO wiring.',
   '请先停止采样再切换 JTAG': 'Stop sampling before switching to JTAG.',

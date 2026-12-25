@@ -16,6 +16,8 @@ use tauri::ipc::Channel;
 use tauri::{Manager, State};
 use tokio::sync::{broadcast, Mutex};
 
+pub mod swd_check;
+
 const RPC_TIMEOUT: &str = "ProbeX V2.0 RPC 超时";
 
 #[derive(Serialize)]
@@ -111,6 +113,36 @@ struct ActiveUsbHandle {
     bulk: probe_link::Sender,
     reader: tauri::async_runtime::JoinHandle<()>,
     rx_broadcast: broadcast::Sender<Vec<u8>>,
+}
+
+impl ActiveUsbHandle {
+    fn new(
+        bulk: probe_link::Sender,
+        reader: tauri::async_runtime::JoinHandle<()>,
+        rx_broadcast: broadcast::Sender<Vec<u8>>,
+    ) -> Self {
+        Self {
+            arm_native: Default::default(),
+            script: None,
+            script_epoch: 0,
+            cpu1: None,
+            workbench: Default::default(),
+            snapshot: None,
+            external: None,
+            engine: DebugEngine::default(),
+            gdb_operation: 0x8000_0000,
+            trigger_order: Default::default(),
+            threads: Default::default(),
+            gdb_flashing: false,
+            gdb_points: Vec::new(),
+            gdb_arm_recovery: None,
+            desktop_points: Default::default(),
+            trace: None,
+            bulk,
+            reader,
+            rx_broadcast,
+        }
+    }
 }
 
 // The order lock is never held across await. The USB lock owns the device.
@@ -1276,27 +1308,9 @@ pub async fn probex_v2_open(
         });
         tx
     });
-    *guard = Some(ActiveUsbHandle {
-        arm_native: Default::default(),
-        script: None,
-        script_epoch: 0,
-        cpu1: None,
-        workbench: Default::default(),
-        snapshot: None,
-        external,
-        engine: DebugEngine::default(),
-        gdb_operation: 0x8000_0000,
-        trigger_order: Default::default(),
-        threads: Default::default(),
-        gdb_flashing: false,
-        gdb_points: Vec::new(),
-        gdb_arm_recovery: None,
-        desktop_points: Default::default(),
-        trace: None,
-        bulk,
-        reader,
-        rx_broadcast,
-    });
+    let mut handle = ActiveUsbHandle::new(bulk, reader, rx_broadcast);
+    handle.external = external;
+    *guard = Some(handle);
     Ok((product_label, session_id))
 }
 

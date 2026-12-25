@@ -384,6 +384,10 @@ async fn native_continue_preserves_hooks_and_never_replays_unknown_resume() {
 }
 
 impl Target for ArmReplayTarget {
+    async fn swd_check(&self, _check: probex_core::SwdCheck) -> Result<String, String> {
+        Ok("checked".into())
+    }
+
     async fn native_resume(&self) -> Result<Option<probex_core::ArmCoreStatus>, String> {
         if self.native.is_some() {
             self.events.lock().unwrap().push("native");
@@ -1679,4 +1683,25 @@ fn rsp_accepts_exactly_the_advertised_flash_geometry() {
     }
     assert_eq!(added, 7);
     assert_eq!(checked, 1012 + crate::cortex_patch::page_admissions().len());
+}
+
+#[tokio::test]
+async fn swd_monitor_requires_stopped_session_and_valid_count() {
+    let target = ArmReplayTarget::default();
+    let mut ctx = GdbSessionContext::default();
+    for (count, running, expected) in [
+        (513, false, bytes_to_hex(b"checked\n")),
+        (0, false, "E01".into()),
+        (513, true, "E0E".into()),
+    ] {
+        ctx.awaiting_stop = running;
+        let cmd = format!(
+            "qRcmd,{}",
+            bytes_to_hex(format!("swd-check {count}").as_bytes())
+        );
+        assert_eq!(
+            handle_gdb_command(&cmd, cmd.as_bytes(), &target, &mut ctx).await,
+            expected
+        );
+    }
 }

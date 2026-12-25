@@ -2675,6 +2675,7 @@ dependencies = [
  "probex-cortex",
  "probex-step",
  "rfd",
+ "rustix 1.1.6",
  "rv32-breakpoint-step",
  "serde",
  "serde_json",

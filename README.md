@@ -180,3 +180,7 @@ npm run build:web
   - [WCH ISP 加载器许可声明（Apache-2.0）](public/loaders/wch-isp-LICENSE.txt)与[来源说明](public/loaders/wch-isp-NOTICE.txt)
   - [Cortex-M 第 05 至 09 批算法许可及来源](public/dfp-flash-NOTICE.txt)
 - 欢迎通过 Issue 与 Pull Request 反馈问题、提交新芯片适配或参与功能开发，请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+### SWD 链路检查
+
+使用支持 DAP 批处理的探针，在桌面端暂停 ARM SWD 目标，点击“SWD 链路检查”校验 256 次 DPIDR 读取。GDB 接管连接时，在暂停状态执行 `monitor swd-check 513`（默认 256，范围 1 至 4096）。结果包含包数和微秒耗时。TCP 仅对独立身份读取启用最多四包预读。
