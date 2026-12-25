@@ -543,6 +543,9 @@ export class CortexFlashRun {
         ((instruction & 0xffb1) === 0xeea0 && [0xb10, 0xb30].includes(wide & 0xfff)) ||
         ((instruction & 0xef00) === 0xee00 && (wide & 0xe00) === 0xe00) ||
         ((instruction & 0xff81) === 0xfe01 && (wide & 0xf00) === 0xf00) ||
+        ((instruction & 0xff00) === 0xee00 && (wide & 0xf9f) === 0xb10 &&
+          (!(instruction & 128) || !!(instruction & 16))) ||
+        ((instruction & 0xfe00) === 0xec00 && !!(instruction & 0x120) && (wide & 0x1f80) === 0xf80) ||
         ((instruction & 0xee40) === 0xec00 && (wide & 0xe00) === 0xe00));
       const loopEnd = v81 && (instruction === 0xf00f || instruction === 0xf02f) &&
         wide !== undefined && (wide & 0xf001) === 0xc001;
