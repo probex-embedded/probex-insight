@@ -1448,7 +1448,7 @@ export function deleteBreakpoint(id: string): void {
   useDebugStore.getState().setBreakpoints((prev) => prev.filter((b) => b.id !== id));
 }
 
-export function addWatchpoint(addr: number, size: 1 | 2 | 4, access: 'write' | 'read' | 'rw'): void {
+export function addWatchpoint(addr: number, size: number, access: 'write' | 'read' | 'rw'): void {
   if (dispatchPopoutRpc({ op: 'addWatchpoint', addr, size, access }) || pointsLocked(() => addWatchpoint(addr, size, access))) return;
   const elf = useFirmwareStore.getState().elf;
   const { setErrorBanner } = useUiStore.getState();

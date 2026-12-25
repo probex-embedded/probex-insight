@@ -130,7 +130,7 @@ export function buildArmMemWritePayload(clockHz: number, addr: number, data: Uin
 
 export interface ArmCoreRegBatchItem {
   kind: 0 | 1; // 0 = READ, 1 = WRITE
-  selector: number; // 0x00..0x12, 0x14, 0x18..0x1F, 0x21, 0x24, 0x40..0x5F
+  selector: number; // 0x00..0x12, 0x14, 0x18..0x1F, 0x21..0x24, 0x40..0x5F
   value?: number;
 }
 

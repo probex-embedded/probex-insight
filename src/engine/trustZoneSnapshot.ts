@@ -124,6 +124,12 @@ export function executionRows(ctx: ArmExecutionContext): RegisterInfo[] {
     dauthstatus: bytes(ctx.auth), dscsr: bytes(ctx.dscsr), aircr: bytes(ctx.aircr),
     block: ctx.secureBlock ? bytes(...ctx.secureBlock) : undefined,
   });
+  for (const [name, value] of [['SPECIAL_S', ctx.specialS], ['SPECIAL_NS', ctx.specialNs]] as const) {
+    if (value == null) continue;
+    rows.push(row(name, value, ['PRIMASK', 'BASEPRI', 'FAULTMASK', 'CONTROL'].map((field, index) => ({
+      name: field, bitRange: `${index * 8 + 7}:${index * 8}`, value: (value >>> (index * 8)) & 255, description: field,
+    }))));
+  }
   if (ctx.stack && ctx.limit !== null) rows.push(row(ctx.stack.replace('SP', 'SPLIM'), ctx.limit));
   if (ctx.memAp) rows.push(row('MEM_AP.NS', Number(ctx.memAp === 'non-secure')));
   if (ctx.mve !== null) rows.push(row('MVFR1.MVE', ctx.mve));

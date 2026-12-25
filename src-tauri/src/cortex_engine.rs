@@ -785,6 +785,8 @@ pub async fn cortex_debug_arm(
     action: String,
     apv2_base: Option<u64>,
     apv2_action: Option<probex_core::Apv2Action>,
+    register_ops: Option<Vec<probex_core::ArmCoreRegOp>>,
+    point_op: Option<probex_core::ArmNativeOp>,
     psoc6: Option<bool>,
     programming: Option<bool>,
     patch: Option<crate::cortex_patch::Request>,
@@ -834,26 +836,43 @@ pub async fn cortex_debug_arm(
         return Err("Invalid loader operation".into());
     }
     use probex_core::Apv2Action::*;
+    let extension = matches!(
+        action.as_str(),
+        "register_batch" | "native_point" | "native_caps"
+    );
+    if extension && apv2_base.is_some_and(|base| base & 4095 != 0 || base >> 52 != 0) {
+        return Err("Invalid ADIv6 MEM-AP component base".into());
+    }
     let native = match (action.as_str(), apv2_base, apv2_action) {
         ("apv2", Some(base), Some(op)) if base & 4095 == 0 && base >> 52 == 0 => {
             Some((usb.arm_native_state(session_id).await?, base, op))
         }
         ("apv2", _, _) => return Err("Invalid APv2 operation or component base".into()),
+        (_, _, None) if extension => None,
         (_, None, None) => None,
         _ => return Err("APv2 parameters require an APv2 operation".into()),
     };
-    let control_state = if matches!(action.as_str(), "resume" | "step") && !programming {
-        Some(usb.arm_native_state(session_id).await?)
-    } else {
-        None
-    };
-    let controls = matches!(apv2_action, Some(Halt | Resume | Step | StepRegisters))
+    let control_state =
+        if (extension || matches!(action.as_str(), "resume" | "step")) && !programming {
+            Some(usb.arm_native_state(session_id).await?)
+        } else {
+            None
+        };
+    let point_change =
+        action == "native_point" && !matches!(point_op, Some(probex_core::ArmNativeOp::Inventory));
+    let controls = point_change
+        || matches!(apv2_action, Some(Halt | Resume | Step | StepRegisters))
         || (action == "debug_patch" && patch.as_ref().is_some_and(|p| !p.preflight))
         || matches!(
             action.as_str(),
             "halt" | "step" | "resume" | "reset_halt" | "select_ap"
         );
-    let mutated = controls || matches!(action.as_str(), "write_register" | "write_memory");
+    let mutated = controls
+        || (action == "register_batch"
+            && register_ops
+                .as_ref()
+                .is_some_and(|ops| ops.iter().any(|op| matches!(op, ArmCoreRegOp::Write(..)))))
+        || matches!(action.as_str(), "write_register" | "write_memory");
     let (exchange, requests) = exchange_channel();
     let transport_app = app.clone();
     std::thread::Builder::new()
@@ -879,6 +898,9 @@ pub async fn cortex_debug_arm(
                 let mut bridge = CortexWireBridge::borrowed(exchange);
                 if let Some(state) = control_state {
                     bridge = bridge.with_native(state);
+                }
+                if extension {
+                    return apv2::extension(&mut bridge, clock_hz, ap, apv2_base, &action, register_ops, point_op);
                 }
                 let wire = Box::new(bridge);
                 let mut arm = Arm::from_wire(wire, clock_hz, link, ap, None);
@@ -934,7 +956,7 @@ pub async fn cortex_debug_arm(
                         (serde_json::json!(arm.regs(&ops)?), None)
                     }
                     "read_context_register" => {
-                        let selector = selector.filter(|s| matches!(*s, 13..=18 | 20 | 0x18..=0x1f | 0x21 | 0x24)).ok_or("Invalid ARM context register")?;
+                        let selector = selector.filter(|s| matches!(*s, 13..=18 | 20 | 0x18..=0x1f | 0x21..=0x24 | 0x40..=0x5f)).ok_or("Invalid ARM context register")?;
                         let sp = arm.regs(&[ArmCoreRegOp::Read(selector)])?.first().copied().ok_or("Missing ARM context register")?;
                         (serde_json::json!(sp), None)
                     }

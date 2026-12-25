@@ -49,6 +49,8 @@ pub struct Report {
     status: &'static str,
     domain: Option<&'static str>,
     bank: Option<&'static str>,
+    special_s: Option<u32>,
+    special_ns: Option<u32>,
     stack: Option<&'static str>,
     pub sp: Option<u32>,
     limit: Option<u32>,
@@ -280,6 +282,16 @@ impl Input {
         let view_matches = !security || r.mem_ap == r.domain;
         if security && view_matches {
             r.aircr = read!(0xe000_ed0c)[0];
+        }
+        // These optional packed registers are absent on legacy probes.
+        // Only inspect authorized banks and retain the final domain checks.
+        if security && view_matches {
+            if secure_view {
+                r.special_s = read!(0x22)[0];
+            }
+            if allowed(false) {
+                r.special_ns = read!(0x23)[0];
+            }
         }
         let sau = if secure_view {
             let words = read!(
@@ -546,13 +558,23 @@ mod tests {
                             15 => 0xc000100,
                             16 => 0x1000003,
                             28..=31 => 0x20000000,
-                            20 | 0xe000_ed14 | 0xe000_ef44 | 0xe000_ed28 | 0xe000_ede4 => 0,
+                            20 | 0x22 | 0x23 | 0xe000_ed14 | 0xe000_ef44 | 0xe000_ed28
+                            | 0xe000_ede4 => 0,
                             _ => panic!("unexpected read {reg:x}"),
                         })
                     });
                 input.samples.push(value);
             }
         }
+    }
+
+    #[test]
+    fn authorized_masks_are_optional() {
+        let (report, _) = sample(&[(0x22, Some(0x01000001)), (0x23, None)]);
+        assert_eq!(report.special_s, Some(0x01000001));
+        assert_eq!(report.special_ns, None);
+        let (_, reads) = sample(&[(AUTH, Some(0x30))]);
+        assert!(!reads.contains(&0x23));
     }
 
     #[test]

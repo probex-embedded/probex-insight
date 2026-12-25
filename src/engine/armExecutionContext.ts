@@ -6,6 +6,8 @@ export interface ArmExecutionContext {
   status: string;
   domain: 'single' | 'secure' | 'non-secure' | null;
   bank: string | null;
+  specialS?: number | null;
+  specialNs?: number | null;
   stack: string | null;
   sp: number | null;
   limit: number | null;
