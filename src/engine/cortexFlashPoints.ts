@@ -464,7 +464,7 @@ export class CortexFlashRun {
     type Step = {
       after: number[];
       store?: number; width?: number; value?: number;
-      read?: number; count?: number;
+      read?: number; count?: number; gather?: number[]; lane_width?: number;
       scratch?: number; opcode?: number; next?: number;
       writes?: [number, number][];
       reg_writes?: [number, number][];
@@ -543,14 +543,14 @@ export class CortexFlashRun {
         ((instruction & 0xffb1) === 0xeea0 && [0xb10, 0xb30].includes(wide & 0xfff)) ||
         ((instruction & 0xef00) === 0xee00 && (wide & 0xe00) === 0xe00) ||
         ((instruction & 0xff81) === 0xfe01 && (wide & 0xf00) === 0xf00) ||
-        ((instruction & 0xff60) === 0xed00 && (wide & 0x1e00) === 0x1e00));
+        ((instruction & 0xee40) === 0xec00 && (wide & 0xe00) === 0xe00));
       const loopEnd = v81 && (instruction === 0xf00f || instruction === 0xf02f) &&
         wide !== undefined && (wide & 0xf001) === 0xc001;
       const cpacr = vector || loopEnd ? await this.word(0xe000ed88) : undefined;
       const mvfr1 = v81 && context ? await this.word(0xe000ef44) : undefined;
       let fp, vpr;
       const floatingInstruction = ((instruction >= 0xec00 && instruction < 0xef00) || (instruction & 0xff00) === 0xfe00) && wide !== undefined &&
-          ((wide & 0xe00) === 0xa00 || (v81 && (instruction & 0xff20) === 0xed00 && (wide & 0xf00) === 0x900));
+          ((wide & 0xe00) === 0xa00 || (v81 && [0xed00, 0xee00, 0xee20, 0xfe00, 0xfe20].includes(instruction & 0xff20) && (wide & 0xf00) === 0x900));
       if (vector || floatingInstruction || (loopEnd && ((cpacr ?? 0) & 0xf00000))) {
         const active = g.secure ? 0x0c000000 : 0x04000000;
         if (!['Cortex-M4', 'Cortex-M7', 'Cortex-M33', 'Cortex-M35P'].includes(g.core) && !v81) return;
@@ -584,7 +584,18 @@ export class CortexFlashRun {
       ? await invoke<Step | null>('plan_thumb_step', { input })
       : await webStepPlan<Step>('thumb_step', input);
     let plan = await compute();
-    if (g && plan?.read !== undefined) {
+    if (g && plan?.gather) {
+      const addresses = plan.gather;
+      if (!addresses.length || addresses.length > 16) return;
+      const values = [];
+      for (const addr of addresses) {
+        if (!current() || !Number.isInteger(addr) || (addr & 3) || addr < 0x20000000 || addr >= 0x40000000 ||
+            j.addresses.some(a => (a & ~3) === addr)) return;
+        values.push(await this.word(addr));
+      }
+      Object.assign(input.flash as object, { words: [addresses[0], values] });
+      plan = await compute();
+    } else if (g && plan?.read !== undefined) {
       const { read, count } = plan;
       if (!count || count > 32 || !current() || j.addresses.some(a => a >= read && a < read + count * 4)) return;
       const bytes = await this.read(read, count * 4);
@@ -592,13 +603,15 @@ export class CortexFlashRun {
       Object.assign(input.flash as object, { words: [read, Array.from({ length: count }, (_, i) => data.getUint32(i * 4, true))] });
       plan = await compute();
     }
-    if (!plan || plan.read !== undefined) return;
+    if (!plan || plan.read !== undefined || plan.gather) return;
     const regWrites = plan.reg_writes ?? plan.writes ?? [];
     const memWrites = plan.mem_writes ?? [];
     if (!current()) throw Error('Thumb step cancelled');
     const journalPages = this.journal ? Object.keys(this.journal.original).map(Number) : [];
+    const width = plan.lane_width ?? 4;
+    if (![1, 2, 4].includes(width) || (width < 4 && !g)) return;
     for (const w of memWrites) {
-      if (!Number.isInteger(w.address) || (w.address & 3) !== 0 || w.address >= 0x4000_0000 ||
+      if (!Number.isInteger(w.address) || w.address % width !== 0 || (width < 4 && w.address < 0x20000000) || w.address >= 0x4000_0000 ||
           journalPages.some((base) => w.address >= base && w.address < base + this.unit(w.address))) return;
     }
     try {
@@ -631,6 +644,10 @@ export class CortexFlashRun {
       }
       for (const w of memWrites) {
         this.guard();
+        if (width < 4 && g) {
+          await this.c.thumbStore(g.part, w.address, Uint8Array.of(w.value, w.value >>> 8).subarray(0, width));
+          continue;
+        }
         await this.write(w.address, w.value);
         if (g && await this.word(w.address) !== w.value) throw Error('Unconfirmed Cortex-M store');
       }
