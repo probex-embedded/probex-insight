@@ -178,7 +178,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     flash.set([0x08, 0x46, 0x00, 0x68, 0x02, 0x48, 0x48, 0x70, 0x10, 0xfb, 0x00, 0xf0, 0x00, 0xdf], 2); // MOV, LDR via R0, literal LDR, STRB, SMULBB, SVC
     flash.set([0x00, 0xee, 0x10, 0x0a, 0x81, 0xed, 0x01, 0x0a], 20); // VMOV S0,R0 and VSTR S0,[R1,#4]
     flash.set([0x30, 0xee, 0x00, 0x0a], 28); // VADD.F32 S0,S0,S0
-    flash.set(flash.slice(20, 24), 4116);
+    flash.set(flash.slice(14, 16), 4116);
     const original = flash.slice();
     const activeTransport = { arch: 'ARM_CORTEX_M' };
     let pc = base + 2;
@@ -224,7 +224,8 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
       },
       async pollTargetHalted() { return { halted: true, pc, dfsr: words.get(0xe000ed30) }; },
       async step() {
-        if (pc === base + 14) {
+        if (pc === base + 4116) assert.equal(flash[4117], original[4117]);
+        else if (pc === base + 14) {
           if (flash[21] === 190 || flash[4117] === 190) assert.equal(flash[15], original[15]);
           else assert.deepEqual(flash, original);
         }
@@ -357,6 +358,17 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
         assert.deepEqual(flash.slice(0, 4096), original.slice(0, 4096));
         assert.equal(flash[4117], 190);
       }
+      await cross.continuePatched(() => true);
+    }
+    // Six alternating stops cannot displace the new owner. A sustained
+    // reversal must repay the cost before ending the cooldown early.
+    for (let i = 0; i < 15; i++) {
+      pc = i < 6 && i % 2 ? base + 14 : remote;
+      const next = pc + 2;
+      words.set(0xe000ed30, 2);
+      assert(await cross.park(pc));
+      assert.equal(await cross.stepFlash(pc, () => true, task => task()), next);
+      assert.deepEqual(assigned, [i < 11 ? base + 14 : remote]);
       await cross.continuePatched(() => true);
     }
     await cross.restore();

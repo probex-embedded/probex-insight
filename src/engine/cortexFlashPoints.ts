@@ -156,9 +156,14 @@ export class CortexFlashRun {
   private expensive = new Set<number>();
   private stops = 0;
   private cooldown = 0;
+  private lastFallback?: number;
+  private consecutive = 0;
 
   // Match Cortex BreakpointHeat. Only swap during a required sector reinsert.
   private record(pc: number, fallback: boolean) {
+    const costly = fallback && this.heat.has(pc);
+    this.consecutive = costly ? (this.lastFallback === pc ? this.consecutive + 1 : 1) : 0;
+    this.lastFallback = costly ? pc : undefined;
     if (!this.heat.has(pc)) return;
     if (this.cooldown) this.cooldown--;
     if (++this.stops % 8 === 0)
@@ -170,18 +175,22 @@ export class CortexFlashRun {
     const local = [...this.hardware.keys()]
       .filter(a => this.baseOf(a) === this.baseOf(pc) && score - this.heat.get(a)! >= 12)
       .sort((a, b) => this.heat.get(a)! - this.heat.get(b)! || b - a)[0];
-    if (local !== undefined || this.cooldown) return local;
+    const sustained = this.cooldown <= 8 && this.consecutive >= 6;
+    if (local !== undefined || (this.cooldown && !sustained)) return local;
     const patched = new Set([...this.software].map(a => this.baseOf(a)));
     const remote = [...this.hardware.keys()]
       .filter(a => this.baseOf(a) !== this.baseOf(pc))
       .map(a => {
         const writes = patched.has(this.baseOf(a)) ? 2 : 1;
         const cost = Math.ceil(writes * this.unit(a) / this.unit(pc));
-        return { a, threshold: this.heat.get(a)! + (3 + cost) * 8 };
+        return { a, threshold: this.heat.get(a)! + ((sustained ? 1 : 3) + cost) * 8 };
       })
       .filter(p => p.threshold <= score)
       .sort((a, b) => a.threshold - b.threshold || b.a - a.a)[0];
-    if (remote) this.cooldown = 16;
+    if (remote) {
+      this.cooldown = 16;
+      this.consecutive = 0;
+    }
     return remote?.a;
   }
 
@@ -505,21 +514,30 @@ export class CortexFlashRun {
       const baseline = g.core === 'Cortex-M23';
       const v81 = ['Cortex-M52', 'Cortex-M55', 'Cortex-M85'].includes(g.core);
       if (v81) {
-        if (off < 34) return;
+        if (pc - start < 34) return;
+        const window = new Uint8Array(34);
+        const missing = Math.max(0, 34 - off);
+        if (missing) {
+          const previous = await this.read(pc - 34, missing);
+          if (previous.some((byte, i) => (i & 1) && byte === 0xbe)) return;
+          window.set(previous);
+        }
+        window.set(page.slice(Math.max(0, off - 34), off), missing);
         // Exclude possible Branch Future instructions within PC+30.
-        for (let i = off - 34; i <= off - 4; i += 2) {
-          const prefix = page[i]! | (page[i + 1]! << 8);
-          const suffix = page[i + 2]! | (page[i + 3]! << 8);
+        for (let i = 0; i <= 30; i += 2) {
+          const prefix = window[i]! | (window[i + 1]! << 8);
+          const suffix = window[i + 2]! | (window[i + 3]! << 8);
           if ((prefix & 0xf800) === 0xf000 && (prefix & 0x780) && (suffix & 0xd001) === 0xc001) return;
         }
       }
       const stack = (instruction >= 0x4400 && instruction < 0x4700) ||
         (instruction >= 0xe800 && instruction < 0xfa00) || (instruction & 0xff00) === 0xb000 || (instruction & 0xf600) === 0xb400;
       const context = !(j.identity[4]! & 0x8000) && (!g.secure || !((await this.word(0xe002ed94)) & 1))
-        ? await this.c.thumbDataContext(!!g.secure, core.pfr1 === 0x200 || core.pfr1 === 0x210, stack)
+        ? await this.c.thumbDataContext(!!g.secure, v81 || core.pfr1 === 0x200 || core.pfr1 === 0x210, stack)
         : undefined;
       let fp;
-      if (((instruction >= 0xec00 && instruction < 0xef00) || (instruction & 0xff00) === 0xfe00) && wide !== undefined && (wide & 0xe00) === 0xa00) {
+      if (((instruction >= 0xec00 && instruction < 0xef00) || (instruction & 0xff00) === 0xfe00) && wide !== undefined &&
+          ((wide & 0xe00) === 0xa00 || (v81 && (instruction & 0xff20) === 0xed00 && (wide & 0xf00) === 0x900))) {
         const active = g.secure ? 0x0c000000 : 0x04000000;
         if (!['Cortex-M4', 'Cortex-M7', 'Cortex-M33', 'Cortex-M35P'].includes(g.core) && !v81) return;
         if (!context?.simulate_memory || (context.special & active) !== active ||
@@ -533,7 +551,7 @@ export class CortexFlashRun {
         fp,
         ...context,
         exact_store: typeof this.c.thumbStore === 'function',
-        auth: baseline ? await this.word(0xe000efb8) : undefined,
+        auth: baseline || (v81 && g.secure) ? await this.word(0xe000efb8) : undefined,
         isar3: (instruction >= 0xfa00 && instruction <= 0xfbff) || (instruction >= 0xeac0 && instruction <= 0xeacf) || (instruction >= 0xf300 && instruction <= 0xf3af)
           ? await this.word(0xe000ed6c) : undefined,
         scalar: v81 && context ? [await this.word(0xe000ef44), context.special] : undefined,
