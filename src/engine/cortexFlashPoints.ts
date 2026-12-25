@@ -133,11 +133,46 @@ export class CortexFlashRun {
       this.guard();
     }
     for (const [i, { addr }] of auto.entries()) {
+      this.heat.set(addr, 0);
       if (i >= free) { this.software.add(addr); continue; }
       const token = 0x70000000 + this.tokens.length;
       await this.c.installBreakpoint(addr, token);
       this.tokens.push(token);
+      this.hardware.set(addr, token);
     }
+  }
+
+  private hardware = new Map<number, number>();
+  private heat = new Map<number, number>();
+  private expensive = new Set<number>();
+  private stops = 0;
+
+  // Match Cortex BreakpointHeat. Only swap during a required sector reinsert.
+  private record(pc: number, fallback: boolean) {
+    if (!this.heat.has(pc)) return;
+    if (++this.stops % 8 === 0)
+      for (const [a, n] of this.heat) this.heat.set(a, n >>> 1);
+    if (fallback) this.expensive.add(pc);
+    const score = this.heat.get(pc)! + (this.expensive.has(pc) ? 8 : 1);
+    this.heat.set(pc, score);
+    if (!fallback || score < 16) return;
+    return [...this.hardware.keys()]
+      .filter(a => this.baseOf(a) === this.baseOf(pc) && score - this.heat.get(a)! >= 12)
+      .sort((a, b) => this.heat.get(a)! - this.heat.get(b)! || b - a)[0];
+  }
+
+  private async takeSlot(a: number) {
+    const token = this.hardware.get(a)!;
+    await this.c.removeBreakpoint(token);
+    this.tokens.splice(this.tokens.indexOf(token), 1);
+    this.hardware.delete(a);
+    return token;
+  }
+
+  private async putSlot(a: number, token: number) {
+    await this.c.installBreakpoint(a, token);
+    this.tokens.push(token);
+    this.hardware.set(a, token);
   }
 
   async releaseHardware() {
@@ -300,7 +335,7 @@ export class CortexFlashRun {
   }
 
   async park(pc: number) {
-    if (!this.software.has(pc)) return false;
+    if (!this.software.has(pc) && !(this.hardware.has(pc) && this.journal && this.guard().generic)) return false;
     const j = this.journal;
     if (!j || !this.patched) throw Error('Missing Cortex Flash journal');
     this.parked = true;
@@ -330,23 +365,36 @@ export class CortexFlashRun {
   // Cortex-M can execute the actual instruction, including Thumb-2 and MMIO.
   // Leave programming mode before stepping and reuse the saved original bytes.
   async stepFlash(pc: number, current: () => boolean, program: (task: () => Promise<void>) => Promise<void>) {
-    if (!this.parked || this.stepped || !this.software.has(pc)) return;
+    if (!this.parked || this.stepped || (!this.software.has(pc) && !this.hardware.has(pc))) return;
     const journal = this.journal;
     if (!journal || !this.guard().generic) return;
     const stop = await this.c.pollTargetHalted();
     if (!stop.halted || stop.pc !== pc || !current()) throw Error('Stale Cortex-M breakpoint stop');
-    if (stop.dfsr === 2) {
+    const hardware = this.hardware.has(pc);
+    if (!hardware && stop.dfsr === 2) {
       const next = await this.displace(pc, current);
-      if (next !== undefined) return next;
+      if (next !== undefined) { this.record(pc, false); return next; }
     }
-    await program(() => this.restore());
+    if (!hardware) await program(() => this.restore());
     if (!current()) throw Error('Cortex-M step cancelled');
     try {
+      const token = hardware ? await this.takeSlot(pc) : undefined;
       await this.c.step();
       const after = await this.c.pollTargetHalted();
       if (!after.halted || after.pc === undefined || (after.dfsr! & 31) !== 1)
         throw Error('Interrupted Cortex-M step');
-      await program(() => this.transaction(journal, false));
+      const cold = this.record(pc, !hardware);
+      if (token !== undefined) {
+        await this.putSlot(pc, token);
+      } else {
+        if (cold !== undefined) {
+          await this.putSlot(pc, await this.takeSlot(cold));
+          this.software.delete(pc);
+          this.software.add(cold);
+        }
+        const addresses = [...this.software].sort((a, b) => a - b);
+        await program(() => this.transaction({ ...journal, addresses }, false));
+      }
       await this.park(pc);
       this.stepped = true;
       return after.pc;
