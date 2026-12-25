@@ -829,6 +829,10 @@ export abstract class RiscvDebug extends SessionState {
     return { special, simulate_memory: privileged, stack_limit: v8 ? limit : 0 };
   }
 
+  public thumbVectorPredicate() {
+    return this.armContextRegister(0x24);
+  }
+
   /** FPSCR followed by the S0..S31 aliases of D0..D15. */
   public async thumbFpRegisters(): Promise<number[]> {
     const active = this.session?.activeTransport;
