@@ -5,6 +5,7 @@ import { TargetPicker } from './TargetPicker';
 import { supportedTarget } from '../engine/platform';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
+import { telemetryBus } from '../services/telemetryBus';
 import { useDebugStore } from '../stores/useDebugStore';
 import { useSessionStore } from '../stores/useSessionStore';
 import { useWorkspaceText } from '../i18n';
@@ -132,6 +133,12 @@ function HardwareTools({ title, children }: { title: string; children: () => Rea
   );
 }
 
+const desktopInvoke = () => (globalThis as {
+      __TAURI_INTERNALS__?: {
+        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    }).__TAURI_INTERNALS__?.invoke;
+
 export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   probe,
   probexSession,
@@ -224,11 +231,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
 
   useEffect(() => {
     if (!gdbServerStatus.running && !gdbServerStatus.recoveryRequired) return;
-    const invoke = (globalThis as {
-      __TAURI_INTERNALS__?: {
-        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-      };
-    }).__TAURI_INTERNALS__?.invoke;
+    const invoke = desktopInvoke();
     if (!invoke) return;
     let cancelled = false;
     const refresh = async () => {
@@ -369,6 +372,25 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const isAttached = probexSession?.activeTransport !== null && probexSession !== null;
 
   const active = probexSession?.activeTransport;
+  const [checkingSwd, setCheckingSwd] = useState(false);
+  const [swdResult, setSwdResult] = useState('');
+  const sessionId = telemetryBus.probexClient?.getDesktopSessionId();
+  useEffect(() => setSwdResult(''), [sessionId, active?.kind, active?.clockHz]);
+  const checkSwd = async () => {
+    if (!sessionId || !active || checkingSwd) return;
+    setCheckingSwd(true);
+    setSwdResult('');
+    try {
+      const invoke = desktopInvoke();
+      if (!invoke) return;
+      const result = await invoke<string>('probex_swd_check', { sessionId, clockHz: active.clockHz, count: 256 });
+      if (sessionId === telemetryBus.probexClient?.getDesktopSessionId()) setSwdResult(result);
+    } catch (e) {
+      if (sessionId === telemetryBus.probexClient?.getDesktopSessionId()) setSwdResult(String(e));
+    } finally {
+      setCheckingSwd(false);
+    }
+  };
   const tunnels = probexSession?.tunnels.filter(t=>![ProbeXTunnel.ArmCoreSight,ProbeXTunnel.WchDirect].includes(t.tunnelId)) ?? [];
   const canAttach = !isFlashing && activeTransportRecord?.available && freqChoices.includes(selectedFreqHz);
   const unchanged = active?.kind === selectedKind && active.clockHz === selectedFreqHz;
@@ -636,6 +658,10 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                       )}
                     </>
                   )}
+                  {sessionId && active?.kind === ProbeXDebugTransportKind.ArmSwd && (
+                    <Button variant="secondary" disabled={checkingSwd || isFlashing || !halted || gdbServerStatus.running}
+                      onClick={() => void checkSwd()}>{checkingSwd ? '…' : tr('SWD 链路检查')}</Button>
+                  )}
                   <Button
                     variant="secondary"
                     mono
@@ -646,6 +672,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                     {tr("导出诊断包")}
                   </Button>
                 </div>
+                {swdResult && <output className="block break-all font-mono text-xs">{swdResult}</output>}
                 {probexSession && (
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                     {/* Probe Identity & Discovered Tunnels (7 cols) */}

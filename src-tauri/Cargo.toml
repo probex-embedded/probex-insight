@@ -45,3 +45,6 @@ exclude = ["vendor/probex-backend"]
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.26.4", default-features = false, features = ["term"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = {version="1",features=["net"]}

@@ -297,21 +297,9 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
                 reply.status
             )));
         }
-        let body = reply.body;
-        if body.len() != 12 || body[0] != 1 || body[2] != 0 || body[3] != 0 {
-            return Err(protocol("invalid ARM DFP capability reply"));
-        }
-        let max_operations = body[1].min(16);
-        let swd_flags = u16::from_le_bytes(body[4..6].try_into().expect("two bytes"));
-        let jtag_flags = u16::from_le_bytes(body[6..8].try_into().expect("two bytes"));
-        let max_batch_us = u32::from_le_bytes(body[8..12].try_into().expect("four bytes"));
-        if max_operations == 0 || max_batch_us == 0 {
-            return Err(protocol("invalid ARM DFP device limits"));
-        }
-        let capabilities =
-            ArmDfpCapabilities::from_wire(max_operations, max_batch_us, swd_flags, jtag_flags);
-        self.dfp_capabilities = Some(Some(capabilities));
-        Ok(Some(capabilities))
+        let caps = ArmDfpCapabilities::decode_body(&reply.body)?;
+        self.dfp_capabilities = Some(caps);
+        Ok(caps)
     }
 
     fn arm_swj_pin_capabilities(&mut self) -> Result<ArmSwjPinCapabilities, ProberError> {
@@ -731,26 +719,8 @@ impl<E: ArmExchange> CortexWireBridge<E> {
         clock_hz: u32,
         ops: &[ArmDapBatchOp],
     ) -> Result<Vec<u8>, ProberError> {
-        let limit = usize::from(capabilities.max_operations).min(16);
-        if clock_hz == 0 || ops.is_empty() || ops.len() > limit {
-            return Err(protocol("invalid ARM DFP batch clock or operation count"));
-        }
-        let mut body = Vec::with_capacity(8 + ops.len() * 28);
-        body.extend_from_slice(&clock_hz.to_le_bytes());
-        body.extend_from_slice(&[transport as u8, 0]);
-        body.extend_from_slice(&(ops.len() as u16).to_le_bytes());
-        for (index, op) in ops.iter().copied().enumerate() {
-            if !capabilities.supports(transport, op) {
-                return Err(protocol(format!(
-                    "debugger does not support ARM DFP batch operation {index}: {op:?}"
-                )));
-            }
-            op.encode_wire(&mut body)?;
-        }
-        if body.len() > 8180 || 8 + ops.len() * 12 > 8180 {
-            return Err(protocol("ARM DFP batch exceeds the negotiated payload"));
-        }
-        Ok(body)
+        let packet = capabilities.encode_batch(transport, clock_hz, ops, 8180)?;
+        Ok(packet[1..].to_vec())
     }
 
     fn arm_jtag_attach_flags(

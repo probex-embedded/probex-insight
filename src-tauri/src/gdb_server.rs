@@ -181,6 +181,9 @@ type Point = (u8, u32, u32);
 // Each implementation is bound to one session. Protocol parsing, receipts,
 // retransmission and disconnect cleanup are shared by TCP and replay.
 trait Target {
+    async fn swd_check(&self, _check: probex_core::SwdCheck) -> Result<String, String> {
+        Err("SWD check requires a live session".into())
+    }
     async fn patch_exchange(
         &self,
         frame: &crate::cortex_bridge::FrameRequest,
@@ -605,6 +608,17 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
 }
 
 impl Target for GdbUsb<'_> {
+    async fn swd_check(&self, check: probex_core::SwdCheck) -> Result<String, String> {
+        let (_, lease) = self.owner.ok_or("Missing GDB owner")?;
+        let arm = self.arm.ok_or("No ARM configuration")?;
+        if self.recovering || arm.jtag_flags.is_some() {
+            return Err("SWD unavailable".into());
+        }
+        self.usb
+            .swd_check(self.session, Some((lease, arm)), arm.clock_hz, check)
+            .await
+    }
+
     async fn native_resume(&self) -> Result<Option<probex_core::ArmCoreStatus>, String> {
         let Some((_, lease)) = self.owner else {
             return Ok(None);
@@ -1531,6 +1545,22 @@ async fn handle_gdb_command(
         let Some(command) = rsp::hex(encoded.as_bytes()) else {
             return "E01".into();
         };
+        if let Some(check) = std::str::from_utf8(&command)
+            .ok()
+            .and_then(probex_core::SwdCheck::monitor)
+        {
+            if ctx.awaiting_stop || ctx.flash.pending() || !threads.can_run(ctx.selected_thread) {
+                return "E0E".into();
+            }
+            let Ok(check) = check else {
+                return "E01".into();
+            };
+            return usb
+                .swd_check(check)
+                .await
+                .map(|s| bytes_to_hex(format!("{s}\n").as_bytes()))
+                .unwrap_or_else(|_| "E01".into());
+        }
         if command == b"arm-context" {
             if ctx.awaiting_stop || !threads.can_run(ctx.selected_thread) {
                 return "E0E".into();

@@ -178,3 +178,7 @@ npm run build:web
   - [WCH ISP Loader License (Apache-2.0)](public/loaders/wch-isp-LICENSE.txt) and [Notice](public/loaders/wch-isp-NOTICE.txt)
   - [Cortex-M Flash algorithm licenses and sources for batches 05–09](public/dfp-flash-NOTICE.txt)
 - Issues, target ports, and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### SWD link check
+
+Pause an ARM SWD target on a batch-capable probe and use the desktop SWD link check to validate 256 DPIDR reads. When GDB owns the connection, use `monitor swd-check 513` while stopped (default 256, range 1–4096). The result includes packet count and elapsed microseconds. TCP read-ahead admits up to four independent identity requests at once.
