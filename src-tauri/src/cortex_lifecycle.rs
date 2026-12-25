@@ -175,6 +175,7 @@ impl Lifecycle {
             if state.is_some() {
                 return Err("Cortex script already attached".into());
             }
+            let pico = target.pack_id.is_none() && target.device_name == "Pico2-RP2350";
             let mut settings = target.settings(pack)?;
             let mut arm = Arm::from_wire(
                 exchange(),
@@ -196,8 +197,13 @@ impl Lifecycle {
             };
             // A responsive debug port alone is insufficient. Verify the MEM-AP
             // after SetupTarget and before publishing a new core to either UI.
-            if let Err(error) = arm
-                .configure_debug_view(settings.security_state, &settings.core)
+            let select = if pico {
+                arm.select_pico2_security_port(id)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = select
+                .and_then(|()| arm.configure_debug_view(settings.security_state, &settings.core))
                 .and_then(|_| arm.check_core(&settings.core))
             {
                 return arm
