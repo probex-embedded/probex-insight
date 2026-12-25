@@ -140,7 +140,7 @@ export abstract class RiscvDebug extends SessionState {
       throw Error('Missing ARM core or PC evidence');
     // Match programmer::completed_step_control. Keep DFSR and the receipt
     // intact for stop classification. Never retry a completed step.
-    if (action === 4 && (receipt.dhcsr & 0x027f0005) === 0x30005) {
+    if (action === 4 && (receipt.dhcsr & 0x026f0005) === 0x30005) {
       const control = 3 | (receipt.dhcsr & 8);
       await this.armWriteWord(0xe000edf0, (0xa05f0000 | control) >>> 0);
       if (((await this.armWord(0xe000edf0)) & 0x0203000f) !== (0x30000 | control))
