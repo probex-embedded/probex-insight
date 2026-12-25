@@ -536,7 +536,12 @@ export class CortexFlashRun {
         ? await this.c.thumbDataContext(!!g.secure, v81 || core.pfr1 === 0x200 || core.pfr1 === 0x210, stack)
         : undefined;
       const vector = v81 && wide !== undefined && ((instruction >>> 8) === 0xef || (instruction >>> 8) === 0xff ||
-        ((instruction & 0xffc0) === 0xf000 && wide === 0xe801) ||
+        ((instruction & 0xffc0) === 0xf000 && (wide === 0xe801 || wide === 0xe001 ||
+          ((wide & 0xf001) === 0xc001 && ![0xf00f, 0xf02f].includes(instruction)))) ||
+        ((instruction & 0xffc0) === 0xfc80 && (wide & 0x1e1e) === 0x1e00) ||
+        ((instruction & 0xfe71) === 0xfc30 && (wide & 0x1ff1) === 0x840) ||
+        ((instruction & 0xffb1) === 0xeea0 && [0xb10, 0xb30].includes(wide & 0xfff)) ||
+        ((instruction & 0xef00) === 0xee00 && (wide & 0xe00) === 0xe00) ||
         ((instruction & 0xff81) === 0xfe01 && (wide & 0xf00) === 0xf00) ||
         ((instruction & 0xff60) === 0xed00 && (wide & 0x1e00) === 0x1e00));
       const loopEnd = v81 && (instruction === 0xf00f || instruction === 0xf02f) &&
