@@ -416,7 +416,15 @@ export class CortexFlashRun {
       const start = this.guard().codeStart ?? g.base;
       const baseline = g.core === 'Cortex-M23';
       const v81 = ['Cortex-M52', 'Cortex-M55', 'Cortex-M85'].includes(g.core);
-      if (v81 && (off < 34 || page.slice(off - 34, off).some((b, i) => i % 2 === 1 && b >= 0xe8))) return;
+      if (v81) {
+        if (off < 34) return;
+        // Exclude possible Branch Future instructions within PC+30.
+        for (let i = off - 34; i <= off - 4; i += 2) {
+          const prefix = page[i]! | (page[i + 1]! << 8);
+          const suffix = page[i + 2]! | (page[i + 3]! << 8);
+          if ((prefix & 0xf800) === 0xf000 && (prefix & 0x780) && (suffix & 0xd001) === 0xc001) return;
+        }
+      }
       const stack = (instruction >= 0x4400 && instruction < 0x4700) ||
         (instruction >= 0xe800 && instruction < 0xfa00) || (instruction & 0xff00) === 0xb000 || (instruction & 0xf600) === 0xb400;
       const context = !(j.identity[4]! & 0x8000) && (!g.secure || !((await this.word(0xe002ed94)) & 1))
@@ -426,7 +434,7 @@ export class CortexFlashRun {
         ...context,
         exact_store: typeof this.c.thumbStore === 'function',
         auth: baseline ? await this.word(0xe000efb8) : undefined,
-        isar3: (instruction >= 0xfa80 && instruction <= 0xfadf) || (instruction >= 0xf300 && instruction <= 0xf3af)
+        isar3: (instruction >= 0xfa00 && instruction <= 0xfbff) || (instruction >= 0xeac0 && instruction <= 0xeacf) || (instruction >= 0xf300 && instruction <= 0xf3af)
           ? await this.word(0xe000ed6c) : undefined,
         scalar: v81 && context ? [await this.word(0xe000ef44), context.special] : undefined,
         live, secure: !!g.secure, ram: g.ram ?? [], scratch: g.scratch,
