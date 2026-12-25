@@ -295,6 +295,7 @@ mod tests {
         .unwrap();
         let arm = ArmGdb {
             jtag_flags: None,
+            swd_flags: 0,
             psoc6: false,
             epoch: 0,
             dwt_v2: false,
@@ -335,6 +336,7 @@ mod tests {
             },
             ArmGdb {
                 jtag_flags: None,
+                swd_flags: 0,
                 psoc6: false,
                 epoch: 0,
                 dwt_v2: false,
@@ -429,6 +431,7 @@ mod tests {
             },
             ArmGdb {
                 jtag_flags: None,
+                swd_flags: 0,
                 psoc6: false,
                 epoch: 0,
                 dwt_v2: false,
@@ -495,6 +498,7 @@ mod tests {
         fn arm_config(&self) -> Option<ArmGdb> {
             Some(ArmGdb {
                 jtag_flags: None,
+                swd_flags: 0,
                 psoc6: false,
                 epoch: 0,
                 dwt_v2: false,

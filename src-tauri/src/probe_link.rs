@@ -91,7 +91,7 @@ impl Receiver {
             .await
             .map_err(|e| e.to_string())?;
         #[cfg(target_os = "linux")]
-        if frame[0] == 3 && frame[6] == 11 {
+        if frame[0] == 3 && matches!(frame[6], 3 | 11) {
             // A delayed TCP ACK can stall the probe's next SWD receipt.
             let _ = rustix::net::sockopt::set_tcp_quickack(rx.as_ref(), true);
         }

@@ -1499,6 +1499,7 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
         ap,
         armJtag: activeTransport?.kind === ProbeXDebugTransportKind.ArmJtag,
         armJtagFlags: activeTransport?.jtagFlags,
+        armSwdFlags: activeTransport?.swdFlags,
         armFlashProfile,
         psoc6: profile.cortexEngine?.builtin && profile.cortexEngine.deviceName === 'CY8C624ABZI-S2D44',
         armFlash: arch === 'ARM_CORTEX_M' && profile.cortexEngine?.ap === ap ? profile.cortexEngine.flashWindows : undefined,

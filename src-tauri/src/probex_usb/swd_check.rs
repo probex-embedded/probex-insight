@@ -88,27 +88,7 @@ impl ProbeXUsbState {
 #[tokio::test]
 #[ignore = "requires PROBEX_TCP pointing to an idle 64-operation SWD probe"]
 async fn swd_link_hil() {
-    let endpoint = probe_link::endpoint().expect("PROBEX_TCP=ip:port");
-    let (_, bulk, mut stream) = probe_link::open(0x34b7, 0x8003, Some(endpoint))
-        .await
-        .unwrap();
-    let state = ProbeXUsbState::default();
-    let session = state.order().unwrap().open().unwrap();
-    let (rx_broadcast, _) = tokio::sync::broadcast::channel(128);
-    let tx = rx_broadcast.clone();
-    let reader = tauri::async_runtime::spawn(async move {
-        while let Ok(pkt) = stream.next().await {
-            let _ = tx.send(pkt);
-        }
-    });
-    let mut h = ActiveUsbHandle::new(bulk, reader, rx_broadcast);
-    state
-        .exchange(&mut h, 0, 1, 0, &[2, 2, 0, 0xfc, 0x0f], 3000)
-        .await
-        .unwrap();
-    let hz = 20_000_000u32;
-    let probe = state.swd_frame(&h, 1, &hz.to_le_bytes()).await.unwrap();
-    let id = u32::from_le_bytes(probe[4..8].try_into().unwrap());
+    let (state, session, h, id, hz) = hil_probe().await;
     let caps = ArmDfpCapabilities::decode_body(&state.swd_frame(&h, 10, &[]).await.unwrap())
         .unwrap()
         .unwrap();
@@ -152,4 +132,122 @@ async fn swd_link_hil() {
         .await
         .unwrap();
     handle.reader.abort();
+}
+
+#[cfg(test)]
+async fn hil_probe() -> (ProbeXUsbState, u32, ActiveUsbHandle, u32, u32) {
+    let endpoint = probe_link::endpoint().expect("PROBEX_TCP=ip:port");
+    let (_, bulk, mut stream) = probe_link::open(0x34b7, 0x8003, Some(endpoint))
+        .await
+        .unwrap();
+    let state = ProbeXUsbState::default();
+    let session = state.order().unwrap().open().unwrap();
+    let (rx_broadcast, _) = tokio::sync::broadcast::channel(128);
+    let tx = rx_broadcast.clone();
+    let reader = tauri::async_runtime::spawn(async move {
+        while let Ok(pkt) = stream.next().await {
+            let _ = tx.send(pkt);
+        }
+    });
+    let mut h = ActiveUsbHandle::new(bulk, reader, rx_broadcast);
+    state
+        .exchange(&mut h, 0, 1, 0, &[2, 2, 0, 0xfc, 0x0f], 3000)
+        .await
+        .unwrap();
+    let hz = 20_000_000u32;
+    let probe = state.swd_frame(&h, 1, &hz.to_le_bytes()).await.unwrap();
+    let id = u32::from_le_bytes(probe[4..8].try_into().unwrap());
+    (state, session, h, id, hz)
+}
+
+#[tokio::test]
+#[ignore = "requires PROBEX_TCP pointing to a powered Pico 2 on AP1, run alone"]
+async fn rp2350_memory_hil() {
+    let (state, _, mut h, id, hz) = hil_probe().await;
+    assert_eq!(id, 0x4c013477);
+    let request = |address: u32, words: u16| {
+        let mut body = hz.to_le_bytes().to_vec();
+        body.extend(address.to_le_bytes());
+        body.extend(words.to_le_bytes());
+        body.extend([1, 0]);
+        body
+    };
+    let mut expected = None;
+    for i in 0..12 {
+        for pipelined in [i % 2 == 0, i % 2 != 0] {
+            let start = std::time::Instant::now();
+            let mut data = vec![];
+            let words = if pipelined { 2040 } else { 1020 };
+            for offset in (0..4080).step_by(words) {
+                let body = request(0x10000000 + offset as u32 * 4, words as u16);
+                data.extend(state.exchange(&mut h, 3, 3, 0, &body, 3000).await.unwrap());
+            }
+            let elapsed = start.elapsed().as_micros();
+            assert_eq!(data.len(), 16320);
+            assert_eq!(expected.get_or_insert_with(|| data.clone()), &data);
+            println!("xip{} {elapsed}", u8::from(pipelined));
+        }
+    }
+    state.exchange(&mut h, 0, 0x23, 0, &[], 3000).await.unwrap();
+    h.reader.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires a halted Pico 2 on AP1 with reserved scratch RAM, run alone"]
+async fn rp2350_write_hil() {
+    let (state, _, mut h, id, hz) = hil_probe().await;
+    assert_eq!(id, 0x4c013477);
+    let address = u32::from_str_radix(&std::env::var("PROBEX_SCRATCH").unwrap(), 16).unwrap();
+    assert!(address.is_multiple_of(4) && (0x20000000..=0x20080000 - 8160).contains(&address));
+    let request = |address: u32, words: u16| {
+        let mut body = hz.to_le_bytes().to_vec();
+        body.extend(address.to_le_bytes());
+        body.extend(words.to_le_bytes());
+        body.extend([1, 0]);
+        body
+    };
+    let word = |data: Vec<u8>| u32::from_le_bytes(data.try_into().unwrap());
+    assert_eq!(
+        word(
+            state
+                .swd_frame(&h, 3, &request(0xe000ed00, 1))
+                .await
+                .unwrap()
+        ),
+        0x411fd210
+    );
+    assert_ne!(
+        word(
+            state
+                .swd_frame(&h, 3, &request(0xe000edf0, 1))
+                .await
+                .unwrap()
+        ) & (1 << 17),
+        0
+    );
+    let read = request(address, 2040);
+    let backup = state.exchange(&mut h, 3, 3, 0, &read, 3000).await.unwrap();
+    assert_eq!(backup.len(), 8160);
+    let mut write = read.clone();
+    write.extend(
+        backup
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ ((i % 255 + 1) as u8)),
+    );
+    let result = async {
+        state.exchange(&mut h, 3, 4, 0, &write, 3000).await?;
+        state.exchange(&mut h, 3, 3, 0, &read, 3000).await
+    }
+    .await;
+    let mut restore = read.clone();
+    restore.extend_from_slice(&backup);
+    state
+        .exchange(&mut h, 3, 4, 0, &restore, 3000)
+        .await
+        .unwrap();
+    assert!(state.exchange(&mut h, 3, 3, 0, &read, 3000).await.unwrap() == backup);
+    state.exchange(&mut h, 0, 0x23, 0, &[], 3000).await.unwrap();
+    h.reader.abort();
+    assert!(result.unwrap() == write[12..]);
 }

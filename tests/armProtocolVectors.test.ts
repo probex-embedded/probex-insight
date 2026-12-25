@@ -42,7 +42,9 @@ test('ARM protocol payloads match the shared firmware vectors', () => {
 });
 
 test('Cortex-M batches and debug receipts reject incomplete or unsuccessful operations', () => {
-  assert.throws(() => buildArmCoreRegBatchPayload(1_000_000, Array(17).fill({ kind: 0, selector: 0 })));
+  assert.throws(() => buildArmCoreRegBatchPayload(1_000_000, Array(33).fill({ kind: 0, selector: 0 })));
+  assert.throws(() => buildArmCoreRegBatchPayload(1_000_000, Array(17).fill({ kind: 1, selector: 0 })));
+  assert.equal(buildArmCoreRegBatchPayload(10_000_000, Array(32).fill({ kind: 0, selector: 0 }))[5], 32);
   assert.throws(() => parseArmCoreRegBatchResponse(Uint8Array.of(2, 0, 1, 2, 3, 4)));
   const reply = new Uint8Array(32);
   reply[0] = 3;
@@ -999,7 +1001,7 @@ test('fast JTAG batches only after the probe advertises WAIT recovery', async ()
     reply(sent[1]!, Uint8Array.of(0x77, 0x14, 0xa0, 0x2b));
     await attached;
     const registers = client.readCoreRegisters();
-    for (const count of flags === 0xc000 ? [16, 4] : Array(20).fill(1)) {
+    for (const count of flags === 0xc000 ? [20] : Array(20).fill(1)) {
       await new Promise(resolve => setImmediate(resolve));
       const frame = sent.at(-1)!;
       assert.equal(frame.payload[5], count);

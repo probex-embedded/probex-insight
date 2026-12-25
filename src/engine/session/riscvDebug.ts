@@ -724,8 +724,9 @@ export abstract class RiscvDebug extends SessionState {
       const values: number[] = engine ? await engine : [];
       if (!engine) {
         // Legacy probes cannot recover WAIT on a pipelined JTAG register read.
-        const limit = active.kind === ProbeXDebugTransportKind.ArmJtag && active.clockHz > 1_000_000 &&
-          !((active.jtagFlags ?? 0) & 0x8000) ? 1 : 16;
+        const jtag = active.kind === ProbeXDebugTransportKind.ArmJtag;
+        const flags = (jtag ? active.jtagFlags : active.swdFlags) ?? 0;
+        const limit = jtag && active.clockHz > 1_000_000 && !(flags & 0x8000) ? 1 : (flags & 0x4000) ? 32 : 16;
         const ops = names.map((_, i) => ({ kind: 0 as const, selector: i === 19 ? 0x14 : i }));
         for (let i = 0; i < ops.length; i += limit) {
           const batch = ops.slice(i, i + limit);

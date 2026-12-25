@@ -842,7 +842,7 @@ pub async fn cortex_debug_arm(
         (_, None, None) => None,
         _ => return Err("APv2 parameters require an APv2 operation".into()),
     };
-    let resume_state = if action == "resume" && !programming {
+    let control_state = if matches!(action.as_str(), "resume" | "step") && !programming {
         Some(usb.arm_native_state(session_id).await?)
     } else {
         None
@@ -877,7 +877,7 @@ pub async fn cortex_debug_arm(
                     return Ok((serde_json::json!(stop), Some(target)));
                 }
                 let mut bridge = CortexWireBridge::borrowed(exchange);
-                if let Some(state) = resume_state {
+                if let Some(state) = control_state {
                     bridge = bridge.with_native(state);
                 }
                 let wire = Box::new(bridge);
@@ -907,11 +907,13 @@ pub async fn cortex_debug_arm(
                         (serde_json::json!({ "halted": halted }), Some(target))
                     }
                     "step" => {
-                        let dfsr = match step_over_breakpoint(&mut arm, session_id, ap,true)? {
-                            Some(cause) => cause,
-                            None => arm.step_with_dfsr()?,
+                        let (dfsr, pc) = match step_over_breakpoint(&mut arm, session_id, ap,true)? {
+                            Some(cause) => (cause, arm_pc(&mut arm)?),
+                            None => match arm.try_step_with_registers()? {
+                                Some((cause, regs)) => (cause, regs[15] & !1),
+                                None => (arm.step_with_dfsr()?, arm_pc(&mut arm)?),
+                            },
                         };
-                        let pc = arm_pc(&mut arm)?;
                         (serde_json::json!({ "pc": pc, "dfsr": dfsr }), Some(Target::Halted))
                     }
                     "status" => {

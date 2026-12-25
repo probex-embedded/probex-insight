@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! RSP framing. Check the transmitted bytes before any unescaping or command dispatch.
 pub const LIMIT: usize = 4096;
+pub const ARM_LIMIT: usize = 32768;
 
 fn nibble(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|v| v as u8)
@@ -30,8 +31,8 @@ pub fn number(s: &str) -> Option<u32> {
 }
 
 // Each byte in an m reply consumes two hex characters.
-pub fn read_span(meta: &str) -> Option<(u32, usize)> {
-    span(meta, LIMIT / 2)
+pub fn read_span(meta: &str, limit: usize) -> Option<(u32, usize)> {
+    span(meta, limit / 2)
 }
 
 fn span(meta: &str, max: usize) -> Option<(u32, usize)> {
@@ -43,13 +44,13 @@ fn span(meta: &str, max: usize) -> Option<(u32, usize)> {
     Some((addr, len as usize))
 }
 
-pub fn write(packet: &[u8]) -> Option<(u32, Vec<u8>)> {
+pub fn write(packet: &[u8], limit: usize) -> Option<(u32, Vec<u8>)> {
     // PacketSize is the encoded RSP payload size, not the probe transfer limit.
-    if packet.len() > LIMIT {
+    if packet.len() > limit {
         return None;
     }
     let split = packet.iter().position(|&b| b == b':')?;
-    let (addr, len) = span(std::str::from_utf8(packet.get(1..split)?).ok()?, LIMIT)?;
+    let (addr, len) = span(std::str::from_utf8(packet.get(1..split)?).ok()?, limit)?;
     let body = &packet[split + 1..];
     let data = match packet[0] {
         b'M' => hex(body)?,
@@ -95,12 +96,19 @@ enum Phase {
     Discard,
 }
 
-#[derive(Default)]
 pub struct Decoder {
+    limit: usize,
     phase: Phase,
     data: Vec<u8>,
 }
 impl Decoder {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            phase: Phase::Idle,
+            data: Vec::new(),
+            limit,
+        }
+    }
     pub fn push(&mut self, byte: u8) -> Option<Event> {
         use Phase::*;
         if byte == b'$' {
@@ -119,7 +127,7 @@ impl Decoder {
             }
             Discard => {}
             Body if byte == b'#' => self.phase = High,
-            Body if self.data.len() == LIMIT => {
+            Body if self.data.len() == self.limit => {
                 self.phase = Discard;
                 self.data.clear();
                 return Some(Event::Invalid);
@@ -156,7 +164,7 @@ impl Replies {
 mod tests {
     use super::*;
     fn parse(bytes: &[u8]) -> Vec<Event> {
-        let mut d = Decoder::default();
+        let mut d = Decoder::new(LIMIT);
         bytes.iter().filter_map(|&b| d.push(b)).collect()
     }
     #[test]
@@ -179,22 +187,31 @@ mod tests {
     }
     #[test]
     fn memory_packets_fit_advertised_size() {
-        assert_eq!(read_span("800ff000,800"), Some((0x800ff000, 2048)));
-        assert_eq!(read_span("fffff800,800"), Some((0xfffff800, 2048)));
+        assert_eq!(
+            read_span("20000000,4000", ARM_LIMIT),
+            Some((0x20000000, 16384))
+        );
+        assert_eq!(read_span("20000000,4001", ARM_LIMIT), None);
+        assert_eq!(read_span("20000000,4000", LIMIT), None);
+        assert_eq!(read_span("800ff000,800", LIMIT), Some((0x800ff000, 2048)));
+        assert_eq!(read_span("fffff800,800", LIMIT), Some((0xfffff800, 2048)));
         for bad in ["0,0", "0,801", "fffff801,800", "0,ffffffff"] {
-            assert_eq!(read_span(bad), None);
+            assert_eq!(read_span(bad, LIMIT), None);
         }
         let mut packet = b"X0,ff9:".to_vec();
         packet.resize(LIMIT, 0);
-        assert_eq!(write(&packet), Some((0, vec![0; LIMIT - 7])));
+        assert_eq!(write(&packet, LIMIT), Some((0, vec![0; LIMIT - 7])));
         packet.push(0);
         packet[5] = b'a';
-        assert_eq!(write(&packet), None);
+        assert_eq!(write(&packet, LIMIT), None);
     }
     #[test]
     fn writes_require_exact_counts_and_valid_bytes() {
-        assert_eq!(write(b"M123,2:0aFF"), Some((0x123, vec![10, 255])));
-        assert_eq!(write(b"X123,2:}\x03\x03"), Some((0x123, vec![35, 3])));
+        assert_eq!(write(b"M123,2:0aFF", LIMIT), Some((0x123, vec![10, 255])));
+        assert_eq!(
+            write(b"X123,2:}\x03\x03", LIMIT),
+            Some((0x123, vec![35, 3]))
+        );
         for bad in [
             "M1,1:中",
             "M1,1:0",
@@ -204,7 +221,7 @@ mod tests {
             "M,1:55",
             "X0,1:}",
         ] {
-            assert_eq!(write(bad.as_bytes()), None);
+            assert_eq!(write(bad.as_bytes(), LIMIT), None);
         }
     }
     #[test]
