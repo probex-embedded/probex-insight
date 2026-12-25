@@ -27,7 +27,28 @@ async function backup(journal: Journal) {
   const digest = await crypto.subtle.digest('SHA-256', data);
   return JSON.stringify({ journal, checksum: Array.from(new Uint8Array(digest)) });
 }
+// Match the native snapshot. Unknown forms retain the complete core state.
+function stepSelectors(h: number, l?: number) {
+  const ids = new Set([14, 15, 16]);
+  if (h >= 0x2000 && h <= 0x3fff) ids.add((h >>> 8) & 7);
+  else if ((h >= 0x6000 && h <= 0x8fff) || (h & 0xffc0) === 0x4280)
+    ids.add(h & 7).add((h >>> 3) & 7);
+  else if ((h & 0xfbf0) === 0xf240 && l !== undefined && l < 0x8000) ids.add((l >>> 8) & 15);
+  else if (h !== 0xbf00 && !(h >= 0xd000 && h <= 0xddff) && !(h >= 0xe000 && h <= 0xe7ff))
+    return Array.from({ length: 17 }, (_, i) => i);
+  return [...ids];
+}
+
 export class CortexFlashRun {
+  private features = new WeakMap<Journal, Map<number, number>>();
+
+  private async feature(j: Journal, address: number) {
+    const cache = this.features.get(j) ?? new Map<number, number>();
+    if (!cache.has(address)) cache.set(address, await this.word(address));
+    this.features.set(j, cache);
+    return cache.get(address)!;
+  }
+
   readonly software = new Set<number>();
   private tokens: number[] = [];
   private configuration = '';
@@ -397,11 +418,11 @@ export class CortexFlashRun {
 
   // Cortex-M can execute the actual instruction, including Thumb-2 and MMIO.
   // Leave programming mode before stepping and reuse the saved original bytes.
-  async stepFlash(pc: number, current: () => boolean, program: (task: () => Promise<void>) => Promise<void>) {
+  async stepFlash(pc: number, current: () => boolean, program: (task: () => Promise<void>) => Promise<void>, stopNow?: Awaited<ReturnType<Client["pollTargetHalted"]>>) {
     if (!this.parked || this.stepped || (!this.software.has(pc) && !this.hardware.has(pc))) return;
     const journal = this.journal;
     if (!journal || !this.guard().generic) return;
-    const stop = await this.c.pollTargetHalted();
+    const stop = stopNow ?? await this.c.pollTargetHalted();
     if (!stop.halted || stop.pc !== pc || !current()) throw Error('Stale Cortex-M breakpoint stop');
     const hardware = this.hardware.has(pc);
     if (!hardware && stop.dfsr === 2) {
@@ -457,9 +478,23 @@ export class CortexFlashRun {
     const instruction = page[off]! | (page[off + 1]! << 8);
     const g = this.guard().generic;
     if (g && localStorage.getItem(this.key) !== await backup(j)) throw Error('Cortex-M backup changed');
-    const r = await this.c.readCoreRegisters();
-    const regs = [...Array.from({ length: 13 }, (_, i) => r['R' + i]!), r.SP!, r.LR!, r.PC!, r.xPSR!];
     const wide = instruction >= 0xe800 ? page[off + 2]! | (page[off + 3]! << 8) : undefined;
+    const batch = g && typeof this.c.thumbRegisterBatch === 'function';
+    const v81 = !!g && ['Cortex-M52', 'Cortex-M55', 'Cortex-M85'].includes(g.core);
+    const selectors = stepSelectors(instruction, wide);
+    // RAM fallback checks SP even for non-stack transfers.
+    if (g && !v81 && g.scratch !== undefined && !selectors.includes(13)) selectors.push(13);
+    const snapshot = async () => {
+      if (!batch) {
+        const r = await this.c.readCoreRegisters();
+        return [...Array.from({ length: 13 }, (_, i) => r['R' + i]!), r.SP!, r.LR!, r.PC!, r.xPSR!];
+      }
+      const regs = Array<number>(17).fill(0);
+      const values = await this.c.thumbRegisterBatch(selectors);
+      selectors.forEach((id, i) => { regs[id] = values[i]!; });
+      return regs;
+    };
+    const regs = await snapshot();
     type MemWrite = { address: number; value: number };
     type Step = {
       after: number[];
@@ -509,10 +544,10 @@ export class CortexFlashRun {
       const core = input.core as { cpuid: number; pfr1?: number };
       if (core.cpuid !== j.identity[2] || input.ccr !== j.identity[3] || await this.word(0xe000ed0c) !== j.identity[4])
         throw Error('Cortex-M target changed');
-      core.pfr1 = g.core === 'Cortex-M23' ? undefined : await this.word(0xe000ed44);
+      core.pfr1 = g.core === 'Cortex-M23' ? undefined : await this.feature(j, 0xe000ed44);
       const start = this.guard().codeStart ?? g.base;
       const baseline = g.core === 'Cortex-M23';
-      const v81 = ['Cortex-M52', 'Cortex-M55', 'Cortex-M85'].includes(g.core);
+
       if (v81) {
         if (pc - start < 34) return;
         const window = new Uint8Array(34);
@@ -552,7 +587,7 @@ export class CortexFlashRun {
       const loopEnd = v81 && (instruction === 0xf00f || instruction === 0xf02f) &&
         wide !== undefined && (wide & 0xf001) === 0xc001;
       const cpacr = vector || loopEnd ? await this.word(0xe000ed88) : undefined;
-      const mvfr1 = v81 && context ? await this.word(0xe000ef44) : undefined;
+      const mvfr1 = v81 && context ? await this.feature(j, 0xe000ef44) : undefined;
       let fp, vpr;
       const floatingInstruction = ((instruction >= 0xec00 && instruction < 0xef00) || (instruction & 0xff00) === 0xfe00) && wide !== undefined &&
           ((wide & 0xe00) === 0xa00 || (v81 && [0xed00, 0xee00, 0xee20, 0xfe00, 0xfe20].includes(instruction & 0xff20) && (wide & 0xf00) === 0x900));
@@ -560,14 +595,18 @@ export class CortexFlashRun {
         const active = g.secure ? 0x0c000000 : 0x04000000;
         if (!['Cortex-M4', 'Cortex-M7', 'Cortex-M33', 'Cortex-M35P'].includes(g.core) && !v81) return;
         if (!context?.simulate_memory || (context.special & active) !== active ||
-            ((await this.word(0xe000ed88)) & 0xf00000) !== 0xf00000 || ((await this.word(0xe000ef34)) & 1)) return;
-        const mvfr0 = await this.word(0xe000ef40);
+            ((cpacr ?? await this.word(0xe000ed88)) & 0xf00000) !== 0xf00000 || ((await this.word(0xe000ef34)) & 1)) return;
+        const mvfr0 = await this.feature(j, 0xe000ef40);
         if ((mvfr0 & 255) !== 0x21) return;
         if (vector) {
           if (!mvfr1 || ![1, 2].includes((mvfr1 >>> 8) & 15)) return;
-          vpr = await this.c.thumbVectorPredicate();
+          if (!batch) vpr = await this.c.thumbVectorPredicate();
         }
-        const [fpscr, ...singles] = await this.c.thumbFpRegisters();
+        const values = vector && batch
+          ? await this.c.thumbRegisterBatch([36, 33, ...Array.from({ length: 32 }, (_, i) => i + 64)])
+          : await this.c.thumbFpRegisters();
+        if (vector && batch) vpr = values.shift();
+        const [fpscr, ...singles] = values;
         fp = { mvfr0, fpscr, singles };
       }
       input.flash = {
@@ -576,7 +615,7 @@ export class CortexFlashRun {
         exact_store: typeof this.c.thumbStore === 'function',
         auth: baseline || (v81 && g.secure) ? await this.word(0xe000efb8) : undefined,
         isar3: (instruction >= 0xfa00 && instruction <= 0xfbff) || (instruction >= 0xeac0 && instruction <= 0xeacf) || (instruction >= 0xf300 && instruction <= 0xf3af)
-          ? await this.word(0xe000ed6c) : undefined,
+          ? await this.feature(j, 0xe000ed6c) : undefined,
         scalar: v81 && context ? [mvfr1, context.special] : undefined,
         live, secure: !!g.secure, ram: g.ram ?? [], scratch: g.scratch,
         code: [start, g.base + g.size - start],
@@ -657,7 +696,13 @@ export class CortexFlashRun {
         if (g && await this.word(w.address) !== w.value) throw Error('Unconfirmed Cortex-M store');
       }
       const floating = regWrites.filter(([i]) => i === 33 || (i >= 64 && i < 96));
-      if (floating.length) {
+      if (floating.length && batch) {
+        this.guard();
+        await this.c.thumbRegisterBatch([], floating);
+        const actual = await this.c.thumbRegisterBatch(floating.map(([i]) => i));
+        if (floating.some(([, value], i) => actual[i] !== value))
+          throw Error('Unconfirmed floating-point register write');
+      } else if (floating.length) {
         for (const [i, value] of floating) {
           this.guard();
           await this.c.writeCoreRegister(i === 33 ? 'FPSCR' : 'S' + (i - 64), value);
@@ -676,13 +721,18 @@ export class CortexFlashRun {
         if (i === 33 || (i >= 64 && i < 96)) continue;
         if (i > 16) throw Error('Invalid core register write');
         this.guard();
+        if (batch) continue;
         const name = i === 13 ? 'SP' : i === 14 ? 'LR' : i === 15 ? 'PC' : i === 16 ? 'xPSR' : 'R' + i;
         await this.c.writeCoreRegister(name, value);
       }
+      if (batch) {
+        this.guard();
+        const core = regWrites.filter(([i]) => i <= 16);
+        if (core.length) await this.c.thumbRegisterBatch([], core);
+      }
       await this.write(0xe000ed30, 2);
       if (g) {
-        const after = await this.c.readCoreRegisters();
-        const values = [...Array.from({ length: 13 }, (_, i) => after['R' + i]!), after.SP!, after.LR!, after.PC!, after.xPSR!];
+        const values = await snapshot();
         if (!same(values, plan.after) || (await this.word(0xe000ed30) & 31) !== 0)
           throw Error('Cortex-M register readback failed');
       }

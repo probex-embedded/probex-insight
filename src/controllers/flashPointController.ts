@@ -167,13 +167,13 @@ export async function releaseParked(c: Client) {
 }
 export function hasFlashStop(c: Client) { return stopped.has(c) || parkedFlash(c); }
 
-async function displace(c: Client, run: Run, current: () => boolean) {
+async function displace(c: Client, run: Run, current: () => boolean, stop?: Awaited<ReturnType<Client["pollTargetHalted"]>>) {
   const pc = stopped.get(c);
   if (pc === undefined || !run.matches(useDebugStore.getState().breakpoints,
     useSessionStore.getState().xpiFlashOverrides[c.targetId] ?? {})) return;
   try {
     const next = run instanceof CortexFlashRun && cortexPointProfile(c.targetId)?.generic
-      ? await run.stepFlash(pc, current, task => program(c, task))
+      ? await run.stepFlash(pc, current, task => program(c, task), stop)
       : await run.displace(pc, current);
     if (next !== undefined) stopped.delete(c);
     return next;
@@ -238,7 +238,7 @@ export function resumeFlashRun(c: Client, current: () => boolean) {
     if (held) {
       const valid = () => current() && points === useDebugStore.getState().breakpoints;
       if (held.matches(points, session.xpiFlashOverrides[c.targetId] ?? {}) &&
-          (held.stepped || (state.pc === stopped.get(c) && await displace(c, held, valid) !== undefined))) {
+          (held.stepped || (state.pc === stopped.get(c) && await displace(c, held, valid, state) !== undefined))) {
         try {
           await held.continuePatched(valid);
         } catch (error) {

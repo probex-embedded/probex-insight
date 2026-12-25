@@ -835,27 +835,37 @@ export abstract class RiscvDebug extends SessionState {
 
   /** FPSCR followed by the S0..S31 aliases of D0..D15. */
   public async thumbFpRegisters(): Promise<number[]> {
+    return this.thumbRegisterBatch([33, ...Array.from({ length: 32 }, (_, i) => 64 + i)]);
+  }
+
+  // Keep writes and their verification in separate ordered batches.
+  public async thumbRegisterBatch(reads: number[], writes: [number, number][] = []): Promise<number[]> {
+    if (!!reads.length === !!writes.length) throw Error('Expected one register batch direction');
     const active = this.session?.activeTransport;
     if (active?.arch !== 'ARM_CORTEX_M') throw Error('No active Cortex-M session');
     const check = this.pinArmTarget();
-    const engine = this.desktopCortexDebug<number[]>('thumb_fp_registers');
+    const registerOps: RegisterOp[] = reads.length
+      ? reads.map(Read => ({ Read }))
+      : writes.map(Write => ({ Write }));
+    const engine = this.desktopCortexDebug<number[]>('thumb_register_batch', { registerOps });
     const values = engine ? await engine : [];
     if (!engine) {
-      const selectors = [33, ...Array.from({ length: 32 }, (_, i) => 64 + i)];
+      const batch = reads.length ? reads.map(selector => ({ kind: 0 as const, selector }))
+        : writes.map(([selector, value]) => ({ kind: 1 as const, selector, value }));
       const jtag = active.kind === ProbeXDebugTransportKind.ArmJtag;
       const limit = jtag && active.clockHz > 1_000_000 && !((active.jtagFlags ?? 0) & 0x8000) ? 1 : 16;
-      for (let i = 0; i < selectors.length; i += limit) {
-        const ops = selectors.slice(i, i + limit).map(selector => ({ kind: 0 as const, selector }));
+      for (let i = 0; i < batch.length; i += limit) {
+        const ops = batch.slice(i, i + limit);
         const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.CORE_REGISTER_BATCH,
           buildArmCoreRegBatchPayload(active.clockHz, ops, check()));
         const items = parseArmCoreRegBatchResponse(reply.payload);
         if (items.length !== ops.length || items.some(item => item.status !== ProbeXStatus.OK))
-          throw Error('Incomplete floating-point register batch');
+          throw Error('Incomplete step register batch');
         values.push(...items.map(item => item.value));
       }
     }
     check();
-    if (values.length !== 33) throw Error('Incomplete floating-point context');
+    if (reads.length && values.length !== reads.length) throw Error('Incomplete step register context');
     return values;
   }
 

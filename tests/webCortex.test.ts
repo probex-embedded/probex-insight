@@ -185,6 +185,8 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     let steps = 0;
     let edits = 0;
     let stores = 0;
+    let polls = 0;
+    const reads: number[][] = [];
     let s0 = 0;
     let r0 = 0;
     const words = new Map([[0xe000ed88, 0xf00000], [0xe000ef40, 0x10110021], [0xe000ed6c, 0x30], [0xe000ed00, 0x411fd210], [0xe000edf0, 0x130003], [0xe000ed30, 2],
@@ -222,7 +224,14 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
       async writeMemory(a: number, bytes: Uint8Array) {
         words.set(a, a === 0xe000ed30 ? 0 : new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true));
       },
-      async pollTargetHalted() { return { halted: true, pc, dfsr: words.get(0xe000ed30) }; },
+      async thumbRegisterBatch(this: { writeCoreRegister(name: string, value: number): Promise<void>; readCoreRegisters(): Promise<Record<string, number>> }, ids: number[], writes: [number, number][] = []) {
+        if (ids.length) reads.push(ids);
+        const names = [...Array.from({length:13}, (_, i) => 'R'+i), 'SP', 'LR', 'PC', 'xPSR'];
+        for (const [id, value] of writes) await this.writeCoreRegister(names[id] ?? 'S'+(id-64), value);
+        const regs: Record<string, number> = await this.readCoreRegisters();
+        return ids.map(id => id === 64 ? s0 : regs[names[id]!] ?? 0);
+      },
+      async pollTargetHalted() { polls++; return { halted: true, pc, dfsr: words.get(0xe000ed30) }; },
       async step() {
         if (pc === base + 4116) assert.equal(flash[4117], original[4117]);
         else if (pc === base + 14) {
@@ -273,7 +282,11 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     await run.continuePatched(() => true);
     words.set(0xe000ed30, 2);
     assert(await run.park(pc));
-    assert.equal(await run.stepFlash(pc, () => true, task => task()), base + 6);
+    const count = polls;
+    reads.length = 0;
+    assert.equal(await run.stepFlash(pc, () => true, task => task(), { halted: true, pc, dfsr: 2 }), base + 6);
+    assert.equal(polls, count + 2); // RAM completion and scratch restoration still require live polls.
+    assert.deepEqual(reads[0], [14, 15, 16, 0, 13]);
     assert.equal(steps, 1);
     assert.equal(edits, 1);
     assert.equal(words.get(0x20070000), 0);
