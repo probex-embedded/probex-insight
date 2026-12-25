@@ -388,7 +388,13 @@ impl Target for ArmReplayTarget {
         Ok("checked".into())
     }
 
-    async fn native_resume(&self) -> Result<Option<probex_core::ArmCoreStatus>, String> {
+    async fn native_control(
+        &self,
+        step: bool,
+    ) -> Result<Option<probex_core::ArmCoreStatus>, String> {
+        if step {
+            return Ok(None);
+        }
         if self.native.is_some() {
             self.events.lock().unwrap().push("native");
         }
@@ -451,6 +457,7 @@ impl Target for ArmReplayTarget {
     fn arm_config(&self) -> Option<ArmGdb> {
         Some(ArmGdb {
             jtag_flags: self.jtag_flags,
+            swd_flags: 0,
             psoc6: false,
             epoch: 1,
             dwt_v2: false,

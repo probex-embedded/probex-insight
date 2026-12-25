@@ -135,6 +135,7 @@ fn bytes_to_hex(data: &[u8]) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArmGdb {
     jtag_flags: Option<u16>,
+    swd_flags: u16,
     pub(crate) psoc6: bool,
     dwt_v2: bool,
     pub(crate) epoch: u64,
@@ -333,7 +334,10 @@ trait Target {
         Ok(())
     }
 
-    async fn native_resume(&self) -> Result<Option<probex_core::ArmCoreStatus>, String> {
+    async fn native_control(
+        &self,
+        _step: bool,
+    ) -> Result<Option<probex_core::ArmCoreStatus>, String> {
         Ok(None)
     }
 
@@ -380,10 +384,10 @@ async fn arm_core_reads(
     ops: &[(bool, u8, u32)],
 ) -> Result<Vec<u32>, String> {
     let config = usb.arm_config().ok_or("Not an ARM target")?;
-    let limit = config
-        .link()
-        .batch_transport()
-        .core_read_limit(config.clock_hz, config.jtag_flags.unwrap_or_default());
+    let limit = config.link().batch_transport().core_read_limit(
+        config.clock_hz,
+        config.jtag_flags.unwrap_or(config.swd_flags),
+    );
     let mut values = Vec::with_capacity(ops.len());
     for batch in ops.chunks(limit) {
         values.extend(arm_core_batch(usb, batch).await?);
@@ -503,8 +507,8 @@ async fn arm_write_memory(
         vec![0; words * 4]
     };
     bytes[offset..offset + data.len()].copy_from_slice(data);
-    for (index, chunk) in bytes.chunks(2040).enumerate() {
-        let cursor = start + (index * 2040) as u32;
+    for (index, chunk) in bytes.chunks(4080).enumerate() {
+        let cursor = start + (index * 4080) as u32;
         let chunk_words = chunk.len() / 4;
         let mut body = Vec::with_capacity(12 + chunk.len());
         body.extend_from_slice(&config.clock_hz.to_le_bytes());
@@ -536,7 +540,7 @@ async fn require_arm_caches_off(usb: &impl Target) -> Result<(), String> {
 }
 
 async fn arm_resume_after_hook(usb: &(impl Target + ?Sized)) -> Result<bool, String> {
-    if let Some(core) = usb.native_resume().await? {
+    if let Some(core) = usb.native_control(false).await? {
         if core.halted && core.dfsr & 0x1f == 0 {
             return Err("Cortex-M failed to resume".into());
         }
@@ -579,6 +583,9 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
                 return Err("Halt Cortex-M before stepping".into());
             }
             usb.arm_event(ScriptCommand::BeforeGo).await?;
+            if let Some(stop) = usb.native_control(true).await? {
+                return Ok(stop.halted);
+            }
             arm_write_u32(usb, DFSR, 0x1f).await?;
             arm_write_u32(usb, DHCSR, 0xa05f_0005).await?;
             let deadline = std::time::Instant::now() + Duration::from_millis(250);
@@ -619,7 +626,10 @@ impl Target for GdbUsb<'_> {
             .await
     }
 
-    async fn native_resume(&self) -> Result<Option<probex_core::ArmCoreStatus>, String> {
+    async fn native_control(
+        &self,
+        step: bool,
+    ) -> Result<Option<probex_core::ArmCoreStatus>, String> {
         let Some((_, lease)) = self.owner else {
             return Ok(None);
         };
@@ -627,7 +637,12 @@ impl Target for GdbUsb<'_> {
             return Ok(None);
         }
         self.usb
-            .gdb_arm_resume(self.session, lease, self.arm.ok_or("Missing ARM config")?)
+            .gdb_arm_control(
+                self.session,
+                lease,
+                self.arm.ok_or("Missing ARM config")?,
+                step,
+            )
             .await
     }
 
@@ -2334,6 +2349,7 @@ pub async fn probex_gdb_server_start(
     arm_flash_profile: Option<cortex_vflash::Request>,
     arm_jtag: Option<bool>,
     arm_jtag_flags: Option<u16>,
+    arm_swd_flags: Option<u16>,
     psoc6: Option<bool>,
     clock_hz: Option<u32>,
     app: AppHandle,
@@ -2366,6 +2382,7 @@ pub async fn probex_gdb_server_start(
             return Err("GDB requires a nonzero SWD clock".into());
         }
         Some(ArmGdb {
+            swd_flags: arm_swd_flags.unwrap_or_default(),
             jtag_flags: arm_jtag
                 .unwrap_or(false)
                 .then_some(arm_jtag_flags.unwrap_or_default()),

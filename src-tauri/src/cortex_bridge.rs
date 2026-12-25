@@ -45,7 +45,7 @@ const DHCSR_S_LOCKUP: u32 = 1 << 19;
 const DHCSR_S_RETIRE_ST: u32 = 1 << 24;
 const DHCSR_S_RESET_ST: u32 = 1 << 25;
 
-const MAX_WORDS: usize = 2042;
+const MAX_WORDS: usize = 2040;
 const FRAME_TIMEOUT_MS: u64 = 3000;
 
 fn protocol(message: impl Into<String>) -> ProberError {
@@ -264,6 +264,21 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
             .map_err(|_| protocol("ARM session unavailable"))?;
         state.command(clock, ap, op, |frame| self.native_exchange(frame))
     }
+    fn arm_step_registers(
+        &mut self,
+        clock: u32,
+        ap: u8,
+    ) -> Result<Option<(ArmCoreStatus, [u32; 17])>, ProberError> {
+        let Some(state) = self.native.clone() else {
+            return Ok(None);
+        };
+        let mut state = state
+            .lock()
+            .map_err(|_| protocol("ARM session unavailable"))?;
+        let stop = state.step_snapshot(clock, ap, 0, 4092, |frame| self.native_exchange(frame))?;
+        Ok(stop.map(|(receipt, regs)| (receipt.core.expect("validated step"), regs)))
+    }
+
     fn arm_apv2_core(
         &mut self,
         clock: u32,
@@ -809,6 +824,23 @@ mod tests {
             self.seen.push((tunnel, opcode, body.to_vec()));
             Ok(self.replies.remove(0))
         }
+    }
+
+    #[test]
+    fn native_step_falls_back_only_before_dispatch() {
+        let mut bridge = CortexWireBridge::borrowed(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 2, 8, 10, 254, 15, 0, 0]), ok(vec![])],
+        })
+        .with_native(Default::default());
+        assert!(bridge.arm_step_registers(100_000, 1).unwrap().is_none());
+        assert!(bridge.exchange.seen.is_empty());
+        assert!(matches!(
+            bridge.arm_step_registers(20_000_000, 1),
+            Err(ProberError::ArmNativeUnknown { .. })
+        ));
+        assert_eq!(bridge.exchange.seen.len(), 2);
+        assert_eq!(bridge.exchange.seen[1].2[0], 10);
     }
 
     #[test]

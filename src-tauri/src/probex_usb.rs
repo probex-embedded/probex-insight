@@ -570,13 +570,14 @@ impl ProbeXUsbState {
             && session::cpu_span(map, h.engine.selected_hart(), address & !3, len & !3)
     }
 
-    /// Retain the same USB lease across resume and its optional observation.
+    /// Retain the same USB lease across a step or resume and its optional observation.
     /// Only a preflight rejection may fall back to MEM-AP control.
-    pub(crate) async fn gdb_arm_resume(
+    pub(crate) async fn gdb_arm_control(
         &self,
         session: u32,
         lease: &std::sync::Arc<()>,
         arm: crate::gdb_server::ArmGdb,
+        step: bool,
     ) -> Result<Option<probex_core::ArmCoreStatus>, String> {
         use crate::cortex_async::AsyncBridge;
         use crate::cortex_bridge::{CortexWireBridge, ExchangeReply};
@@ -603,17 +604,29 @@ impl ProbeXUsbState {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::task::spawn_blocking(move || {
             let mut bridge = CortexWireBridge::new(AsyncBridge(tx)).with_native(state);
+            if step {
+                use probex_core::CortexWire;
+                return bridge
+                    .arm_step_registers(arm.clock_hz, arm.ap)
+                    .map(|s| s.map(|(core, _)| core))
+                    .map_err(|e| e.to_string());
+            }
             probex_core::ArmRun::ResumeWait {
                 ap: arm.ap,
                 stop_id: 0,
                 wait_ms: 1,
             }
             .resume_on(&mut bridge, arm.clock_hz)
+            .map(|run| run.and_then(|r| r.observation.unwrap_or(r.command).core))
             .map_err(|e| e.to_string())
         });
         let mut issued = false;
         while let Some(frame) = rx.recv().await {
-            if frame.body.first() == Some(&3) {
+            if frame
+                .body
+                .first()
+                .is_some_and(|&action| if step { action != 0 } else { action == 3 })
+            {
                 issued = true;
                 handle.snapshot = None;
                 handle.engine.interrupt();
@@ -641,11 +654,7 @@ impl ProbeXUsbState {
                 break;
             }
         }
-        let result = task
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r)
-            .map(|run| run.and_then(|r| r.observation.unwrap_or(r.command).core));
+        let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
         if issued {
             if let Ok(Some(core)) = &result {
                 handle.engine.target = if core.halted {
@@ -989,6 +998,67 @@ impl ProbeXUsbState {
         Ok(packet[8..].to_vec())
     }
 
+    // A logical Cortex block can span two 4092-byte TCP bodies. Only code
+    // and RAM reads can run ahead. Keep writes and MMIO strictly ordered.
+    async fn tcp_arm_block(
+        &self,
+        handle: &ActiveUsbHandle,
+        opcode: u8,
+        payload: &[u8],
+        timeout: u64,
+    ) -> Result<Vec<u8>, String> {
+        let words = usize::from(u16::from_le_bytes([payload[8], payload[9]]));
+        let read = opcode == 3;
+        if words > 2040 || payload.len() != 12 + if read { 0 } else { 4 * words } {
+            return Err("Invalid ARM memory block length".into());
+        }
+        let addr = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+        let last = addr
+            .checked_add((words * 4 - 1) as u32)
+            .ok_or("ARM memory block overflow")?;
+        let chunk = |offset: usize, n: usize| {
+            let mut body = payload[..12].to_vec();
+            body[4..8].copy_from_slice(&(addr + offset as u32 * 4).to_le_bytes());
+            body[8..10].copy_from_slice(&(n as u16).to_le_bytes());
+            if !read {
+                body.extend_from_slice(&payload[12 + 4 * offset..12 + 4 * (offset + n)]);
+            }
+            body
+        };
+        let first = chunk(0, 1020);
+        let second = chunk(1020, words - 1020);
+        let send = |body| self.transfer(handle, 3, opcode, 0, body, timeout);
+        let valid = |reply: &[u8], n: usize| -> Result<bool, String> {
+            if reply[7] != 0 || reply[1] & 4 != 0 {
+                return Ok(false);
+            }
+            if read && reply.len() != 8 + 4 * n {
+                return Err("Short ARM memory response".into());
+            }
+            Ok(true)
+        };
+        let (a, b) = if read && last < 0x4000_0000 {
+            tokio::join!(biased;send(&first),send(&second))
+        } else {
+            let a = send(&first).await?;
+            if !valid(&a, 1020)? {
+                return Ok(a);
+            }
+            (Ok(a), send(&second).await)
+        };
+        let mut a = a?;
+        let b = b?;
+        if !valid(&a, 1020)? {
+            return Ok(a);
+        }
+        if !valid(&b, words - 1020)? || !read {
+            return Ok(b);
+        }
+        a.extend_from_slice(&b[8..]);
+        a[4..6].copy_from_slice(&((words * 4) as u16).to_le_bytes());
+        Ok(a)
+    }
+
     async fn exchange_packet(
         &self,
         handle: &mut ActiveUsbHandle,
@@ -998,6 +1068,18 @@ impl ProbeXUsbState {
         payload: &[u8],
         timeout_ms: u64,
     ) -> Result<Vec<u8>, String> {
+        if tunnel_id == 3
+            && matches!(opcode, 3 | 4)
+            && aux == 0
+            && payload.len() >= 12
+            && payload[11] == 0
+            && matches!(handle.bulk, probe_link::Sender::Tcp(_))
+            && u16::from_le_bytes([payload[8], payload[9]]) > 1020
+        {
+            return self
+                .tcp_arm_block(handle, opcode, payload, timeout_ms)
+                .await;
+        }
         let native;
         let payload =
             if (tunnel_id, opcode) == (1, 0x3a) && matches!(payload.first(), Some(1..=4 | 6)) {
