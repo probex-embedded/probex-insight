@@ -771,6 +771,8 @@ fn step_over_breakpoint(
     Ok(None)
 }
 
+mod apv2;
+
 /// Execute one Cortex-M debug operation through the Rust host-tools engine.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -781,6 +783,8 @@ pub async fn cortex_debug_arm(
     ap: u8,
     link: Option<String>,
     action: String,
+    apv2_base: Option<u64>,
+    apv2_action: Option<probex_core::Apv2Action>,
     psoc6: Option<bool>,
     programming: Option<bool>,
     patch: Option<crate::cortex_patch::Request>,
@@ -829,7 +833,22 @@ pub async fn cortex_debug_arm(
     {
         return Err("Invalid loader operation".into());
     }
-    let controls = (action == "debug_patch" && patch.as_ref().is_some_and(|p| !p.preflight))
+    use probex_core::Apv2Action::*;
+    let native = match (action.as_str(), apv2_base, apv2_action) {
+        ("apv2", Some(base), Some(op)) if base & 4095 == 0 && base >> 52 == 0 => {
+            Some((usb.arm_native_state(session_id).await?, base, op))
+        }
+        ("apv2", _, _) => return Err("Invalid APv2 operation or component base".into()),
+        (_, None, None) => None,
+        _ => return Err("APv2 parameters require an APv2 operation".into()),
+    };
+    let resume_state = if action == "resume" && !programming {
+        Some(usb.arm_native_state(session_id).await?)
+    } else {
+        None
+    };
+    let controls = matches!(apv2_action, Some(Halt | Resume | Step | StepRegisters))
+        || (action == "debug_patch" && patch.as_ref().is_some_and(|p| !p.preflight))
         || matches!(
             action.as_str(),
             "halt" | "step" | "resume" | "reset_halt" | "select_ap"
@@ -852,7 +871,16 @@ pub async fn cortex_debug_arm(
         .spawn(move || {
             let result = (|| -> Result<(serde_json::Value, Option<crate::debug_engine::Target>), String> {
                 use crate::debug_engine::Target;
-                let wire = Box::new(CortexWireBridge::borrowed(exchange));
+                if let Some((state, base, op)) = native {
+                    let stop = apv2::execute(state, exchange, clock_hz, base, op)?;
+                    let target = if stop.core.halted { Target::Halted } else { Target::Running };
+                    return Ok((serde_json::json!(stop), Some(target)));
+                }
+                let mut bridge = CortexWireBridge::borrowed(exchange);
+                if let Some(state) = resume_state {
+                    bridge = bridge.with_native(state);
+                }
+                let wire = Box::new(bridge);
                 let mut arm = Arm::from_wire(wire, clock_hz, link, ap, None);
                 let value = match action.as_str() {
                     "debug_patch" if programming => {
@@ -870,8 +898,7 @@ pub async fn cortex_debug_arm(
                         let halted = if interrupted {
                             true
                         } else {
-                            arm.resume()?;
-                            match arm.halted_dfsr()? {
+                            match arm.resume_and_poll()? {
                                 Some(cause) if cause & 0x1f == 0 => return Err("Cortex-M resume failed".into()),
                                 cause => cause.is_some(),
                             }
@@ -993,7 +1020,7 @@ pub async fn cortex_debug_arm(
             session_id,
             programming,
             target,
-            Some(u32::from(ap)),
+            apv2_base.is_none().then_some(u32::from(ap)),
             mutated,
         )
         .await?;

@@ -192,6 +192,22 @@ export abstract class RiscvDebug extends SessionState {
     await this.releaseWatchTrace();
   }
 
+  /** ADIv6 component base is independent of the APSEL used by legacy commands. */
+  async armApv2(base: number, operation: 'status' | 'halt' | 'resume' | 'step' | 'registers' | 'step_registers'
+    | { wait: { after: number; wait_ms: number } }) {
+    if (!Number.isSafeInteger(base) || base < 0 || base >= 2 ** 52 || base % 4096 !== 0) {
+      throw Error('Invalid ADIv6 MEM-AP component base');
+    }
+    const request = this.desktopCortexDebug<{
+      receipt: { token: number; stop_id: number | null; pc: number | null };
+      observation?: { stop_id: number | null; pc: number | null };
+      core: { halted: boolean; dhcsr: number; dfsr: number };
+      registers: number[] | null;
+    }>('apv2', { apv2Base: base, apv2Action: operation });
+    if (!request) throw Error('APv2 requires a desktop Cortex-M USB session');
+    return request;
+  }
+
   protected desktopCortexDebug<T>(action: string, args: Record<string, unknown> = {}): Promise<T> | undefined {
     if (this.session?.reconnectRequired) throw Error('Disconnect and reconnect before continuing');
     if (!(this.transport instanceof ProbeXTauriUsbTransport)) return undefined;

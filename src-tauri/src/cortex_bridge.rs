@@ -70,7 +70,10 @@ pub trait ArmExchange: Send {
     ) -> Result<ExchangeReply, String>;
 }
 
+pub(crate) type SharedNative = std::sync::Arc<std::sync::Mutex<probex_core::ArmNativeState>>;
+
 pub struct CortexWireBridge<E: ArmExchange> {
+    native: Option<SharedNative>,
     exchange: E,
     owns_transport: bool,
     dfp_capabilities: Option<Option<ArmDfpCapabilities>>,
@@ -81,6 +84,7 @@ impl<E: ArmExchange> CortexWireBridge<E> {
         Self {
             exchange,
             owns_transport: true,
+            native: None,
             dfp_capabilities: None,
         }
     }
@@ -92,6 +96,19 @@ impl<E: ArmExchange> CortexWireBridge<E> {
             owns_transport: false,
             ..Self::new(exchange)
         }
+    }
+
+    // Only the desktop debug owner may opt into the connection's token stream.
+    pub(crate) fn with_native(mut self, state: SharedNative) -> Self {
+        self.native = Some(state);
+        self
+    }
+
+    fn native_exchange(&mut self, frame: &[u8]) -> Result<Vec<u8>, ProberError> {
+        let reply = self.raw_arm(frame[0], &frame[1..], 3000)?;
+        let mut response = vec![frame[0], reply.status];
+        response.extend(reply.body);
+        Ok(response)
     }
 
     fn raw_arm(
@@ -221,6 +238,47 @@ fn core_status(dhcsr: u32, dfsr: u32) -> ArmCoreStatus {
 }
 
 impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
+    fn arm_native_capabilities(
+        &mut self,
+    ) -> Result<Option<probex_core::ArmNativeCapabilities>, ProberError> {
+        let Some(state) = self.native.clone() else {
+            return Ok(None);
+        };
+        let mut state = state
+            .lock()
+            .map_err(|_| protocol("ARM session unavailable"))?;
+        state.capabilities(|frame| self.native_exchange(frame))
+    }
+    fn arm_native_command(
+        &mut self,
+        clock: u32,
+        ap: u8,
+        op: probex_core::ArmNativeOp,
+    ) -> Result<probex_core::ArmNativeReceipt, ProberError> {
+        let state = self
+            .native
+            .clone()
+            .ok_or_else(|| protocol("Missing ARM session"))?;
+        let mut state = state
+            .lock()
+            .map_err(|_| protocol("ARM session unavailable"))?;
+        state.command(clock, ap, op, |frame| self.native_exchange(frame))
+    }
+    fn arm_apv2_core(
+        &mut self,
+        clock: u32,
+        base: u64,
+        op: probex_core::Apv2Action,
+    ) -> Result<Option<probex_core::Apv2Stop>, ProberError> {
+        let Some(state) = self.native.clone() else {
+            return Ok(None);
+        };
+        let mut state = state
+            .lock()
+            .map_err(|_| protocol("ARM session unavailable"))?;
+        state.try_apv2_core(clock, base, op, 8180, |frame| self.native_exchange(frame))
+    }
+
     // ProbeX firmware advertises native wire batches and direct SWJ pin
     // control on the ARM tunnel. Query it once; old firmware can still use
     // the individual-transfer fallback.
@@ -792,6 +850,63 @@ mod tests {
         bridge.arm_swd_probe(10_000_000).unwrap();
         bridge.release_transport().unwrap();
         assert_eq!(bridge.exchange.seen.len(), 1);
+    }
+
+    #[test]
+    fn desktop_resume_wait_keeps_the_token_and_observes_a_later_stop() {
+        let mut running = vec![0; 32];
+        running[0] = 3;
+        running[3] = 7;
+        running[4] = 1;
+        let mut halted = vec![0; 32];
+        halted[0] = 5;
+        halted[3] = 12;
+        halted[12] = 9;
+        halted[18] = 2;
+        halted[20] = 2;
+        halted[24] = 32;
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![
+                ok(vec![1, 2, 8, 10, 254, 15, 0, 0]),
+                ok(running),
+                ok(halted),
+            ],
+        })
+        .with_native(SharedNative::default());
+        let run = probex_core::ArmRun::ResumeWait {
+            ap: 7,
+            stop_id: 0,
+            wait_ms: 1,
+        }
+        .resume_on(&mut bridge, 1_000_000)
+        .unwrap()
+        .unwrap();
+        assert_eq!(run.command.token, 1);
+        assert_eq!(run.observation.unwrap().pc, Some(32));
+        let seen = &bridge.exchange.seen;
+        assert_eq!(seen.len(), 3);
+        assert_eq!(&seen[1].2[..2], &[3, 7]);
+        assert_eq!(&seen[2].2[..4], &[5, 7, 1, 0]);
+    }
+
+    #[test]
+    fn unsupported_resume_falls_back_before_any_mutation() {
+        let mut bridge = CortexWireBridge::new(Fake {
+            seen: vec![],
+            replies: vec![ExchangeReply {
+                status: FirmwareStatus::UnsupportedOpcode as u8,
+                body: vec![],
+            }],
+        })
+        .with_native(SharedNative::default());
+        let op = probex_core::ArmRun::ResumeWait {
+            ap: 7,
+            stop_id: 0,
+            wait_ms: 1,
+        };
+        assert!(op.resume_on(&mut bridge, 1_000_000).unwrap().is_none());
+        assert_eq!(bridge.exchange.seen, [(3, 14, vec![0])]);
     }
 
     #[test]

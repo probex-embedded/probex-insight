@@ -97,6 +97,23 @@ function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = 
   return { client, sent, streamDepth, batches, errors, reply, target };
 }
 
+test('APv2 forwards the full component address once and never retries on APSEL', async () => {
+  const { client, sent } = mockCortexSession(Link.ArmSwd);
+  await assert.rejects(client.armApv2(0x100009000, 'step'), /desktop/);
+  let calls = 0;
+  Object.assign(client, { desktopCortexDebug: async (action: string, args: unknown) => {
+    calls++;
+    assert.equal(action, 'apv2');
+    assert.deepEqual(args, { apv2Base: 0x100009000, apv2Action: 'step_registers' });
+    throw Error('lost response');
+  } });
+  await assert.rejects(client.armApv2(1, 'resume'), /Invalid/);
+  await assert.rejects(client.armApv2(2 ** 52, 'resume'), /Invalid/);
+  await assert.rejects(client.armApv2(0x100009000, 'step_registers'), /lost response/);
+  assert.equal(calls, 1);
+  assert.equal(sent.length, 0);
+});
+
 test('Cortex-M WebUSB AP changes follow the firmware wire format and require a valid ACK', async () => {
   for (const kind of [Link.ArmSwd, Link.ArmJtag]) {
     const { client, sent, reply } = mockCortexSession(kind);

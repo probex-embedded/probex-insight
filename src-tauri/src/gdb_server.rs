@@ -330,6 +330,10 @@ trait Target {
         Ok(())
     }
 
+    async fn native_resume(&self) -> Result<Option<probex_core::ArmCoreStatus>, String> {
+        Ok(None)
+    }
+
     async fn arm_event(&self, event: ScriptCommand) -> Result<(), String> {
         if matches!(event, ScriptCommand::ResetHalt) {
             return Err("Reset unavailable".into());
@@ -529,6 +533,12 @@ async fn require_arm_caches_off(usb: &impl Target) -> Result<(), String> {
 }
 
 async fn arm_resume_after_hook(usb: &(impl Target + ?Sized)) -> Result<bool, String> {
+    if let Some(core) = usb.native_resume().await? {
+        if core.halted && core.dfsr & 0x1f == 0 {
+            return Err("Cortex-M failed to resume".into());
+        }
+        return Ok(core.halted);
+    }
     const DHCSR: u32 = 0xe000_edf0;
     const DFSR: u32 = 0xe000_ed30;
     arm_write_u32(usb, DFSR, 0x1f).await?;
@@ -595,6 +605,18 @@ async fn arm_control(usb: &(impl Target + ?Sized), action: u8) -> Result<bool, S
 }
 
 impl Target for GdbUsb<'_> {
+    async fn native_resume(&self) -> Result<Option<probex_core::ArmCoreStatus>, String> {
+        let Some((_, lease)) = self.owner else {
+            return Ok(None);
+        };
+        if self.recovering {
+            return Ok(None);
+        }
+        self.usb
+            .gdb_arm_resume(self.session, lease, self.arm.ok_or("Missing ARM config")?)
+            .await
+    }
+
     fn point_options(&self) -> Option<&points::Options> {
         self.point_options
     }
