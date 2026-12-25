@@ -281,7 +281,11 @@ export function resumeFlashRun(c: Client, current: () => boolean) {
     stopped.delete(c);
     runs.set(c, run);
     try {
-      await run.allocate(points);
+      if (run instanceof CortexFlashRun) {
+        await run.allocate(points, addresses => current() && window.confirm(
+          `Hardware breakpoints are full. Allow Flash erase and reprogramming for ${addresses.length} automatic breakpoint(s)?\n${addresses.map(a => '0x' + a.toString(16)).join(', ')}`
+        ));
+      } else await run.allocate(points);
       if (run.software.size) await program(c, () => run.arm());
       if (!current() || points !== useDebugStore.getState().breakpoints) throw Error('Breakpoint configuration changed');
       await c.resume(current);
