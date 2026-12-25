@@ -430,7 +430,19 @@ export class CortexFlashRun {
       const context = !(j.identity[4]! & 0x8000) && (!g.secure || !((await this.word(0xe002ed94)) & 1))
         ? await this.c.thumbDataContext(!!g.secure, core.pfr1 === 0x200 || core.pfr1 === 0x210, stack)
         : undefined;
+      let fp;
+      if (instruction >= 0xec00 && instruction < 0xef00 && wide !== undefined && (wide & 0xe00) === 0xa00) {
+        const active = g.secure ? 0x0c000000 : 0x04000000;
+        if (!['Cortex-M4', 'Cortex-M7', 'Cortex-M33', 'Cortex-M35P'].includes(g.core) && !v81) return;
+        if (!context?.simulate_memory || (context.special & active) !== active ||
+            ((await this.word(0xe000ed88)) & 0xf00000) !== 0xf00000 || ((await this.word(0xe000ef34)) & 1)) return;
+        const mvfr0 = await this.word(0xe000ef40);
+        if ((mvfr0 & 255) !== 0x21) return;
+        const [fpscr, ...singles] = await this.c.thumbFpRegisters();
+        fp = { mvfr0, fpscr, singles };
+      }
       input.flash = {
+        fp,
         ...context,
         exact_store: typeof this.c.thumbStore === 'function',
         auth: baseline ? await this.word(0xe000efb8) : undefined,
@@ -450,7 +462,7 @@ export class CortexFlashRun {
     let plan = await compute();
     if (g && plan?.read !== undefined) {
       const { read, count } = plan;
-      if (!count || count > 16 || !current() || j.addresses.some(a => a >= read && a < read + count * 4)) return;
+      if (!count || count > 32 || !current() || j.addresses.some(a => a >= read && a < read + count * 4)) return;
       const bytes = await this.read(read, count * 4);
       const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
       Object.assign(input.flash as object, { words: [read, Array.from({ length: count }, (_, i) => data.getUint32(i * 4, true))] });
@@ -488,9 +500,9 @@ export class CortexFlashRun {
         return next;
       }
       if (plan.store !== undefined) {
-        if (!g || (plan.width !== 1 && plan.width !== 2) || plan.value === undefined) throw Error('Invalid Thumb store');
+        if (!g || (plan.width !== 1 && plan.width !== 2 && plan.width !== 4) || plan.value === undefined) throw Error('Invalid Thumb store');
         this.guard();
-        const bytes = Uint8Array.of(plan.value, plan.value >>> 8).subarray(0, plan.width);
+        const bytes = Uint8Array.of(plan.value, plan.value >>> 8, plan.value >>> 16, plan.value >>> 24).subarray(0, plan.width);
         await this.c.thumbStore(g.part, plan.store, bytes);
       }
       for (const w of memWrites) {
@@ -498,7 +510,19 @@ export class CortexFlashRun {
         await this.write(w.address, w.value);
         if (g && await this.word(w.address) !== w.value) throw Error('Unconfirmed Cortex-M store');
       }
+      const floating = regWrites.filter(([i]) => i === 33 || (i >= 64 && i < 96));
+      if (floating.length) {
+        for (const [i, value] of floating) {
+          this.guard();
+          await this.c.writeCoreRegister(i === 33 ? 'FPSCR' : 'S' + (i - 64), value);
+        }
+        const actual = await this.c.thumbFpRegisters();
+        if (floating.some(([i, value]) => actual[i === 33 ? 0 : i - 63] !== value))
+          throw Error('Unconfirmed floating-point register write');
+      }
       for (const [i, value] of regWrites) {
+        if (i === 33 || (i >= 64 && i < 96)) continue;
+        if (i > 16) throw Error('Invalid core register write');
         this.guard();
         const name = i === 13 ? 'SP' : i === 14 ? 'LR' : i === 15 ? 'PC' : i === 16 ? 'xPSR' : 'R' + i;
         await this.c.writeCoreRegister(name, value);

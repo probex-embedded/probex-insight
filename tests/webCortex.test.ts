@@ -176,14 +176,16 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     const flash = new Uint8Array(8192);
     for (let i = 1; i < flash.length; i += 2) flash[i] = 0xbf;
     flash.set([0x08, 0x46, 0x00, 0x68, 0x02, 0x48, 0x48, 0x70, 0x10, 0xfb, 0x00, 0xf0, 0x00, 0xdf], 2); // MOV, LDR via R0, literal LDR, STRB, SMULBB, SVC
+    flash.set([0x00, 0xee, 0x10, 0x0a, 0x81, 0xed, 0x01, 0x0a], 20); // VMOV S0,R0 and VSTR S0,[R1,#4]
     const original = flash.slice();
     const activeTransport = { arch: 'ARM_CORTEX_M' };
     let pc = base + 2;
     let steps = 0;
     let edits = 0;
     let stores = 0;
+    let s0 = 0;
     let r0 = 0;
-    const words = new Map([[0xe000ed6c, 0x30], [0xe000ed00, 0x411fd210], [0xe000edf0, 0x130003], [0xe000ed30, 2],
+    const words = new Map([[0xe000ed88, 0xf00000], [0xe000ef40, 0x10110021], [0xe000ed6c, 0x30], [0xe000ed00, 0x411fd210], [0xe000edf0, 0x130003], [0xe000ed30, 2],
       [0xe000ed44, 0x210], [0xe000ee08, 0x30000], [0x40000000, 0x10004927]]);
 
     const client = {
@@ -199,7 +201,8 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
         if (!restore) for (const a of journal.addresses) flash.set([0, 190], a - base);
       },
       async resume() {},
-      async thumbDataContext() { return { simulate_memory: pc !== base + 4 }; },
+      async thumbFpRegisters() { return [0, s0, ...Array<number>(31).fill(0)]; },
+      async thumbDataContext() { return { special: 0x0c000000, simulate_memory: pc !== base + 4 }; },
       async thumbStore(_part: number, addr: number, bytes: Uint8Array) {
         assert.equal(addr, 0x20000001);
         assert.deepEqual([...bytes], [0]);
@@ -211,6 +214,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
       },
       async writeCoreRegister(name: string, value: number) {
         if (name === 'PC') pc = value;
+        else if (name === 'S0') s0 = value;
         else { assert.equal(name, 'R0'); r0 = value; }
       },
       async writeMemory(a: number, bytes: Uint8Array) {
@@ -229,10 +233,10 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
       },
     } as unknown as ConstructorParameters<typeof CortexFlashRun>[0];
     const run = new CortexFlashRun(client, 'pico');
-    for (const offset of [2, 4, 6, 8, 10, 14, 4100]) run.software.add(base + offset);
+    for (const offset of [2, 4, 6, 8, 10, 14, 20, 24, 4100]) run.software.add(base + offset);
     await run.arm();
     const patched = flash.slice();
-    for (const offset of [2, 4, 6, 8, 10, 14, 4100]) assert.equal(patched[offset + 1], 190);
+    for (const offset of [2, 4, 6, 8, 10, 14, 20, 24, 4100]) assert.equal(patched[offset + 1], 190);
     assert(await run.park(pc));
     await assert.rejects(run.stepFlash(pc, () => false, task => task()), /Stale/);
     assert.equal(await run.stepFlash(pc, () => true, task => task()), base + 4);
@@ -274,6 +278,17 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     assert.equal(await run.stepFlash(pc, () => true, task => task()), base + 16);
     assert.equal(steps, 2);
     assert.equal(edits, 3);
+    for (const offset of [20, 24]) {
+      await run.continuePatched(() => true);
+      pc = base + offset;
+      words.set(0xe000ed30, 2);
+      assert(await run.park(pc));
+      assert.equal(await run.stepFlash(pc, () => true, task => task()), base + offset + 4);
+      assert.equal(edits, 3);
+      assert.equal(steps, 2);
+    }
+    assert.equal(s0, 0x10810000);
+    assert.equal(words.get(0x20000004), s0);
     assert.deepEqual(flash, patched);
     await run.restore();
     assert.deepEqual(flash, original);
