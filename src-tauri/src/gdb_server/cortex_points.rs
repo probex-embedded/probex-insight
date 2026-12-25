@@ -190,30 +190,8 @@ async fn debug_patch(
     usb: &impl Target,
     request: crate::cortex_patch::Request,
 ) -> Result<(), String> {
-    use crate::cortex_bridge::{ArmExchange, CortexWireBridge, ExchangeReply, FrameRequest};
+    use crate::cortex_bridge::{AsyncBridge, CortexWireBridge};
     use probex_cortex::programmer::Arm;
-    struct Bridge(tokio::sync::mpsc::UnboundedSender<FrameRequest>);
-    impl ArmExchange for Bridge {
-        fn exchange(
-            &mut self,
-            tunnel: u8,
-            opcode: u8,
-            body: &[u8],
-            timeout_ms: u64,
-        ) -> Result<ExchangeReply, String> {
-            let (reply, rx) = std::sync::mpsc::sync_channel(1);
-            self.0
-                .send(FrameRequest {
-                    tunnel,
-                    opcode,
-                    body: body.to_vec(),
-                    timeout_ms,
-                    reply,
-                })
-                .map_err(|_| "Lost RSP owner")?;
-            rx.recv().map_err(|_| "Lost RSP frame")?
-        }
-    }
     let cfg = usb
         .arm_config()
         .filter(|a| usb.cortex_options().is_some_and(|o| o.profile.ap() == a.ap))
@@ -222,7 +200,7 @@ async fn debug_patch(
     let task = tokio::task::spawn_blocking(move || {
         let link = cfg.link();
         let mut arm = Arm::from_wire(
-            Box::new(CortexWireBridge::borrowed(Bridge(tx))),
+            Box::new(CortexWireBridge::borrowed(AsyncBridge(tx))),
             cfg.clock_hz,
             link,
             cfg.ap,

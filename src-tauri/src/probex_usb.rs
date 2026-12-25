@@ -92,6 +92,7 @@ fn trigger_order_survives_client_and_hart_handoffs() {
 }
 
 struct ActiveUsbHandle {
+    arm_native: crate::cortex_bridge::SharedNative,
     script: Option<std::sync::mpsc::Sender<crate::cortex_engine::ScriptJob>>,
     script_epoch: u64,
     cpu1: Option<secondary_core::Parked>,
@@ -537,6 +538,97 @@ impl ProbeXUsbState {
             && session::cpu_span(map, h.engine.selected_hart(), address & !3, len & !3)
     }
 
+    /// Retain the same USB lease across resume and its optional observation.
+    /// Only a preflight rejection may fall back to MEM-AP control.
+    pub(crate) async fn gdb_arm_resume(
+        &self,
+        session: u32,
+        lease: &std::sync::Arc<()>,
+        arm: crate::gdb_server::ArmGdb,
+    ) -> Result<Option<probex_core::ArmCoreStatus>, String> {
+        use crate::cortex_bridge::{AsyncBridge, CortexWireBridge, ExchangeReply};
+        use crate::debug_engine::Target;
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if !handle
+            .engine
+            .owns_debug(Some(&std::sync::Arc::downgrade(lease)))
+            || handle.engine.target != Target::Halted
+            || handle.script_epoch != arm.epoch
+            || handle.engine.selected_hart() != u32::from(arm.ap)
+            || handle.engine.temporary
+            || handle.engine.programming
+            || handle.trace.is_some()
+        {
+            return Err("Missing halted ARM debug lease".into());
+        }
+        if handle.gdb_flashing {
+            return Ok(None);
+        }
+        let state = handle.arm_native.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::task::spawn_blocking(move || {
+            let mut bridge = CortexWireBridge::new(AsyncBridge(tx)).with_native(state);
+            probex_core::ArmRun::ResumeWait {
+                ap: arm.ap,
+                stop_id: 0,
+                wait_ms: 1,
+            }
+            .resume_on(&mut bridge, arm.clock_hz)
+            .map_err(|e| e.to_string())
+        });
+        let mut issued = false;
+        while let Some(frame) = rx.recv().await {
+            if frame.body.first() == Some(&3) {
+                issued = true;
+                handle.snapshot = None;
+                handle.engine.interrupt();
+                handle.engine.invalidate();
+            }
+            let response = self
+                .exchange_packet(
+                    handle,
+                    frame.tunnel,
+                    frame.opcode,
+                    0,
+                    &frame.body,
+                    frame.timeout_ms,
+                )
+                .await
+                .map(|packet| ExchangeReply {
+                    status: if packet[7] == 0 && packet[1] & 4 != 0 {
+                        0x0f
+                    } else {
+                        packet[7]
+                    },
+                    body: packet[8..].to_vec(),
+                });
+            if frame.reply.send(response).is_err() {
+                break;
+            }
+        }
+        let result = task
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+            .map(|run| run.and_then(|r| r.observation.unwrap_or(r.command).core));
+        if issued {
+            if let Ok(Some(core)) = &result {
+                handle.engine.target = if core.halted {
+                    Target::Halted
+                } else {
+                    Target::Running
+                };
+                handle.engine.revision += 1;
+            }
+            if let Some(tx) = &handle.external {
+                tx.send_replace((handle.engine.revision, handle.engine.target, true));
+            }
+        }
+        result
+    }
+
     pub async fn transact_v2_frame(
         &self,
         session: u32,
@@ -789,6 +881,15 @@ impl ProbeXUsbState {
             }
         }
         result.map(|_| ())
+    }
+
+    pub(crate) async fn arm_native_state(
+        &self,
+        session: u32,
+    ) -> Result<crate::cortex_bridge::SharedNative, String> {
+        let guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        Ok(guard.as_ref().ok_or("USB closed")?.arm_native.clone())
     }
 
     pub async fn cortex_debug_exchange(
@@ -1175,6 +1276,7 @@ pub async fn probex_v2_open(
         tx
     });
     *guard = Some(ActiveUsbHandle {
+        arm_native: Default::default(),
         script: None,
         script_epoch: 0,
         cpu1: None,

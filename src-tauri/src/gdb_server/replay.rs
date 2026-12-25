@@ -321,6 +321,7 @@ r +$OK#9a",
 
 struct ArmReplayTarget {
     jtag_flags: Option<u16>,
+    native: Option<Result<probex_core::ArmCoreStatus, String>>,
     fail_final_read: AtomicBool,
     wire: Option<Mutex<Box<dyn crate::cortex_bridge::ArmExchange>>>,
     cortex: Option<cortex_points::Options>,
@@ -341,6 +342,7 @@ impl Default for ArmReplayTarget {
         regs[15] = 0x0800_0100;
         regs[16] = 0x0100_0000;
         Self {
+            native: None,
             events: Default::default(),
             fail_go: AtomicBool::new(false),
             regs: Mutex::new(regs),
@@ -356,7 +358,39 @@ impl Default for ArmReplayTarget {
     }
 }
 
+#[tokio::test]
+async fn native_continue_preserves_hooks_and_never_replays_unknown_resume() {
+    let stopped = probex_core::ArmCoreStatus {
+        dhcsr: 0x30003,
+        dfsr: 2,
+        halted: true,
+        sleeping: false,
+        lockup: false,
+        debug_enabled: true,
+        reset_sticky: false,
+        retire_sticky: false,
+    };
+    let mut target = ArmReplayTarget {
+        native: Some(Ok(stopped)),
+        ..Default::default()
+    };
+    assert!(target.control(2).await.unwrap());
+    assert_eq!(*target.events.lock().unwrap(), ["go", "native", "halt"]);
+    target.events.lock().unwrap().clear();
+    target.native = Some(Err("lost resume receipt".into()));
+    assert_eq!(target.control(2).await.unwrap_err(), "lost resume receipt");
+    assert_eq!(*target.events.lock().unwrap(), ["go", "native"]);
+    assert!(!target.running.load(Ordering::SeqCst));
+}
+
 impl Target for ArmReplayTarget {
+    async fn native_resume(&self) -> Result<Option<probex_core::ArmCoreStatus>, String> {
+        if self.native.is_some() {
+            self.events.lock().unwrap().push("native");
+        }
+        self.native.clone().transpose()
+    }
+
     async fn read_memory(&self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
         if len > 4
             && self
