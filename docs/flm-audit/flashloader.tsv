@@ -2604,6 +2604,7 @@ Nordic Semiconductor	nRF5340_xxAA	Cortex-M33	download	nrf53xx_application.flm
 Nordic Semiconductor	nRF5340_xxAA	Cortex-M33	download	nrf53xx_network.flm
 Nordic Semiconductor	nRF9160_xxAA	Cortex-M33	download	nrf91xx.flm
 Nuvoton	M467HJHAE	Cortex-M4	download	Main Flash
+RaspberryPi	Pico2-RP2350	Cortex-M33	blocked	Flashloader needs a physical non-aliased bank
 Renesas	R7FA0E103	Cortex-M23	download	Code Flash
 Renesas	R7FA0E105	Cortex-M23	download	Code Flash
 Renesas	R7FA0E107	Cortex-M23	download	Code Flash

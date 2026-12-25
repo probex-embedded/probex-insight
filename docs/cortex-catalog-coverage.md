@@ -2,7 +2,7 @@
 
 ## Built-in Flash algorithms
 
-The Desktop and WebUI **Cortex-M / DFP…** picker uses the same Rust catalog. The current bundle exposes **7,192 device and processor records** with **8,085 Flash bank entries**. A multicore part can have several records. Of these records, 3,888 include a setup script and 3,304 use an algorithm without a script. These targets have model coverage. Hardware qualification is pending.
+The Desktop and WebUI **Cortex-M / DFP…** picker uses the same Rust catalog. The current bundle exposes **7,193 device and processor records** with **8,086 Flash bank entries**. A multicore part can have several records. Of these records, 3,888 include a setup script and 3,305 use an algorithm without a script. These targets have model coverage. Hardware qualification is pending.
 
 - Search by vendor, family, part, core, processor or AP. Select the processor that will program the device. For optional TrustZone, specify the current security state.
 - Of the 756 records with multiple bank entries, 54 offer **Auto by address** for distinct regions on the selected AP and security view. In 145 records two or more algorithms share a start address. Choose the board-specific algorithm by name and base address when the board determines the storage device.

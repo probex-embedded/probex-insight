@@ -1,16 +1,16 @@
 # 支持的 SoC、能力矩阵与目标移植指南
 
-ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（涵盖 HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及 12 款官方 EVK 开发板）、**ARM Cortex-M** 调试与 Flash 烧录（内置 21 家厂商、7,192 条器件/处理器记录、543 款开发板，Desktop 另支持外部 CMSIS DFP / J-Link 包导入），以及 **WCH RISC-V（实验性）** 调试与下载（见 [WCH RISC-V 目录与验证边界](wch-riscv.md)）。所有 HPMicro 目标均使用统一的目标档案、能力协商模型与统一 XPI Flash 加载器。
+ProbeX Insight 是通用的嵌入式 ELF 调试工作台，当前版本支持 **HPMicro RISC-V（RV32）全系列** SoC（涵盖 HPM5100、HPM5300、HPM5E00、HPM6200、HPM6300、HPM6700/6400、HPM6800、HPM6E00、HPM6P00 系列及 12 款官方 EVK 开发板）、**ARM Cortex-M** 调试与 Flash 烧录（内置 22 家厂商、7,193 条器件/处理器记录、543 款开发板，Desktop 另支持外部 CMSIS DFP / J-Link 包导入），以及 **WCH RISC-V（实验性）** 调试与下载（见 [WCH RISC-V 目录与验证边界](wch-riscv.md)）。所有 HPMicro 目标均使用统一的目标档案、能力协商模型与统一 XPI Flash 加载器。
 
 ---
 
 ## 1. ARM Cortex-M 支持（内置目录与外部 DFP）
 
-ProbeX Insight 在桌面端与浏览器 WebUSB 中内置了统一的 Rust `probex-cortex` 引擎，覆盖 **21 家厂商、7,192 条器件/处理器记录（8,085 个 Flash Bank）** 与 **543 款开发板（560 个选项，涵盖 ST、NXP、Silicon Labs、ArteryTek、GigaDevice 等厂商）**，另保留单独的 `STM32F103ZET6` 固定档案（Cortex-M3、512 KiB Flash、64 KiB SRAM、2 KiB 页，`ProbeX-STM32F1-2K.FLM` + SHA-256 与 `DBGMCU_IDCODE` 校验）；Desktop 还支持导入外部 CMSIS DFP / J-Link 包（编程前校验 CPUID 身份、TrustZone 安全状态与 Secure Flash 归属）。详细目录分布见 [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md)。
+ProbeX Insight 在桌面端与浏览器 WebUSB 中内置了统一的 Rust `probex-cortex` 引擎，覆盖 **22 家厂商、7,193 条器件/处理器记录（8,086 个 Flash Bank）** 与 **543 款开发板（560 个选项，涵盖 ST、NXP、Silicon Labs、ArteryTek、GigaDevice 等厂商）**，另保留单独的 `STM32F103ZET6` 固定档案（Cortex-M3、512 KiB Flash、64 KiB SRAM、2 KiB 页，`ProbeX-STM32F1-2K.FLM` + SHA-256 与 `DBGMCU_IDCODE` 校验）；Desktop 还支持导入外部 CMSIS DFP / J-Link 包（编程前校验 CPUID 身份、TrustZone 安全状态与 Secure Flash 归属）。详细目录分布见 [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md)。
 
-### 1.1 内置 Cortex-M 厂商与器件总览（21 家厂商 / 7,192 条记录 / 8,085 个 Flash Bank）
+### 1.1 内置 Cortex-M 厂商与器件总览（22 家厂商 / 7,193 条记录 / 8,086 个 Flash Bank）
 
-下表汇总当前随 Desktop 与 WebUI（`probex-cortex.wasm`）内置分发的全部 21 家 ARM Cortex-M 厂商（完整逐 Bank 清单见 [cortex-debug-flash.tsv](cortex-debug-flash.tsv)，开发板与 Flash 断点覆盖见 [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md)）。其中另含 543 款开发板（560 个选项，主要覆盖 ST 242、NXP 112、GigaDevice 23、ArteryTek 4 等）：
+下表汇总当前随 Desktop 与 WebUI（`probex-cortex.wasm`）内置分发的全部 22 家 ARM Cortex-M 厂商（完整逐 Bank 清单见 [cortex-debug-flash.tsv](cortex-debug-flash.tsv)，开发板与 Flash 断点覆盖见 [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md)）。其中另含 543 款开发板（560 个选项，主要覆盖 ST 242、NXP 112、GigaDevice 23、ArteryTek 4 等）：
 
 | 厂商 | 内置器件/处理器记录 | Flash Bank 数 | 覆盖内核 | 代表系列 |
 | --- | ---: | ---: | --- | --- |
@@ -34,11 +34,14 @@ ProbeX Insight 在桌面端与浏览器 WebUSB 中内置了统一的 Rust `probe
 | **WCH（沁恒）** | 4 | 4 | M3 | CH32F |
 | **Infineon (Cypress)** | 2 | 2 | M0+ / M4 | PSoC 6（CY8C） |
 | **Analog Devices** | 1 | 1 | M33 | ADuCM410 |
+| **RaspberryPi** | 1 | 1 | M33 | Pico2-RP2350 |
 | **Nuvoton（新唐）** | 1 | 1 | M4 | M46x |
 
-> 说明：上表按 `(device, core, ap)` 汇总为 7,191 条唯一记录；Toshiba `TMPM411F20XBG` 存在同 AP 的多处理器条目，展开后应用内共展示 **7,192 条**可选择记录（Toshiba 130 条）与 **8,085 个** Flash Bank，另单独保留 `STM32F103ZET6` 固定档案。上表中的 `WCH（沁恒）` 4 条记录为 Cortex-M3（CH32F）；WCH RISC-V 系列另见下方第 2.4 节与 [wch-riscv.md](wch-riscv.md)。其余未内置的芯片可在 Desktop 中直接导入厂商 CMSIS DFP / J-Link 包。
+> 说明：上表按 `(device, core, ap)` 汇总为 7,192 条唯一记录；Toshiba `TMPM411F20XBG` 存在同 AP 的多处理器条目，展开后应用内共展示 **7,193 条**可选择记录（Toshiba 130 条）与 **8,086 个** Flash Bank，另单独保留 `STM32F103ZET6` 固定档案。上表中的 `WCH（沁恒）` 4 条记录为 Cortex-M3（CH32F）；WCH RISC-V 系列另见下方第 2.4 节与 [wch-riscv.md](wch-riscv.md)。其余未内置的芯片可在 Desktop 中直接导入厂商 CMSIS DFP / J-Link 包。
 
 ### 1.2 内置 Cortex-M 烧录流程
+
+4 MiB Pico 2 可直接搜索 `Pico2-RP2350`，选择 SWD、AP0 和 Secure。先暂停核 1，再暂停核 0，确保 DMA 空闲，保留 0x20070000 起的 8 KiB RAM。内置算法通过 Boot ROM 擦写 Flash，无需导入 DFP。
 
 在 WebUI 或 Desktop 的目标选择器中打开 **Cortex-M / DFP…**，可直接选择内置器件或开发板（多核器件按处理器分别计数），无需另行提供 DFP：
 
@@ -148,7 +151,7 @@ ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**Pr
 | 功能 | 浏览器 WebUSB | Desktop |
 | --- | --- | --- |
 | 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与通过 `PROBEX_TCP` 指定的以太网连接，支持原生单步采集 |
-| Cortex-M 烧录 | 内置 7,192 条器件/处理器记录，使用 `probex-cortex.wasm`（WebAssembly JSPI）与 WebUSB | 同一套内置算法与多区域规划，另支持导入外部 CMSIS DFP / J-Link 包 |
+| Cortex-M 烧录 | 内置 7,193 条器件/处理器记录，使用 `probex-cortex.wasm`（WebAssembly JSPI）与 WebUSB | 同一套内置算法与多区域规划，另支持导入外部 CMSIS DFP / J-Link 包 |
 | ELF 与源码 | 授权挂载本地源码目录一次即可按需自动加载（也支持手动 `+ 源码`），`npm run build:web` 使用共享 `probex-debug.wasm`（Rust/WASM）索引，保留 TypeScript 回退 | 使用原生 `object` 与 `gimli`，支持授权目录内按需关联源码及优化变量求值 |
 | 调用栈 | 共享 Rust/WASM 回溯，回退模式使用基础 CFI | 原生回溯与任务上下文解析 |
 | 采集与外部工具 | 支持符合条件的 HPM RTT/SystemView 采集，以及可选本机只读 GDB/MCP 快照桥（`scripts/snapshot-bridge.mjs`） | 支持符合条件的 SystemView 采集、内置 GDB RSP 服务（含可选 `vFlash`）及本机 MCP 服务（LAN 禁用） |
@@ -160,7 +163,7 @@ ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**Pr
 ## 5. 目标目录元数据（`hpm-catalog.json` 与 `probex-cortex`）
 
 - **HPMicro 目录（`src-tauri/src/hpm-catalog.json`）**：同步自探针固件的目标目录（`probex-solution/host-tools/crates/probex-targets` 的 `boards.json` 与 `xpi_manifest.json`，许可声明见 [PROBEX-SOLUTION-NOTICE.txt](PROBEX-SOLUTION-NOTICE.txt)），提供 HPMicro 全系列的芯片 RAM 基础区间、缓存属性（`uncached`）、SBA 总线别名（`bus`）、IDCODE、开发板型号与 XPI 配置参数。Rust（[`debug_session.rs`](../src-tauri/src/debug_session.rs)）与 TypeScript（[`targetRegions.ts`](../src/engine/targetRegions.ts)）直接共享该文件。
-- **Cortex-M 目录与 SRAM 资产**：由 vendored `probex-cortex` 提供的内置 Flash 算法目录（7,192 条记录、543 款开发板，许可声明见 [dfp-flash-NOTICE.txt](../public/dfp-flash-NOTICE.txt)）与 `cortex-sram.jsonl` / `cortex-sram-extra.jsonl` 器件 SRAM 范围表，同时编译进 Desktop 原生引擎与 WebUI `probex-cortex.wasm`。
+- **Cortex-M 目录与 SRAM 资产**：由 vendored `probex-cortex` 提供的内置 Flash 算法目录（7,193 条记录、543 款开发板，许可声明见 [dfp-flash-NOTICE.txt](../public/dfp-flash-NOTICE.txt)）与 `cortex-sram.jsonl` / `cortex-sram-extra.jsonl` 器件 SRAM 范围表，同时编译进 Desktop 原生引擎与 WebUI `probex-cortex.wasm`。
 
 日常构建直接读取仓库内置数据，无需相邻仓库。如需同步或校验上游 HPMicro 目录数据：
 

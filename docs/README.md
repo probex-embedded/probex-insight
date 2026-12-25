@@ -12,7 +12,7 @@
 | [AI 协同调试（MCP）指南](desktop-mcp.md) | 如何在 Desktop 中启用本机 Streamable HTTP MCP 服务、配置权限与审批镜像、使用活动时间线和 AI 调试调查记录，以及完整工具参考 |
 | [支持的 SoC 与能力矩阵](targets.md) | HPMicro RISC-V 全系列 SoC（HPM5100–HPM6P00）、内置 ARM Cortex-M 与 WCH RISC-V 入口、内存映射、双 XPI/多区域下载、连接后动态能力表与移植步骤 |
 | [WCH RISC-V 目录与验证边界](wch-riscv.md) | WCH RISC-V 114 条查阅项与 106 条实验性调试/下载配置（SDI/RVSWD）、随包与本地 ISP 加载器构建及限制 |
-| [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md) | Cortex-M 内置 Flash 算法目录（7,192 条器件/处理器、8,085 个 Bank、543 款开发板）与多区域烧录说明 |
+| [Cortex-M 目录覆盖说明](cortex-catalog-coverage.md) | Cortex-M 内置 Flash 算法目录（7,193 条器件/处理器、8,086 个 Bank、543 款开发板）与多区域烧录说明 |
 | [Cortex-M Flash 软件断点审核](cortex-debug-flash.md) | 专用调试路径（1,110 条）、通用 Flashloader 覆盖（6,034 条）与批量算法审核方法 |
 | [GDB Flash 下载与 HPM XPI 断点](gdb-vflash.md) | 内置 GDB RSP `vFlash` 烧录（含双 XPI 与 HPM5E00 混合窗口）以及 HPM XPI 软件断点策略与恢复规则 |
 | [WebUI 与 Desktop 对照验证](web-parity.md) | WebUI WASM 构建（`probex-debug.wasm` / `probex-cortex.wasm`）、本机只读快照桥与双端真机/窗口回归说明 |
