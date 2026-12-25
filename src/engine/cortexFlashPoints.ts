@@ -316,6 +316,30 @@ export class CortexFlashRun {
     return (page[off]! | (page[off + 1]! << 8) | (page[off + 2]! << 16) | (page[off + 3]! << 24)) >>> 0;
   }
 
+  // Pico 2 can execute the actual instruction, including Thumb-2 and MMIO.
+  // Leave programming mode before stepping and reuse the saved original bytes.
+  async stepPico(pc: number, current: () => boolean, program: (task: () => Promise<void>) => Promise<void>) {
+    if (!this.parked || this.stepped || !this.software.has(pc)) return;
+    const journal = this.journal;
+    if (!journal || this.guard().device !== 'Pico2-RP2350') return;
+    const stop = await this.c.pollTargetHalted();
+    if (!stop.halted || stop.pc !== pc || !current()) throw Error('Stale Pico 2 breakpoint stop');
+    await program(() => this.restore());
+    if (!current()) throw Error('Pico 2 step cancelled');
+    try {
+      await this.c.step();
+      const after = await this.c.pollTargetHalted();
+      if (!after.halted || after.pc === undefined || (after.dfsr! & 31) !== 1)
+        throw Error('Interrupted Pico 2 step');
+      await program(() => this.transaction(journal, false));
+      await this.park(pc);
+      this.stepped = true;
+      return after.pc;
+    } catch (cause) {
+      throw new FlashCommitUnknown('Unconfirmed Pico 2 step or breakpoint reinsert. Inspect target before continuing.', { cause });
+    }
+  }
+
   async displace(pc: number, current: () => boolean) {
     if (!this.parked || this.stepped || !this.software.has(pc)) return;
     const j = this.journal;

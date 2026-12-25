@@ -90,7 +90,7 @@ function checkBoardSelections(catalog: CortexCatalogDevice[], rows: ReturnType<t
   }
 }
 
-test('the shipped Wasm catalog round-trips every target and rejects invalid writes before WebUSB', () => {
+test('the shipped Wasm catalog round-trips every target and rejects invalid writes before WebUSB', async (t) => {
   const module = new WebAssembly.Module(readFileSync(new URL('../public/probex-cortex.wasm', import.meta.url)));
   let result: unknown;
   const instance = new WebAssembly.Instance(module, { env: {
@@ -157,6 +157,56 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   const pico = catalog.find(d => d.name === 'Pico2-RP2350')!;
   assert.equal(pico.ap, 0);
   assert.deepEqual(pico.banks[0]!.securityStates, ['secure']);
+  await t.test('Pico 2 restores the original instruction and rearms adjacent and remote points', async t => {
+    const { CortexFlashRun } = await import('../src/engine/cortexFlashPoints');
+    const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, pico, 'secure', { flashBank: pico.banks[0] });
+    const saved = new Map<string, string>();
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+      getItem: (k: string) => saved.get(k) ?? null,
+      setItem: (k: string, v: string) => saved.set(k, v),
+      removeItem: (k: string) => saved.delete(k),
+    } });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+      else Reflect.deleteProperty(globalThis, 'localStorage');
+    });
+    t.mock.method(globalThis, 'fetch', async () => new Response(readFileSync('public/probex-debug.wasm')));
+    const base = 0x10200000;
+    const flash = new Uint8Array(8192);
+    for (let i = 1; i < flash.length; i += 2) flash[i] = 0xbf;
+    const original = flash.slice();
+    const activeTransport = { arch: 'ARM_CORTEX_M' };
+    let pc = base + 2;
+    let steps = 0;
+    const client = {
+      targetId: id, isConnected: () => true, getActiveCoreIndex: () => 0, getSession: () => ({ activeTransport }),
+      async readPhysicalMemory(a: number, n: number) {
+        if (a >= base && a < base + flash.length) return flash.slice(a - base, a - base + n);
+        return new Uint8Array(Uint32Array.of(a === 0xe000ed00 ? 0x411fd210 : a === 0xe000edf0 ? 0x130003 : 0).buffer);
+      },
+      async debugPatch({ journal, restore, preflight }: import('../src/engine/webCortex').PatchRequest) {
+        if (preflight) return;
+        for (const [a, bytes] of Object.entries(journal.original)) flash.set(bytes, Number(a) - base);
+        if (!restore) for (const a of journal.addresses) flash.set([0, 190], a - base);
+      },
+      async pollTargetHalted() { return { halted: true, pc, dfsr: steps ? 1 : 2 }; },
+      async step() { assert.deepEqual(flash, original); pc += 2; steps++; },
+    } as unknown as ConstructorParameters<typeof CortexFlashRun>[0];
+    const run = new CortexFlashRun(client, 'pico');
+    for (const offset of [2, 4, 4100]) run.software.add(base + offset);
+    await run.arm();
+    const patched = flash.slice();
+    for (const offset of [2, 4, 4100]) assert.equal(patched[offset + 1], 190);
+    assert(await run.park(pc));
+    await assert.rejects(run.stepPico(pc, () => false, task => task()), /Stale/);
+    assert.equal(await run.stepPico(pc, () => true, task => task()), base + 4);
+    assert.equal(steps, 1);
+    assert.deepEqual(flash, patched);
+    await run.restore();
+    assert.deepEqual(flash, original);
+    assert.equal(saved.has('pico'), false);
+  });
   for (const name of ['STM32F103ZE', 'STM32F407VG']) {
     const chip = catalog.find(d => d.name === name)!;
     assert.equal(chip.jtagDebug, true);
