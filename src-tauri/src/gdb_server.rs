@@ -1459,6 +1459,14 @@ async fn try_thumb_step(usb: &impl Target, ctx: &mut GdbSessionContext) -> Resul
     Ok(true)
 }
 
+fn packet_limit(usb: &impl Target) -> usize {
+    if usb.arm_config().is_some() {
+        rsp::ARM_LIMIT
+    } else {
+        rsp::LIMIT
+    }
+}
+
 async fn handle_gdb_command(
     cmd: &str,
     raw_cmd_bytes: &[u8],
@@ -1491,7 +1499,7 @@ async fn handle_gdb_command(
         }
         let mut features = format!(
             "PacketSize={:x};vContSupported+;QStartNoAckMode+;qXfer:features:read+",
-            rsp::LIMIT
+            packet_limit(usb)
         );
         if usb.point_options().is_none()
             && (!usb.flash_regions().is_empty() || usb.cortex_flash().is_some())
@@ -1773,7 +1781,7 @@ async fn handle_gdb_command(
         .into();
     }
     if let Some(rest) = cmd.strip_prefix('m') {
-        let Some((addr, len)) = rsp::read_span(rest) else {
+        let Some((addr, len)) = rsp::read_span(rest, packet_limit(usb)) else {
             return "E01".into();
         };
         return match usb.read_memory(addr, len).await {
@@ -1786,7 +1794,7 @@ async fn handle_gdb_command(
         };
     }
     if cmd.starts_with(['M', 'X']) {
-        let Some((addr, data)) = rsp::write(raw_cmd_bytes) else {
+        let Some((addr, data)) = rsp::write(raw_cmd_bytes, packet_limit(usb)) else {
             return "E01".into();
         };
         let ok = {
@@ -2176,7 +2184,7 @@ async fn serve_session(
     let running = &server.running;
     let packets_handled = &server.packets_handled;
     let mut buf = [0u8; 4096];
-    let mut decoder = rsp::Decoder::default();
+    let mut decoder = rsp::Decoder::new(packet_limit(usb));
     let mut replies = rsp::Replies::default();
     let mut last_request = None;
     let mut ctx = GdbSessionContext::default();
