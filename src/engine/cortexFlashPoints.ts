@@ -128,7 +128,16 @@ export class CortexFlashRun {
       }
       auto.sort((a, b) => b.priority - a.priority);
       // A generic loader may erase a full sector. Ask before installing any points.
-      if (profile.generic && !allowFlash?.(auto.slice(free).map(p => p.addr)))
+      const overflow = auto.slice(free).map(p => p.addr);
+      const sectors = new Set(overflow.map(a => this.baseOf(a)));
+      for (const { addr } of auto.slice(0, free)) {
+        const base = this.baseOf(addr);
+        if (!sectors.has(base)) {
+          overflow.push(addr);
+          sectors.add(base);
+        }
+      }
+      if (profile.generic && !allowFlash?.(overflow))
         throw Error('No hardware slots left. Select Software explicitly to use the download Flashloader');
       this.guard();
     }
@@ -146,19 +155,34 @@ export class CortexFlashRun {
   private heat = new Map<number, number>();
   private expensive = new Set<number>();
   private stops = 0;
+  private cooldown = 0;
 
   // Match Cortex BreakpointHeat. Only swap during a required sector reinsert.
   private record(pc: number, fallback: boolean) {
     if (!this.heat.has(pc)) return;
+    if (this.cooldown) this.cooldown--;
     if (++this.stops % 8 === 0)
       for (const [a, n] of this.heat) this.heat.set(a, n >>> 1);
     if (fallback) this.expensive.add(pc);
     const score = this.heat.get(pc)! + (this.expensive.has(pc) ? 8 : 1);
     this.heat.set(pc, score);
     if (!fallback || score < 16) return;
-    return [...this.hardware.keys()]
+    const local = [...this.hardware.keys()]
       .filter(a => this.baseOf(a) === this.baseOf(pc) && score - this.heat.get(a)! >= 12)
       .sort((a, b) => this.heat.get(a)! - this.heat.get(b)! || b - a)[0];
+    if (local !== undefined || this.cooldown) return local;
+    const patched = new Set([...this.software].map(a => this.baseOf(a)));
+    const remote = [...this.hardware.keys()]
+      .filter(a => this.baseOf(a) !== this.baseOf(pc))
+      .map(a => {
+        const writes = patched.has(this.baseOf(a)) ? 2 : 1;
+        const cost = Math.ceil(writes * this.unit(a) / this.unit(pc));
+        return { a, threshold: this.heat.get(a)! + (3 + cost) * 8 };
+      })
+      .filter(p => p.threshold <= score)
+      .sort((a, b) => a.threshold - b.threshold || b.a - a.a)[0];
+    if (remote) this.cooldown = 16;
+    return remote?.a;
   }
 
   private async takeSlot(a: number) {
@@ -393,7 +417,12 @@ export class CortexFlashRun {
           this.software.add(cold);
         }
         const addresses = [...this.software].sort((a, b) => a - b);
-        await program(() => this.transaction({ ...journal, addresses }, false));
+        const original: Pages = {};
+        for (const base of new Set(addresses.map(a => this.baseOf(a)))) {
+          original[base] = journal.original[base] ?? (await this.pages([base]))[base]!;
+        }
+        if (!current()) throw Error('Cortex-M step cancelled');
+        await program(() => this.transaction({ ...journal, addresses, original }, false));
       }
       await this.park(pc);
       this.stepped = true;
