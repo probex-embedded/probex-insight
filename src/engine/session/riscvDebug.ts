@@ -829,6 +829,32 @@ export abstract class RiscvDebug extends SessionState {
     return { special, simulate_memory: privileged, stack_limit: v8 ? limit : 0 };
   }
 
+  /** FPSCR followed by the S0..S31 aliases of D0..D15. */
+  public async thumbFpRegisters(): Promise<number[]> {
+    const active = this.session?.activeTransport;
+    if (active?.arch !== 'ARM_CORTEX_M') throw Error('No active Cortex-M session');
+    const check = this.pinArmTarget();
+    const engine = this.desktopCortexDebug<number[]>('thumb_fp_registers');
+    const values = engine ? await engine : [];
+    if (!engine) {
+      const selectors = [33, ...Array.from({ length: 32 }, (_, i) => 64 + i)];
+      const jtag = active.kind === ProbeXDebugTransportKind.ArmJtag;
+      const limit = jtag && active.clockHz > 1_000_000 && !((active.jtagFlags ?? 0) & 0x8000) ? 1 : 16;
+      for (let i = 0; i < selectors.length; i += limit) {
+        const ops = selectors.slice(i, i + limit).map(selector => ({ kind: 0 as const, selector }));
+        const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.CORE_REGISTER_BATCH,
+          buildArmCoreRegBatchPayload(active.clockHz, ops, check()));
+        const items = parseArmCoreRegBatchResponse(reply.payload);
+        if (items.length !== ops.length || items.some(item => item.status !== ProbeXStatus.OK))
+          throw Error('Incomplete floating-point register batch');
+        values.push(...items.map(item => item.value));
+      }
+    }
+    check();
+    if (values.length !== 33) throw Error('Incomplete floating-point context');
+    return values;
+  }
+
   private async armContextRegister(selector: number): Promise<number> {
     const active = this.session?.activeTransport;
     if (active?.arch !== 'ARM_CORTEX_M') throw Error('No active Cortex-M session');

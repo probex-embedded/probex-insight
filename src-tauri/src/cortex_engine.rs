@@ -959,6 +959,10 @@ pub async fn cortex_debug_arm(
                         let ops: Vec<_> = selectors.iter().map(|selector| ArmCoreRegOp::Read(*selector)).collect();
                         (serde_json::json!(arm.regs(&ops)?), None)
                     }
+                    "thumb_fp_registers" => {
+                        let ops: Vec<_> = std::iter::once(33).chain(64..96).map(ArmCoreRegOp::Read).collect();
+                        (serde_json::json!(arm.regs(&ops)?), None)
+                    }
                     "read_context_register" => {
                         let selector = selector.filter(|s| matches!(*s, 13..=18 | 20 | 0x18..=0x1f | 0x21..=0x24 | 0x40..=0x5f)).ok_or("Invalid ARM context register")?;
                         let sp = arm.regs(&[ArmCoreRegOp::Read(selector)])?.first().copied().ok_or("Missing ARM context register")?;
