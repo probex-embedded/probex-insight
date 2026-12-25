@@ -804,6 +804,16 @@ export abstract class RiscvDebug extends SessionState {
     });
   }
 
+  /** Read CONTROL and, for a stack update, the currently selected bank limit. */
+  public async thumbDataContext(secure: boolean, v8: boolean, stack: boolean) {
+    const special = await this.armContextRegister(20);
+    const privileged = !(special & (1 << 24));
+    const limit = privileged && stack && v8
+      ? await this.armContextRegister((secure ? 28 : 30) + ((special >>> 25) & 1))
+      : undefined;
+    return { simulate_memory: privileged, stack_limit: v8 ? limit : 0 };
+  }
+
   private async armContextRegister(selector: number): Promise<number> {
     const active = this.session?.activeTransport;
     if (active?.arch !== 'ARM_CORTEX_M') throw Error('No active Cortex-M session');

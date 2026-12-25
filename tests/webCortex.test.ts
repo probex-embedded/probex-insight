@@ -175,7 +175,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     const base = 0x10200000;
     const flash = new Uint8Array(8192);
     for (let i = 1; i < flash.length; i += 2) flash[i] = 0xbf;
-    flash.set([0x08, 0x46, 0x00, 0x68, 0x00, 0x48], 2); // MOV, LDR via R0, PC-relative LDR
+    flash.set([0x08, 0x46, 0x00, 0x68, 0x01, 0x48, 0x00, 0xdf], 2); // MOV, LDR via R0, literal LDR, SVC
     const original = flash.slice();
     const activeTransport = { arch: 'ARM_CORTEX_M' };
     let pc = base + 2;
@@ -198,6 +198,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
         if (!restore) for (const a of journal.addresses) flash.set([0, 190], a - base);
       },
       async resume() {},
+      async thumbDataContext() { return { simulate_memory: pc !== base + 4 }; },
       async readCoreRegisters() {
         return { ...Object.fromEntries(Array.from({length:13}, (_,i) => ['R'+i, 0])),
           R0: r0, R1: 0x20000000, SP: 0, LR: 0, PC: pc, xPSR: 0x01000000 };
@@ -211,7 +212,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
       },
       async pollTargetHalted() { return { halted: true, pc, dfsr: words.get(0xe000ed30) }; },
       async step() {
-        if (pc === base + 6) assert.deepEqual(flash, original);
+        if (pc === base + 8) assert.deepEqual(flash, original);
         else {
           assert.deepEqual(flash, patched);
           assert.equal(words.get(pc), 0xbe006800);
@@ -222,10 +223,10 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
       },
     } as unknown as ConstructorParameters<typeof CortexFlashRun>[0];
     const run = new CortexFlashRun(client, 'pico');
-    for (const offset of [2, 4, 6, 4100]) run.software.add(base + offset);
+    for (const offset of [2, 4, 6, 8, 4100]) run.software.add(base + offset);
     await run.arm();
     const patched = flash.slice();
-    for (const offset of [2, 4, 6, 4100]) assert.equal(patched[offset + 1], 190);
+    for (const offset of [2, 4, 6, 8, 4100]) assert.equal(patched[offset + 1], 190);
     assert(await run.park(pc));
     await assert.rejects(run.stepFlash(pc, () => false, task => task()), /Stale/);
     assert.equal(await run.stepFlash(pc, () => true, task => task()), base + 4);
@@ -245,6 +246,13 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     words.set(0xe000ed30, 2);
     assert(await run.park(pc));
     assert.equal(await run.stepFlash(pc, () => true, task => task()), base + 8);
+    assert.equal(r0, 0xbf00bf00);
+    assert.equal(steps, 1);
+    assert.equal(edits, 1);
+    await run.continuePatched(() => true);
+    words.set(0xe000ed30, 2);
+    assert(await run.park(pc));
+    assert.equal(await run.stepFlash(pc, () => true, task => task()), base + 10);
     assert.equal(steps, 2);
     assert.equal(edits, 3);
     assert.deepEqual(flash, patched);

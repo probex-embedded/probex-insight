@@ -366,6 +366,7 @@ export class CortexFlashRun {
     type MemWrite = { address: number; value: number };
     type Step = {
       after: number[];
+      read?: number; count?: number;
       scratch?: number; opcode?: number; next?: number;
       writes?: [number, number][];
       reg_writes?: [number, number][];
@@ -412,7 +413,13 @@ export class CortexFlashRun {
         throw Error('Cortex-M target changed');
       core.pfr1 = await this.word(0xe000ed44);
       const start = this.guard().codeStart ?? g.base;
+      const stack = (instruction & 0xff00) === 0xb000 || (instruction & 0xf600) === 0xb400 ||
+        [0xe8ad, 0xe8bd, 0xe92d, 0xe93d].includes(instruction);
+      const context = !(j.identity[4]! & 0x8000) && (!g.secure || !((await this.word(0xe002ed94)) & 1))
+        ? await this.c.thumbDataContext(!!g.secure, core.pfr1 === 0x200 || core.pfr1 === 0x210, stack)
+        : undefined;
       input.flash = {
+        ...context,
         live, secure: !!g.secure, ram: g.ram ?? [], scratch: g.scratch,
         code: [start, g.base + g.size - start],
         guards: ((await this.word(0xe000ed94)) & 1) | ((await this.word(0xe000edfc)) & (1 << 24)),
@@ -420,10 +427,19 @@ export class CortexFlashRun {
       };
     }
     const invoke = desktopPlanner();
-    const plan = invoke
+    const compute = async () => invoke
       ? await invoke<Step | null>('plan_thumb_step', { input })
       : await webStepPlan<Step>('thumb_step', input);
-    if (!plan) return;
+    let plan = await compute();
+    if (g && plan?.read !== undefined) {
+      const { read, count } = plan;
+      if (!count || count > 16 || !current() || j.addresses.some(a => a >= read && a < read + count * 4)) return;
+      const bytes = await this.read(read, count * 4);
+      const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+      Object.assign(input.flash as object, { words: [read, Array.from({ length: count }, (_, i) => data.getUint32(i * 4, true))] });
+      plan = await compute();
+    }
+    if (!plan || plan.read !== undefined) return;
     const regWrites = plan.reg_writes ?? plan.writes ?? [];
     const memWrites = plan.mem_writes ?? [];
     if (!current()) throw Error('Thumb step cancelled');
@@ -457,6 +473,7 @@ export class CortexFlashRun {
       for (const w of memWrites) {
         this.guard();
         await this.write(w.address, w.value);
+        if (g && await this.word(w.address) !== w.value) throw Error('Unconfirmed Cortex-M store');
       }
       for (const [i, value] of regWrites) {
         this.guard();
