@@ -157,7 +157,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   const pico = catalog.find(d => d.name === 'Pico2-RP2350')!;
   assert.equal(pico.ap, 0);
   assert.deepEqual(pico.banks[0]!.securityStates, ['secure']);
-  await t.test('Pico 2 restores the original instruction and rearms adjacent and remote points', async t => {
+  await t.test('Pico 2 simulates MOV without writes to Flash and falls back to hardware for LDR', async t => {
     const { CortexFlashRun } = await import('../src/engine/cortexFlashPoints');
     const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, pico, 'secure', { flashBank: pico.banks[0] });
     const saved = new Map<string, string>();
@@ -175,23 +175,40 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     const base = 0x10200000;
     const flash = new Uint8Array(8192);
     for (let i = 1; i < flash.length; i += 2) flash[i] = 0xbf;
+    flash.set([0x08, 0x46, 0x00, 0x68], 2); // MOV r0,r1 then LDR r0,[r0]
     const original = flash.slice();
     const activeTransport = { arch: 'ARM_CORTEX_M' };
     let pc = base + 2;
     let steps = 0;
+    let edits = 0;
+    let r0 = 0;
+    const words = new Map([[0xe000ed00, 0x411fd210], [0xe000edf0, 0x130003], [0xe000ed30, 2],
+      [0xe000ed44, 0x210], [0xe000ee08, 0x30000], [0x40000000, 0x10004927]]);
+
     const client = {
       targetId: id, isConnected: () => true, getActiveCoreIndex: () => 0, getSession: () => ({ activeTransport }),
       async readPhysicalMemory(a: number, n: number) {
         if (a >= base && a < base + flash.length) return flash.slice(a - base, a - base + n);
-        return new Uint8Array(Uint32Array.of(a === 0xe000ed00 ? 0x411fd210 : a === 0xe000edf0 ? 0x130003 : 0).buffer);
+        return new Uint8Array(Uint32Array.of(words.get(a) ?? 0).buffer);
       },
       async debugPatch({ journal, restore, preflight }: import('../src/engine/webCortex').PatchRequest) {
         if (preflight) return;
+        edits++;
         for (const [a, bytes] of Object.entries(journal.original)) flash.set(bytes, Number(a) - base);
         if (!restore) for (const a of journal.addresses) flash.set([0, 190], a - base);
       },
-      async pollTargetHalted() { return { halted: true, pc, dfsr: steps ? 1 : 2 }; },
-      async step() { assert.deepEqual(flash, original); pc += 2; steps++; },
+      async resume() {},
+      async readCoreRegisters() {
+        return { ...Object.fromEntries(Array.from({length:13}, (_,i) => ['R'+i, 0])),
+          R0: r0, R1: 0x20000000, SP: 0, LR: 0, PC: pc, xPSR: 0x01000000 };
+      },
+      async writeCoreRegister(name: string, value: number) {
+        if (name === 'PC') pc = value;
+        else { assert.equal(name, 'R0'); r0 = value; }
+      },
+      async writeMemory(a: number) { assert.equal(a, 0xe000ed30); words.set(a, 0); },
+      async pollTargetHalted() { return { halted: true, pc, dfsr: words.get(0xe000ed30) }; },
+      async step() { assert.deepEqual(flash, original); pc += 2; steps++; words.set(0xe000ed30, 1); },
     } as unknown as ConstructorParameters<typeof CortexFlashRun>[0];
     const run = new CortexFlashRun(client, 'pico');
     for (const offset of [2, 4, 4100]) run.software.add(base + offset);
@@ -201,7 +218,16 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     assert(await run.park(pc));
     await assert.rejects(run.stepPico(pc, () => false, task => task()), /Stale/);
     assert.equal(await run.stepPico(pc, () => true, task => task()), base + 4);
+    assert.equal(steps, 0);
+    assert.equal(r0, 0x20000000);
+    assert.equal(edits, 1);
+    assert.deepEqual(flash, patched);
+    await run.continuePatched(() => true);
+    words.set(0xe000ed30, 2);
+    assert(await run.park(pc));
+    assert.equal(await run.stepPico(pc, () => true, task => task()), base + 6);
     assert.equal(steps, 1);
+    assert.equal(edits, 3);
     assert.deepEqual(flash, patched);
     await run.restore();
     assert.deepEqual(flash, original);

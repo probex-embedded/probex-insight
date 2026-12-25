@@ -54,12 +54,16 @@ fn arm_context_plan(input: arm_context::Input) -> arm_context::Report {
 struct ThumbStepInput {
     #[serde(flatten)]
     stop: thumb_step::Stop,
+    pico2: Option<thumb_step::Pico2View>,
     #[serde(default)]
     memory: Option<Vec<(u32, u32)>>,
 }
 
 #[tauri::command]
 fn plan_thumb_step(input: ThumbStepInput) -> Option<serde_json::Value> {
+    if let Some(view) = input.pico2 {
+        return serde_json::to_value(input.stop.plan_pico2(view)?).ok();
+    }
     if let Some(memory) = input.memory {
         let plan = input.stop.plan_with_memory(|addr| {
             memory
