@@ -223,7 +223,10 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
       },
       async pollTargetHalted() { return { halted: true, pc, dfsr: words.get(0xe000ed30) }; },
       async step() {
-        if (pc === base + 14) assert.deepEqual(flash, original);
+        if (pc === base + 14) {
+          if (flash[21] === 190) assert.equal(flash[15], original[15]);
+          else assert.deepEqual(flash, original);
+        }
         else {
           assert.deepEqual(flash, patched);
           assert.equal(words.get(pc), 0xbe006800);
@@ -314,6 +317,26 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     await run.restore();
     assert.deepEqual(flash, original);
     assert.equal(saved.has('pico'), false);
+    words.set(0xe0002000, 0x10);
+    const hot = new CortexFlashRun(client, 'adaptive');
+    await hot.allocate([{ ...points[0]!, address: base + 20 }, points[1]!], () => true);
+    assert.deepEqual(assigned, [base + 20]);
+    await hot.arm();
+    const initial = edits;
+    for (let n = 1; n <= 3; n++) {
+      pc = base + 14;
+      words.set(0xe000ed30, 2);
+      assert(await hot.park(pc));
+      assert.equal(await hot.stepFlash(pc, () => true, task => task()), base + 16);
+      assert.equal(edits - initial, Math.min(n, 2) * 2);
+      assert.deepEqual(assigned, [base + (n === 1 ? 20 : 14)]);
+      await hot.continuePatched(() => true);
+    }
+    await hot.restore();
+    await hot.releaseHardware();
+    assert.deepEqual(assigned, []);
+    assert.deepEqual(flash, original);
+
   });
   for (const name of ['STM32F103ZE', 'STM32F407VG']) {
     const chip = catalog.find(d => d.name === name)!;

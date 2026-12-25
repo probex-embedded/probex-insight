@@ -138,7 +138,7 @@ export async function finishFlashRun(c: Client, halt = false, retain = false) {
       const hit = !run.stepped && (dfsr & 31) === 2;
       const software = hit && run.software.has(pc);
       if (hit && useDebugStore.getState().breakpoints.some(b => b.enabled && matchesPoint(b,pc))) stopped.set(c,pc);
-      if (!retain || halt || !software || !await run.park(pc)) await restore(c,run);
+      if (!retain || halt || !hit || !await run.park(pc)) await restore(c,run);
       return { pc, cause: hit ? 2 : 0, software };
     }
     const [pc, dcsr] = await c.readRv32Registers([0x7b1, 0x7b0]);
@@ -283,7 +283,7 @@ export function resumeFlashRun(c: Client, current: () => boolean) {
     try {
       if (run instanceof CortexFlashRun) {
         await run.allocate(points, addresses => current() && window.confirm(
-          `Hardware breakpoints are full. Allow Flash erase and reprogramming for ${addresses.length} automatic breakpoint(s)?\n${addresses.map(a => '0x' + a.toString(16)).join(', ')}`
+          `Hardware breakpoints are full. Allow Flash erase and reprogramming for ${addresses.length} automatic breakpoint(s)? Automatic points may swap hardware slots within these sectors.\n${addresses.map(a => '0x' + a.toString(16)).join(', ')}`
         ));
       } else await run.allocate(points);
       if (run.software.size) await program(c, () => run.arm());
