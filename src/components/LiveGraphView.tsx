@@ -19,6 +19,7 @@ import {
   WaveformSample,
 } from '../types/debugger';
 import { getThemeChannelColor, ThemeDefinition } from '../theme/themes';
+import type { HistoryWindow } from '../engine/scopeHistory';
 import { WaveformRingBuffer } from '../engine/waveformRingBuffer';
 import { CursorMeasurement, OscilloscopeCanvas } from './OscilloscopeCanvas';
 import { StableLabel } from '../ui';
@@ -69,6 +70,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   const [trigLevelDraft, setTrigLevelDraft] = useState(String(defaultTrigLevel));
   const [rearmNonce, setRearmNonce] = useState(0);
   const [trigStatus, setTrigStatus] = useState<'free' | 'armed' | 'triggered'>('free');
+  const [history, setHistory] = useState<HistoryWindow>();
   const [sharedScale, setSharedScale] = useState(false);
   const [cursors, setCursors] = useState<CursorMeasurement>({
     sampleA: null,
@@ -90,6 +92,10 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   const channelStats = useMemo(() => {
     const stats: Record<string, { min: number; max: number; avg: number }> = {};
     for (const w of watchVariables) {
+      if (history) {
+        stats[w.id] = history.stats(w.id) ?? { min: NaN, max: NaN, avg: NaN };
+        continue;
+      }
       let min = Infinity;
       let max = -Infinity;
       let sum = 0;
@@ -110,7 +116,8 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
       };
     }
     return stats;
-  }, [watchVariables, samples]);
+  }, [watchVariables, samples, history]);
+  const latest = history?.length ? history.at(history.length - 1) : samples.at(-1);
 
   const commitTriggerLevel = () => {
     const parsed = parseFloat(trigLevelDraft);
@@ -237,7 +244,8 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                 : 'text-oz-faint'
             }`}
           >
-            <StableLabel labels={['Free-Run', 'Armed', 'Triggered']} index={trigStatus === 'triggered' ? 2 : trigStatus === 'armed' ? 1 : 0} />
+            <StableLabel labels={['Free-Run', 'Armed', 'Triggered', tr('已同步')]}
+              index={trigStatus === 'triggered' ? (trigger.mode === 'off' ? 3 : 2) : trigStatus === 'armed' ? 1 : 0} />
           </span>
 
           <div className="w-px h-4 bg-oz-border mx-0.5" />
@@ -300,6 +308,8 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
           expanded
           trigger={trigger}
           rearmNonce={rearmNonce}
+          onHistoryWindow={setHistory}
+          onRollingMode={() => setTrigger(prev => ({ ...prev, mode: 'off' }))}
           sharedScale={!splitMode && sharedScale}
           splitChannels={splitMode}
           showYAxisLabels={singleChannel || sharedScale || splitMode}
@@ -316,7 +326,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
           const w = watchVariables[0]!;
           const st = channelStats[w.id]!;
           const channelColor = getThemeChannelColor(activeTheme, colorIndices?.[w.id] ?? 0);
-          const curVal = samples.at(-1)?.values[w.id] ?? w.value;
+          const curVal = latest?.values[w.id] ?? w.value;
           const yA = cursors.sampleA?.values[w.id];
           const yB = cursors.sampleB?.values[w.id];
           const dy = typeof yA === 'number' && typeof yB === 'number' ? yB - yA : null;
@@ -369,6 +379,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
             <tbody className="divide-y divide-oz-divider [&_td]:py-0.5">
               {watchVariables.map((w, idx) => {
                 const st = channelStats[w.id]!;
+                const curVal = latest?.values[w.id] ?? w.value;
                 const channelColor = getThemeChannelColor(activeTheme, colorIndices?.[w.id] ?? idx);
                 const yA = cursors.sampleA?.values[w.id];
                 const yB = cursors.sampleB?.values[w.id];
@@ -400,7 +411,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                     </td>
                     {/* Reserve the signed 32-bit readout width before the first sample arrives. */}
                     <td className="py-1 text-right text-oz-accent-text font-semibold min-w-[17ch]">
-                      {Number.isFinite(samples.at(-1)?.values[w.id]??w.value)?(samples.at(-1)?.values[w.id]??w.value).toFixed(3):'—'} {w.unit ?? ''}
+                      {Number.isFinite(curVal) ? curVal.toFixed(3) : '—'} {w.unit ?? ''}
                     </td>
                     <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{statText(st.min)}</td>
                     <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{statText(st.max)}</td>

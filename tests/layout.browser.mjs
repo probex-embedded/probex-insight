@@ -12,3 +12,6 @@ test('Workbench defaults fit the dock and preserve edited layouts across resizes
 
 test('Chinese and English dialogs and context menus fit after snapping a window', t =>
   checkInChromium(t, 'compactWindows.html'));
+
+test('Scope locks complete sweeps and fades traces independently of cursors, axes and exports', t =>
+  checkInChromium(t, 'scopeDisplay.html'));

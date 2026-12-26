@@ -6,6 +6,7 @@ import { ProbeXQuickAction } from '../components/ProbeBridgeView';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { telemetryBus } from './telemetryBus';
 import { Locale, useI18nStore } from '../i18n';
+import type { HistoryUpdate } from '../engine/scopeHistory';
 import type { TraceArchive } from '../engine/traceArchive';
 import { flashAtStop, memoryPageRead } from '../engine/memoryView';
 
@@ -75,6 +76,7 @@ export interface WindowSyncSnapshot {
   samplePeriod: number;
   gdbServerStatus: ReturnType<typeof useSessionStore.getState>['gdbServerStatus'];
   debug: DebugData;
+  scopeHistory?: HistoryUpdate;
   profiles?: typeof telemetryBus.pcSampleCounts;
   coverage?: typeof telemetryBus.coverageMap;
   diskNotice: string | null;
@@ -95,6 +97,7 @@ export type PopoutPanelState = { panel: 'memory-hex'; address: number } |
 
 export type SyncMessage =
   | { kind: 'POPOUT_HELLO' | 'POPOUT_BYE' | 'POPOUT_ALIVE' | 'POPOUT_READY' | 'POPOUT_RETURN' | 'POPOUT_STATE'; owner: string; client: string; panel?: string; detachId?: string; state?: PopoutPanelState }
+  | { kind: 'SCOPE_HISTORY'; owner: string; client: string; enabled: boolean }
   | { kind: 'POPOUT_RPC'; owner: string; client: string; command: PopoutRpcCommand }
   | { kind: 'POPOUT_ACK' | 'POPOUT_RETURN_ACK' | 'POPOUT_REVOKED'; owner: string; client: string; accepted?: boolean }
   | { kind: 'HOST_CLOSED'; owner: string }
@@ -105,11 +108,26 @@ export type SyncMessage =
 let popoutCounter = 1;
 let popoutClient: {
   ch: BroadcastChannel; owner: string; client: string; detachId?: string;
+  history?: boolean;
   connected: boolean; paused: boolean; returning?: (ok: boolean) => void;
   returned?: boolean;
   state?: PopoutPanelState;
   request?: (args: ViewRequest) => Promise<ViewResult>;
 } | null = null;
+// Only a popout displaying the long rolling window needs raw history pages.
+export function subscribeScopeHistory() {
+  const view = popoutClient;
+  if (!view) return;
+  const send = (enabled: boolean) => {
+    if (view !== popoutClient) return;
+    view.history = enabled;
+    view.ch.postMessage({ kind: 'SCOPE_HISTORY', owner: view.owner, client: view.client, enabled } satisfies SyncMessage);
+    if (!enabled) telemetryBus.waveformRing.history.clear();
+  };
+  send(true);
+  return () => send(false);
+}
+
 let popoutTrace: (TraceArchiveView & { id: number }) | null = null;
 let popoutTraceActive = false;
 export const getPopoutTraceArchive = () => popoutTrace;
@@ -374,7 +392,7 @@ export function startMainWindowSyncHost(
   const ch = new BroadcastChannel(SYNC_CHANNEL_NAME);
   let timer: number | null = null;
   // pagehide normally unsubscribes immediately. Expire crashed WebViews too.
-  const subscribers = new Map<string, { seen: number; panel?: string; detachId?: string }>();
+  const subscribers = new Map<string, { seen: number; panel?: string; detachId?: string; history?: boolean }>();
   const activeSubscriber = (client: string) => {
     const sub = subscribers.get(client);
     if (!sub || !sub.detachId) return sub;
@@ -465,14 +483,21 @@ export function startMainWindowSyncHost(
   let coverageVersion: number | undefined;
   let archive: TraceArchive | null = null;
   let archiveId = 0;
-  const publish = (full: boolean) => {
+  let historyGeneration = -1;
+  let historyWritten = 0;
+  const publish = (full: boolean, initialHistory = false) => {
     const msg = buildSnapshotPayload();
     const elf = msg.elf;
     if (!full && elf === publishedElf) delete msg.elf;
     const dump = msg.offlineCrashDump;
     if (!full && dump === publishedDump) delete msg.offlineCrashDump;
     // Counters live outside Zustand. Only send changed maps to active consumers.
-    for (const { panel } of subscribers.values()) {
+    for (const { panel, history } of subscribers.values()) {
+      if (history && !msg.scopeHistory) {
+        const source = telemetryBus.waveformRing.history;
+        const reset = initialHistory || historyGeneration !== source.generation;
+        if (reset || historyWritten !== source.written) msg.scopeHistory = source.update(reset ? undefined : historyWritten);
+      }
       if (panel === 'profiling' && (full || profileVersion !== msg.debug.profilingVersion))
         msg.profiles = telemetryBus.pcSampleCounts;
       if (panel === 'code-disasm' && (full || coverageVersion !== msg.debug.coverageVersion))
@@ -491,6 +516,10 @@ export function startMainWindowSyncHost(
       }
     }
     ch.postMessage(msg);
+    if (msg.scopeHistory) {
+      historyGeneration = telemetryBus.waveformRing.history.generation;
+      historyWritten = telemetryBus.waveformRing.history.written;
+    }
     if (msg.profiles) profileVersion = msg.debug.profilingVersion;
     if (msg.coverage) coverageVersion = msg.debug.coverageVersion;
     publishedDump = dump;
@@ -562,8 +591,8 @@ export function startMainWindowSyncHost(
         }
         record.client = msg.client;
       }
-      const known = subscribers.has(msg.client);
-      subscribers.set(msg.client, { seen: Date.now(), panel: msg.panel, detachId: msg.detachId });
+      const known = subscribers.get(msg.client);
+      subscribers.set(msg.client, { seen: Date.now(), panel: msg.panel, detachId: msg.detachId, history: known?.history });
       ch.postMessage({ kind: 'POPOUT_ACK', owner: windowSyncOwnerId, client: msg.client, accepted: true } satisfies SyncMessage);
       if (known && msg.kind === 'POPOUT_ALIVE' && publishedElf) return;
       try {
@@ -571,6 +600,13 @@ export function startMainWindowSyncHost(
       } catch {
         // ignore
       }
+      return;
+    }
+    if (msg.kind === 'SCOPE_HISTORY') {
+      const sub = activeSubscriber(msg.client);
+      if (!sub || (sub.panel !== 'live-scope' && sub.panel !== 'watch-locals')) return;
+      sub.history = msg.enabled;
+      if (msg.enabled) publish(false, true);
       return;
     }
     if (msg.kind === 'POPOUT_RPC') {
@@ -807,8 +843,7 @@ export function startPopoutWindowSyncClient(): () => void {
         };
       }
     }
-    telemetryBus.waveformRing.clear();
-    if (msg.debug.samples.length) telemetryBus.waveformRing.pushBatch(msg.debug.samples);
+    telemetryBus.waveformRing.replaceSnapshot(msg.debug.samples, view.history ? msg.scopeHistory : undefined);
     useDebugStore.setState(msg.debug);
     if (detachId && !acknowledgedSnapshot) {
       acknowledgedSnapshot = true;

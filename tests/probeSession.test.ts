@@ -8,7 +8,7 @@ import {
 } from '../src/engine/probexProtocol';
 import { WaveformRingBuffer } from '../src/engine/waveformRingBuffer';
 import { scopeLayout } from '../src/engine/watchTypes';
-import { scopeRatesFor, scopePeriodsUs } from '../src/engine/scopeRates';
+import { scopeFrameSamples, scopeRatesFor, scopePeriodsUs } from '../src/engine/scopeRates';
 import { rvCapabilities } from '../src/engine/rvCapabilities';
 import { emptyElf } from '../src/engine/workbenchSnapshot';
 import { useI18nStore } from '../src/i18n';
@@ -170,6 +170,32 @@ test('OB budgets contiguous, scattered and burst reads using the merged regions'
   assert.equal(fastest(15_000_000, 20, 4), 100);
 });
 
+test('OB accounts for slot bytes, negotiated payload and time to service USB', () => {
+  const session = scopeProbe(4, 10e6).client.getSession()!;
+  session.firmware.version = '0.5.1';
+  session.activeTransport!.rv!.dmi = { idle: 7, addressBits: 7, extraIdle: 0 };
+  const rates = () => scopeRatesFor(session, [tickWord]);
+  assert.equal(rates().frameCapacity, 480);
+  assert.equal(scopeRatesFor(session, [{ bytes: 64 }]).frameCapacity, 80);
+  assert.equal(rates().periods.at(-1), 8);
+  assert.match(scopeRateWarning(rates(), 8, 'zh-CN')!, /100 KHz.*迟到/);
+  assert.equal(scopeRateWarning(rates(), 10, 'en-US'), null);
+  assert.equal(scopeFrameSamples(rates(), 8), 96);
+  session.activeTransport!.clockHz = 20e6;
+  assert.equal(rates().periods.at(-1), 8);
+  assert.equal(scopeFrameSamples(rates(), 8), 0);
+  assert.equal(scopeRateWarning(rates(), 8, 'en-US'), null);
+  session.activeTransport!.clockHz = 30e6;
+  assert.equal(rates().periods.at(-1), 5, 'preserve the 5 us hardware timer');
+  assert.equal(scopeFrameSamples(rates(), 5), 0);
+  session.limits = { reqMax: 8180, respMax: 20 + 12 * 80, maxInFlight: 1, recommendedQueueDepth: 2 };
+  assert.equal(rates().periods.at(-1), 10);
+  session.hello = { ...session.hello, probePayloadMax: 20 + 12 * 20 };
+  assert.equal(rates().periods.at(-1), 40);
+  session.hello.probePayloadMax = 31;
+  assert.deepEqual(rates().periods, []);
+});
+
 test('Ethernet streams retain every raw record, timestamp, late flag and final readout', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const saved = { ...telemetryBus }, session = useSessionStore.getState(), debug = useDebugStore.getState();
@@ -226,7 +252,7 @@ test('A direct period request is never accelerated or retried after a probe erro
   }
 });
 
-function liveScope(t: TestContext, clock = 10_000_000) {
+function liveScope(t: TestContext, clock = 10_000_000, profile = 7) {
   const saved = { ...telemetryBus }, sess = useSessionStore.getState(), dbg = useDebugStore.getState();
   const ui = useUiStore.getState(), fw = useFirmwareStore.getState(), locale = useI18nStore.getState().locale;
   t.after(() => {
@@ -237,7 +263,7 @@ function liveScope(t: TestContext, clock = 10_000_000) {
     useUiStore.setState(ui);
     useI18nStore.setState({ locale });
   });
-  const probe = scopeProbe(7, clock);
+  const probe = scopeProbe(profile, clock);
   telemetryBus.probexClient = probe.client;
   telemetryBus.waveformRing = new WaveformRingBuffer(64);
   const elf = { ...emptyElf, header: { ...emptyElf.header, architecture: 'RISCV_RV32' as const } };
@@ -248,6 +274,48 @@ function liveScope(t: TestContext, clock = 10_000_000) {
   useI18nStore.setState({ locale: 'zh-CN' });
   return probe;
 }
+
+for (const [profile, clock, period, frame] of [
+  [4, 10e6, 10_000, 1], [4, 10e6, 1000, 10], [4, 10e6, 100, 100],
+  [4, 10e6, 20, 0], [4, 10e6, 10, 0], [4, 10e6, 8, 96],
+  [4, 20e6, 8, 0], [7, 20e6, 5, 0], [7, 20e6, 1000, 16],
+] as const) {
+  test(`scope profile ${profile} at ${clock} Hz sends ${period} us with batch ${frame}`, t => {
+    const { sent, client } = liveScope(t, clock, profile);
+    const session = client.getSession()!;
+    if (profile === 7) enableDualSampler(session);
+    else session.activeTransport!.rv!.dmi = { idle: 7, addressBits: 7, extraIdle: 0 };
+    selectScopePeriod(period);
+    for (let offset = 0; offset < 4; offset++)
+      assert.equal(addScopeChannel('0x' + (tickWord.addr + offset).toString(16), offset % 2 ? 'i8' : 'u8'), null);
+    togglePeriodicStream(true, period, false);
+    assert.equal(sent.length, 1);
+    const payload = Buffer.from(sent[0]!.payload);
+    assert.equal(payload[0], 1);
+    assert.equal(payload.readUInt32LE(3), period);
+    assert.equal(payload.readUInt16LE(11), frame);
+    assert.equal(payload.readUInt32LE(23), 4);
+  });
+}
+
+test('full OB frames survive sequence rollover, short ring wrap and partial final frames', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, sent } = liveScope(t, 10e6, 4);
+  assert.equal(addScopeChannel('0x204d14', 'u32'), null);
+  togglePeriodicStream(true, 10, false);
+  const id = telemetryBus.streamWatches[0]!.id;
+  for (let i = 0; i < 16; i++)
+    client.receive(samples(sent[0]!, (65530 + i) & 65535, i * 480, i === 15 ? 7 : 480));
+  const ring = telemetryBus.waveformRing;
+  const view = ring.history.window();
+  assert.equal(view.length, 7207);
+  assert.equal(ring.getCaptureCount(), view.length);
+  assert.equal(telemetryBus.sampleMetrics.gaps, 0);
+  for (let i = 0; i < view.length; i++) {
+    assert.equal(view.at(i).values[id], i);
+    assert.equal(view.timeAt(i), 1000 + i / 100);
+  }
+});
 
 test('Adding a word warns immediately, retains the rate and watches, and blocks an over-budget start', t => {
   const { sent, client } = liveScope(t);

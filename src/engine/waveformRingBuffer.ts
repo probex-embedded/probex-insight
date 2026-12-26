@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Float64 keeps full u32 precision and fractional probe timestamps across wraps.
+import { ScopeHistory, type HistoryUpdate } from './scopeHistory';
 import { WaveformSample } from '../types/debugger';
 
 export class WaveformRingBuffer {
   public readonly capacity: number;
+  readonly history = new ScopeHistory();
   private timestampsMs: Float64Array;
   private cycles: Float64Array;
   private channels = new Map<string, Float64Array>();
@@ -47,7 +49,20 @@ export class WaveformRingBuffer {
     return arr;
   }
 
-  public clear(): void {
+  public clear(periodUs?: number): void {
+    this.history.clear(periodUs);
+    this.clearRecent();
+  }
+
+  // The short raw snapshot is replaced on every publication, the time
+  // overview is incremental and must survive those replacements.
+  replaceSnapshot(samples: WaveformSample[], update?: HistoryUpdate) {
+    this.clearRecent();
+    for (const s of samples) this.write(s.timestampMs, s.cycle, s.values, s.irqEvent);
+    if (update) this.history.apply(update);
+  }
+
+  private clearRecent(): void {
     this.lastClear = this.totalWritten;
     this.writeHead = 0;
     this.count = 0;
@@ -58,7 +73,12 @@ export class WaveformRingBuffer {
     this.version++;
   }
 
-  public push(
+  public push(timestampMs: number, cycle: number, values: Record<string, number>, irqEvent?: string) {
+    this.history.push(timestampMs, cycle, values, irqEvent);
+    this.write(timestampMs, cycle, values, irqEvent);
+  }
+
+  private write(
     timestampMs: number,
     cycle: number,
     values: Record<string, number>,

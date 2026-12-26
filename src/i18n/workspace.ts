@@ -587,6 +587,15 @@ export const workspaceEnglish = {
   点击变量旁的波形图标开始采集: 'Click a waveform icon to start capture',
   继续采样: 'Resume sampling',
   冻结波形: 'Freeze waveform',
+  示波器: 'Scope',
+  '滚动显示最近 10 秒，关闭触发和余晖': 'Show the last 10 seconds, with triggering and persistence off',
+  已同步: 'Synced',
+  余晖: 'Persist',
+  余晖关: 'Persist off',
+  '示波器模式自动对齐上升沿，手动触发优先。关闭后恢复滚动。':
+    'Scope aligns rising edges automatically unless a manual trigger is set. Turn off to resume scrolling.',
+  '余晖只影响显示，不改变采样和导出数据':
+    'Persistence affects the display only. Samples and exported data stay unchanged.',
   '导出 CSV': 'Export CSV',
   '导出 IEEE 1364 VCD (支持 GTKWave / PulseView)': 'Export IEEE 1364 VCD (GTKWave / PulseView)',
   清空波形: 'Clear waveform',

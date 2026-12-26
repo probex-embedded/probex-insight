@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import type { ProbeXDiscoveredSession } from './probeTypes';
-import { PROBEX_ETHERNET_PROFILE_ID, PROBEX_OB_PROFILE_ID, ProbeXDebugTransportKind as Link } from './protocol/frame';
+import { PROBEX_ETHERNET_PROFILE_ID, PROBEX_MAX_PAYLOAD_BYTES, PROBEX_OB_PROFILE_ID, ProbeXDebugTransportKind as Link } from './protocol/frame';
 
 // Both probe protocols encode the requested period in whole microseconds.
 export const scopePeriodsUs = [10_000, 2_000, 1_000, 500, 250, 200, 100, 50, 40, 25, 20, 10, 8, 5] as const;
@@ -25,7 +25,28 @@ export type ScopeRates = {
   periods: readonly number[];
   fixedPeriods?: readonly number[];
   recommendedUs?: number;
+  frameCapacity?: number;
 };
+
+// OB 0.5.1 HIL: 320 us frames overflowed immediately and 512 us
+// occasionally under load. Allow six high-speed USB microframes per batch.
+const OB_SERVICE_US = 750;
+
+export function scopeFrameSamples(rates: ScopeRates, periodUs: number) {
+  const capacity = rates.frameCapacity;
+  if (!capacity) return 16;
+  // Preserve generic Ethernet batching. Its region loop has a different
+  // service budget and can shorten a frame to service the transport.
+  if (rates.fixedPeriods && !rates.fixedPeriods.includes(periodUs)) return Math.min(16, capacity);
+  // Bound low-rate display latency. Zero asks the probe for its full slot.
+  let target = Math.max(1, Math.floor(10_000 / periodUs));
+  if (!rates.fixedPeriods && rates.recommendedUs && periodUs < rates.recommendedUs) {
+    // At the OB scan limit, long copies can miss the next timer deadline.
+    // At 125 kHz this gives 96 records. Full slots missed a timer tick.
+    target = 8 * Math.ceil(OB_SERVICE_US / (8 * periodUs));
+  }
+  return target >= capacity ? 0 : target;
+}
 
 // Used only when the probe does not advertise both engines. Ethernet
 // 0.5.0 / 193ec45 requires fixed scans. The non-PLB 0.5.1 build uses
@@ -58,19 +79,39 @@ export function scopeRatesFor(
   const dmi = link.rv?.dmi;
   const idle = additionalIdle(hz, cjtag, dmi?.idle ?? 0, dmi?.extraIdle ?? 0);
   const scan = (39 + (dmi?.addressBits || 7) + idle) * (cjtag ? 3 : 1);
+  // PERIODIC_REGION_DUMP has a 20-byte response header and a 64-bit
+  // timestamp per merged sample. OB has a separate 5760-byte paced slot.
+  const payload = Math.min(PROBEX_MAX_PAYLOAD_BYTES, session.hello?.probePayloadMax ?? Infinity,
+    session.limits?.respMax ?? Infinity);
+  const slot = profile === PROBEX_OB_PROFILE_ID ? 5760 : Infinity;
+  const frameCapacity = Math.floor(Math.min(slot, payload - 20) / (8 + 4 * words));
+  if (frameCapacity < 1) return { periods: [] };
 
   if (profile === PROBEX_OB_PROFILE_ID) {
+    const obRates = (scanUs: number, tight = false): ScopeRates => {
+      const periods = scopePeriodsUs.filter(p => p >= scanUs && p * frameCapacity >= OB_SERVICE_US);
+      const recommendedUs = tight && periods.at(-1) === scanUs ? periods.at(-2) : undefined;
+      return { periods, recommendedUs, frameCapacity };
+    };
     // ProbeX OB: ob_paced_stream_start and riscv_debug_paced_set_start.
-    if (words === 1) return atLeast(wireUs(scan) + (cjtag ? 6 : 2));
+    if (words === 1) {
+      // probex_paced_timer_tick uses a 6 us tick at 20 MHz. A 5 us
+      // foreground stream times out even with full slots on OB 0.5.1.
+      const timerUs = hz === 20_000_000 && session.firmware.version === '0.5.1' ? 6 : 5;
+      const scanUs = wireUs(scan);
+      // Only scans up to 4 us have a foreground guard. Longer scans
+      // at the timing limit benefit from shorter transfers.
+      return obRates(Math.max(timerUs, scanUs + (cjtag ? 6 : 2)), !cjtag && scanUs > 4);
+    }
     if (regions.length === 1) {
       const scans = words + 2; // contiguous auto-increment, rewind and check
-      return atLeast(wireUs(scans * scan) + 2 + Math.floor(scans / 8));
+      return obRates(wireUs(scans * scan) + 2 + Math.floor(scans / 8));
     }
     const scans = regions.reduce((n, { bytes }) => {
       const count = bytes / 4;
       return n + (count >= 5 ? count + 3 : 2 * count);
     }, 2);
-    return atLeast(wireUs(scans * (51 + idle) * (cjtag ? 3 : 1)) + Math.ceil(scans / 2) + 4);
+    return obRates(wireUs(scans * (51 + idle) * (cjtag ? 3 : 1)) + Math.ceil(scans / 2) + 4);
   }
 
   if (profile === PROBEX_ETHERNET_PROFILE_ID && !cjtag) {
@@ -99,7 +140,7 @@ export function scopeRatesFor(
     // the wire. Round the remaining 165/185 us up for advice only.
     const frameMarginUs = 200;
     const recommendedUs = periods.filter(us => !fixedPeriods.includes(us) && us >= wire + frameMarginUs).at(-1);
-    return { periods, fixedPeriods, recommendedUs };
+    return { periods, fixedPeriods, recommendedUs, frameCapacity };
   }
   // Other engines may pipeline data. Only enforce the physical wire floor.
   return atLeast(wireUs(words * scan));

@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { resolveSweep, scopeRange } from '../src/engine/scopeDisplay';
+import { WaveformRingBuffer } from '../src/engine/waveformRingBuffer';
+
+const channels = [{ id: 'dc' }, { id: 'signal' }];
+const trigger = { mode: 'normal', channelId: 'signal', level: 0, edge: 'rising' } as const;
+const sample = (cycle: number, signal: number) =>
+  ({ cycle, timestampMs: cycle / 100, values: { dc: 1, signal } });
+const periodic = (cycle: number) => sample(cycle, cycle % 40 < 20 ? 1 : -1);
+
+test('scope keeps the same phase through partial periods, irregular batches and ring wrap', () => {
+  const ring = new WaveformRingBuffer(420);
+  for (let i = 0; i < 1400; i++) {
+    ring.pushSample(periodic(i));
+    if (i < 330 || i % 7) continue;
+    const win = resolveSweep(ring, [], 150, undefined, channels);
+    assert.equal(win.sync?.channelId, 'signal');
+    assert.equal(win.length, 150);
+    assert.equal(win.triggerIdxInWindow, 52);
+    const crossing = ring.getCycleAt(win.startLogical + win.triggerIdxInWindow);
+    assert.equal(crossing % 40, 0);
+    assert.ok(crossing + 97 <= i && crossing + 97 + 40 > i);
+    const arr = ring.exportWindowSlice(0, ring.getLength(), ['signal', 'dc']);
+    assert.deepEqual(resolveSweep(undefined, arr, 150, undefined, channels), win);
+  }
+});
+
+test('manual edge and threshold take priority and never stretch an incomplete sweep', () => {
+  const arr = Array.from({ length: 340 }, (_, i) => periodic(i));
+  const falling = resolveSweep(undefined, arr, 150, { ...trigger, edge: 'falling' }, channels);
+  assert.equal(falling.startLogical + falling.triggerIdxInWindow, 220);
+  assert.equal(falling.length, 150);
+  const armed = resolveSweep(undefined, arr, 150, { ...trigger, level: 2 }, channels);
+  assert.equal(armed.trigState, 'armed');
+  assert.equal(armed.triggerIdxInWindow, -1);
+  const roll = resolveSweep(undefined, arr, 150, undefined, []);
+  assert.equal(roll.startLogical, 190);
+  assert.equal(roll.trigState, 'free');
+});
+
+test('single shot ignores old crossings after re-arm and waits for the post-trigger tail', () => {
+  const ring = new WaveformRingBuffer(250);
+  for (let i = 0; i < 401; i++) ring.pushSample(periodic(i));
+  const baseline = ring.getTotalWritten();
+  const resolve = () => resolveSweep(ring, [], 150, { ...trigger, mode: 'single' }, channels, undefined, baseline);
+  for (let i = 401; i < 537; i++) ring.pushSample(periodic(i));
+  assert.equal(resolve().trigState, 'armed');
+  ring.pushSample(periodic(537));
+  const win = resolve();
+  assert.equal(win.trigState, 'triggered');
+  assert.equal(ring.getCycleAt(win.startLogical + win.triggerIdxInWindow), 440);
+});
+
+test('automatic sync ignores missing values and chatter, and holds the level through small fluctuations', () => {
+  const arr = Array.from({ length: 320 }, (_, i) => sample(i, i < 100 ? -1 : 1));
+  arr[160] = sample(160, -0.01);
+  arr[170] = sample(170, -1);
+  arr[171] = sample(171, NaN);
+  arr[180] = sample(180, -0.01);
+  const win = resolveSweep(undefined, arr, 150, undefined, channels);
+  assert.equal(win.startLogical + win.triggerIdxInWindow, 100);
+  arr[190] = sample(190, 1.1);
+  assert.equal(resolveSweep(undefined, arr, 150, undefined, channels, win.sync).sync?.level, 0);
+  const flat = arr.map((_, i) => sample(i, 0));
+  assert.equal(resolveSweep(undefined, flat, 150, undefined, channels).trigState, 'free');
+});
+
+test('vertical scaling resists noise, expands immediately and contracts after sustained change', () => {
+  const scale = scopeRange(-1, 1, 0);
+  assert.deepEqual(scopeRange(-1.05, 1.07, 100, scale), scale);
+  const peak = scopeRange(-1, 8, 300, scale);
+  assert.ok(peak.max > 8);
+  const hold = scopeRange(-1, 1, 500, peak);
+  assert.equal(hold.max, peak.max);
+  assert.deepEqual(scopeRange(-1, 1, 1500, hold), scale);
+});
+
+test('fractional phase shifts lock to the interpolated crossing without altering samples', () => {
+  for (const offset of [0, 0.25, 0.75]) {
+    const arr = Array.from({ length: 320 }, (_, i) => sample(i, Math.max(-1, Math.min(1, i - 150 + offset))));
+    const win = resolveSweep(undefined, arr, 150, undefined, channels);
+    assert.equal(win.sampleOffset, offset);
+    assert.equal(arr[win.startLogical + win.triggerIdxInWindow]!.values.signal, offset);
+  }
+  const short = Array.from({ length: 12 }, (_, i) => periodic(i));
+  assert.equal(resolveSweep(undefined, short, 150, undefined, channels).displayLength, 150);
+  assert.equal(resolveSweep(undefined, short, 150, undefined, []).displayLength, 12);
+});
+
+test('ten-second history retains every raw point beyond a 65k ring, including peaks and non-peak values', () => {
+  for (const hz of [100, 1000, 12500, 100000, 200000]) {
+    const ring = new WaveformRingBuffer();
+    ring.clear(1e6 / hz);
+    const count = hz * 10;
+    const values = { input: 0 };
+    const value = (i: number) => i === 991 ? 9999 : (i % 91) / 8;
+    for (let i = 0; i <= count + 157; i++) {
+      values.input = value(i);
+      ring.push(i * 1000 / hz, i, values);
+    }
+    const view = ring.history.window();
+    assert.equal(view.length, count + 1, String(hz));
+    assert.equal(view.at(0).cycle, 157);
+    assert.equal(view.at(count).cycle, count + 157);
+    assert.equal(view.nearest(0.5), count / 2);
+    assert.equal(view.at(100).values.input, value(257));
+    assert.ok(view.trace('input', 900).some(page => page.some(p => p.value === 9999)));
+    let i = 157;
+    for (const s of view.samples()) {
+      assert.equal(s.cycle, i);
+      assert.equal(s.values.input, value(i++));
+    }
+    ring.clear();
+    assert.equal(ring.history.window().length, 0);
+    assert.equal(view.at(0).cycle, 157);
+  }
+});
+
+test('popout history replaces partial pages, survives eviction and stays stable while frozen', () => {
+  const host = new WaveformRingBuffer();
+  const remote = new WaveformRingBuffer();
+  host.clear(80);
+  let last = 0;
+  for (const end of [3000, 11001, 125001, 133555, 249999]) {
+    const before = host.history.window();
+    for (let i = last; i < end; i++) host.push(i * 0.08, i, { x: i, y: 2**32 - i });
+    if (last) {
+      assert.equal(before.length, Math.min(last, 125001));
+      assert.equal(before.at(before.length - 1).values.x, last - 1);
+    }
+    const update = structuredClone(host.history.update(last || undefined));
+    assert.ok(update.pages.length <= Math.ceil((end - last) / 4096) + 1);
+    const snapshot = host.exportWindowSlice(host.getLength() - 400, host.getLength(), ['x', 'y']);
+    remote.replaceSnapshot(snapshot, update);
+    remote.replaceSnapshot(snapshot);
+    const view = remote.history.window();
+    assert.equal(remote.getLength(), 400);
+    assert.equal(view.length, host.history.window().length);
+    assert.equal(view.at(view.length - 1).cycle, end - 1);
+    assert.equal(view.at(0).cycle, end - view.length);
+    assert.equal(view.at(32).values.y, 2**32 - (end - view.length + 32));
+    last = end;
+  }
+  host.clear();
+  remote.replaceSnapshot([], host.history.update());
+  assert.equal(remote.history.window().length, 0);
+});
+
+test('ten-second statistics use all raw values including isolated peaks on a page boundary', () => {
+  const ring = new WaveformRingBuffer(400);
+  ring.clear(100);
+  for (let i = 0; i <= 110000; i++)
+    ring.push(i / 10, i, { x: i === 9999 ? -100 : i === 16384 ? 1234 : 1 });
+  const view = ring.history.window();
+  assert.deepEqual(view.stats('x'), { min: 1, max: 1234, avg: (100000 + 1234) / 100001 });
+  assert.ok(view.trace('x', 900).some(page => page.some(p => p.value === 1234)));
+  assert.equal(view.stats('missing'), undefined);
+  ring.push(11000.1, 110001, { x: 1235 });
+  assert.equal(view.stats('x')?.max, 1234);
+  assert.equal(ring.history.window().stats('x')?.max, 1235);
+});
+
+test('200 kHz scrolling reuses sealed pages and only reduces drawing vertices', () => {
+  const ring = new WaveformRingBuffer(400);
+  const cache = new WeakMap();
+  ring.clear(5);
+  const push = (i: number) => ring.push(i / 200, i, { x: i === 8192 ? -1 : i === 8193 ? 1e7 : i });
+  for (let i = 0; i <= 2_000_000; i++) push(i);
+  const held = ring.history.window();
+  const narrow = held.trace('x', 640, cache);
+  assert.ok(narrow.flat().length <= 4 * (640 + narrow.length), 'drawing scaled with sample count');
+  assert.deepEqual(narrow[2]!.slice(0, 2).map(p => p.value), [-1, 1e7]);
+  for (let i = 2_000_001; i <= 2_001_000; i++) push(i);
+  const view = ring.history.window();
+  const next = view.trace('x', 640, cache);
+  assert.notEqual(next[0], narrow[0], 'left edge must be clipped again');
+  assert.equal(next[0]![0]!.value, 1000);
+  assert.equal(next[2], narrow[2], 'interior page projected more than once');
+  assert.equal(next.at(-1)!.at(-1)!.value, 2_001_000);
+  const wide = view.trace('x', 3840, cache);
+  assert.ok(wide.flat().length > next.flat().length);
+  assert.notEqual(wide[2], next[2]);
+  assert.equal(held.at(held.length - 1).values.x, 2_000_000);
+  assert.equal(view.length, 2_000_001);
+  assert.equal(view.at(view.nearest(0.5)).values.x, 1_001_000);
+  assert.equal(view.stats('x')!.max, 1e7);
+});
+
+test('missing values and time gaps break the live trace even inside a pixel or across pages', () => {
+  const ring = new WaveformRingBuffer(64);
+  ring.clear(5);
+  for (let i = 0; i < 9000; i++) {
+    ring.push((i + (i >= 6500 ? 20 : 0)) / 200, i, i === 4095 || i === 4521 ? {} : { x: i });
+  }
+  const points = ring.history.window().trace('x', 20).flat();
+  assert.deepEqual(points.filter(p => p.breakBefore).map(p => p.value), [4096, 4522, 6500]);
+});

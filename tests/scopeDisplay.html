@@ -1,0 +1,239 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>Scope display</title>
+<output>Pending</output>
+<div id="panel" style="width:900px;height:420px;display:flex"></div>
+<script type="module">
+import '../src/index.css';
+import { createElement as h } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { OscilloscopeCanvas } from '../src/components/OscilloscopeCanvas';
+import { WaveformRingBuffer } from '../src/engine/waveformRingBuffer';
+import { getThemeById } from '../src/theme/themes';
+import { useI18nStore } from '../src/i18n';
+
+const assert = (condition, message) => { if (!condition) throw Error(message); };
+const output = document.querySelector('output');
+const panel = document.querySelector('#panel');
+const root = createRoot(panel);
+const rb = new WaveformRingBuffer(2048);
+const watches = ['sync', 'input'].map((id, index) => ({
+  id, name: id, value: 0, address: index * 4, plotEnabled: true, type: 'f32',
+}));
+const fill = (sign, count = 1000) => {
+  for (let i = 0; i < count; i++) {
+    const n = rb.getTotalWritten();
+    rb.push(n / 10, n, { sync: n % 100 < 50 ? 1 : -1, input: sign * Math.cos(2*Math.PI*(n%100)/100) });
+  }
+};
+const render = (props = {}) => flushSync(() => root.render(h(OscilloscopeCanvas, {
+  activeTheme: getThemeById('obsidian'), ringBuffer: rb, watchVariables: watches,
+  samples: [], onClearSamples: () => rb.clear(), ...props,
+})));
+const geometry = () => JSON.stringify([...panel.querySelectorAll('button,select,canvas')].map(e => e.getBoundingClientRect()));
+const click = button => flushSync(() => button.click());
+const setDuration = ms => flushSync(() => {
+  const select = panel.querySelector('select');
+  select.value = String(ms);
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+});
+function diff(a, b) {
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d += Math.abs(a[i] - b[i]);
+  return d;
+}
+
+let frame;
+window.requestAnimationFrame = callback => { frame = callback; return 1; };
+const tick = now => flushSync(() => frame(now));
+try {
+  fill(1);
+  render();
+  tick(1000);
+  const canvas = panel.querySelector('canvas');
+  const ctx = canvas.getContext('2d');
+  const pixels = () => ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  const toggle = panel.querySelector('button[aria-pressed]');
+  const select = panel.querySelector('select');
+  const pause = panel.querySelector('button[title="冻结波形"]');
+  assert(select.disabled, 'rolling should be the default');
+  click(toggle);
+  tick(1100);
+  assert(!select.disabled && select.value === '1000', 'default persistence');
+  const first = pixels();
+  fill(1, 31);
+  tick(1150);
+  assert(!diff(first, pixels()), 'partial period moved the sweep');
+  fill(-1);
+  tick(1200);
+  const bright = pixels();
+  tick(1450);
+  const dim = pixels();
+  tick(2250);
+  const fresh = pixels();
+  const initial = diff(bright, fresh);
+  const residual = diff(dim, fresh);
+  assert(initial > 10000 && residual > 0 && residual < initial * 0.6, 'missing time decay ' + [initial, residual]);
+  assert(initial < diff(first, fresh) * 0.5, 'trail competes with live curve');
+  setDuration(0);
+  tick(2300);
+  assert(!diff(fresh, pixels()), 'expired trail left a ghost or affected current data');
+
+  setDuration(500);
+  tick(2400);
+  fill(1);
+  tick(2500);
+  click(pause);
+  tick(2550);
+  const frozen = pixels();
+  fill(-1);
+  tick(3500);
+  assert(!diff(frozen, pixels()), 'freeze changed the trace or persistence');
+  click(pause);
+  tick(3600);
+  assert(!diff(fresh, pixels()), 'resume kept stale history');
+  fill(1);
+  tick(3700);
+  const cursor = (name, x) => flushSync(() => canvas.dispatchEvent(new MouseEvent(name, { bubbles: true, clientX: x })));
+  for (let i = 0; i < 12; i++) {
+    cursor('mousemove', 125 + i);
+    tick(3710 + i * 20);
+  }
+  cursor('mouseout', 0);
+  tick(4250);
+  assert(!diff(first, pixels()), 'cursor motion accumulated or extended trails');
+
+  // Exports must contain just the aligned raw samples, never the persistence image.
+  const urls = [];
+  URL.createObjectURL = blob => { urls.push(blob); return 'blob:test'; };
+  URL.revokeObjectURL = () => {};
+  HTMLAnchorElement.prototype.click = () => {};
+  fill(-1);
+  tick(4300);
+  for (const format of ['CSV', 'VCD']) click([...panel.querySelectorAll('button')].find(b => b.textContent.trim() === format));
+  const csv = (await urls[0].text()).split('\n');
+  assert(csv.length === 401 && csv[141].endsWith(',,1,-1'), 'wrong CSV sweep or altered sample');
+  assert((await urls[1].text()).includes('#14000\nr1 !\nr-1 "'), 'VCD did not use the aligned samples');
+  click(panel.querySelector('button[title="清空波形"]'));
+  tick(4350);
+  fill(1);
+  tick(4400);
+  assert(!diff(first, pixels()), 'clear left stale history');
+
+  rb.clear();
+  fill(-1);
+  tick(4450);
+  assert(!diff(fresh, pixels()), 'fast clear and refill mixed two captures');
+  for (const locale of ['zh-CN', 'en-US']) {
+    flushSync(() => useI18nStore.getState().setLocale(locale));
+    for (const width of [320, 480, 620, 720, 1440]) {
+      panel.style.width = width + 'px';
+      const before = geometry();
+      if (width >= 480) {
+        const legend = panel.querySelector('[data-scope-legend]');
+        const top = legend.getBoundingClientRect().top;
+        const bottom = legend.getBoundingClientRect().bottom;
+        for (const control of panel.querySelectorAll('button,select')) {
+          const box = control.getBoundingClientRect();
+          assert(box.top >= top && box.bottom <= bottom, 'extra row at ' + width + ' ' + control.outerHTML.slice(0, 60));
+        }
+      }
+      for (const duration of [0, 500, 1000, 3000]) {
+        setDuration(duration);
+        assert(before === geometry(), locale + ' duration moved controls at ' + width);
+      }
+      click(toggle);
+      assert(before === geometry() && select.disabled, locale + ' mode shifted layout at ' + width);
+      assert(panel.scrollWidth <= width && select.getBoundingClientRect().right <= panel.getBoundingClientRect().right,
+        'scope toolbar overflow at ' + width);
+      click(toggle);
+    }
+  }
+  // 12.5 kHz used to leave only 5.24 seconds in the normal 65k ring.
+  // Use the even smaller test ring to make accidental truncation obvious.
+  const timeButton = [...panel.querySelectorAll('button')].find(b => b.textContent.trim() === '10 s');
+  panel.style.width = '900px';
+  const theme = getThemeById('obsidian');
+  render({ activeTheme: { ...theme, canvas: { ...theme.canvas, channelColors: ['#ff0000'] } },
+    watchVariables: [watches[0]] });
+  rb.clear(80);
+  const packet = i => rb.push(i / 12.5, i, { sync: Math.sin(i / 2500) });
+  for (let i = 0; i <= 130000; i++) packet(i);
+  const geometryBefore = geometry();
+  click(timeButton);
+  tick(4600);
+  assert(geometryBefore === geometry() && select.disabled, '10 s changed header layout or left persistence enabled');
+  const coverage = () => {
+    const data = pixels();
+    const columns = Array(20).fill(0);
+    for (let y = 16; y < canvas.height - 18; y++) {
+      for (let x = 10; x < canvas.width - 10; x++) {
+        const i = 4 * (y * canvas.width + x);
+        if (data[i] > 150 && data[i+1] < 80) columns[Math.floor((x-10)*20/(canvas.width-20))]++;
+      }
+    }
+    return columns;
+  };
+  assert(coverage().every(n => n > 0), 'missing part of the 10 s trace ' + coverage());
+  // A new batch should be drawable on the next animation frame, including
+  // when the previous history frame was less than 50 ms ago.
+  for (let frame = 1; frame <= 3; frame++) {
+    const previous = pixels();
+    const end = 130000 + frame * 200;
+    for (let i = end - 199; i <= end; i++) packet(i);
+    tick(4600 + frame * 16);
+    assert(diff(previous, pixels()), 'live time window skipped frame ' + frame);
+  }
+  click(pause);
+  tick(4700);
+  const held = pixels();
+  for (let i = 130601; i < 280000; i++) packet(i);
+  tick(4900);
+  assert(!diff(held, pixels()), 'new raw pages overwrote frozen history');
+  // Inspect the actual CSV chunks synchronously. Chromium's virtual time
+  // can run out while reading a multi-megabyte blob through the file service.
+  const NativeBlob = Blob;
+  window.Blob = class extends NativeBlob {
+    constructor(parts, opts) {
+      super(parts, opts);
+      this.body = parts.map(p => p instanceof NativeBlob ? p.body : p).join('');
+    }
+  };
+  click([...panel.querySelectorAll('button')].find(b => b.textContent.trim() === 'CSV'));
+  for (let tries = 0; tries < 100 && urls.length < 3; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+  window.Blob = NativeBlob;
+  const fullCsv = urls[2].body.trimEnd().split('\n');
+  assert(fullCsv.length === 125002 && fullCsv[1].startsWith('448,5600,') &&
+    fullCsv.at(-1).startsWith('10448,130600,'), 'CSV truncated or exported reduced drawing data');
+  click(pause);
+  rb.clear(80);
+  for (let i = 0; i <= 125000; i++) if (i < 50000 || i > 75000) packet(i);
+  tick(5100);
+  const clipped = coverage();
+  assert(clipped[0] && clipped[19] && !clipped[9] && !clipped[10], 'time gap was filled or compressed ' + clipped);
+  // Popouts replace, rather than append, their 400-sample snapshot.
+  flushSync(() => root.render(null));
+  history.replaceState(null, '', '?popout=live-scope');
+  rb.clear();
+  fill(1, 400);
+  let status;
+  render({ onTriggerStatusChange: s => { status = s; } });
+  click(panel.querySelector('button[aria-pressed]'));
+  tick(4500);
+  assert(status === 'triggered', 'no room for sync in popout');
+  rb.clear();
+  fill(-1, 400);
+  tick(4600);
+  const pop = panel.querySelector('canvas');
+  const read = () => pop.getContext('2d').getImageData(0, 0, pop.width, pop.height).data;
+  const trails = read();
+  tick(5620);
+  assert(diff(trails, read()) > 10000, 'snapshot replacement cleared persistence');
+  output.textContent = 'PASS';
+} catch (e) {
+  output.textContent = String(e);
+  console.error(e);
+}
+</script>

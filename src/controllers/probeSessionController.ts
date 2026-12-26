@@ -10,11 +10,11 @@ import { dispatchPopoutRpc } from '../services/windowSync';
 import { isLanProbeIdle, mergeLanProbes } from '../services/lanDiscovery';
 import { stoppedWatches, readScalar } from '../engine/watchTypes';
 import { currentScopePlan, reportScopeWarning, scopeRateWarning } from './scopeSampling';
+import { scopeFrameSamples } from '../engine/scopeRates';
 import { bindWebUsbSelection } from '../stores/useSessionStore';
 import { parkedFlash, releaseParked, gdbPointPolicy, finishFlashRun, flashUncertain, forgetFlashStop, flashBusy, hasFlashRun, recoverFlashRun } from './flashPointController';
 import { persistentSerial, preferredLink, resolveProbeLink, supportsLink } from '../engine/attachPreference';
 import { TraceArchive } from '../engine/traceArchive';
-import { WaveformSample } from '../types/debugger';
 import { inspectSegments, selectProbe } from '../engine/hardwareSession';
 import { createGdbLog } from '../engine/probeBridge';
 import { findChipById } from '../engine/chipDatabase';
@@ -108,21 +108,18 @@ export function handlePeriodicProbeBatch(batch: ProbeXPeriodicSampleBatch): void
   const { spans, bytes, offsets } = telemetryBus.streamLayout;
   if (!watchVars.length || batch.sampleBytes !== bytes || batch.records.some(r => r.data.length !== bytes)) return;
 
-  const mappedSamples: WaveformSample[] = batch.records.map((rec, idx) => {
+  if (batch.records.length > 0) {
+    // Both buffers copy the scalar columns synchronously. Reuse the decoder
+    // scratch space instead of allocating a second array of sample objects.
     const values: Record<string, number> = {};
-    const dv = new DataView(rec.data.buffer, rec.data.byteOffset, rec.data.byteLength);
-    watchVars.forEach((w, i) => {
-      values[w.id] = readScalar(dv, offsets[i]!, w.type);
-    });
-    return {
-      timestampMs: rec.timestampMs,
-      cycle: rb.getTotalWritten() + idx,
-      values,
-    };
-  });
-
-  if (mappedSamples.length > 0) {
-    rb.pushBatch(mappedSamples);
+    for (const rec of batch.records) {
+      const dv = new DataView(rec.data.buffer, rec.data.byteOffset, rec.data.byteLength);
+      for (let i = 0; i < watchVars.length; i++) {
+        const w = watchVars[i]!;
+        values[w.id] = readScalar(dv, offsets[i]!, w.type);
+      }
+      rb.push(rec.timestampMs, rb.getTotalWritten(), values);
+    }
 
     const now = performance.now();
     const dbg = useDebugStore.getState();
@@ -811,12 +808,12 @@ export function togglePeriodicStream(enable: boolean, periodUs: number, trace?: 
     telemetryBus.lastLivePublish = 0;
     telemetryBus.sampleMetrics = { seq: undefined, gaps: 0, late: 0 };
     setSampleHealth({ rate: 0, gaps: 0, late: 0 });
-    telemetryBus.waveformRing.clear();
+    telemetryBus.waveformRing.clear(periodUs);
     useDebugStore.getState().setSamples([]);
     telemetryBus.streamWatches = watches;
     setErrorBanner(null);
     void client
-      .startPeriodicSampling(regions, periodUs, 16, true)
+      .startPeriodicSampling(regions, periodUs, scopeFrameSamples(rates, periodUs), true)
       .catch((err) => setErrorBanner(String(err)));
   } catch (err) {
     setErrorBanner(String(err));

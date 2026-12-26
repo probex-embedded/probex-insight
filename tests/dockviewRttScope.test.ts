@@ -76,6 +76,13 @@ test('detached Scope and RTT share the owning workbench state and fence other pa
       await sender.parked;
     }
 
+    const historyUpdates = () => sent.filter(m => m.kind === 'STATE_SNAPSHOT' && m.scopeHistory);
+    assert.equal(historyUpdates().length, 0);
+    input({ kind: 'SCOPE_HISTORY', ...rttFull.meta, enabled: true });
+    assert.equal(historyUpdates().length, 0);
+    input({ kind: 'SCOPE_HISTORY', ...scopeFull.meta, enabled: true });
+    assert.equal(historyUpdates().length, 1);
+    input({ kind: 'SCOPE_HISTORY', ...scopeFull.meta, enabled: false });
     rpc(scopeFull, { op: 'setRttPolling', enabled: true, channel: 1 });
     rpc(scopeFull, { op: 'sendTerminal', cmd: 'wrong panel', channel: 0 });
     assert.equal(useSessionStore.getState().rttAutoPoll, false);

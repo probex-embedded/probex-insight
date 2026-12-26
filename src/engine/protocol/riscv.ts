@@ -356,7 +356,9 @@ export function parseRiscvPeriodicDumpStream(payload: Uint8Array): DecodedRiscvP
     const off = 20 + i * stride;
     if (off + stride > payload.byteLength) break;
     const timestampTicks = dv.getBigUint64(off, true);
-    const data = payload.slice(off + 8, off + stride);
+    // decodeProbeXFrame already owns this payload. Share it between all
+    // records in the frame instead of copying hundreds of tiny buffers.
+    const data = payload.subarray(off + 8, off + stride);
     records.push({ timestampTicks, data });
   }
   return { seq, nextSample, timerHz, regionCount, count, frameFlags, sampleBytes, records };
