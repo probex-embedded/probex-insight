@@ -3,7 +3,14 @@ import { scopePlan } from '../engine/scopePlan';
 import { formatScopeRate, scopePeriodsUs, type ScopeRates } from '../engine/scopeRates';
 import { type Locale, useI18nStore, workspaceNotice } from '../i18n';
 import { dispatchPopoutRpc } from '../services/windowSync';
+import { telemetryBus } from '../services/telemetryBus';
+import type { ScopeChannelDisplay } from '../types/debugger';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
+
+export function setChannelDisplay(id: string, display: ScopeChannelDisplay) {
+  if (!display || useFirmwareStore.getState().offlineCrashDump || dispatchPopoutRpc({ op: 'setChannelDisplay', id, display })) return;
+  useDebugStore.getState().setSnapshot(telemetryBus.snapshotCache.setChannelDisplay(id, display));
+}
 
 export function currentScopePlan(session = useSessionStore.getState().probexSession,
   hart = useSessionStore.getState().activeCoreIndex) {

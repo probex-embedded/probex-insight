@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { doubleValue, readScalar, widthOf } from './watchTypes';
+import { channelDisplay } from './scopeDisplay';
 import type {
   ParsedElfImage,
   RegisterInfo,
   WatchValueType,
   WatchVariable,
+  WorkspaceProfile,
+  ScopeChannelDisplay,
   RtosSnapshot,
   MemoryRegionSlice,
   PeripheralDef,
@@ -211,12 +214,15 @@ export class WorkbenchSnapshot {
     }
     return this.snapshot;
   }
-  restoreWatch(w: Pick<WatchVariable, 'name' | 'address' | 'type' | 'plotEnabled' | 'typeName' | 'haltOnly'>) {
+  restoreWatch(w: WorkspaceProfile['watchVariables'][number]) {
     const id = 'watch-' + w.address + ':' + w.name;
     this.addWatchVariable(w.name, w.address, w.type);
     if (w.typeName && this.elf.dwarfTypes?.[w.typeName]?.fields?.length)
       this.changeWatchType(id, w.type, w.typeName);
-    return this.map(item => item.id === id ? { ...item, haltOnly: w.haltOnly === true, plotEnabled: w.plotEnabled !== false } : item);
+    return this.map(item => item.id === id ? { ...item, ...channelDisplay(w), haltOnly: w.haltOnly === true, plotEnabled: w.plotEnabled !== false } : item);
+  }
+  setChannelDisplay(id: string, display: ScopeChannelDisplay) {
+    return this.map(w => w.id === id ? { ...w, ...channelDisplay(display) } : w);
   }
   toggleHaltOnly(id: string, running: boolean) {
     return this.map(w => {

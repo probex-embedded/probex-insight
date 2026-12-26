@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveSweep, scopeRange } from '../src/engine/scopeDisplay';
+import { channelDisplay, displayRange, resolveSweep, scopeRange, validScopeBounds } from '../src/engine/scopeDisplay';
+import { WorkbenchSnapshot, emptyElf } from '../src/engine/workbenchSnapshot';
+import { parseProjectWorkspaceJson, relocateWatchVariablesOnElf } from '../src/engine/projectWorkspace';
 import { WaveformRingBuffer } from '../src/engine/waveformRingBuffer';
 
 const channels = [{ id: 'dc' }, { id: 'signal' }];
@@ -9,6 +11,39 @@ const trigger = { mode: 'normal', channelId: 'signal', level: 0, edge: 'rising' 
 const sample = (cycle: number, signal: number) =>
   ({ cycle, timestampMs: cycle / 100, values: { dc: 1, signal } });
 const periodic = (cycle: number) => sample(cycle, cycle % 40 < 20 ? 1 : -1);
+
+test('fixed and one-sided scope bounds never move a specified zero or mutate the automatic range', () => {
+  const auto = { min: -3, max: 5, shrinkSince: 10 };
+  assert.equal(displayRange(auto, {}), auto);
+  assert.deepEqual(displayRange(auto, { yMin: 0, yMax: 0.002 }), { min: 0, max: 0.002 });
+  assert.deepEqual(displayRange(auto, { yMin: 0 }), { min: 0, max: 5 });
+  assert.deepEqual(displayRange(auto, { yMax: 0 }), { min: -3, max: 0 });
+  assert.deepEqual(displayRange(auto, { yMin: 7 }), { min: 7, max: 15 });
+  assert.deepEqual(displayRange(auto, { yMax: -9 }), { min: -17, max: -9 });
+  assert.deepEqual(auto, { min: -3, max: 5, shrinkSince: 10 });
+  for (const [min, max] of [[NaN, 1], [0, Infinity], [1, 0], [0, 0], [-1e308, 1e308]]) {
+    assert.equal(validScopeBounds(min, max), false);
+    assert.equal(displayRange(auto, channelDisplay({ yMin: min, yMax: max })), auto);
+  }
+});
+
+test('scope aliases survive ELF relocation by symbol and malformed project fields cannot replace a watch', () => {
+  const profile = parseProjectWorkspaceJson(JSON.stringify({ version: 2, watchVariables: [
+    { name: 'adc', address: 16, type: 'u32', plotEnabled: true, alias: '  电压 ', unit: ' mV ', yMin: 0, yMax: 3300 },
+    { name: 'raw', address: 32, type: 'u32', plotEnabled: true, alias: 3, unit: {}, yMin: 'bad', yMax: 1 },
+  ] }));
+  const elf = { ...emptyElf, symbols: [{ name: 'adc', value: 64, type: 'OBJECT' },
+    { name: '电压', value: 128, type: 'OBJECT' }] as typeof emptyElf.symbols };
+  const cache = new WorkbenchSnapshot(elf);
+  for (const w of relocateWatchVariablesOnElf(profile.watchVariables, elf).watchVariables) cache.restoreWatch(w);
+  const [adc, raw] = cache.getSnapshot().watchVariables;
+  assert.equal(adc!.address, 64);
+  assert.equal(adc!.name, 'adc');
+  assert.deepEqual(channelDisplay(adc!), { alias: '电压', unit: 'mV', yMin: 0, yMax: 3300 });
+  assert.deepEqual(channelDisplay(raw!), channelDisplay({}));
+  cache.setChannelDisplay(adc!.id, {});
+  assert.deepEqual(channelDisplay(cache.getSnapshot().watchVariables[0]!), channelDisplay({}));
+});
 
 test('scope keeps the same phase through partial periods, irregular batches and ring wrap', () => {
   const ring = new WaveformRingBuffer(420);

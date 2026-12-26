@@ -114,8 +114,9 @@ async function check(locale) {
   useUiStore.setState({ scopeTrackMode: 'overlay' });
   render(LiveGraphView, { activeTheme, samples: [], watchVariables, onSplitDockPanels: empty });
   await click(button(/^single$/), button(/^Tracks:/));
-  await click(button(/^Y-Axis:/), panel.querySelector('[data-testid=scope-dock-split]'));
-  await click(button(/^Tracks:/), button(/^Y-Axis:/));
+  const yAxis = button(/^Y-Axis:|^(独立|共用) Y 轴$/);
+  await click(yAxis, panel.querySelector('[data-testid=scope-dock-split]'));
+  await click(button(/^Tracks:/), yAxis);
 
   // Two packets in one 100 ms readout window, then no more DMA traffic.
   const originalFrame = window.requestAnimationFrame;

@@ -557,6 +557,7 @@ export const WatchLocalsView: React.FC<Props> = ({
             watchVariables={stopped?.size ? watchVariables.filter((w) => !stopped.has(w.id)) : watchVariables}
             activeTheme={activeTheme}
             splitChannels={scopeTrackMode === 'split'}
+            showYAxisLabels
             showSplitToggle
             onToggleSplitChannels={toggleScopeTrackMode}
             colorIndices={colorIndices}

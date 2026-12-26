@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { selectCore, togglePeriodicStream } from './probeSessionController';
-import { selectScopePeriod } from './scopeSampling';
+import { selectScopePeriod, setChannelDisplay } from './scopeSampling';
 import { openSignalDockPanel, openWatchWaveform } from './watchWaveform';
 import { dispatchPopoutRpc, type PopoutRpcCommand } from '../services/windowSync';
 import { rttPollPeriods } from '../engine/rttPoll';
@@ -135,6 +135,9 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
       }
       telemetryBus.traceArchive = null;
       useDebugStore.getState().bumpTraceVersion();
+      break;
+    case 'setChannelDisplay':
+      setChannelDisplay(cmd.id, cmd.display);
       break;
     case 'toggleWatchPlot':
       toggleWatchPlot(cmd.id);

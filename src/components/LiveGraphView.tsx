@@ -22,6 +22,7 @@ import { getThemeChannelColor, ThemeDefinition } from '../theme/themes';
 import type { HistoryWindow } from '../engine/scopeHistory';
 import { WaveformRingBuffer } from '../engine/waveformRingBuffer';
 import { CursorMeasurement, OscilloscopeCanvas } from './OscilloscopeCanvas';
+import { ScopeChannelLabel } from './ScopeChannelLabel';
 import { StableLabel } from '../ui';
 
 interface LiveGraphViewProps {
@@ -174,11 +175,11 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
               setTrigger((prev) => ({ ...prev, channelId: e.target.value, level: lvl }));
               setTrigLevelDraft(String(lvl));
             }}
-            className="h-6 px-1.5 text-[11px] bg-oz-canvas text-oz-text border border-oz-border rounded disabled:opacity-40 cursor-pointer"
+            className="h-6 w-32 truncate px-1.5 text-[11px] bg-oz-canvas text-oz-text border border-oz-border rounded disabled:opacity-40 cursor-pointer"
           >
             {watchVariables.map((w) => (
               <option key={w.id} value={w.id}>
-                {w.name}
+                {w.alias ? `${w.alias} (${w.name})` : w.name}
               </option>
             ))}
           </select>
@@ -279,7 +280,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                 : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text cursor-pointer'
             }`}
           >
-            <StableLabel labels={['Y-Axis: Auto', 'Y-Axis: Shared']} index={sharedScale ? 1 : 0} />
+            <StableLabel labels={[tr('独立 Y 轴'), tr('共用 Y 轴')]} index={!splitMode && sharedScale ? 1 : 0} />
           </button>
 
           {!singleChannel && plottedCount > 1 && onSplitDockPanels && (
@@ -312,7 +313,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
           onRollingMode={() => setTrigger(prev => ({ ...prev, mode: 'off' }))}
           sharedScale={!splitMode && sharedScale}
           splitChannels={splitMode}
-          showYAxisLabels={singleChannel || sharedScale || splitMode}
+          showYAxisLabels
           colorIndices={colorIndices}
           onTriggerStatusChange={setTrigStatus}
           onCursorsChange={setCursors}
@@ -334,7 +335,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
             <div className="bg-oz-panel border-t border-oz-border px-3 py-1.5 shrink-0 flex items-center justify-between gap-3 text-[11px] font-mono tabular-nums whitespace-nowrap overflow-x-auto">
               <div className="flex items-center gap-2">
                 <span className="w-2.5 h-0.5 inline-block shrink-0" style={{ backgroundColor: channelColor }} />
-                <span className="text-oz-text font-semibold">{w.name}</span>
+                <ScopeChannelLabel watch={w} />
                 <span className="text-oz-faint">0x{(w.address >>> 0).toString(16).padStart(8, '0')}</span>
               </div>
               <div className="flex items-center gap-3">
@@ -403,7 +404,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                           className="w-2.5 h-0.5 inline-block"
                           style={{ backgroundColor: channelColor }}
                         />
-                        {w.name}
+                        <ScopeChannelLabel watch={w} />
                       </span>
                     </td>
                     <td className="py-1 text-oz-faint">

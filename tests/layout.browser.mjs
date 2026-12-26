@@ -15,3 +15,6 @@ test('Chinese and English dialogs and context menus fit after snapping a window'
 
 test('Scope locks complete sweeps and fades traces independently of cursors, axes and exports', t =>
   checkInChromium(t, 'scopeDisplay.html'));
+
+test('Scope channel settings edit frozen axes, preserve exports and clip persistence in both languages', t =>
+  checkInChromium(t, 'scopeChannels.html', { width: 480 }));

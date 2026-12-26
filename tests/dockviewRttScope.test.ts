@@ -144,6 +144,14 @@ test('detached Scope and RTT share the owning workbench state and fence other pa
     const accept = sent.find(msg => msg.kind === 'VIEW_REPLY' && msg.id === 3);
     assert.ok(accept?.kind === 'VIEW_REPLY' && accept.result === '');
     assert.equal(useDebugStore.getState().snapshot.watchVariables.at(-1)?.address, 0x20000004);
+    const id = useDebugStore.getState().snapshot.watchVariables.at(-1)!.id;
+    const display = { alias: 'Current', unit: 'A', yMin: -5, yMax: 5, name: 'wrong', address: 0 };
+    rpc(rttFull, { op: 'setChannelDisplay', id, display });
+    assert.equal(useDebugStore.getState().snapshot.watchVariables.at(-1)!.alias, undefined);
+    rpc(scopeFull, { op: 'setChannelDisplay', id, display });
+    const updated = snapshot().debug.snapshot.watchVariables.at(-1)!;
+    assert.deepEqual([updated.name, updated.address, updated.alias, updated.unit, updated.yMin, updated.yMax],
+      ['0x20000004', 0x20000004, 'Current', 'A', -5, 5]);
 
     await Promise.resolve();
     for (const sender of [scopeFull, rttFull]) input({ kind: 'POPOUT_RETURN', ...sender.meta });

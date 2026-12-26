@@ -18,6 +18,7 @@ import type { WatchChildField } from '../types/debugger';
 import { CpuArchitecture, UiDensity, WatchValueType, WatchVariable } from '../types/debugger';
 import { Checkbox, InlineEdit, MiniSelect, TextButton } from '../ui';
 import { ArrayPreview, FieldValue } from './WatchDetails';
+import { ScopeChannelLabel } from './ScopeChannelLabel';
 
 export interface WatchTableProps {
   activeTheme: ThemeDefinition;
@@ -225,12 +226,16 @@ export function WatchTable({
                         )}
                       </TextButton>
                     )}
-                    <span
-                      onClick={hasChildren ? () => toggleWatchExpand(w.id) : undefined}
-                      className={`text-oz-text truncate ${hasChildren ? 'cursor-pointer font-medium' : ''}`}
-                    >
-                      {w.name}
-                    </span>
+                    {!haltOnly && !array && !layout && !hasChildren ? (
+                      <ScopeChannelLabel watch={w} showSymbol />
+                    ) : (
+                      <span
+                        onClick={hasChildren ? () => toggleWatchExpand(w.id) : undefined}
+                        className={`text-oz-text truncate ${hasChildren ? 'cursor-pointer font-medium' : ''}`}
+                      >
+                        {w.name}
+                      </span>
+                    )}
                     {w.typeName && (
                       <span className="text-[10px] text-oz-accent-text truncate @max-[500px]/vars:hidden">
                         {w.typeName}

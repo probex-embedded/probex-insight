@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import type { SignalWaveTriggerConfig, WaveformSample } from '../types/debugger';
+import type { ScopeChannelDisplay, SignalWaveTriggerConfig, WaveformSample } from '../types/debugger';
 import type { WaveformRingBuffer } from './waveformRingBuffer';
 
 type ReadValue = (i: number) => number;
@@ -98,6 +98,38 @@ export function resolveSweep(
 }
 
 export type ScopeRange = { min: number; max: number; shrinkSince?: number };
+
+export const aliasLength = 48;
+export const unitLength = 16;
+
+export function validScopeBounds(min?: number, max?: number) {
+  return (min === undefined || Number.isFinite(min)) && (max === undefined || Number.isFinite(max)) &&
+    (min === undefined || max === undefined || (min < max && Number.isFinite(max - min)));
+}
+
+// Whitelist only display fields from saved projects and secondary windows.
+export function channelDisplay({ alias, unit, yMin, yMax }: ScopeChannelDisplay): ScopeChannelDisplay {
+  const valid = validScopeBounds(yMin, yMax);
+  return {
+    alias: typeof alias === 'string' ? alias.trim().slice(0, aliasLength) || undefined : undefined,
+    unit: typeof unit === 'string' ? unit.trim().slice(0, unitLength) || undefined : undefined,
+    yMin: valid ? yMin : undefined,
+    yMax: valid ? yMax : undefined,
+  };
+}
+
+export function displayRange(auto: ScopeRange, { yMin, yMax }: ScopeChannelDisplay): ScopeRange {
+  if (yMin === undefined && yMax === undefined) return auto;
+  const min = yMin ?? auto.min;
+  const max = yMax ?? auto.max;
+  if (min < max && Number.isFinite(max - min)) return { min, max };
+  // If the entire signal is out of view, keep the fixed end and a usable span.
+  const anchor = yMin ?? yMax!;
+  const span = Math.max(auto.max - auto.min, Math.abs(anchor) * 0.01, 1);
+  const other = yMin === undefined ? anchor - span : anchor + span;
+  if (!Number.isFinite(other)) return auto;
+  return yMin === undefined ? { min: other, max: anchor } : { min: anchor, max: other };
+}
 
 // Hold the padded scale through small fluctuations. Show outliers immediately,
 // but wait for a sustained smaller signal before zooming back in.

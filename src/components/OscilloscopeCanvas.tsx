@@ -11,7 +11,8 @@ import {
   WatchVariable,
   WaveformSample,
 } from '../types/debugger';
-import { resolveSweep, scopeRange, type ScopeRange } from '../engine/scopeDisplay';
+import { displayRange, resolveSweep, scopeRange, type ScopeRange } from '../engine/scopeDisplay';
+import { ScopeChannelLabel } from './ScopeChannelLabel';
 import { ScopePersistence, type ScopeTraces } from './scopePersistence';
 import { ScopeHistory, type HistoryWindow, type TraceCache } from '../engine/scopeHistory';
 import { WaveformRingBuffer } from '../engine/waveformRingBuffer';
@@ -76,11 +77,11 @@ interface CanvasLayoutMetrics {
   lanes: LaneRect[];
 }
 
-function formatAxisTick(val: number): string {
-  const abs = Math.abs(val);
-  if (abs >= 1000) return val.toFixed(0);
-  if (abs >= 10) return val.toFixed(1);
-  return val.toFixed(2);
+function formatAxisTick(val: number, step?: number): string {
+  if (Number.isInteger(val)) return String(val);
+  // A small window around a large DC offset needs more significant digits.
+  const digits = step ? Math.ceil(Math.log10(Math.abs(val) / step)) + 2 : 6;
+  return String(Number(val.toPrecision(Math.min(17, Math.max(6, digits)))));
 }
 
 export function computeCanvasLayout(
@@ -96,19 +97,19 @@ export function computeCanvasLayout(
   const padRight = 10;
   const padTop = expanded ? 24 : 16;
   const padBottom = expanded ? 24 : 18;
-  const showAxis = isSplit || (expanded && (sharedScale || showYAxisLabels));
-  const padLeft = showAxis ? (expanded ? 56 : 44) : 10;
+  const showAxis = isSplit || sharedScale || showYAxisLabels;
+  const padLeft = showAxis ? (expanded ? (isSplit ? 56 : 52) : 44) : 10;
   const plotW = Math.max(10, width - padLeft - padRight);
   const availTotal = Math.max(10, height - padTop - padBottom);
 
   if (!isSplit) {
     return {
       isSplit: false,
-      padLeft: expanded && (sharedScale || showYAxisLabels) ? 52 : 10,
+      padLeft,
       padRight,
       padTop,
       padBottom,
-      plotW: Math.max(10, width - (expanded && (sharedScale || showYAxisLabels) ? 52 : 10) - padRight),
+      plotW,
       outerTop: padTop,
       outerBottom: padTop + availTotal,
       lanes: [{ top: padTop, height: availTotal }],
@@ -142,16 +143,18 @@ function drawYAxisTicks(
   rect: LaneRect,
   padLeft: number,
   hLines: number,
-  color: string
+  color: string,
+  unit?: string
 ) {
   ctx.fillStyle = color;
   ctx.font = '10px "JetBrains Mono", monospace';
   ctx.textAlign = 'right';
+  if (unit) ctx.fillText(unit, padLeft - 5, rect.top - 4, padLeft - 8);
   for (let i = 0; i <= hLines; i++) {
-    const val = range.max - ((range.max - range.min) * i) / hLines;
+    const val = i === hLines ? range.min : range.max - (range.max - range.min) * (i / hLines);
     const y = rect.top + (rect.height * i) / hLines;
     const clampedY = Math.min(rect.top + rect.height - 2, Math.max(rect.top + 8, y + 3));
-    ctx.fillText(formatAxisTick(val), padLeft - 5, clampedY);
+    ctx.fillText(formatAxisTick(val, (range.max - range.min) / hLines), padLeft - 5, clampedY, padLeft - 8);
   }
 }
 
@@ -306,7 +309,8 @@ function drawChannelTrace(
 
   if (trace) {
     ctx.stroke(trace);
-    traces?.set(channelId, { path: trace, color: traceColor, width: lineWidth });
+    traces?.set(channelId, { path: trace, color: traceColor, width: lineWidth,
+      clip: [padLeft, rect.top - 1, plotW, rect.height + 2] });
   } else {
     ctx.stroke();
   }
@@ -384,9 +388,14 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
   );
 
   const allChannelIds = useMemo(() => watchVariables.map((w) => w.id), [watchVariables]);
+  const [axisId, setAxisId] = useState<string>();
+  const axisChannel = plottedVars.find(w => w.id === axisId) ?? plottedVars[0];
+  const labels = useMemo(() => JSON.stringify(plottedVars.map(w => [w.alias, w.unit])), [plottedVars]);
 
   // Keep latest render inputs in a ref so the rAF loop stays stable
   const renderInputsRef = useRef({
+    axisChannel,
+    labels,
     tr,
     samples,
     ringBuffer,
@@ -413,6 +422,8 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
   });
 
   renderInputsRef.current = {
+    axisChannel,
+    labels,
     tr,
     samples,
     ringBuffer,
@@ -535,7 +546,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
 
     let lastView = '';
     let lastRing: WaveformRingBuffer | undefined;
-    let ranges = new Map<string, ScopeRange>();
+    const autoRanges = new Map<string, ScopeRange>();
     let persistence: ScopePersistence | undefined;
     let projection = '';
     let pausedAt: number | undefined;
@@ -596,13 +607,14 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
         sizeVer, inp.activeTheme.id, inp.expanded, inp.sharedScale, inp.splitChannels, inp.showYAxisLabels,
         inp.windowSize, inp.timeMode, inp.scopeMode, inp.rearmNonce,
         ring && !snapshotOnly ? ring.getTotalWritten() - ring.getCaptureCount() : 0,
-        inp.plottedVars.map(w => `${w.id}:${w.address}:${w.type}:${w.traceColor}`).join(','),
+        inp.plottedVars.map(w => `${w.id}:${w.address}:${w.type}:${w.traceColor}:${w.yMin}:${w.yMax}`).join(','),
         inp.trigger && inp.trigger.mode !== 'off'
           ? `${inp.trigger.mode}:${inp.trigger.channelId}:${inp.trigger.edge}:${inp.trigger.level}`
           : 'off',
       ].join('|');
       const reset = view !== lastView || ring !== lastRing;
-      const fp = [view, dataVer, inp.tr('冻结波形'), inp.persistenceMs, inp.paused,
+      const fp = [view, dataVer, inp.axisChannel?.id, inp.labels,
+        inp.tr('冻结波形'), inp.persistenceMs, inp.paused,
         inp.hoverIdx, inp.markerA, inp.markerB].join('|');
 
       const changed = reset || fp !== lastFingerprint;
@@ -615,7 +627,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       lastView = view;
       lastRing = ring;
       if (reset) {
-        ranges.clear();
+        autoRanges.clear();
         persistence = undefined;
       }
       if (inp.paused) pausedAt ??= nowMs;
@@ -718,30 +730,11 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
         }
       }
 
-      if (win.length < 2 || inp.plottedVars.length === 0) {
-        persistence = undefined;
-        ranges.clear();
-        ctx.fillStyle = palette.emptyText;
-        ctx.font = '12px "DM Sans", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(
-          inp.plottedVars.length === 0
-            ? inp.tr('请在左侧勾选需要绘图的变量通道')
-            : inp.expanded ? inp.tr('运行目标后点击「开始采集」') : inp.tr('点击变量旁的波形图标开始采集'),
-          width / 2,
-          height / 2
-        );
-        return;
-      }
-
-      const xForIndex = (idx: number) => padLeft + sampleX(win, idx, plotW);
-      const triggerX = xForIndex(win.triggerIdxInWindow - win.sampleOffset);
-
       const rb = !win.frozenSlice && !win.history ? inp.ringBuffer : undefined;
       const cap = rb ? rb.capacity : 1;
       const startSlot = rb ? rb.getStartSlot() : 0;
 
-      // Compute Y bounds per channel (O(N) zero-allocation loop)
+      // Keep auto-scale hysteresis independent of the displayed limits.
       let sharedMin = Infinity;
       let sharedMax = -Infinity;
       const channelRanges = new Map<string, ScopeRange>();
@@ -750,7 +743,12 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
         let minV = Infinity;
         let maxV = -Infinity;
 
-        if (win.history) {
+        if (w.yMin !== undefined && w.yMax !== undefined) {
+          channelRanges.set(w.id, { min: w.yMin, max: w.yMax });
+          sharedMin = Math.min(sharedMin, w.yMin);
+          sharedMax = Math.max(sharedMax, w.yMax);
+          continue;
+        } else if (win.history) {
           const stats = win.history.stats(w.id);
           if (stats) {
             minV = stats.min;
@@ -782,19 +780,23 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
           if (inp.trigger.level < minV) minV = inp.trigger.level;
           if (inp.trigger.level > maxV) maxV = inp.trigger.level;
         }
-        if (!Number.isFinite(minV)) continue;
-        const range = scopeRange(minV, maxV, displayTime, inp.scopeMode ? ranges.get(w.id) : undefined);
+        if (!Number.isFinite(minV)) {
+          autoRanges.delete(w.id);
+          continue;
+        }
+        const auto = scopeRange(minV, maxV, displayTime, autoRanges.get(w.id));
+        if (inp.scopeMode) autoRanges.set(w.id, auto);
+        const range = displayRange(auto, w);
         channelRanges.set(w.id, range);
         if (range.min < sharedMin) sharedMin = range.min;
         if (range.max > sharedMax) sharedMax = range.max;
       }
-      ranges = channelRanges;
 
       let traces: ScopeTraces | undefined;
       if (inp.scopeMode && inp.persistenceMs && win.length === inp.windowSize) {
         // Never superimpose different time origins, lanes or vertical scales.
         const key = [inp.persistenceMs, win.triggerIdxInWindow, win.sync?.channelId, win.sync?.level,
-          ...Array.from(ranges, ([id, r]) => `${id}:${r.min}:${r.max}`)].join('|');
+          ...Array.from(channelRanges, ([id, r]) => `${id}:${r.min}:${r.max}`)].join('|');
         if (!persistence || key !== projection) {
           projection = key;
           persistence = new ScopePersistence(inp.persistenceMs);
@@ -807,18 +809,46 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
         persistence = undefined;
       }
 
-      if (!isSplit && inp.expanded && (inp.sharedScale || inp.showYAxisLabels)) {
+      if (!isSplit && inp.axisChannel && (inp.sharedScale || inp.showYAxisLabels)) {
+        const axis = inp.axisChannel;
         const axisRange = inp.sharedScale
           ? Number.isFinite(sharedMin) && Number.isFinite(sharedMax)
             ? { min: sharedMin, max: sharedMax }
             : undefined
-          : inp.plottedVars.length === 1
-          ? channelRanges.get(inp.plottedVars[0]!.id)
-          : undefined;
+          : channelRanges.get(axis.id);
         if (axisRange) {
-          drawYAxisTicks(ctx, axisRange, lanes[0]!, padLeft, 6, palette.axisText);
+          const unit = inp.sharedScale && inp.plottedVars.some(w => w.unit !== axis.unit) ? undefined : axis.unit;
+          const color = inp.sharedScale || inp.plottedVars.length === 1 ? palette.axisText : axis.traceColor;
+          const steps = lanes[0]!.height < 120 ? 2 : inp.expanded ? 6 : 4;
+          drawYAxisTicks(ctx, axisRange, lanes[0]!, padLeft, steps, color, unit);
         }
       }
+
+      if (isSplit) {
+        inp.plottedVars.forEach((w, idx) => {
+          const range = channelRanges.get(w.id);
+          const rect = lanes[idx]!;
+          if (range) drawYAxisTicks(ctx, range, rect, padLeft, rect.height >= 54 ? 2 : 1, palette.axisText);
+        });
+      }
+
+      if (win.length < 2 || inp.plottedVars.length === 0) {
+        persistence = undefined;
+        autoRanges.clear();
+        ctx.fillStyle = palette.emptyText;
+        ctx.font = '12px "DM Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(
+          inp.plottedVars.length === 0
+            ? inp.tr('请在左侧勾选需要绘图的变量通道')
+            : inp.expanded ? inp.tr('运行目标后点击「开始采集」') : inp.tr('点击变量旁的波形图标开始采集'),
+          padLeft + plotW / 2, height / 2, plotW
+        );
+        return;
+      }
+
+      const xForIndex = (idx: number) => padLeft + sampleX(win, idx, plotW);
+      const triggerX = xForIndex(win.triggerIdxInWindow - win.sampleOffset);
 
       // Draw IRQ event vertical markers across all vertical lanes
       const irqStride = win.length > 2000 ? Math.ceil(win.length / 2000) : 1;
@@ -904,16 +934,6 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
           ctx.strokeStyle = palette.grid;
           ctx.lineWidth = 1;
           ctx.strokeRect(padLeft + 0.5, rect.top + 0.5, plotW - 1, rect.height - 1);
-          if (range) {
-            drawYAxisTicks(
-              ctx,
-              range,
-              rect,
-              padLeft,
-              rect.height >= 54 ? 2 : 1,
-              palette.axisText
-            );
-          }
         }
         if (range) {
           drawChannelTrace(
@@ -941,10 +961,10 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
             ?? rb?.getValueAt(win.startLogical + lastIdx, w.id);
           const tag =
             typeof vNow === 'number' && Number.isFinite(vNow)
-              ? `${w.name}  ${formatAxisTick(vNow)}`
-              : w.name;
+              ? `${w.alias ?? w.name}  ${formatAxisTick(vNow)}${w.unit ? ' ' + w.unit : ''}`
+              : w.alias ?? w.name;
           ctx.font = '600 10px "JetBrains Mono", monospace';
-          const tw = ctx.measureText(tag).width + 14;
+          const tw = Math.min(ctx.measureText(tag).width + 14, plotW - 8);
           ctx.save();
           ctx.fillStyle = palette.bg;
           ctx.globalAlpha = 0.82;
@@ -954,7 +974,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
           ctx.fillRect(padLeft + 6, rect.top + 6, 3, 9);
           ctx.fillStyle = palette.axisText;
           ctx.textAlign = 'left';
-          ctx.fillText(tag, padLeft + 13, rect.top + 13);
+          ctx.fillText(tag, padLeft + 13, rect.top + 13, tw - 14);
           ctx.restore();
         }
       });
@@ -1164,12 +1184,16 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
           {plottedVars.map((w) => {
             const val = readoutValues[w.id] ?? w.value;
             return (
-              <span key={w.id} className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                <span
-                  className="w-2.5 h-0.5 inline-block"
-                  style={{ backgroundColor: w.traceColor }}
-                />
-                <span className="text-oz-muted">{w.name}</span>
+              <span key={w.id} className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+                {showYAxisLabels && !splitChannels && !sharedScale && plottedVars.length > 1 ? (
+                  <button type="button" aria-current={axisChannel?.id === w.id}
+                    title={tr('显示此通道的 Y 轴')} aria-label={tr('显示此通道的 Y 轴') + ' · ' + (w.alias ?? w.name)}
+                    className="size-4 rounded border border-transparent aria-[current=true]:border-current cursor-pointer font-bold"
+                    style={{ color: w.traceColor }} onClick={() => setAxisId(w.id)}>Y</button>
+                ) : (
+                  <span className="w-4 h-0.5 inline-block" style={{ backgroundColor: w.traceColor }} />
+                )}
+                <ScopeChannelLabel watch={w} />
                 <span className="text-oz-text font-semibold">
                   {Number.isFinite(val) ? val.toFixed(2) : '—'}
                   {w.unit ? ` ${w.unit}` : ''}

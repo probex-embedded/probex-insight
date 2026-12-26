@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { hasFlashRun } from './flashPointController';
+import { channelDisplay } from '../engine/scopeDisplay';
 import { asyncCallback } from '../engine/asyncCallback';
 import { breakpointSources } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
@@ -11,6 +12,7 @@ import {
   ParsedElfImage,
   RttLogEntry,
   SourceFile,
+  WatchVariable,
   Watchpoint,
   WorkspaceProfile,
 } from '../types/debugger';
@@ -79,12 +81,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   const prevArch = fw.elf.header.architecture;
   const prevBps = dbg.breakpoints.filter(b => !b.temporary);
   const prevWps = dbg.watchpoints;
-  const prevWatchVars = dbg.snapshot.watchVariables.map((w) => ({
-    name: w.name,
-    address: w.address >>> 0,
-    type: w.type,
-    plotEnabled: w.plotEnabled, haltOnly: w.haltOnly, typeName: w.typeName,
-  }));
+  const prevWatchVars = dbg.snapshot.watchVariables.map(workspaceWatch);
   const shouldRelocateCurrent =
     Boolean(opts?.preserveSession) && prevArch === nextElf.header.architecture;
 
@@ -511,6 +508,14 @@ export async function loadCmsisPack(file: File): Promise<void> {
   }
 }
 
+function workspaceWatch(w: WatchVariable): WorkspaceProfile['watchVariables'][number] {
+  return {
+    ...channelDisplay(w),
+    name: w.name, address: w.address >>> 0, type: w.type,
+    plotEnabled: w.plotEnabled, haltOnly: w.haltOnly, typeName: w.typeName,
+  };
+}
+
 export function buildCurrentWorkspaceProfile(): WorkspaceProfile {
   const fw = useFirmwareStore.getState();
   const sess = useSessionStore.getState();
@@ -545,12 +550,7 @@ export function buildCurrentWorkspaceProfile(): WorkspaceProfile {
       enabled: w.enabled,
       label: w.label,
     })),
-    watchVariables: dbg.snapshot.watchVariables.map((w) => ({
-      name: w.name,
-      address: w.address >>> 0,
-      type: w.type,
-      plotEnabled: w.plotEnabled, haltOnly: w.haltOnly, typeName: w.typeName,
-    })),
+    watchVariables: dbg.snapshot.watchVariables.map(workspaceWatch),
     pathRules: fw.pathRules,
     probexWsUrl: sess.probe.probexWsUrl,
     layout: ui.panelLayout,

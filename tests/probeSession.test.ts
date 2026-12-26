@@ -24,7 +24,7 @@ const {
   handlePeriodicProbeBatch, probeEntryBusy, requestWebUsbProbe, selectProbeSerial, togglePeriodicStream,
 } = await import('../src/controllers/probeSessionController');
 
-const { currentScopePlan, scopeRateWarning, selectScopePeriod } = await import('../src/controllers/scopeSampling');
+const { currentScopePlan, scopeRateWarning, selectScopePeriod, setChannelDisplay } = await import('../src/controllers/scopeSampling');
 const { addScopeChannel, addEvaluatedWatch, watchedSpans, toggleWatchPlot, removeWatch, changeWatchType, toggleLiveRunningWatch } =
   await import('../src/controllers/debugExecutionController');
 
@@ -396,6 +396,32 @@ for (const period of [10000, 2000, 1000, 500, 8]) {
     assert.equal(payload[27], 4);
   });
 }
+
+test('display edits during 125 kHz capture keep the wire plan, raw history and project identity', async t => {
+  const { buildCurrentWorkspaceProfile } = await import('../src/controllers/workspaceIoController');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, sent } = liveScope(t);
+  selectScopePeriod(8);
+  assert.equal(addScopeChannel('0x204d14', 'u32'), null);
+  togglePeriodicStream(true, 8, false);
+  const { waveformRing: ring, streamWatches } = telemetryBus;
+  const watch = streamWatches[0]!;
+  client.receive(samples(sent[0]!, 0, 0, 32));
+  const display = { alias: 'Input', unit: 'mV', yMin: 0, yMax: 2 };
+  setChannelDisplay(watch.id, display);
+  client.receive(samples(sent[0]!, 1, 32, 64));
+  t.mock.timers.tick(240);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(currentScopePlan().regions, [tickWord]);
+  assert.equal(ring.getCaptureCount(), 96);
+  const history = ring.history.window();
+  assert.equal(history.length, 96);
+  for (let i = 0; i < history.length; i++) assert.equal(history.at(i).values[watch.id], i);
+  const saved = buildCurrentWorkspaceProfile().watchVariables[0]!;
+  assert.equal(saved.name, watch.name);
+  assert.equal(saved.address, watch.address);
+  assert.deepEqual({ alias: saved.alias, unit: saved.unit, yMin: saved.yMin, yMax: saved.yMax }, display);
+});
 
 test('Single word at a slower JTAG clock keeps the user-selected 1 kHz on the wire', t => {
   const { sent } = liveScope(t, 4_000_000);

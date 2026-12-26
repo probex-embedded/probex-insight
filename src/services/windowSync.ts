@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { PanelId } from '../workbench/panelRegistry';
 import { applyThemeToDocument, ThemeId } from '../theme/themes';
-import type { UiDensity, WatchValueType, StackFrame } from '../types/debugger';
+import type { UiDensity, WatchValueType, StackFrame, ScopeChannelDisplay } from '../types/debugger';
 import { ProbeXQuickAction } from '../components/ProbeBridgeView';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { telemetryBus } from './telemetryBus';
@@ -38,6 +38,7 @@ export type PopoutRpcCommand =
   | { op: 'jumpToAddress'; addr: number; isData: boolean }
   | { op: 'runProbeQuickAction'; action: ProbeXQuickAction }
   | { op: 'toggleWatchPlot'; id: string }
+  | { op: 'setChannelDisplay'; id: string; display: ScopeChannelDisplay }
   | { op: 'followPc'; follow: boolean }
   | { op: 'selectCore'; hart: number }
   | { op: 'resetProfiling' }
@@ -613,6 +614,7 @@ export function startMainWindowSyncHost(
       const subscriber = activeSubscriber(msg.client);
       if (!subscriber) return;
       const op = msg.command?.op;
+      if (op === 'setChannelDisplay' && subscriber.panel !== 'live-scope' && subscriber.panel !== 'watch-locals') return;
       if (op === 'selectScopePeriod' && subscriber.panel !== 'live-scope' && subscriber.panel !== 'probe-bridge') return;
       if ((op === 'setRttPolling' || op === 'sendTerminal' || op === 'clearTerminalLogs') && subscriber.panel !== 'rtt-terminal') return;
       if (op) onRemoteRpc?.(msg.command);

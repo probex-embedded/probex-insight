@@ -3,6 +3,7 @@ interface ScopeTrace {
   path: Path2D;
   color: string;
   width: number;
+  clip: [number, number, number, number];
 }
 
 export type ScopeTraces = Map<string, ScopeTrace>;
@@ -52,9 +53,14 @@ export class ScopePersistence {
           }
           layer.globalAlpha = 0.55;
           for (const trace of this.current.values()) {
+            layer.save();
+            layer.beginPath();
+            layer.rect(...trace.clip);
+            layer.clip();
             layer.strokeStyle = trace.color;
             layer.lineWidth = trace.width;
             layer.stroke(trace.path);
+            layer.restore();
           }
           this.depositedAt = now;
         }

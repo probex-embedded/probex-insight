@@ -87,7 +87,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
       setAddingChannel(false);
     }
   };
-  const focusedLabel = focusedWatch?.name ?? rawChannelName ?? rawChannelId ?? 'Signal';
+  const focusedLabel = focusedWatch?.alias ?? focusedWatch?.name ?? rawChannelName ?? rawChannelId ?? 'Signal';
   const focusedColor = focusedWatch
     ? getThemeChannelColor(activeTheme, colorIndices[focusedWatch.id] ?? 0)
     : activeTheme.canvas.crosshair;
@@ -160,7 +160,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
                   onClick={() =>
                     void openPopoutPanelWindow('live-scope', `Scope · ${focusedLabel}`, {
                       channelId: focusedWatch?.id ?? rawChannelId,
-                      channelName: focusedLabel,
+                      channelName: focusedWatch?.name ?? rawChannelName,
                     })
                   }
                 >
@@ -250,7 +250,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             onPopoutChannelScope={
               !isChannelView && !popout
                 ? (w) => {
-                    void openPopoutPanelWindow('live-scope', `Scope · ${w.name}`, {
+                    void openPopoutPanelWindow('live-scope', `Scope · ${w.alias ?? w.name}`, {
                       channelId: w.id,
                       channelName: w.name,
                     });

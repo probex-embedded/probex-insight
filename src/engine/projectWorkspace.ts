@@ -15,7 +15,6 @@ import type {
   SourceFile,
   ParsedElfImage,
   Watchpoint,
-  WatchValueType,
   WorkspaceProfile,
 } from '../types/debugger';
 
@@ -27,14 +26,7 @@ export interface BreakpointRelocationResult {
 }
 
 export interface WatchRelocationResult {
-  watchVariables: Array<{
-    name: string;
-    address: number;
-    type: WatchValueType;
-    plotEnabled: boolean;
-    haltOnly?: boolean;
-    typeName?: string;
-  }>;
+  watchVariables: WorkspaceProfile['watchVariables'];
   relocatedCount: number;
 }
 
@@ -183,14 +175,7 @@ export function relocateBreakpointsOnElf(
  * Relocate Live Watch variables onto a new ELF by matching global/static symbol names.
  */
 export function relocateWatchVariablesOnElf(
-  watchVars: Array<{
-    name: string;
-    address: number;
-    type: WatchValueType;
-    plotEnabled: boolean;
-    haltOnly?: boolean;
-    typeName?: string;
-  }>,
+  watchVars: WorkspaceProfile['watchVariables'],
   newElf: ParsedElfImage
 ): WatchRelocationResult {
   const symMap = new Map<string, number>();

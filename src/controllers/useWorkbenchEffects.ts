@@ -244,6 +244,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
       const next = state.snapshot.watchVariables, prev = previous.snapshot.watchVariables;
       if (next === prev || (next.length === prev.length && next.every((w, i) =>
         w.name === prev[i]!.name && w.address === prev[i]!.address && w.type === prev[i]!.type &&
+        w.alias === prev[i]!.alias && w.unit === prev[i]!.unit && w.yMin === prev[i]!.yMin && w.yMax === prev[i]!.yMax &&
         w.plotEnabled === prev[i]!.plotEnabled && w.haltOnly === prev[i]!.haltOnly && w.typeName === prev[i]!.typeName))) return;
       window.clearTimeout(timer);
       timer = window.setTimeout(persist, 250);
