@@ -1,0 +1,53 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>Raw scope recording</title>
+<img hidden src="/scope-wait" alt="">
+<output>Pending</output>
+<script type="module">
+import { ScopeRecording } from '../src/engine/scopeRecording';
+const assert = (c, msg) => { if (!c) throw Error(msg); };
+const output = document.querySelector('output');
+const errors = [];
+const recording = new ScopeRecording([
+  { address: 0x20000000, type: 'u8', name: 'a,"b"' },
+  { address: 0x20000001, type: 'i8', name: 'c' },
+  { address: 0x20000000, type: 'f32', name: 'd' },
+], message => errors.push(message));
+try {
+  const data = Uint8Array.of(1, 255, 192, 127);
+  const records = Array.from({ length: 256 }, (_, i) => ({ timestampMs: i, ticks: 9007199254740993n + BigInt(i), data }));
+  for (let n = 0; n < 256; n++) {
+    for (let i = 0; i < records.length; i++) records[i].timestampMs = n * 256 + i;
+    recording.append({ records, sampleBytes: 4, timerHz: 1000, seq: n }, n === 255);
+  }
+  data.fill(0);
+  // Require a real IndexedDB round trip, including pages older than the display.
+  const db = await recording.db;
+  assert(db, "IndexedDB unavailable");
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction("pages", "readonly");
+    tx.objectStore("pages").count();
+    tx.oncomplete = resolve;
+    tx.onabort = reject;
+  });
+  assert(!recording.resident && recording.pages.length >= 2, 'pages did not reach IndexedDB ' + errors);
+  const exporting = recording.csv();
+  recording.append({ records, sampleBytes: 4, timerHz: 1000, seq: 256 });
+  recording.dispose();
+  const rows = (await (await exporting).text()).trimEnd().split('\n');
+  assert(rows.length === 65537, rows.length);
+  assert(rows[0].includes('"a,""b"""'), rows[0]);
+  assert(rows[1] === '0,0,1,-1,NaN,0,0,0,9007199254740993,1000,0,0,0x01ffc07f', rows[1]);
+  assert(rows[65281].endsWith(',1000,1,0,0x01ffc07f'), rows[65281]);
+  assert(rows.at(-1) === '65535,65535,1,-1,NaN,0,65535,255,9007199254741248,1000,0,0,0x01ffc07f', rows.at(-1));
+  assert(!errors.length, errors.join(','));
+  output.textContent = 'PASS';
+} catch (error) {
+  output.textContent = String(error);
+  throw error;
+} finally {
+  recording.dispose();
+  await fetch('/scope-done');
+}
+</script>

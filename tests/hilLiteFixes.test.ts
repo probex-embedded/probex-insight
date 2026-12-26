@@ -80,3 +80,55 @@ test('extended Thumb memory-step read addresses cover PUSH/POP/LDR/STR families'
   assert.equal(thumbMemoryReadAddresses(0x100, 0xbd80, 0x20001002), null); // unaligned stack
   assert.equal(thumbMemoryReadAddresses(0x100, 0x4770, 0x20001000), null); // bx lr (register-only)
 });
+
+test('RAW recording follows the capture, including ELF replacement and exports already in progress', async t => {
+  const { telemetryBus: bus } = await import('../src/services/telemetryBus');
+  const { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } = await import('../src/stores');
+  const { emptyElf } = await import('../src/engine/workbenchSnapshot');
+  const { scopeLayout } = await import('../src/engine/watchTypes');
+  const { loadElfImage } = await import('../src/controllers/workspaceIoController');
+  const { handlePeriodicProbeBatch } = await import('../src/controllers/probeSessionController');
+  const { clearSamples, clearTarget } = await import('../src/controllers/debugExecutionController');
+  const debug = useDebugStore.getState();
+  const session = useSessionStore.getState();
+  const firmware = useFirmwareStore.getState();
+  const ui = useUiStore.getState();
+  const previous = { ...bus };
+  t.after(() => {
+    bus.resetScope();
+    Object.assign(bus, previous);
+    useDebugStore.setState(debug);
+    useSessionStore.setState(session);
+    useFirmwareStore.setState(firmware);
+    useUiStore.setState(ui);
+  });
+  const elf = { ...emptyElf, fileName: 'a.elf', fileSize: 128, workspaceKey: 'a' };
+  loadElfImage(elf);
+  const record = (name: string) => {
+    bus.streamWatches = [{ id: 'a', name, address: 0x20000010, type: 'u32',
+      value: 0, prevValue: 0, color: '', plotEnabled: true }];
+    bus.streamLayout = scopeLayout(bus.streamWatches);
+    handlePeriodicProbeBatch({ arch: 'ARM_CORTEX_M', timerHz: 1000, sampleBytes: 4,
+      records: [{ timestampMs: 1, data: Uint8Array.of(1, 2, 3, 4) }] });
+    assert.equal(bus.scopeRecording?.count, 1);
+    return bus.scopeRecording!;
+  };
+  const exporting = record('Only_A').csv();
+  loadElfImage({ ...elf, fileName: 'b.elf', workspaceKey: 'b' });
+  assert.equal(bus.scopeRecording, undefined);
+  assert.equal(bus.streamWatches.length, 0);
+  assert.equal(bus.waveformRing.getLength(), 0);
+  assert.match(await (await exporting).text(), /Only_A[\s\S]*0x01020304/);
+  const second = record('Only_B');
+  assert.doesNotMatch(await (await second.csv()).text(), /Only_A/);
+  bus.resetScope(1000);
+  assert.equal(bus.scopeRecording, undefined, 'no old capture before the new first frame');
+  record('Again');
+  clearSamples();
+  assert.equal(bus.scopeRecording, undefined);
+  assert.equal(bus.streamWatches.length, 1, 'clearing the plot keeps the running channel layout');
+  record('Before_disconnect');
+  clearTarget();
+  assert.equal(bus.scopeRecording, undefined);
+  assert.equal(bus.streamWatches.length, 0);
+});

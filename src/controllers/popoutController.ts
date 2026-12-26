@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { selectCore, togglePeriodicStream } from './probeSessionController';
-import { selectScopePeriod, setChannelDisplay } from './scopeSampling';
+import { exportScopeRecording, selectScopePeriod, setChannelDisplay } from './scopeSampling';
 import { openSignalDockPanel, openWatchWaveform } from './watchWaveform';
 import { dispatchPopoutRpc, type PopoutRpcCommand } from '../services/windowSync';
 import { rttPollPeriods } from '../engine/rttPoll';
@@ -142,6 +142,8 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
     case 'toggleWatchPlot':
       toggleWatchPlot(cmd.id);
       break;
+    case 'exportScopeRecording':
+      return void exportScopeRecording();
     case 'clearSamples':
       clearSamples();
       break;

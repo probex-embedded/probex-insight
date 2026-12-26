@@ -23,6 +23,7 @@ import type {
   ProbeXClientCallbacks,
 } from '../probeTypes';
 import type { ProbeXSessionClient } from '../probexClient';
+import { PicoCapture } from '../protocol/picoCapture';
 import { cortexTargetAp, targetProfile } from '../targetProfile';
 
 type CaptureClient = Pick<ProbeXSessionClient, 'targetId' | 'getActiveCoreIndex' | 'getSession' | 'isWireLoggingEnabled' | 'cancelMonitor' | 'request' | 'readMemory'>;
@@ -49,6 +50,9 @@ export class PeriodicCapture {
   private stopPending?: Promise<void>;
   private burst?: ProbeXFrame;
   private drained?: () => void;
+  private pico?: PicoCapture;
+  private picoError?: string;
+  private rv?: { bytes: number; regions: number; received: number; next: number; timer?: number };
   private host?: AbortController;
 
   constructor(
@@ -64,6 +68,9 @@ export class PeriodicCapture {
   private set session(value: ProbeXDiscoveredSession) { this.setSession(value); }
 
   resetStream() {
+    this.rv = undefined;
+    this.pico = undefined;
+    this.picoError = undefined;
     this.burst = undefined;
     this.host?.abort();
     this.host = undefined;
@@ -87,16 +94,41 @@ export class PeriodicCapture {
   }
 
   handleStreamFrame(frame: ProbeXFrame, raw: Uint8Array): void {
-    const arm = frame.tunnelId === ProbeXTunnel.ArmCoreSight && frame.opcode === ProbeXArmOp.STRICT_DUMP;
+    const arm = frame.tunnelId === ProbeXTunnel.ArmCoreSight && frame.opcode === (this.pico?.opcode ?? ProbeXArmOp.STRICT_DUMP);
     const rv = frame.tunnelId === ProbeXTunnel.RiscvDebug && frame.opcode === ProbeXRiscvOp.PERIODIC_REGION_DUMP;
     if ((!arm && !rv) || frame.tag !== this.activeStreamTag) return;
     if (arm !== (this.armSampleBytes > 0)) return;
     const final = !(frame.flags & ProbeXFlags.MORE);
-    if (frame.flags & ProbeXFlags.ERROR) {
+    if ((frame.flags & ProbeXFlags.ERROR) || frame.aux !== ProbeXStatus.OK) {
+      if (final && this.pico && !this.drained && !this.picoError &&
+          frame.aux === ProbeXStatus.UNSUPPORTED_OPCODE) {
+        // Only retry an explicit refusal before the first valid block, and
+        // only when 0x07 can sustain the same requested period and layout.
+        const legacy = this.pico.fallback();
+        if (legacy && this.burst) {
+          this.pico = legacy;
+          this.burst = { ...this.burst, opcode: legacy.opcode, payload: legacy.payload };
+          this.advanceBurst(true, 0);
+          return;
+        }
+      }
       // The firmware replies to STOP separately and ends the original ARM
       // stream with CANCELLED. That is not a sample failure.
       if (arm && this.stopPending && final && frame.aux === ProbeXStatus.CANCELLED) this.finishStream();
       else this.samplingFailed(statusName(frame.aux));
+      return;
+    }
+
+    if (this.pico) {
+      // Do not release the AP or rearm a damaged burst until the worker has stopped.
+      let batch: ProbeXPeriodicSampleBatch | undefined;
+      // Blocks have independent CRCs. Preserve later good blocks with a
+      // gap marker while draining, and report the first failure at the end.
+      try { batch = this.pico.decode(frame.payload, final); }
+      catch (e) { this.picoError ??= String(e); }
+      if (final && this.picoError) return this.samplingFailed(this.picoError);
+      if (batch) this.callbacks.onPeriodicBatch(batch);
+      this.advanceBurst(final, batch?.records.length ?? 0);
       return;
     }
 
@@ -110,6 +142,14 @@ export class PeriodicCapture {
       return;
     }
     const rvData = rv ? parseRiscvPeriodicDumpStream(frame.payload) : null;
+    const state = this.rv;
+    if (rv && state && (!rvData || rvData.sampleBytes !== state.bytes || rvData.regionCount !== state.regions ||
+        (state.timer !== undefined && state.timer !== rvData.timerHz))) {
+      if (final) this.finishStream();
+      else if (!this.stopPending) void this.stopPeriodicSampling().catch(e => this.callbacks.onSamplingError?.(String(e)));
+      this.callbacks.onSamplingError?.('Invalid RISC-V sampling frame');
+      return;
+    }
     const data = armData ?? rvData;
     let received = 0;
     if (data?.records.length) {
@@ -117,18 +157,37 @@ export class PeriodicCapture {
       const batch: ProbeXPeriodicSampleBatch = {
         arch: arm ? 'ARM_CORTEX_M' : 'RISCV_RV32',
         seq: rvData?.seq,
+        first: rvData?.nextSample ?? armData?.firstIndex,
+        gap: rvData && state ? rvData.nextSample !== state.next : false,
         late: rvData ? !!(rvData.frameFlags & 1) : undefined,
         timerHz: hz,
         sampleBytes: data.sampleBytes,
         records: data.records.map((r) => ({
+          ticks: r.timestampTicks,
           timestampMs: Number(r.timestampTicks) * 1000 / hz,
           data: r.data,
         })),
       };
+      if (rvData && state) {
+        state.timer = hz;
+        state.received += rvData.count;
+        state.next = (rvData.nextSample + rvData.count) >>> 0;
+      }
       // The UI still needs the last valid samples before the stream closes.
       this.callbacks.onPeriodicBatch(batch);
       received = batch.records.length;
     }
+    this.advanceBurst(final, received);
+    if (this.client.isWireLoggingEnabled() && this.session && this.session.streamSamplesRx % 16 <= 4) {
+      this.callbacks.onWireLog({
+        direction: 'RX',
+        raw: formatHexPreview(raw, 20),
+        summary: describeProbeXFrame(frame),
+      });
+    }
+  }
+
+  private advanceBurst(final: boolean, received: number) {
     if (final && (!this.burst || this.drained)) {
       this.finishStream(received);
     } else if (received && this.session) {
@@ -137,19 +196,10 @@ export class PeriodicCapture {
     }
 
     if (final && this.burst && !this.drained) {
-      // Each burst has its own tag. Keep the probe timestamps, including
-      // inter-burst gaps, and wait for the terminal frame before rearming.
+      // Give each burst a fresh tag only after draining the previous command.
       const next = { ...this.burst, tag: this.allocTag() };
       this.activeStreamTag = next.tag;
       void this.sendCapture(next).catch(() => { /* reported by sendCapture */ });
-    }
-
-    if (this.client.isWireLoggingEnabled() && this.session && this.session.streamSamplesRx % 16 <= 4) {
-      this.callbacks.onWireLog({
-        direction: 'RX',
-        raw: formatHexPreview(raw, 20),
-        summary: describeProbeXFrame(frame),
-      });
     }
   }
 
@@ -165,14 +215,20 @@ export class PeriodicCapture {
       throw Error('请等待上一条周期采样结束');
     if (active.arch === 'RISCV_RV32' && !active.rv?.periodic)
       throw Error('调试器不支持连续周期采样');
-    const source = adaptive && active.arch === 'ARM_CORTEX_M'
+    const arm = active.arch === 'ARM_CORTEX_M';
+    const board = this.session?.firmware?.board;
+    const model = arm && (board === 'pico1' || board === 'pico2') ? board : undefined;
+    const ap = arm ? cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex()) : 0;
+    const pico = model ? new PicoCapture(model, active.clockHz, ap, regions, periodUs,
+      Math.min(this.session?.hello?.probePayloadMax ?? Infinity, this.session?.limits?.respMax ?? Infinity)) : undefined;
+    if (!pico && (!Number.isInteger(periodUs) || periodUs < 1)) throw Error('Unsupported sampling period');
+    const source = pico ? 'burst' : adaptive && arm
       ? armScopeSource(active.kind, active.clockHz, regions, periodUs) : 'probe';
     const tag = this.allocTag();
-    const payload =
-      active.arch === 'ARM_CORTEX_M'
+    const payload = pico?.payload ?? (arm
         ? buildArmStrictDumpPayload({
             clockHz: active.clockHz,
-            ap: cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex()),
+            ap,
             samples: source === 'burst' ? Math.max(1, Math.floor(100000 / periodUs)) : 0,
             periodUs,
             samplesPerFrame: adaptive && source === 'probe' ? 0 : samplesPerFrame,
@@ -183,14 +239,10 @@ export class PeriodicCapture {
             sampleCount: 0, // continuous
             samplesPerFrame,
             regions: regions.map((r) => ({ addr: this.sbaAddress(r.addr, r.bytes), len: r.bytes, accessSize: 4 })),
-          });
+          }));
 
-    const tunnelId =
-      active.arch === 'ARM_CORTEX_M' ? ProbeXTunnel.ArmCoreSight : ProbeXTunnel.RiscvDebug;
-    const opcode =
-      active.arch === 'ARM_CORTEX_M'
-        ? ProbeXArmOp.STRICT_DUMP
-        : ProbeXRiscvOp.PERIODIC_REGION_DUMP;
+    const tunnelId = arm ? ProbeXTunnel.ArmCoreSight : ProbeXTunnel.RiscvDebug;
+    const opcode = arm ? pico?.opcode ?? ProbeXArmOp.STRICT_DUMP : ProbeXRiscvOp.PERIODIC_REGION_DUMP;
 
     const frame: ProbeXFrame = {
       tunnelId,
@@ -200,7 +252,10 @@ export class PeriodicCapture {
       aux: 0,
       payload,
     };
-    this.armSampleBytes = active.arch === 'ARM_CORTEX_M' ? regions.reduce((sum, r) => sum + r.bytes, 0) : 0;
+    this.armSampleBytes = arm ? regions.reduce((sum, r) => sum + r.bytes, 0) : 0;
+    this.rv = arm ? undefined : { bytes: regions.reduce((n, r) => n + r.bytes, 0), regions: regions.length,
+      received: 0, next: 0 };
+    this.pico = pico;
     this.activeStreamTag = tag;
     if (source === 'burst') this.burst = frame;
     if (source === 'host') this.host = new AbortController();
@@ -280,7 +335,15 @@ export class PeriodicCapture {
         // §7.3 Arm 0x0F with an empty body stops continuous STRICT_DUMP.
         await this.client.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.STRICT_DUMP);
       } else {
-        await this.client.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.CANCEL_MEMORY_STREAM);
+        const { payload } = await this.client.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.CANCEL_MEMORY_STREAM);
+        // Older firmware returns an empty ACK. New probes count in-flight
+        // rows as well, so compare only after the tagged stop receipt.
+        if (payload.length && this.rv && (payload.length !== 8 ||
+            new DataView(payload.buffer, payload.byteOffset, 8).getBigUint64(0, true) !== BigInt(this.rv.received))) {
+          const reason = 'RISC-V stop count disagrees with received samples';
+          this.samplingFailed(reason);
+          throw Error(reason);
+        }
       }
       if (this.activeStreamTag === tag) this.finishStream();
     }).finally(() => { this.stopPending = undefined; });

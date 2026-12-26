@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { exportScopeRecording } from '../controllers/scopeSampling';
 import { asyncCallback } from '../engine/asyncCallback';
 import { observeDisplaySize } from '../ui/observeDisplaySize';
 import { isPopoutWindow, subscribeScopeHistory } from '../services/windowSync';
@@ -1303,6 +1304,14 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
           >
             <Download className="w-3 h-3" />
             CSV
+          </button>
+          <button
+            type="button"
+            onClick={asyncCallback(exportScopeRecording)}
+            title={tr('导出本次全部采样和原始字节 (CSV)')}
+            className="px-1.5 py-0.5 text-[10px] font-mono text-oz-muted hover:text-oz-accent-text hover:bg-oz-elevated rounded cursor-pointer whitespace-nowrap"
+          >
+            RAW
           </button>
           <button
             type="button"

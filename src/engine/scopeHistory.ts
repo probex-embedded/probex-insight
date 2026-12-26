@@ -5,7 +5,7 @@ export const HISTORY_MS = 10_000;
 const PAGE = 4096;
 
 // Pages are append-only. A frozen window pins its pages and end index without
-// materializing up to two million JS objects or stopping the acquisition.
+// materializing up to three million JS objects or stopping the acquisition.
 interface Page {
   start: number;
   count: number;
@@ -13,6 +13,7 @@ interface Page {
   cycles: Float64Array;
   channels: Map<string, Float64Array>;
   irqs: Map<number, string>;
+  gaps?: Set<number>;
 }
 
 export interface HistoryUpdate {
@@ -35,7 +36,7 @@ export class ScopeHistory {
     if (periodUs) this.gapMs = 3 * periodUs / 1000;
   }
 
-  push(time: number, cycle: number, values: Record<string, number>, irq?: string) {
+  push(time: number, cycle: number, values: Record<string, number>, irq?: string, gap = false) {
     if (!Number.isFinite(time)) return;
     let tail = this.pages.at(-1);
     if (tail && time < tail.times[tail.count - 1]!) {
@@ -51,6 +52,7 @@ export class ScopeHistory {
     tail.times[i] = time;
     tail.cycles[i] = cycle;
     if (irq) tail.irqs.set(i, irq);
+    if (gap) (tail.gaps ??= new Set()).add(i);
     for (const id in values) {
       let lane = tail.channels.get(id);
       if (!lane) {
@@ -61,9 +63,9 @@ export class ScopeHistory {
     }
     this.written++;
     // Also bound memory if a broken probe stops advancing its clock. The
-    // fastest supported 5 us period needs 2,000,001 samples including endpoints.
+    // fastest supported 300 kHz grid needs 3,000,001 samples including endpoints.
     while (this.pages.length > 1 && (this.pages[0]!.times[PAGE - 1]! < time - HISTORY_MS ||
-      this.pages.length > Math.ceil(HISTORY_MS * 200 / PAGE) + 1)) this.pages.shift();
+      this.pages.length > Math.ceil(HISTORY_MS * 300 / PAGE) + 1)) this.pages.shift();
   }
 
   window() {
@@ -118,10 +120,10 @@ function project(page: Page, values: Float64Array, start: number, end: number, g
   const points: TracePoint[] = [];
   for (let i = start; i < end;) {
     if (!Number.isFinite(values[i])) { gap = true; i++; continue; }
-    if (i > start && times[i]! - times[i - 1]! > gapMs) gap = true;
+    if (page.gaps?.has(i) || (i > start && times[i]! - times[i - 1]! > gapMs)) gap = true;
     let low = i, high = i, j = i + 1;
     const limit = times[i]! + bucketMs;
-    while (j < end && times[j]! < limit && times[j]! - times[j - 1]! <= gapMs && Number.isFinite(values[j])) {
+    while (j < end && !page.gaps?.has(j) && times[j]! < limit && times[j]! - times[j - 1]! <= gapMs && Number.isFinite(values[j])) {
       if (values[j]! < values[low]!) low = j;
       if (values[j]! > values[high]!) high = j;
       j++;

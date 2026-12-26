@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { scopePlan } from '../engine/scopePlan';
-import { formatScopeRate, scopePeriodsUs, type ScopeRates } from '../engine/scopeRates';
+import { formatScopeRate, allScopePeriods, type ScopeRates } from '../engine/scopeRates';
 import { type Locale, useI18nStore, workspaceNotice } from '../i18n';
 import { dispatchPopoutRpc } from '../services/windowSync';
 import { telemetryBus } from '../services/telemetryBus';
@@ -59,8 +59,25 @@ export function checkWatchRate() {
 }
 
 export function selectScopePeriod(periodUs: number) {
-  if (!scopePeriodsUs.some(p => p === periodUs) || useSessionStore.getState().probexSession?.streaming) return;
+  if (!allScopePeriods.includes(periodUs) || useSessionStore.getState().probexSession?.streaming) return;
   if (dispatchPopoutRpc({ op: 'selectScopePeriod', periodUs })) return;
   useUiStore.getState().setSamplePeriod(periodUs);
   reportScopeWarning(null);
+}
+
+export async function exportScopeRecording() {
+  if (dispatchPopoutRpc({ op: 'exportScopeRecording' })) return;
+  const recording = telemetryBus.scopeRecording;
+  const banner = useUiStore.getState().setErrorBanner;
+  if (!recording) return banner(workspaceNotice(useI18nStore.getState().locale, '没有可导出的采样记录'));
+  try {
+    const url = URL.createObjectURL(await recording.csv());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `probex-insight-raw-${Date.now()}.csv`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (error) {
+    banner(String(error));
+  }
 }

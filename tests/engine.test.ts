@@ -58,9 +58,9 @@ import {
   resolveBreakpointSymbolAnchor,
 } from '../src/engine/projectWorkspace';
 
-test('Scope labels preserve measured rates and both protocols encode 200 KHz as 5 µs', () => {
+test('Scope labels preserve measured rates and both protocols encode 200 kHz as 5 µs', () => {
   assert.deepEqual([0, 999, 1000, 12500, 199999, 200000].map(formatScopeRate),
-    ['0 Hz', '999 Hz', '1 KHz', '12.5 KHz', '199.999 KHz', '200 KHz']);
+    ['0 Hz', '999 Hz', '1 kHz', '12.5 kHz', '199.999 kHz', '200 kHz']);
   const periodUs = Math.min(...scopePeriodsUs);
   assert.equal(periodUs, 5);
   assert.ok(scopePeriodsUs.every((p, i) => Number.isInteger(p) && (!i || p < scopePeriodsUs[i - 1]!)));

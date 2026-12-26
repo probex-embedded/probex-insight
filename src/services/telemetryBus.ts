@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import type { ScopeRecording } from '../engine/scopeRecording';
 import { createStore } from 'zustand/vanilla';
 import { scopeLayout } from '../engine/watchTypes';
 import { instructionAt } from '../engine/instructionIndex';
@@ -64,11 +65,26 @@ class TelemetryBus {
   lastLivePublish = 0;
   streamLayout = scopeLayout([]);
   streamWatches: ReturnType<typeof blankSnapshot>['watchVariables'] = [];
-  sampleMetrics: { seq: number | undefined; gaps: number; late: number; syncTimer?: ReturnType<typeof setTimeout> } = {
+  get scopeRecording() { return this.sampleMetrics.recording; }
+  sampleMetrics: { recording?: ScopeRecording; seq: number | undefined; gaps: number; late: number; syncTimer?: ReturnType<typeof setTimeout> } = {
     seq: undefined,
     gaps: 0,
     late: 0,
   };
+
+  // Preview, pending publication and raw pages always belong to one capture.
+  // An export already in progress pins its own pages until its reader closes.
+  resetScope(periodUs?: number, keepChannels = false) {
+    const metrics = this.sampleMetrics;
+    clearTimeout(metrics.syncTimer);
+    metrics.recording?.dispose();
+    this.sampleMetrics = { seq: undefined, gaps: 0, late: 0 };
+    this.waveformRing.clear(periodUs);
+    if (!keepChannels) {
+      this.streamWatches = [];
+      this.streamLayout = scopeLayout([]);
+    }
+  }
 
   resetSnapshotCache(elf: ParsedElfImage): WorkbenchSnapshot {
     this.liveSequence = 0;

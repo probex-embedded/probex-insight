@@ -73,8 +73,8 @@ export class WaveformRingBuffer {
     this.version++;
   }
 
-  public push(timestampMs: number, cycle: number, values: Record<string, number>, irqEvent?: string) {
-    this.history.push(timestampMs, cycle, values, irqEvent);
+  public push(timestampMs: number, cycle: number, values: Record<string, number>, irqEvent?: string, gap = false) {
+    this.history.push(timestampMs, cycle, values, irqEvent, gap);
     this.write(timestampMs, cycle, values, irqEvent);
   }
 

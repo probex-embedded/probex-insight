@@ -114,7 +114,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
     fw.setLocalSourceFiles(fw.localSourceFiles.filter(f => !f.fromDwarf));
   }
   const cache = telemetryBus.resetSnapshotCache(nextElf);
-  telemetryBus.waveformRing.clear();
+  telemetryBus.resetScope();
   telemetryBus.bpHwSlotMap.clear();
   telemetryBus.bpExtraSlots.clear();
   telemetryBus.bpHwSlotCounter = 1;

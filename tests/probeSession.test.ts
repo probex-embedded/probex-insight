@@ -140,7 +140,7 @@ test('Dual sampler routes by TCK and period, including the fixed counter boundar
   const at10 = rates(10e6);
   assert.deepEqual(at10.periods, scopePeriodsUs.filter(us => us !== 5));
   assert.deepEqual(at10.fixedPeriods, scopePeriodsUs.filter(us => us <= 819 && us !== 5));
-  assert.match(scopeRateWarning(at10, 5, 'en-US')!, /125 KHz/);
+  assert.match(scopeRateWarning(at10, 5, 'en-US')!, /125 kHz/);
   assert.ok(rates(5e6).fixedPeriods?.includes(1000));
   assert.ok(rates(8192000).fixedPeriods?.includes(1000));
   assert.ok(!rates(8193000).fixedPeriods?.includes(1000));
@@ -264,7 +264,7 @@ test('OB accounts for slot bytes, negotiated payload and time to service USB', (
   assert.equal(rates().frameCapacity, 480);
   assert.equal(scopeRatesFor(session, [{ bytes: 64 }]).frameCapacity, 80);
   assert.equal(rates().periods.at(-1), 8);
-  assert.match(scopeRateWarning(rates(), 8, 'zh-CN')!, /100 KHz.*迟到/);
+  assert.match(scopeRateWarning(rates(), 8, 'zh-CN')!, /100 kHz.*迟到/);
   assert.equal(scopeRateWarning(rates(), 10, 'en-US'), null);
   assert.equal(scopeFrameSamples(rates(), 8), 96);
   session.activeTransport!.clockHz = 20e6;
@@ -410,11 +410,11 @@ test('Ethernet keeps the selected rate and blocks an over-budget scattered set',
   for (const address of ['0x204d10', '0x204d18', '0x204d20', '0x204d28'])
     assert.equal(addScopeChannel(address, 'u32'), null);
   assert.equal(useUiStore.getState().samplePeriod, 20);
-  assert.match(scopeRateWarning(currentScopePlan().rates, 20, 'zh-CN')!, /降低采样频率至 25 KHz/);
-  assert.match(scopeRateWarning(currentScopePlan().rates, 20, 'en-US')!, /25 KHz/);
+  assert.match(scopeRateWarning(currentScopePlan().rates, 20, 'zh-CN')!, /降低采样频率至 25 kHz/);
+  assert.match(scopeRateWarning(currentScopePlan().rates, 20, 'en-US')!, /25 kHz/);
   togglePeriodicStream(true, 20, false);
   assert.equal(sent.length, 0);
-  assert.match(useUiStore.getState().errorBanner!, /降低采样频率至 25 KHz/);
+  assert.match(useUiStore.getState().errorBanner!, /降低采样频率至 25 kHz/);
   selectScopePeriod(40);
   togglePeriodicStream(true, 40, false);
   const body = Buffer.from(sent[0]!.payload);
@@ -449,7 +449,7 @@ test('Adding a word warns immediately, retains the rate and watches, and blocks 
   assert.equal(useUiStore.getState().errorBanner, null, 'two aliases still use one word');
   assert.equal(addScopeChannel('0x204d18', 'u32'), null);
   assert.equal(useUiStore.getState().samplePeriod, 8);
-  assert.match(scopeRateWarning(currentScopePlan().rates, 8, 'zh-CN')!, /降低采样频率至 2 KHz/);
+  assert.match(scopeRateWarning(currentScopePlan().rates, 8, 'zh-CN')!, /降低采样频率至 2 kHz/);
   assert.equal(useUiStore.getState().errorBanner, null, 'scope panel already shows the warning inline');
   assert.equal(useDebugStore.getState().snapshot.watchVariables.length, 3);
   assert.deepEqual(currentScopePlan().regions, [{ addr: tickWord.addr, bytes: 8 }]);
@@ -483,7 +483,7 @@ test('Ethernet 0.5.0 requires a faster single-word preset, while a second word p
   assert.equal(addScopeChannel('0x204d14', 'u32'), null);
   for (const period of [1000, 10_000]) {
     togglePeriodicStream(true, period, false);
-    assert.match(useUiStore.getState().errorBanner!, /Select 2 KHz/);
+    assert.match(useUiStore.getState().errorBanner!, /Select 2 kHz/);
     assert.equal(sent.length, 0);
   }
   assert.equal(useUiStore.getState().samplePeriod, 1000);
@@ -827,4 +827,36 @@ test('LAN reconnect waits for an idle matching endpoint, then only reopens the p
   assert.deepEqual(checks, []);
   assert.equal(useSessionStore.getState().probexSession?.activeTransport, null);
   assert.equal(timers.length, 0);
+});
+
+test('RISC-V stop includes in-flight frames, checks the 64-bit receipt and preserves raw bytes on mismatch', async t => {
+  const saved = { streamWatches: telemetryBus.streamWatches, streamLayout: telemetryBus.streamLayout,
+    sampleMetrics: telemetryBus.sampleMetrics, waveformRing: telemetryBus.waveformRing };
+  t.after(() => {
+    telemetryBus.scopeRecording?.dispose();
+    Object.assign(telemetryBus, saved);
+  });
+  telemetryBus.streamWatches = [{ name: 'tick', id: 't', address: tickWord.addr, type: 'u32',
+    value: 0, prevValue: 0, color: '', plotEnabled: true }];
+  telemetryBus.streamLayout = scopeLayout(telemetryBus.streamWatches);
+  for (const count of [5n, 0x100000005n]) {
+    const { client, sent, errors } = scopeProbe();
+    telemetryBus.waveformRing = new WaveformRingBuffer(64);
+    telemetryBus.sampleMetrics = { seq: undefined, gaps: 0, late: 0 };
+    await client.startPeriodicSampling([tickWord], 500, 16, true);
+    client.receive(samples(sent[0]!, 0, 0, 3));
+    const stop = client.stopPeriodicSampling();
+    await tick();
+    client.receive(samples(sent[0]!, 1, 3, 2));
+    const ack = Buffer.alloc(8);
+    ack.writeBigUInt64LE(count);
+    client.receive({ ...sent[1]!, flags: ProbeXFlags.RESP, payload: ack });
+    if (count === 5n) await stop;
+    else await assert.rejects(stop, /stop count/);
+    assert.equal(errors.length, count === 5n ? 0 : 1);
+    const recording = telemetryBus.sampleMetrics.recording!;
+    assert.equal(recording.count, 5);
+    assert.match(await (await recording.csv()).text(), /,4,4,0,4,1,480960000,480000000,0,0,0x04000000\n$/);
+    clearTimeout(telemetryBus.sampleMetrics.syncTimer);
+  }
 });

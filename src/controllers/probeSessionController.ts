@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { ScopeRecording } from '../engine/scopeRecording';
 import { createStore } from 'zustand/vanilla';
 import { useI18nStore, workspaceNotice } from '../i18n';
 import { cortexGdbFlashProfile, deviceCapabilities } from '../engine/deviceCapabilities';
@@ -93,13 +94,10 @@ function publishScopeStats(health: typeof telemetryBus.sampleMetrics) {
 
 export function handlePeriodicProbeBatch(batch: ProbeXPeriodicSampleBatch): void {
   const health = telemetryBus.sampleMetrics;
-  if (
-    batch.seq !== undefined &&
+  const gap = !!batch.gap || batch.seq !== undefined &&
     health.seq !== undefined &&
-    batch.seq !== ((health.seq + 1) & 65535)
-  ) {
-    health.gaps++;
-  }
+    batch.seq !== ((health.seq + 1) & 65535);
+  if (gap) health.gaps++;
   health.seq = batch.seq;
   if (batch.late) health.late++;
 
@@ -109,6 +107,16 @@ export function handlePeriodicProbeBatch(batch: ProbeXPeriodicSampleBatch): void
   if (!watchVars.length || batch.sampleBytes !== bytes || batch.records.some(r => r.data.length !== bytes)) return;
 
   if (batch.records.length > 0) {
+    if (!health.recording) {
+      const recording = new ScopeRecording(watchVars, message => {
+        if (telemetryBus.sampleMetrics !== health || health.recording !== recording) return;
+        const banner = useUiStore.getState().setErrorBanner;
+        banner(workspaceNotice(useI18nStore.getState().locale, '原始采样存储异常，正在停止采集') + ' · ' + message);
+        void telemetryBus.probexClient?.stopPeriodicSampling().catch(error => banner(String(error)));
+      });
+      health.recording = recording;
+    }
+    health.recording.append(batch, gap);
     // Both buffers copy the scalar columns synchronously. Reuse the decoder
     // scratch space instead of allocating a second array of sample objects.
     const values: Record<string, number> = {};
@@ -118,7 +126,7 @@ export function handlePeriodicProbeBatch(batch: ProbeXPeriodicSampleBatch): void
         const w = watchVars[i]!;
         values[w.id] = readScalar(dv, offsets[i]!, w.type);
       }
-      rb.push(rec.timestampMs, rb.getTotalWritten(), values);
+      rb.push(rec.timestampMs, rb.getTotalWritten(), values, undefined, gap && rec === batch.records[0]);
     }
 
     const now = performance.now();
@@ -804,11 +812,10 @@ export function togglePeriodicStream(enable: boolean, periodUs: number, trace?: 
     const locale = useI18nStore.getState().locale;
     if (error) return setErrorBanner(workspaceNotice(locale, error));
     if (!rates.periods.includes(periodUs)) return reportScopeWarning(scopeRateWarning(rates, periodUs, locale));
+    telemetryBus.resetScope(periodUs);
     telemetryBus.streamLayout = layout;
     telemetryBus.lastLivePublish = 0;
-    telemetryBus.sampleMetrics = { seq: undefined, gaps: 0, late: 0 };
     setSampleHealth({ rate: 0, gaps: 0, late: 0 });
-    telemetryBus.waveformRing.clear(periodUs);
     useDebugStore.getState().setSamples([]);
     telemetryBus.streamWatches = watches;
     setErrorBanner(null);
@@ -1238,7 +1245,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     telemetryBus.traceArchive = null;
     dbg.bumpTraceVersion();
     dbg.setTraceHistory([]);
-    telemetryBus.waveformRing.clear();
+    telemetryBus.resetScope();
     dbg.setSamples([]);
     dbg.setRttLogs([]);
 
@@ -1419,7 +1426,7 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
       // The same local address can refer to entirely different bytes on another hart.
       const cache = telemetryBus.resetSnapshotCache(useFirmwareStore.getState().elf);
       for (const watch of dbg.snapshot.watchVariables) cache.restoreWatch(watch);
-      telemetryBus.waveformRing.clear();
+      telemetryBus.resetScope();
       useDebugStore.setState({
         status: state.halted ? 'halted' : 'running', snapshot: cache.getSnapshot(),
         selectedFrame: null, stopLabel: null, hardwareCallStack: null, hardwareMemorySlice: null, memoryRequest: null,

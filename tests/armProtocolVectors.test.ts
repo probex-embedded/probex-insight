@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { crc32 } from 'node:zlib';
+import { parseFirmwareInfoResponse, parseDebugTransportsResponse } from '../src/engine/protocol/control';
+import { scopeRatesFor } from '../src/engine/scopeRates';
+import { transportFrequenciesHz } from '../src/engine/attachPreference';
+import { PicoCapture } from '../src/engine/protocol/picoCapture';
 import { armScopeSource } from '../src/engine/session/capture';
 import { readFileSync } from 'node:fs';
 import { BUILTIN_CORTEX, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
@@ -85,6 +90,7 @@ function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = 
         streaming: false, streamSamplesRx: 0,
       } as ProbeXDiscoveredSession;
     }
+    receiveBulk(raw: Uint8Array) { this.handleIncomingBytes(raw); }
     receive(frame: ProbeXFrame) { this.handleIncomingBytes(encodeProbeXFrame(frame)); }
   }
   const client = new TestSession(transport, {
@@ -1087,4 +1093,274 @@ test('legacy probe refuses linked ranges before MMIO', async () => {
   const { client, sent } = mockCortexSession();
   await assert.rejects(client.installWatchpoint(0x20000000, 8, 'write'), /firmware/);
   assert.equal(sent.length, 0);
+});
+
+function picoInfo(profile = 8, label = '') {
+  return parseFirmwareInfoResponse(Uint8Array.of(1, profile, 5, 0, 0, ...Buffer.from('0.5.6')), label);
+}
+
+test('Pico 1 profile and all six transport clocks match the 0.5.6 control replies', () => {
+  const fw = picoInfo();
+  assert.deepEqual([fw.profileName, fw.board, fw.version], ['ProbeX Pico 1', 'pico1', '0.5.6']);
+  // Control 0x20 from the compiled RP2040 firmware.
+  const links = parseDebugTransportsResponse(Buffer.from([
+    '06000000',
+    '0101000040787d01ff9f1002000000000000000020080000',
+    '0201000040787d01ff9f1002000000000000000020080000',
+    '0301bb0040787d01ff9f1002000000000000000020080000',
+    '0401bb0040787d01ff9f1002000000000000000020080000',
+    '0501010080969800ff0700000000000000000000e0ff0100',
+    '0601010040787d017f9714020000000000000000e0ff0100',
+  ].join(''), 'hex'));
+  assert.deepEqual(links.map(l => transportFrequenciesHz(l).length), [17, 17, 17, 17, 22, 26]);
+  assert.deepEqual(links.map(l => transportFrequenciesHz(l).at(-1)), [25e6, 25e6, 25e6, 25e6, 10e6, 25e6]);
+  assert.equal(picoInfo(7, 'ProbeX Ethernet').profileName, 'ProbeX Ethernet');
+  assert.equal(picoInfo(7, 'PXP2-TEST').board, 'pico2');
+  assert.equal(picoInfo(7, 'ProbeX Pro (Tauri nusb)').board, 'akalink_pro');
+  assert.equal(picoInfo(7, 'PXPRO-123').profileName, 'ProbeX Pro');
+  assert.equal(picoInfo(7, 'PXETH-123').board, undefined);
+  const info = Uint8Array.of(1, 7, 0, 0, 0);
+  for (const [hz, board] of [[30e6, 'pico2'], [20e6, 'akalink_pro']] as const) {
+    links[5]!.maxHz = hz;
+    assert.equal(parseFirmwareInfoResponse(info, '', links).board, board);
+  }
+});
+
+test('Pico 1 SWD and JTAG use timed 0x07 responses at 100 Hz and 1 kHz and drain before restarting', async () => {
+  for (const kind of [Link.ArmSwd, Link.ArmJtag]) {
+    const { client, sent, batches, errors, reply } = mockCortexSession(kind);
+    const session = client.getSession()!;
+    session.firmware = picoInfo();
+    session.activeTransport!.clockHz = 25e6;
+    for (const us of [10000, 1000]) {
+      await client.startPeriodicSampling([{addr: 0x20000004, bytes: 4}, {addr: 0x20000010, bytes: 8}], us, 16, true);
+      const req = sent.at(-1)!;
+      assert.equal(req.opcode, 7);
+      assert.equal(session.firmware.version, '0.5.6');
+      const count = 100000 / us;
+      assert.equal(hex(req.payload), '40787d0100040000200400' + (us === 10000 ? '0a0010270000' : '6400e8030000') + '100000200800');
+      const data = Buffer.alloc(8 + count * 20);
+      data.writeUInt32LE(1e6);
+      data.writeUInt16LE(12, 4);
+      data.writeUInt16LE(count, 6);
+      for (let i = 0; i < count; i++) {
+        data.writeBigUInt64LE(BigInt(i * us), 8 + i * 20);
+        data.writeUInt32LE(i + 1, 16 + i * 20);
+      }
+      reply(req, Uint8Array.from(data));
+      assert.equal(batches.at(-1)!.records.at(-1)!.timestampMs, (count - 1) * us / 1000);
+      assert.equal(sent.at(-1)!.opcode, 7);
+      assert.notEqual(sent.at(-1)!.tag, req.tag);
+      const stop = client.stopPeriodicSampling();
+      reply(sent.at(-1)!, Uint8Array.from(data));
+      await stop;
+      assert.equal(client.getSession()!.streaming, false);
+    }
+    assert.deepEqual(errors, []);
+  }
+});
+
+function picoGrid(first: number, interval: number) {
+  const data = Buffer.alloc(13 + 4 + 1024 + 4);
+  const raw = Buffer.alloc(2052);
+  const initial = 0xffff00;
+  data.writeUInt32LE(first);
+  data.writeUInt32LE(initial, 4);
+  data.writeUInt16LE(interval, 8);
+  data[10] = 1;
+  data.writeUInt32LE((((initial + 2 * interval + 13) & 0xffffff) * 256) + 2, 11);
+  data.writeUInt16LE(1024, 15);
+  raw.writeUInt32LE(first);
+  for (let i = 0; i < 256; i++) {
+    raw.writeUInt32LE((initial + i * interval + (i >= 2 ? 13 : 0)) & 0xffffff, 4 + 8 * i);
+    raw.writeUInt32LE(first + i, 8 + 8 * i);
+    data.writeUInt32LE(first + i, 17 + i * 4);
+  }
+  data.writeUInt32LE(crc32(raw), data.length - 4);
+  return data;
+}
+
+test('Pico 1 and 2 use their own SysTick grids, preserve re-anchors across wrap and check lane CRC', () => {
+  for (const [model, hz, interval] of [['pico1', 25e6, 625], ['pico2', 30e6, 750]] as const) {
+    const stream = new PicoCapture(model, hz, 3, [{addr: 0x2000000c, bytes: 4}], 5);
+    assert.equal(stream.opcode, 0x10);
+    assert.equal(hex(stream.payload.slice(4, 9)), '0300000020');
+    assert.equal(hex(stream.payload.slice(13)), '040864');
+    const grid = picoGrid(0, interval);
+    // CRC emitted by the published RP2040 v0.5.6 encoder for this vector.
+    if (model === 'pico1') assert.equal(grid.readUInt32LE(grid.length - 4), 0xe940d8f6);
+    grid[17] = 1;
+    assert.throws(() => stream.decode(grid, false), /CRC/);
+    grid[17] = 0;
+    const { records, timerHz } = stream.decode(grid, false)!;
+    assert.equal(records.length, 256);
+    assert.equal(timerHz, hz * 5);
+    assert.equal(hex(records[255]!.data), 'ff000000');
+    assert.equal(Math.round((records[2]!.timestampMs - records[0]!.timestampMs) * timerHz / 1000), 2 * interval + 13);
+    assert.throws(() => stream.decode(grid, false), /Missing/);
+  }
+});
+
+test('Pico 1 multi-region 0x10 parses coalesced frames, drains on CRC failure and reports failed starts', async () => {
+  const { client, sent, batches, errors } = mockCortexSession();
+  const session = client.getSession()!;
+  session.firmware = picoInfo();
+  session.activeTransport!.clockHz = 25e6;
+  const regions = [{addr: 0x20000000, bytes: 8}, {addr: 0x20000020, bytes: 8}];
+  const rates = scopeRatesFor(session, regions).periods;
+  assert(rates.includes(20) && !rates.includes(10));
+  await client.startPeriodicSampling(regions, 20, 16, true);
+  const req = sent[0]!;
+  assert.equal(req.opcode, 0x10);
+  assert.equal(hex(req.payload.slice(13)), '07c4090800200000200800');
+  const block = (first: number) => {
+    const body = Buffer.alloc(8 + 64 * 20);
+    body.writeUInt32LE(first);
+    for (let i = 0; i < 64; i++) {
+      body.writeUInt32LE((0xffff00 + (first+i) * 2500 + (first+i >= 2 ? 13 : 0)) & 0xffffff, 4 + i*4);
+      for (let k = 0; k < 4; k++) body.writeUInt32LE((first+i)*4 + k, 260 + i*16 + k*4);
+    }
+    body.writeUInt32LE(crc32(body.subarray(0, -4)), body.length - 4);
+    if (!first) assert.equal(body.readUInt32LE(body.length - 4), 0x2204df15);
+    return encodeProbeXFrame({...req, flags: ProbeXFlags.STREAM_MORE, payload: body});
+  };
+  client.receiveBulk(Buffer.concat([block(0), block(64)]));
+  assert.equal(batches.length, 2);
+  assert.equal(hex(batches[1]!.records[0]!.data), '00010000010100000201000003010000');
+  const bad = block(128);
+  bad[100] = 42;
+  client.receiveBulk(bad);
+  client.receiveBulk(block(192));
+  assert.equal(batches.length, 3);
+  assert.equal(batches[2]!.first, 192);
+  assert.equal(batches[2]!.gap, true);
+  assert.equal(hex(batches[2]!.records[0]!.data), '00030000010300000203000003030000');
+  assert.equal(client.getSession()!.streaming, true);
+  client.receive({...req, flags: ProbeXFlags.STREAM, payload: new Uint8Array(28)});
+  assert.match(errors[0]!, /CRC/);
+  assert.equal(sent.length, 1);
+  await client.startPeriodicSampling(regions, 20, 16, true);
+  client.receive({...sent[1]!, flags: ProbeXFlags.RESP_ERROR, aux: ProbeXStatus.UNAVAILABLE});
+  assert.equal(client.getSession()!.streaming, false);
+  assert.equal(errors[1], 'UNAVAILABLE');
+});
+
+test('Pico high-rate capture rearms only on a complete terminal frame and drains without sending Lite STOP', async () => {
+  const { client, sent, batches, errors } = mockCortexSession();
+  const session = client.getSession()!;
+  session.firmware = picoInfo();
+  session.activeTransport!.clockHz = 25e6;
+  await client.startPeriodicSampling([{addr: 0x20000000, bytes: 4}], 10, 16, true);
+  function receiveBurst(request: ProbeXFrame) {
+    const count = Buffer.from(request.payload).readUInt32LE(9);
+    for (let first = 0; first < count; first += 256) {
+      const payload = picoGrid(first, 1250);
+      client.receive({...request, flags: ProbeXFlags.STREAM_MORE, payload});
+    }
+    const payload = Buffer.alloc(28);
+    payload.writeUInt32LE(count);
+    payload.writeUInt32LE(1250, 24);
+    client.receive({...request, flags: ProbeXFlags.STREAM, payload});
+    return count;
+  }
+  const count = receiveBurst(sent[0]!);
+  assert.equal(sent.length, 2);
+  assert.notEqual(sent[0]!.tag, sent[1]!.tag);
+  const end = batches.at(-1)!.records.at(-1)!.timestampMs;
+  const stop = client.stopPeriodicSampling();
+  receiveBurst(sent[1]!);
+  await stop;
+  assert(batches[count / 256]!.records[0]!.timestampMs > end);
+  assert.equal(client.getSession()!.streamSamplesRx, count * 2);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(errors, []);
+});
+
+function constantPicoLanes(interval: number, values: number[], selection: number) {
+  const bank = values.length > 1;
+  const header = bank ? 143 : 11;
+  const data = Buffer.alloc(header + values.length * 10);
+  data.writeUInt32LE(0xfffffe, 4);
+  if (bank) {
+    data[8] = selection;
+    data[9] = 10;
+    data.writeUInt32LE(interval, 11);
+    data.fill(0x77, 15, header);
+  } else data.writeUInt16LE(interval, 8);
+  for (const [j, word] of values.entries()) {
+    const raw = Buffer.alloc(4 + 256 * 8);
+    for (let i = 0; i < 256; i++) {
+      raw.writeUInt32LE((0xfffffe + interval * i) & 0xffffff, 4 + 8 * i);
+      raw.writeUInt32LE(word, 8 + 8 * i);
+    }
+    const start = header + j * 10;
+    data.writeUInt16LE(4, start);
+    data.writeUInt32LE(word, start + 2);
+    data.writeUInt32LE(crc32(raw), start + 6);
+  }
+  return data;
+}
+
+test('Pico adaptive grids retain exact ticks across wrap and never offer a fractional rate on other links', () => {
+  const { client } = mockCortexSession();
+  const session = client.getSession()!;
+  const single = [{ addr: 0x20000008, bytes: 4 }];
+  const rates = () => scopeRatesFor(session, single).periods;
+  assert(!rates().includes(1000 / 300));
+  for (const [model, hz, fw] of [['pico1', 25e6, picoInfo()], ['pico2', 30e6, picoInfo(7, 'PXP2-TEST')]] as const) {
+    session.firmware = fw;
+    session.activeTransport!.clockHz = 10e6;
+    assert(!rates().includes(4));
+    session.activeTransport!.clockHz = hz;
+    for (const khz of [200, 250, 300]) {
+      const us = 1000 / khz;
+      assert(rates().includes(us));
+      const capture = new PicoCapture(model, hz, 0, single, us);
+      assert.deepEqual([...capture.payload.slice(13)], [4, 4, khz === 300 ? 1 : khz - 100]);
+      const interval = Math.round(hz * 5 / 1000 / khz);
+      const block = constantPicoLanes(interval, [0xfedcba98], 4);
+      const batch = capture.decode(block, false)!;
+      assert.equal(batch.records[1]!.ticks, interval - 2);
+      assert.equal(hex(batch.records[255]!.data), '98badcfe');
+      assert.equal(capture.fallback(), undefined);
+    }
+    assert.throws(() => new PicoCapture(model, hz, 0, single, 4, 2060), /limit/);
+  }
+});
+
+test('Pico banked compressed lanes return in request order and every reconstructed lane must pass CRC', () => {
+  const regions = [{ addr: 0x2000000c, bytes: 4 }, { addr: 0x20000000, bytes: 8 }];
+  const capture = new PicoCapture('pico1', 25e6, 0, regions, 10);
+  assert.equal(hex(capture.payload.slice(13)), '030b0a');
+  const bytes = constantPicoLanes(1250, [0x11, 0x22, 0x33], 11);
+  for (const lane of [0, 1, 2]) {
+    const bad = Buffer.from(bytes);
+    bad[145 + lane * 10] = 0;
+    assert.throws(() => capture.decode(bad, false), /CRC/);
+  }
+  const batch = capture.decode(bytes, false)!;
+  assert.equal(hex(batch.records[255]!.data), '330000001100000022000000');
+  assert.equal(batch.records[1]!.ticks, 1248);
+  assert.throws(() => new PicoCapture('pico1', 25e6, 0, [{ addr: 0x20000000, bytes: 16 }], 5));
+});
+
+test('Only explicit unsupported opcode before any samples retries Pico at the same rate on 0x07', async () => {
+  const { client, sent, errors } = mockCortexSession();
+  client.getSession()!.firmware = picoInfo();
+  client.getSession()!.activeTransport!.clockHz = 25e6;
+  await client.startPeriodicSampling([{ addr: 0x20000000, bytes: 16 }], 40, 16, true);
+  assert.equal(sent[0]!.opcode, 0x10);
+  client.receive({ ...sent[0]!, flags: ProbeXFlags.RESP_ERROR, aux: ProbeXStatus.UNSUPPORTED_OPCODE });
+  assert.equal(sent[1]!.opcode, 7);
+  assert.notEqual(sent[0]!.tag, sent[1]!.tag);
+  assert.equal(Buffer.from(sent[1]!.payload).readUInt32LE(13), 40);
+  client.receive({ ...sent[1]!, flags: ProbeXFlags.RESP_ERROR, aux: ProbeXStatus.UNSUPPORTED_OPCODE });
+  assert.equal(sent.length, 2);
+  assert.equal(errors.length, 1);
+  await client.startPeriodicSampling([{ addr: 0x20000000, bytes: 4 }], 10, 16, true);
+  const last = sent[2]!;
+  client.receive({ ...last, flags: ProbeXFlags.STREAM_MORE, payload: constantPicoLanes(1250, [1], 1) });
+  client.receive({ ...last, flags: ProbeXFlags.RESP_ERROR, aux: ProbeXStatus.UNSUPPORTED_OPCODE });
+  assert.equal(sent.length, 3);
+  assert.equal(errors.length, 2);
 });

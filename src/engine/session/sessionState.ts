@@ -312,13 +312,13 @@ export abstract class SessionState extends RequestQueue {
     const limits = parseLimitsResponse(limitsFrame.payload);
 
     const fwFrame = await this.request(ProbeXTunnel.Control, ProbeXControlOp.GET_FIRMWARE_INFO);
-    const firmware = parseFirmwareInfoResponse(fwFrame.payload);
 
     const transportsFrame = await this.request(
       ProbeXTunnel.Control,
       ProbeXControlOp.ENUM_DEBUG_TRANSPORTS
     );
     const transports = parseDebugTransportsResponse(transportsFrame.payload);
+    const firmware = parseFirmwareInfoResponse(fwFrame.payload, this.transport.label, transports);
 
     let electricalCaps: ProbeXElectricalCaps | null = null;
     let electricalStatus: ProbeXElectricalStatus | null = null;

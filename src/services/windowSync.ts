@@ -47,6 +47,7 @@ export type PopoutRpcCommand =
   | { op: 'togglePeriodicStream'; enable: boolean; periodUs: number; trace?: boolean }
   | { op: 'selectScopePeriod'; periodUs: number }
   | { op: 'clearTrace' }
+  | { op: 'exportScopeRecording'; generation?: number }
   | { op: 'clearSamples' }
   | { op: 'clearFault' }
   | { op: 'editPeripheralRegister'; periphName: string; regName: string; newVal: number }
@@ -77,6 +78,7 @@ export interface WindowSyncSnapshot {
   samplePeriod: number;
   gdbServerStatus: ReturnType<typeof useSessionStore.getState>['gdbServerStatus'];
   debug: DebugData;
+  scopeGeneration?: number;
   scopeHistory?: HistoryUpdate;
   profiles?: typeof telemetryBus.pcSampleCounts;
   coverage?: typeof telemetryBus.coverageMap;
@@ -109,6 +111,7 @@ export type SyncMessage =
 let popoutCounter = 1;
 let popoutClient: {
   ch: BroadcastChannel; owner: string; client: string; detachId?: string;
+  scopeGeneration?: number;
   history?: boolean;
   connected: boolean; paused: boolean; returning?: (ok: boolean) => void;
   returned?: boolean;
@@ -256,6 +259,7 @@ export function dispatchPopoutRpc(command: PopoutRpcCommand): boolean {
   const view = popoutClient;
   if (!view?.connected || view.paused || view.returned) return true; // Never fall back to a local target in a popup.
   try {
+    if (command.op === 'exportScopeRecording') command = { ...command, generation: view.scopeGeneration };
     view.ch.postMessage({ kind: 'POPOUT_RPC', owner: view.owner, client: view.client, command } satisfies SyncMessage);
     return true;
   } catch {
@@ -365,6 +369,7 @@ function buildSnapshotPayload(): WindowSyncSnapshot {
     customSvd: fw.customSvd,
     probexSession: sess.probexSession,
     sampleHealth: sess.sampleHealth,
+    scopeGeneration: telemetryBus.waveformRing.history.generation,
     samplePeriod: ui.samplePeriod,
     gdbServerStatus: sess.gdbServerStatus,
     diskNotice: ui.diskNotice,
@@ -615,6 +620,10 @@ export function startMainWindowSyncHost(
       if (!subscriber) return;
       const op = msg.command?.op;
       if (op === 'setChannelDisplay' && subscriber.panel !== 'live-scope' && subscriber.panel !== 'watch-locals') return;
+      if (msg.command?.op === 'exportScopeRecording') {
+        if (subscriber.panel !== 'live-scope' && subscriber.panel !== 'watch-locals') return;
+        if (msg.command.generation !== telemetryBus.waveformRing.history.generation) return;
+      }
       if (op === 'selectScopePeriod' && subscriber.panel !== 'live-scope' && subscriber.panel !== 'probe-bridge') return;
       if ((op === 'setRttPolling' || op === 'sendTerminal' || op === 'clearTerminalLogs') && subscriber.panel !== 'rtt-terminal') return;
       if (op) onRemoteRpc?.(msg.command);
@@ -845,6 +854,7 @@ export function startPopoutWindowSyncClient(): () => void {
         };
       }
     }
+    view.scopeGeneration = msg.scopeGeneration;
     telemetryBus.waveformRing.replaceSnapshot(msg.debug.samples, view.history ? msg.scopeHistory : undefined);
     useDebugStore.setState(msg.debug);
     if (detachId && !acknowledgedSnapshot) {

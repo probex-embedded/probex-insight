@@ -2,7 +2,7 @@
 import { useMemo } from 'react';
 import { scopeRateWarning, selectScopePeriod } from '../controllers/scopeSampling';
 import { scopePlan } from '../engine/scopePlan';
-import { formatScopeRate, scopePeriodsUs } from '../engine/scopeRates';
+import { allScopePeriods, formatScopeRate, scopePeriodsUs } from '../engine/scopeRates';
 import { useI18nStore, useWorkspaceText } from '../i18n';
 import { useFrameValue } from '../panels/useFrameValue';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
@@ -21,9 +21,9 @@ export function useScopeRates() {
   const rates = useMemo(() => watches
     ? scopePlan(watches, chip, elf, hart, session, live).rates : { periods: scopePeriodsUs },
     [watches, chip, elf, hart, session, live]);
-  const periods: readonly number[] = rates.periods;
+  const periods: readonly number[] = session?.streaming ? [period] : rates.periods;
   return { period, periods, blocked: !periods.includes(period),
-    warning: scopeRateWarning(rates, period, locale), streaming: !!session?.streaming };
+    warning: session?.streaming ? null : scopeRateWarning(rates, period, locale), streaming: !!session?.streaming };
 }
 
 export function ScopeRateSelect({ rates, showPeriod = false }: { rates: ReturnType<typeof useScopeRates>; showPeriod?: boolean }) {
@@ -38,11 +38,11 @@ export function ScopeRateSelect({ rates, showPeriod = false }: { rates: ReturnTy
       title={rates.warning ?? undefined}
       onChange={e => selectScopePeriod(+e.target.value)}
     >
-      {scopePeriodsUs.map(us => {
+      {allScopePeriods.filter(us => us >= 5 || rates.periods.includes(us) || rates.period === us).map(us => {
         const label = formatScopeRate(1e6 / us);
         return (
           <option key={us} value={us} disabled={!rates.periods.includes(us)}>
-            {showPeriod ? us + ' µs (' + label + ')' : label}
+            {showPeriod ? +us.toFixed(3) + ' µs (' + label + ')' : label}
           </option>
         );
       })}

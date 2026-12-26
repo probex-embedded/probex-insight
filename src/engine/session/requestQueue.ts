@@ -7,6 +7,7 @@ import {
   encodeProbeXFrame,
   formatHexPreview,
   isSessionFaultFrame,
+  PROBEX_HEADER_BYTES,
   ProbeXArmOp,
   ProbeXControlOp,
   ProbeXFlags,
@@ -215,6 +216,31 @@ export abstract class RequestQueue {
   }
 
   protected handleIncomingBytes(raw: Uint8Array): void {
+    // A Pico worker may send up to five complete 0x10 data frames per USB IN.
+    // Validate the entire transfer before delivering any constituent block.
+    if (raw[0] === ProbeXTunnel.ArmCoreSight && raw[1] === ProbeXFlags.STREAM_MORE &&
+        raw[6] === ProbeXArmOp.SAMPLE_STREAM && raw.length >= PROBEX_HEADER_BYTES) {
+      const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      const tag = view.getUint16(2, true);
+      if (tag !== this.getActiveStreamTag()) return;
+      const frames: Uint8Array[] = [];
+      for (let off = 0; off < raw.length;) {
+        if (off + PROBEX_HEADER_BYTES > raw.length || raw[off] !== raw[0] || raw[off+1] !== raw[1] ||
+            view.getUint16(off+2, true) !== tag || raw[off+6] !== raw[6] || raw[off+7] !== 0) return;
+        const end = off + PROBEX_HEADER_BYTES + view.getUint16(off+4, true);
+        if (end > raw.length) return;
+        frames.push(raw.subarray(off, end));
+        off = end;
+      }
+      if (frames.length > 1) {
+        for (const bytes of frames) this.receiveFrame(bytes);
+        return;
+      }
+    }
+    this.receiveFrame(raw);
+  }
+
+  private receiveFrame(raw: Uint8Array): void {
     const frame = decodeProbeXFrame(raw);
     if (!frame) return;
 
@@ -239,7 +265,10 @@ export abstract class RequestQueue {
 
     const typeBits = frame.flags & ProbeXFlags.TYPE_MASK;
 
-    if (typeBits === ProbeXFlags.STREAM) {
+    if (typeBits === ProbeXFlags.STREAM ||
+        (typeBits === ProbeXFlags.RESP && frame.tag === this.getActiveStreamTag() &&
+         frame.tunnelId === ProbeXTunnel.ArmCoreSight &&
+         (frame.opcode === ProbeXArmOp.PERIODIC_DUMP || frame.opcode === ProbeXArmOp.SAMPLE_STREAM))) {
       this.handleStreamFrame(frame, raw);
       return;
     }

@@ -4,6 +4,8 @@ import {
   PROBEX_MAX_PAYLOAD_BYTES,
   PROBEX_TUNNEL_NAMES,
   PROBEX_BOARD_PROFILES,
+  PROBEX_ETHERNET_PROFILE_ID,
+  PROBEX_PICO1_PROFILE_ID,
   ProbeXDebugTransportKind,
   PROBEX_TRANSPORT_KIND_META,
   ProbeXVoltagePreset,
@@ -40,6 +42,7 @@ export interface ProbeXFirmwareInfo {
   format: number;
   profileId: number;
   profileName: string;
+  board?: 'pico1' | 'pico2' | 'akalink_pro';
   version: string;
   gitSha: string;
   buildUtc: string;
@@ -143,12 +146,28 @@ export function parseLimitsResponse(payload: Uint8Array): ProbeXLimits {
   };
 }
 
-export function parseFirmwareInfoResponse(payload: Uint8Array): ProbeXFirmwareInfo {
+export function parseFirmwareInfoResponse(
+  payload: Uint8Array, label = '', transports: readonly ProbeXDebugTransportRecord[] = [],
+): ProbeXFirmwareInfo {
   if (payload.byteLength < 5) {
     throw new Error(`Invalid GET_FIRMWARE_INFO length: ${payload.byteLength}`);
   }
   const format = payload[0]!;
   const profileId = payload[1]!;
+  // Profile 7 is shared. Prefer USB identity, then the SWD and RVSWD
+  // capabilities when a bridge has stripped the product and serial.
+  let board: ProbeXFirmwareInfo['board'];
+  if (profileId === PROBEX_PICO1_PROFILE_ID) board = 'pico1';
+  if (profileId === PROBEX_ETHERNET_PROFILE_ID) {
+    if (/\bPXPRO-|\bProbeX Pro\b/i.test(label)) board = 'akalink_pro';
+    else if (/\bPXP2-|\bProbeX Pico 2\b/i.test(label)) board = 'pico2';
+    else if (!/\bPXETH-|\bProbeX Ethernet\b/i.test(label) &&
+             transports.some(t => t.available && t.kind === ProbeXDebugTransportKind.ArmSwd)) {
+      const rv = transports.find(t => t.available && t.kind === ProbeXDebugTransportKind.WchRvswd);
+      if (rv?.maxHz === 30e6) board = 'pico2';
+      if (rv?.maxHz === 20e6) board = 'akalink_pro';
+    }
+  }
   const verLen = payload[2]!;
   const shaLen = payload[3]!;
   const utcLen = payload[4]!;
@@ -167,7 +186,9 @@ export function parseFirmwareInfoResponse(payload: Uint8Array): ProbeXFirmwareIn
   return {
     format,
     profileId,
-    profileName: PROBEX_BOARD_PROFILES[profileId] ?? `ProbeX Profile #${profileId}`,
+    ...(board && { board }),
+    profileName: board === 'pico2' ? 'ProbeX Pico 2' : board === 'akalink_pro' ? 'ProbeX Pro' :
+      PROBEX_BOARD_PROFILES[profileId] ?? `ProbeX Profile #${profileId}`,
     version,
     gitSha,
     buildUtc,

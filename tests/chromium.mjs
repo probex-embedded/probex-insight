@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createServer } from 'vite';
 
-export async function checkInChromium(t, page, { plugins = [], width = 1400 } = {}) {
+export async function checkInChromium(t, page, { plugins = [], width = 1400, virtualMs = 6000 } = {}) {
   const profile = await mkdtemp(join(tmpdir(), 'probex-browser-'));
   t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 3 }));
   const server = await createServer({
@@ -21,7 +21,7 @@ export async function checkInChromium(t, page, { plugins = [], width = 1400 } = 
   const { stdout, stderr } = await promisify(execFile)(process.env.CHROME || 'google-chrome', [
     '--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run',
     '--disable-features=WebUSB', '--user-data-dir=' + join(profile, 'chrome'), '--window-size=' + width + ',940',
-    '--virtual-time-budget=6000', '--enable-logging=stderr', '--dump-dom', url.href,
+    ...(virtualMs ? ['--virtual-time-budget=' + virtualMs] : []), '--enable-logging=stderr', '--dump-dom', url.href,
   ], { timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
   const result = stdout.match(/<output>([^<]+)<\/output>/)?.[1];
   const errors = stderr.split('\n').filter(line => line.includes('CONSOLE')).slice(-4);

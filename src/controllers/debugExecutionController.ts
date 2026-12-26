@@ -102,10 +102,9 @@ export function clearTarget(): void {
   useDebugStore.setState({waitingForStep:false});
   telemetryBus.traceCapture?.finish();
   telemetryBus.traceCapture = null;
-  telemetryBus.streamWatches = [];
   const cache = telemetryBus.resetSnapshotCache(useFirmwareStore.getState().elf);
   telemetryBus.traceArchive = null;
-  telemetryBus.waveformRing.clear();
+  telemetryBus.resetScope();
 
   const dbg = useDebugStore.getState();
   for (const watch of dbg.snapshot.watchVariables) cache.restoreWatch(watch);
@@ -2022,7 +2021,7 @@ export function editLocalVariable(lv: LiveLocalVariable, text: string): void {
 
 export function clearSamples(): void {
   if (dispatchPopoutRpc({ op: 'clearSamples' })) return;
-  telemetryBus.waveformRing.clear();
+  telemetryBus.resetScope(undefined, true);
   useDebugStore.getState().setSamples([]);
 }
 

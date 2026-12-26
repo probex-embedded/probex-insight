@@ -63,7 +63,10 @@ export interface ProbeXPeriodicSampleBatch {
   arch: 'ARM_CORTEX_M' | 'RISCV_RV32';
   timerHz: number;
   sampleBytes: number;
-  records: Array<{ timestampMs: number; data: Uint8Array }>;
+  first?: number;
+  burst?: number;
+  gap?: boolean;
+  records: Array<{ timestampMs: number; ticks?: number | bigint; data: Uint8Array }>;
 }
 
 export interface IProbeXFrameTransport {

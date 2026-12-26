@@ -612,6 +612,9 @@ export const workspaceEnglish = {
   '余晖只影响显示，不改变采样和导出数据':
     'Persistence affects the display only. Samples and exported data stay unchanged.',
   '导出 CSV': 'Export CSV',
+  '导出本次全部采样和原始字节 (CSV)': 'Export all captured samples and raw bytes (CSV)',
+  '没有可导出的采样记录': 'No recorded samples to export',
+  '原始采样存储异常，正在停止采集': 'Raw sample storage failed, stopping capture',
   '导出 IEEE 1364 VCD (支持 GTKWave / PulseView)': 'Export IEEE 1364 VCD (GTKWave / PulseView)',
   清空波形: 'Clear waveform',
   未连接: 'Disconnected',

@@ -125,7 +125,7 @@ test('fractional phase shifts lock to the interpolated crossing without altering
 });
 
 test('ten-second history retains every raw point beyond a 65k ring, including peaks and non-peak values', () => {
-  for (const hz of [100, 1000, 12500, 100000, 200000]) {
+  for (const hz of [100, 1000, 12500, 100000, 200000, 300000]) {
     const ring = new WaveformRingBuffer();
     ring.clear(1e6 / hz);
     const count = hz * 10;

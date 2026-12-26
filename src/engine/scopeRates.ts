@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { picoGridPeriods, picoPeriodFits } from './protocol/picoCapture';
 import type { ProbeXDiscoveredSession } from './probeTypes';
 import { PROBEX_ETHERNET_PROFILE_ID, PROBEX_MAX_PAYLOAD_BYTES, PROBEX_OB_PROFILE_ID, ProbeXDebugTransportKind as Link } from './protocol/frame';
 
-// Both probe protocols encode the requested period in whole microseconds.
+// Standard clocks encode whole microseconds. Only Pico supports the additional kHz grid.
 export const scopePeriodsUs = [10_000, 2_000, 1_000, 500, 250, 200, 100, 50, 40, 25, 20, 10, 8, 5] as const;
 
+export const allScopePeriods = [...scopePeriodsUs, ...picoGridPeriods];
+
 export function formatScopeRate(hz: number): string {
-  return hz >= 1_000 ? `${hz / 1_000} KHz` : `${hz} Hz`;
+  return hz >= 1_000 ? `${hz / 1_000} kHz` : `${hz} Hz`;
 }
 
 // riscv_dtm.c adds the clock guard and the adaptive BUSY delay to
@@ -61,7 +64,7 @@ function ethernetRegionOnly(version?: string): boolean {
 // reads. Channel count alone overcharges aliases and misses wide scalars.
 export function scopeRatesFor(
   session: ProbeXDiscoveredSession | null,
-  regions: readonly { bytes: number }[],
+  regions: readonly { addr?: number; bytes: number }[],
 ): ScopeRates {
   const link = session?.activeTransport;
   if (!link || !regions.length || !link.clockHz) return { periods: scopePeriodsUs };
@@ -71,7 +74,16 @@ export function scopeRatesFor(
   const atLeast = (us: number) => ({ periods: scopePeriodsUs.filter(p => p >= us) });
   if (kind === Link.ArmSwd || kind === Link.ArmJtag) {
     // Minimum wire time for a data transfer, even with pipelined reads.
-    return atLeast(wireUs(words * (kind === Link.ArmSwd ? 46 : 40)));
+    const rates = atLeast(wireUs(words * (kind === Link.ArmSwd ? 46 : 40)));
+    const board = session.firmware?.board;
+    if (board === 'pico1' || board === 'pico2') {
+      const limit = Math.min(PROBEX_MAX_PAYLOAD_BYTES, session.hello?.probePayloadMax ?? Infinity,
+        session.limits?.respMax ?? Infinity);
+      return { periods: allScopePeriods.filter(us =>
+        us >= words * (kind === Link.ArmSwd ? 46 : 40) * 1e6 / hz &&
+        picoPeriodFits(board, hz, regions, us, limit)) };
+    }
+    return rates;
   }
   const cjtag = kind === Link.RiscvCjtag;
   if (kind !== Link.RiscvJtag && !cjtag) return { periods: scopePeriodsUs };
@@ -114,7 +126,7 @@ export function scopeRatesFor(
     return obRates(wireUs(scans * (51 + idle) * (cjtag ? 3 : 1)) + Math.ceil(scans / 2) + 4);
   }
 
-  if (profile === PROBEX_ETHERNET_PROFILE_ID && !cjtag) {
+  if (profile === PROBEX_ETHERNET_PROFILE_ID && !session.firmware.board && !cjtag) {
     const minimum = 46 + Math.max(idle, hz === 50_000_000 ? 20 : hz === 20_000_000 ? 10 : 0);
     if (link.rv?.pacedRegions) {
       // Continuous DR41. Every set must fit exactly, including its final

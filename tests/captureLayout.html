@@ -151,7 +151,7 @@ async function check(locale) {
     panel.style.width = width + 'px';
     graph(NaN);
     await sleep();
-    const controls = [...panel.querySelectorAll('th, canvas, [data-dock-channel]'), button(/^CSV$/), button(/^150pt$/)];
+    const controls = [...panel.querySelectorAll('th, canvas, [data-dock-channel]'), button(/^CSV$/), button(/^RAW$/), button(/^150pt$/)];
     for (const value of [8038999, 4294967295, NaN]) {
       await stable(locale + ' waveform ' + width, () => graph(value), ...controls);
       if (Number.isFinite(value) && !panel.querySelector('tbody').textContent.includes(String(value)))
@@ -236,7 +236,7 @@ async function check(locale) {
     if (start.disabled || header.querySelector('[role=alert]') || useUiStore.getState().samplePeriod !== 1000)
       throw Error('Valid rate did not restore capture');
     await stable('Return to single word', () => update(1), header, start, select);
-    if (!start.disabled || select.value !== '1000' || !header.querySelector('[role=alert]')?.textContent.includes('2 KHz'))
+    if (!start.disabled || select.value !== '1000' || !header.querySelector('[role=alert]')?.textContent.includes('2 kHz'))
       throw Error('Invalid selection silently changed');
     const firmware = { profileId: 7, version: '0.5.1' };
     await stable('Ethernet without fixed DMA', () => {
@@ -261,6 +261,30 @@ async function check(locale) {
     if (!start.disabled || select.value !== '8' || !disabled(8) || disabled(1000) ||
         !header.querySelector('[role=alert]')?.textContent.includes(locale === 'zh-CN' ? '降低采样频率' : 'Lower the sample rate'))
       throw Error('Two-word selection did not keep the rate and warn');
+    const pico = { firmware: { profileId: 8, board: 'pico1', version: '0.5.6' },
+      activeTransport: { arch: 'ARM_CORTEX_M', kind: 3, clockHz: 25e6 } };
+    const elf = useFirmwareStore.getState().elf;
+    useFirmwareStore.setState({ elf: { ...elf, header: { ...elf.header, architecture: 'ARM_CORTEX_M' } } });
+    words.forEach((w, i) => { words[i] = { ...w, address: 0x20000000 + 4 * i }; });
+    useSessionStore.setState({ probexSession: pico, selectedChipId: 'stm32f103zet6' });
+    update(1);
+    await sleep();
+    const grid = String(1000 / 300);
+    if (![...select.options].some(o => o.value === grid) || disabled(4) || disabled(grid)) throw Error('Pico single-word grid unavailable');
+    await stable('Choose Pico 300 kHz', () => {
+      select.value = grid;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }, header, start, select);
+    if (start.disabled || !select.selectedOptions[0].textContent.includes('300 kHz')) throw Error('Pico rate rejected');
+    await stable('Pico streaming', () => useSessionStore.setState({ probexSession: { ...pico, streaming: true } }),
+      header, start, select);
+    if (!select.disabled || select.value !== grid || header.querySelector('[role=alert]')) throw Error('Pico streaming rate lost');
+    await stable('Additional Pico word', () => {
+      useSessionStore.setState({ probexSession: pico });
+      update(2);
+    }, header, start, select);
+    if (!start.disabled || select.value !== grid || !disabled(grid) || disabled(5) ||
+        !header.querySelector('[role=alert]')?.textContent.includes('200 kHz')) throw Error('Pico bank warning missing');
   } finally {
     telemetryBus.probexClient = null;
     for (const [store, state] of saved) store.setState(state);
