@@ -120,7 +120,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
     </Badge>
   );
   return (
-    <div className="h-full w-full flex flex-col min-h-0">
+    <div className="h-full w-full flex flex-col min-h-0 overflow-auto">
       {isChannelView ? (
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-oz-panel border-b border-oz-border text-xs text-oz-secondary shrink-0">
           <div className="flex items-center gap-2 flex-1 basis-56 min-w-0 min-h-5">

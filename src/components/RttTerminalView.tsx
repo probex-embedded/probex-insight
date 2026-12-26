@@ -347,13 +347,13 @@ export const RttTerminalView: React.FC<Props> = ({
   const metadataColumns = (showTimestamps ? 1 : 0) + (rttChannel === 'SERIAL' ? 0 : rttChannel === 'SWO' ? 1 : 2);
   const columns = metadataColumns ? `repeat(${metadataColumns}, max-content) ` : '';
   return (
-    <section className="min-w-0 w-full h-full flex-1 bg-oz-panel flex flex-col min-h-0 @container/dock">
+    <section className="min-w-0 w-full h-full flex-1 bg-oz-panel flex flex-col min-h-0 overflow-auto @container/dock">
       <div
         className={`${
           isCompact ? 'h-8 px-2.5' : 'h-9 px-3'
-        } bg-oz-surface border-b border-oz-border flex items-center justify-between gap-3 shrink-0`}
+        } bg-oz-surface border-b border-oz-border flex items-center justify-between gap-3 shrink-0 @max-[780px]/dock:h-auto @max-[780px]/dock:py-1`}
       >
-        <div className="flex items-center gap-2 overflow-x-auto">
+        <div className="flex items-center gap-x-2 gap-y-1 overflow-x-auto @max-[780px]/dock:flex-wrap">
           <div className="flex items-center gap-0.5 bg-oz-canvas p-0.5 rounded border border-oz-border shrink-0">
             {(['ALL', 'RTT0', 'RTT1', 'SWO', 'SERIAL'] as const).filter(ch=>showSwo || ch !== 'SWO').map((ch) => (
               <TextButton
@@ -559,7 +559,7 @@ export const RttTerminalView: React.FC<Props> = ({
           <TextButton type="button" onClick={() => setLine(rawTermios)}>Raw</TextButton>
         </fieldset>
       )}
-      <div className="flex-1 flex flex-col min-h-0 bg-oz-code-bg">
+      <div className="flex-1 flex flex-col min-h-16 bg-oz-code-bg">
         {terminal && writeError && rttChannel === 'SERIAL' && <div role="alert" className="text-oz-danger-text">{writeError}</div>}
         {terminal ? (
           <React.Suspense fallback={null}>

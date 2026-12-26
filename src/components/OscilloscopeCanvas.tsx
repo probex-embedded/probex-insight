@@ -1133,7 +1133,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
   };
 
   return (
-    <div className="flex flex-col flex-1 min-w-0 min-h-0 bg-oz-code-bg">
+    <div className="flex flex-col flex-auto shrink-0 min-w-0 bg-oz-code-bg">
       {/* Oscilloscope Control Header */}
       <div className="@container min-h-8 px-1.5 py-1 bg-oz-panel border-b border-oz-border flex flex-wrap items-center justify-between gap-1 shrink-0">
         <div className="flex grow basis-40 items-center gap-3 text-[11px] font-mono tabular-nums min-w-0 overflow-x-auto empty:hidden">
@@ -1147,7 +1147,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
                 />
                 <span className="text-oz-muted">{w.name}</span>
                 <span className="text-oz-text font-semibold">
-                  {typeof val === 'number' ? val.toFixed(2) : val}
+                  {Number.isFinite(val) ? val.toFixed(2) : '—'}
                   {w.unit ? ` ${w.unit}` : ''}
                 </span>
               </span>
@@ -1241,13 +1241,13 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       </div>
 
       {/* Canvas Stage */}
-      <div ref={containerRef} className="flex-1 min-h-[120px] relative">
+      <div ref={containerRef} className="flex-auto min-h-[120px] relative">
         <canvas
           ref={canvasRef}
           onMouseMove={handleMouseMove}
           onMouseLeave={() => setHoverIdx(null)}
           onClick={handleCanvasClick}
-          className="w-full h-full block cursor-crosshair"
+          className="absolute inset-0 w-full h-full block cursor-crosshair"
         />
       </div>
     </div>

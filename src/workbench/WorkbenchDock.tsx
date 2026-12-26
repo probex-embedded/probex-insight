@@ -127,6 +127,7 @@ export const WorkbenchDock: React.FC = React.memo(function WorkbenchDock() {
   const density = useUiStore((s) => s.density);
   const activeTheme = useMemo(() => getThemeById(themeId), [themeId]);
   const components = useMemo(() => buildDockviewComponentsMap(), []);
+  const host = useRef<HTMLDivElement>(null);
   const saveTimerRef = useRef<number | null>(null);
   const disposablesRef = useRef<Array<{ dispose: () => void }>>([]);
 
@@ -154,11 +155,25 @@ export const WorkbenchDock: React.FC = React.memo(function WorkbenchDock() {
       }, 300);
     };
 
-    disposablesRef.current.push(api.onDidLayoutChange(scheduleSave));
+    disposablesRef.current.push(
+      api.onDidLayoutChange(({ reasons }) => {
+        if (reasons.has('geometry') || reasons.has('structure')) dockController.updateDefaultLayout();
+        scheduleSave();
+      })
+    );
   }, []);
 
   useEffect(() => {
+    // Dockview commits its ResizeObserver measurement on the next frame.
+    let frame = 0;
+    const resize = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => dockController.updateDefaultLayout());
+    });
+    resize.observe(host.current!);
     return () => {
+      cancelAnimationFrame(frame);
+      resize.disconnect();
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       for (const d of disposablesRef.current) d.dispose();
       disposablesRef.current = [];
@@ -177,7 +192,7 @@ export const WorkbenchDock: React.FC = React.memo(function WorkbenchDock() {
           action: () => detachPanel(panel),
         },
         {
-          label: '新建独立 Memory 窗口',
+          label: t('nav.newMemory'),
           action: () => dockController.spawnMemoryWindow(),
         },
         'separator',
@@ -186,7 +201,7 @@ export const WorkbenchDock: React.FC = React.memo(function WorkbenchDock() {
         'closeOthers',
         'separator',
         {
-          label: '重置当前视角布局',
+          label: t('nav.resetLayout'),
           action: () => dockController.resetActivePerspective(),
         },
       ];
@@ -196,6 +211,7 @@ export const WorkbenchDock: React.FC = React.memo(function WorkbenchDock() {
 
   return (
     <div
+      ref={host}
       data-density={density}
       className="flex-1 min-h-0 min-w-0 relative overflow-hidden dockview-theme-probex"
     >

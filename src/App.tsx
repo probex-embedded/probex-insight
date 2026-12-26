@@ -125,8 +125,13 @@ export default function App() {
     [fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump, sess.xpiOverrides]
   );
 
-  const offline = !!sess.selectedProbeSerial && !sess.probexSession &&
-    !sess.discoveredProbes.some(d => d.serialNumber === sess.selectedProbeSerial);
+  const selectedProbe = sess.discoveredProbes.find(d => d.serialNumber === sess.selectedProbeSerial);
+  const offline = !!sess.selectedProbeSerial && !sess.probexSession && !selectedProbe;
+  // Keep the bound identity visible even if a scan temporarily omits the probe.
+  const probeId = sess.selectedProbeSerial.replace(/^tcp:\/\/([^#]+).*$/, '$1');
+  const probeTitle = selectedProbe
+    ? `${selectedProbe.productName} · ${selectedProbe.networkAddress ?? selectedProbe.serialNumber}`
+    : sess.selectedProbeSerial || t('toolbar.selectProbe');
   const caps = deviceCapabilities(sess.selectedChipId, sess.probexSession, sess.activeCoreIndex);
   const wch = targetProfile(sess.selectedChipId).wch;
   const canTransfer = (kind: string | undefined) => (!wch && !targetProfile(sess.selectedChipId).cortexEngine) ||
@@ -165,11 +170,12 @@ export default function App() {
   const commandPaletteActions = useMemo(
     () =>
       buildCommandPaletteActions({
+        tr,
         density: ui.density,
         selectedChipId: sess.selectedChipId,
         onTriggerLoadElf: () => openWorkspaceFiles('elf', fileInputRef.current),
       }),
-    [ui.density, sess.selectedChipId]
+    [tr, ui.density, sess.selectedChipId]
   );
 
   const handleDrop = (e: React.DragEvent) => {
@@ -242,16 +248,20 @@ export default function App() {
             </Button>
             <Select
               aria-label={t('toolbar.selectProbe')}
-              className="w-[180px]"
+              data-testid="probe-selector"
+              title={probeTitle}
+              className="w-[196px] shrink-0 disabled:opacity-100 disabled:text-oz-secondary"
               disabled={probeSelectionLocked}
               value={sess.selectedProbeSerial}
               onChange={(e) => void selectProbeSerial(e.target.value)}
             >
               <option value="">{t('toolbar.selectProbe')}</option>
-              {offline && <option value={sess.selectedProbeSerial}>{tr('离线')} · {sess.selectedProbeSerial}</option>}
+              {sess.selectedProbeSerial && !selectedProbe && (
+                <option value={sess.selectedProbeSerial}>{offline ? tr('离线') + ' · ' : ''}{probeId}</option>
+              )}
               {sess.discoveredProbes.map((d) => (
                 <option key={d.id} value={d.serialNumber}>
-                  {d.productName} · {d.networkAddress ?? d.serialNumber}
+                  {d === selectedProbe ? probeId : `${d.networkAddress ?? d.serialNumber} · ${d.productName}`}
                 </option>
               ))}
             </Select>

@@ -17,8 +17,12 @@ import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '..
 import { useI18nStore } from '../src/i18n';
 import { telemetryBus } from '../src/services/telemetryBus';
 
-const sleep = () => new Promise(resolve => setTimeout(resolve, 60));
+const sleep = () => new Promise(resolve => setTimeout(resolve, 30));
 const output = document.querySelector('output');
+const visible = el => {
+  const {x,y,width,height} = el.getBoundingClientRect();
+  return el.contains(document.elementFromPoint(x+width/2,y+height/2));
+};
 const target = () => document.querySelector('[data-testid="attach-target"], [data-testid="release-target"]');
 const transport = { name: 'RISC-V JTAG', kind: 1, supportedFrequenciesHz: [4000000], available: true };
 const idle = { transports: [transport], activeTransport: null };
@@ -29,16 +33,20 @@ const session = (status, probexSession) => useSessionStore.setState(s => ({
 window.mockAttach = () => session('connecting', null);
 window.mockRelease = () => session('connected', idle);
 telemetryBus.probexClient = { isConnected: () => true };
+const address = '192.168.11.30:7799';
+const ethernet = { id: 'lan', productName: 'ProbeX Ethernet', networkAddress: address + ' · eth0', serialNumber: 'tcp://' + address + '#eth0' };
+const usb = { id: 'usb', productName: 'ProbeX OB', serialNumber: 'PXOB-8B645F04' };
+const probes = [usb, ethernet];
 useSessionStore.setState({
-  selectedChipId: 'hpm5100evk', selectedProbeSerial: 'PX-1',
-  discoveredProbes: [{ id: 'test', productName: 'ProbeX', serialNumber: 'PX-1' }],
+  probe: { ...useSessionStore.getState().probe, hostEnvironment: 'tauri' },
+  selectedChipId: 'hpm5100evk', selectedProbeSerial: usb.serialNumber, discoveredProbes: probes,
 });
 useFirmwareStore.setState(s => ({ elf: { ...s.elf, fileSize: 1024, fileName: 'fixture.elf' } }));
 
 function geometry() {
   const bar = document.querySelector('header').nextElementSibling;
   const controls = [...document.querySelectorAll('header button'), bar,
-    ...bar.querySelectorAll('button:not([data-testid="disconnect-probe"]), select, [data-testid="destination"]'),
+    ...bar.querySelectorAll('button:not([data-testid="disconnect-probe"]), select, [data-testid="destination"], [data-testid="debug-readout"], [data-testid="breakpoint-count"]'),
     ...document.querySelectorAll('footer button, footer span[title="fixture.elf"], footer > div:first-child > span')];
   return controls.filter(el => !el.closest('dialog')).map(el => {
     const { x, y, width, height } = el.getBoundingClientRect();
@@ -46,9 +54,29 @@ function geometry() {
   });
 }
 
-async function check(locale) {
+const field = id => document.querySelector('[data-testid="' + id + '"]');
+function checkProbe(device, label, locked) {
+  const el = field('probe-selector');
+  const ctx = document.createElement('canvas').getContext('2d');
+  const style = getComputedStyle(el);
+  ctx.font = style.fontSize + ' ' + style.fontFamily;
+  // Allow room for horizontal padding and the native select arrow.
+  if (!visible(el) || style.opacity !== '1' || el.disabled !== locked || el.value !== device.serialNumber ||
+      el.selectedOptions[0]?.text !== label || ctx.measureText(label).width > el.clientWidth - 40)
+    throw Error('Probe identity unavailable: ' + label);
+}
+function checkText(el, text) {
+  if (!el || !visible(el) || el.textContent !== text ||
+      el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)
+    throw Error('Missing or clipped "' + text + '" at ' + innerWidth + 'px: ' + el?.outerHTML);
+}
+
+async function check(locale, density) {
   useI18nStore.getState().setLocale(locale);
+  useUiStore.setState({density});
   session('disconnected', null);
+  useSessionStore.setState({selectedProbeSerial: usb.serialNumber});
+  useDebugStore.setState({status: 'running', breakpoints: []});
   await sleep();
   await document.fonts.ready;
   const before = geometry();
@@ -57,8 +85,19 @@ async function check(locale) {
     const after = geometry();
     const moved = before.findIndex((r, i) => r !== after[i]);
     if (moved !== -1 || before.length !== after.length)
-      throw Error(locale + ' ' + label + ' control ' + moved + ' moved from ' + before[moved] + ' to ' + after[moved]);
+      throw Error(locale + ' ' + density + ' ' + label + ' control ' + moved + ' moved from ' + before[moved] + ' to ' + after[moved]);
+    const bar = document.querySelector('header').nextElementSibling;
+    if (bar.scrollWidth > bar.clientWidth) throw Error('Toolbar overflow: ' + label);
   };
+  checkProbe(usb, usb.serialNumber, false);
+  checkText(field('toolbar-pc'), '—');
+  useSessionStore.setState({selectedProbeSerial: ethernet.serialNumber});
+  await stable('select LAN probe');
+  checkProbe(ethernet, address, false);
+  if (!field('probe-selector').title.includes(ethernet.networkAddress)) throw Error('Missing LAN interface');
+  const selected = density === 'compact' ? ethernet : usb;
+  const identity = selected === ethernet ? address : usb.serialNumber;
+  useSessionStore.setState({selectedProbeSerial: selected.serialNumber});
   const views = document.querySelectorAll('header nav button');
   for (const view of [...views].reverse()) {
     view.click();
@@ -89,6 +128,11 @@ async function check(locale) {
   session('connected', attached);
   await stable('attached');
   if (target().dataset.testid !== 'release-target') throw Error('Expected Release');
+  checkProbe(selected, identity, true);
+  useSessionStore.setState({discoveredProbes: probes.filter(device => device !== selected)});
+  await stable('scan missed connected device');
+  checkProbe(selected, identity, true);
+  useSessionStore.setState({discoveredProbes: probes});
   const dock = document.querySelector('main');
   const beforeError = dock.getBoundingClientRect();
   useUiStore.getState().setErrorBanner('INVALID_ARGUMENT');
@@ -101,22 +145,105 @@ async function check(locale) {
   error.querySelector('button').click();
   await stable('dismiss error');
   if (document.body.contains(error)) throw Error('Error did not close');
+  await stable('running');
+  const zh = locale === 'zh-CN';
+  checkText(field('debug-readout').firstElementChild.lastElementChild, zh ? 'Running · 上次快照' : 'Running · Last snapshot');
+  checkText(field('toolbar-pc'), '—');
+  checkText(field('breakpoint-count'), 'BP 0');
+  useDebugStore.setState(s => ({
+    status: 'halted', snapshot: {...s.snapshot, pc: 0x80009adc},
+    breakpoints: Array.from({length: 13}, (_, i) => ({enabled: i < 12})),
+  }));
+  for (const [reason, english] of [['请求暂停','Halt requested'], ['复位停机','Halted after reset'], ['断点命中','Breakpoint hit']]) {
+    useDebugStore.setState({stopLabel: reason});
+    await stable(reason);
+    checkText(field('stop-reason'), zh ? reason : english);
+    checkText(field('toolbar-pc'), '0x80009adc');
+    checkText(field('breakpoint-count'), 'BP 12');
+  }
+  const long = 'Breakpoint at main (0x80005aec) in ' + 'long_file_name_'.repeat(8) + '.c';
+  useDebugStore.setState({stopLabel: long});
+  await stable('long halt reason');
+  const reason = field('stop-reason'), box = reason.getBoundingClientRect();
+  if (!visible(reason) || reason.title !== long || box.height > 32 ||
+      box.right > field('toolbar-pc').previousElementSibling.getBoundingClientRect().left)
+    throw Error('Long reason overlaps PC or loses detail');
   telemetryBus.controlPending = 1;
   await stable('pending');
+  checkText(field('toolbar-pc'), '—');
   telemetryBus.controlPending = 0;
-  useDebugStore.setState({ status: 'running' });
-  await stable('running');
-  useDebugStore.setState({ status: 'halted', stopLabel: 'Breakpoint at main (0x80005aec) in hello_world.c' });
-  await stable('halted');
+  useDebugStore.setState({status: 'running'});
+  await stable('resumed');
+  checkText(field('toolbar-pc'), '—');
   target().click();
   await stable('released');
+  checkProbe(selected, identity, false);
+  checkText(field('toolbar-pc'), '—');
   if (!document.querySelector('[data-testid="disconnect-probe"]:enabled')) throw Error('Release did not complete');
+}
+async function checkNavigation(locale) {
+  const header = document.querySelector('header');
+  const nav = header.querySelector('nav');
+  for (const width of [1080, 920]) {
+    header.style.width = width+'px';
+    if (nav.scrollWidth > nav.clientWidth || header.scrollWidth > header.clientWidth ||
+        ![...nav.querySelectorAll('button')].every(visible)) throw Error('Inaccessible perspectives at '+width);
+  }
+  header.style.width = '1080px';
+  const panels = header.querySelector('[aria-haspopup=menu]');
+  flushSync(() => panels.click());
+  const menu = header.querySelector('[role=menu]');
+  menu.style.maxHeight = '420px';
+  if (menu.scrollHeight <= menu.clientHeight) throw Error('Expected a scrolling menu');
+  for (const row of menu.querySelectorAll('[role=menuitem]')) {
+    const popout = row.nextElementSibling;
+    popout.scrollIntoView({block:'nearest', behavior:'instant'});
+    if (!visible(popout) || menu.getBoundingClientRect().right - popout.getBoundingClientRect().right < 20)
+      throw Error('Popout in scrollbar area '+row.textContent);
+  }
+  flushSync(() => panels.click());
+  header.style.width = '';
+
+  header.querySelector('button[title*="Ctrl+K"]').click();
+  await sleep();
+  const dialog = document.querySelector('[role=dialog]');
+  const input = dialog.querySelector('input');
+  const zh = locale === 'zh-CN';
+  const checkLanguage = () => {
+    if (/[\u4e00-\u9fff]/.test(dialog.textContent + input.placeholder + dialog.ariaLabel) !== zh)
+      throw Error('Wrong command language for '+locale);
+  };
+  const search = value => flushSync(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+    input.dispatchEvent(new Event('input', {bubbles:true}));
+  });
+  checkLanguage();
+  search('0x80003100');
+  checkLanguage();
+  if (![...dialog.querySelectorAll('[data-idx]')].some(el => el.textContent.endsWith('MEM')))
+    throw Error('No address jump');
+  search('scope-trace');
+  checkLanguage();
+  const key = (key, options) => flushSync(() => input.dispatchEvent(
+    new KeyboardEvent('keydown', {key, bubbles:true, cancelable:true, ...options})));
+  for (const options of [{isComposing:true},{keyCode:229}]) {
+    for (const k of ['ArrowDown','Escape','Enter']) {
+      if (!key(k, options) || !dialog.isConnected) throw Error('Command handled an IME key '+k);
+    }
+  }
+  key('Enter');
+  if (dialog.isConnected || nav.querySelector('[aria-pressed=true]').textContent !== 'Scope & Trace')
+    throw Error('Normal Enter did not execute the command');
+  flushSync(() => nav.querySelector('button').click());
 }
 async function run() {
   if (!mockToolbar) throw Error('Missing toolbar test mocks');
   const root = createRoot(document.querySelector('#root'));
   flushSync(() => root.render(createElement(App)));
-  for (const locale of ['en-US', 'zh-CN']) await check(locale);
+  for (const locale of ['en-US', 'zh-CN']) {
+    for (const density of ['compact', 'standard']) await check(locale, density);
+    await checkNavigation(locale);
+  }
 }
 run().then(() => { output.textContent = 'PASS'; }, err => { output.textContent = String(err); });
 </script>

@@ -13,6 +13,8 @@ import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { useI18nStore } from '../src/i18n';
 import { RightInspector } from '../src/components/RightInspector';
+import { WatchLocalsView } from '../src/components/WatchLocalsView';
+import { getThemeById } from '../src/theme/themes';
 import '../src/workbench/panelRegistry';
 import { WatchLocalsPanel } from '../src/panels/WatchLocalsPanel';
 
@@ -22,9 +24,22 @@ const button = text => [...panel.querySelectorAll('button')].find(e => e.textCon
 const registers = Array.from({ length: 42 }, (_, i) => ({
   name: 'r' + i, group: i < 32 ? 'core' : 'fp', value: i, prevValue: 0, changed: i === 1,
 }));
-function Inspector({ density, contextLabel }) {
+const peripherals = Array.from({ length: 8 }, (_, i) => ({
+  name: 'UART' + i, baseAddress: 0xf0000000 + 4096 * i, description: '', registers: [],
+}));
+function Inspector({ density, contextLabel, ...props }) {
   const [tab, onTabChange] = useState('registers');
-  return h(RightInspector, { registers, peripherals: [], density, tab, onTabChange, contextLabel, fillContainer: true });
+  return h(RightInspector, { registers, peripherals, density, tab, onTabChange, contextLabel, fillContainer: true, ...props });
+}
+
+function visible(element) {
+  const {x, y, width, height} = element.getBoundingClientRect();
+  if (!element.contains(document.elementFromPoint(x + width / 2, y + height / 2)))
+    throw Error('Cannot reach ' + element.textContent + ' in a short inspector');
+}
+function reachable(element) {
+  element.scrollIntoView({block: 'center', behavior: 'instant'});
+  visible(element);
 }
 
 function stable(label, change, ...stationary) {
@@ -67,6 +82,64 @@ async function run() {
           diff.getBoundingClientRect().right > panel.getBoundingClientRect().right) throw Error('Snapshot controls overlap');
       click(diff, diff, ...controls);
     }
+    // A bottom tab has far less height and more width than the sidebar.
+    panel.style.width = '1366px';
+    panel.style.height = '132px';
+    flushSync(() => root.render(h(Inspector, {density:'compact', key:'short'})));
+    const rowCount = () => new Set([...panel.querySelectorAll('[data-register]')].slice(0, 8)
+      .map(el => el.getBoundingClientRect().top)).size;
+    if (rowCount() > 2) throw Error('Wide inspector left most of each row unused');
+    const toggle = panel.querySelector('button[title]');
+    flushSync(() => toggle.click());
+    if (rowCount() !== 8) throw Error('Single-column choice lost');
+    flushSync(() => toggle.click());
+    if (rowCount() !== 4) throw Error('Two-column choice lost');
+    reachable(panel.querySelector('[data-register="r41"]'));
+    flushSync(() => button('Peripherals').click());
+    reachable(button('UART7'));
+    // Real halt data adds both a status message and decoded CSR fields.
+    // These rows must not push the first value or peripheral below the fold.
+    const csr = ['mstatus', 'misa'].map(name => ({
+      name, group:'special', value:0, bitFields: Array.from({length:6}, (_,i) => ({name:'flag'+i, value:i})),
+    }));
+    for (const density of ['compact','standard']) {
+      panel.style.width = '1280px';
+      panel.style.height = '108px';
+      flushSync(() => root.render(h(Inspector, {
+        key:'snapshot-'+density, density, registers:[...csr,...registers], svdDeviceName:'HPM5151',
+        contextLabel:'Running · Last halt snapshot (read only)', onImportSvdFile:()=>{}, onResetSvd:()=>{},
+      })));
+      visible(panel.querySelector('[data-register="mstatus"]'));
+      visible(button('Core'));
+      click(button('Peripherals'), button('Registers'), button('Peripherals'));
+      visible(button('UART0'));
+      visible(panel.querySelector('input[type=text]'));
+    }
+
+    // Keep count transitions out of the layout decision at the wrap boundary.
+    panel.style.width = '890px';
+    panel.style.height = '180px';
+    const watches = Array.from({length:10}, (_,i) => ({
+      name:'value'+i, address:0x204d14+4*i, id:'v'+i, value:i, type:'u32',
+    }));
+    let removed;
+    const renderWatch = n => root.render(h(WatchLocalsView, {
+      density:'compact', activeTheme:getThemeById('obsidian'), symbols:[], samples:[],
+      watchVariables:watches.slice(0,n), localCount:n, onRemoveWatch:id=>{removed=id;},
+    }));
+    flushSync(() => renderWatch(9));
+    const table = panel.querySelector('[data-watch-table]');
+    const remove = table.querySelector('tbody tr td:last-child button');
+    stable('Watch count', () => renderWatch(10), button('Watch'), button('Locals'),
+      ...panel.querySelectorAll('select:not(table select)'), remove);
+    const scroll = table.parentElement;
+    if (scroll.scrollHeight <= scroll.clientHeight ||
+        scroll.getBoundingClientRect().right - remove.getBoundingClientRect().right < 20 ||
+        remove.clientWidth < 22) throw Error('Watch removal overlaps the scrollbar');
+    visible(remove);
+    flushSync(() => remove.click());
+    if (removed !== 'v0') throw Error('Wrong watch removed');
+    panel.style.height = '480px';
     flushSync(() => root.render(h(WatchLocalsPanel)));
     for (const width of [410, 680, 940]) {
       panel.style.width = width + 'px';

@@ -37,6 +37,8 @@ interface LiveGraphViewProps {
   onClearSamples: () => void;
 }
 
+const statText = (value: number) => Number.isFinite(value) ? value.toFixed(2) : '—';
+
 export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   activeTheme,
   watchVariables,
@@ -128,7 +130,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-oz-canvas">
+    <div className="flex-1 flex flex-col min-h-24 overflow-auto bg-oz-canvas">
       {/* SignalWave Hardware Trigger & Stimulus Bar */}
       <div className="px-4 py-2 bg-oz-panel border-b border-oz-border flex flex-wrap items-center justify-between gap-3 shrink-0">
         {/* Left: SignalWave Trigger Controls */}
@@ -289,7 +291,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
       </div>
 
       {/* Main Expanded SignalWave Oscilloscope */}
-      <div className="flex-1 flex flex-col min-h-0">
+      <div className="flex-auto shrink-0 flex flex-col">
         <OscilloscopeCanvas
           samples={samples}
           ringBuffer={ringBuffer}
@@ -329,9 +331,9 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                 <span className="text-oz-accent-text font-semibold">
                   {Number.isFinite(curVal) ? curVal.toFixed(3) : '—'} {w.unit ?? ''}
                 </span>
-                <span className="text-oz-secondary">Min {st.min.toFixed(2)}</span>
-                <span className="text-oz-secondary">Max {st.max.toFixed(2)}</span>
-                <span className="text-oz-muted">Avg {st.avg.toFixed(2)}</span>
+                <span className="text-oz-secondary">Min {statText(st.min)}</span>
+                <span className="text-oz-secondary">Max {statText(st.max)}</span>
+                <span className="text-oz-muted">Avg {statText(st.avg)}</span>
                 {typeof yA === 'number' && <span className="text-oz-secondary">A {yA.toFixed(3)}</span>}
                 {typeof yB === 'number' && <span className="text-oz-secondary">B {yB.toFixed(3)}</span>}
                 {dy !== null && (
@@ -345,9 +347,9 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
           );
         })()
       ) : (
-        <div className="bg-oz-panel border-t border-oz-border px-4 py-2 shrink-0 overflow-x-auto">
+        <div className="bg-oz-panel border-t border-oz-border px-4 scroll-safe-bottom shrink-0 max-h-56 overflow-auto">
           <table className="w-full text-[11px] font-mono tabular-nums whitespace-nowrap [&_tr>*+*]:pl-2">
-            <thead className="text-[10px] text-oz-faint border-b border-oz-border">
+            <thead className="sticky top-0 bg-oz-panel text-[10px] text-oz-faint border-b border-oz-border">
               <tr>
                 <th className="py-1 text-left font-medium w-8">{tr('图')}</th>
                 <th className="py-1 text-left font-medium">{tr('变量符号')}</th>
@@ -364,7 +366,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                 )}
               </tr>
             </thead>
-            <tbody className="divide-y divide-oz-divider">
+            <tbody className="divide-y divide-oz-divider [&_td]:py-0.5">
               {watchVariables.map((w, idx) => {
                 const st = channelStats[w.id]!;
                 const channelColor = getThemeChannelColor(activeTheme, colorIndices?.[w.id] ?? idx);
@@ -377,6 +379,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                     <td className="py-1">
                       <input
                         type="checkbox"
+                        aria-label={tr('开启/关闭实时波形绘图') + ' ' + w.name}
                         checked={w.plotEnabled}
                         onChange={() => onToggleWatchPlot(w.id)}
                         style={{ accentColor: channelColor }}
@@ -399,9 +402,9 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                     <td className="py-1 text-right text-oz-accent-text font-semibold min-w-[17ch]">
                       {Number.isFinite(samples.at(-1)?.values[w.id]??w.value)?(samples.at(-1)?.values[w.id]??w.value).toFixed(3):'—'} {w.unit ?? ''}
                     </td>
-                    <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{st.min.toFixed(2)}</td>
-                    <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{st.max.toFixed(2)}</td>
-                    <td className="py-1 text-right text-oz-muted min-w-[15ch]">{st.avg.toFixed(2)}</td>
+                    <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{statText(st.min)}</td>
+                    <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{statText(st.max)}</td>
+                    <td className="py-1 text-right text-oz-muted min-w-[15ch]">{statText(st.avg)}</td>
                     <td className="py-1 text-right text-oz-secondary">
                       {typeof yA === 'number' ? yA.toFixed(3) : '—'}
                     </td>

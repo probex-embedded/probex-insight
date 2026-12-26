@@ -271,6 +271,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
       // Suppress browser reload even during programming and on key repeat.
       const palette = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k';
       if (!palette && !['F5', 'F6', 'F10', 'F11'].includes(e.key)) return;
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       if (useSessionStore.getState().isFlashing || e.repeat) return;
       if (palette) {

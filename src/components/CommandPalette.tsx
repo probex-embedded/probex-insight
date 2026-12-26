@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { ElfSymbol, PeripheralDef, SourceFile } from '../types/debugger';
 import { demangleCppSymbol } from '../engine/demangler';
+import { useWorkspaceText } from '../i18n';
 
 export interface CommandPaletteAction {
   id: string;
@@ -55,6 +56,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onJumpToMemory,
   onOpenSourceFile,
 }) => {
+  const tr = useWorkspaceText();
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -82,16 +84,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       out.push({
         id: `addr-code-${hexLabel}`,
         kind: 'address',
-        label: `跳转反汇编 / 代码至 ${hexLabel}`,
-        subtitle: '定位到目标程序地址',
+        label: `${tr('跳转反汇编 / 代码至')} ${hexLabel}`,
+        subtitle: tr('定位到目标程序地址'),
         badge: 'CODE',
         run: () => onJumpToCode(addr),
       });
       out.push({
         id: `addr-mem-${hexLabel}`,
         kind: 'address',
-        label: `在内存十六进制窗口查看 ${hexLabel}`,
-        subtitle: '打开 Memory Viewer 并跳转',
+        label: `${tr('在内存十六进制窗口查看')} ${hexLabel}`,
+        subtitle: tr('打开 Memory Viewer 并跳转'),
         badge: 'MEM',
         run: () => onJumpToMemory(addr),
       });
@@ -174,7 +176,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             id: `periph-${p.name}`,
             kind: 'peripheral',
             label: `${p.name} (${baseHex})`,
-            subtitle: `${p.description} · 在内存窗口查看 MMIO`,
+            subtitle: `${p.description} · ${tr('在内存窗口查看 MMIO')}`,
             badge: 'MMIO',
             run: () => onJumpToMemory(p.baseAddress >>> 0),
           });
@@ -186,6 +188,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     return out.slice(0, 50);
   }, [
+    tr,
     open,
     query,
     actions,
@@ -215,6 +218,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    // WebKit can clear isComposing before the key confirming an IME candidate.
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       onClose();
@@ -262,7 +267,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="全局命令与符号搜索面板"
+        aria-label={tr('全局命令与符号搜索面板')}
         onKeyDown={handleKeyDown}
         className="w-full max-w-[620px] bg-oz-panel border border-oz-border-strong rounded-md shadow-2xl overflow-hidden flex flex-col"
       >
@@ -274,8 +279,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="输入命令、ELF 符号、源文件名、外设或十六进制地址 (如 0x08000100)..."
-            className="flex-1 bg-transparent text-xs font-mono text-oz-text placeholder:text-oz-faint focus:outline-none"
+            placeholder={tr('输入命令、ELF 符号、源文件名、外设或十六进制地址 (如 0x08000100)...')}
+            className="min-w-0 flex-1 bg-transparent text-xs font-mono text-oz-text placeholder:text-oz-faint focus:outline-none"
           />
           <kbd className="px-1.5 py-0.5 text-[10px] font-mono text-oz-faint bg-oz-canvas border border-oz-border rounded-xs">
             ESC
@@ -286,7 +291,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         <div ref={listRef} className="max-h-[400px] overflow-y-auto divide-y divide-oz-divider">
           {items.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs font-mono text-oz-faint">
-              未找到与 “{query}” 匹配的命令、符号或地址。
+              {tr('未找到匹配项')} “{query}”
             </div>
           ) : (
             items.map((item, idx) => {
@@ -326,7 +331,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     <span className="text-[10px] font-mono text-oz-faint w-11 text-right">
                       {item.badge}
                     </span>
-                    {isSelected && <CornerDownLeft className="w-3 h-3 text-oz-accent-text" />}
+                    <CornerDownLeft className={`w-3 h-3 text-oz-accent-text ${isSelected ? '' : 'invisible'}`} />
                   </div>
                 </button>
               );
@@ -336,8 +341,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
         {/* Footer Hint */}
         <div className="px-3.5 py-1.5 bg-oz-surface border-t border-oz-border flex items-center justify-between text-[10px] font-mono text-oz-faint">
-          <span>↑↓ 选择 · Enter 执行 · 支持 0x 地址直达</span>
-          <span className="tabular-nums">{items.length} 条结果</span>
+          <span>{tr('↑↓ 选择 · Enter 执行 · 支持 0x 地址直达')}</span>
+          <span className="tabular-nums">{tr('结果')} · {items.length}</span>
         </div>
       </div>
     </div>

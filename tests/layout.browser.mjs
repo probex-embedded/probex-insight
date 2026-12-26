@@ -6,3 +6,6 @@ for (const panel of ['inspector', 'editor', 'capture', 'connection']) {
   test(`Chinese and English ${panel} controls stay in place`, t =>
     checkInChromium(t, panel + 'Layout.html'));
 }
+
+test('Workbench defaults fit the dock and preserve edited layouts across resizes and reloads', t =>
+  checkInChromium(t, 'workbenchLayout.html', { width: 1920 }));

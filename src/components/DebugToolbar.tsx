@@ -165,6 +165,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
 
   const isCompact = density === 'compact';
   const stepping = locale === 'zh-CN' ? '单步执行中 · F6 暂停' : 'Stepping · F6 to halt';
+  const stopReason = reason ? workspaceNotice(locale, reason) : tr('目标已暂停');
 
   return (
     <div
@@ -173,13 +174,10 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
       } bg-oz-surface border-b border-oz-border flex flex-wrap items-center justify-between shrink-0 relative z-30`}
     >
       {/* Left: Target Firmware & Probe Link */}
-      <div className="flex flex-wrap items-center gap-2 min-w-0">
-        <div className="flex flex-wrap items-center gap-1.5">{targetControls}</div>
-
-      </div>
+      <div className="flex w-full flex-wrap items-center gap-1.5 min-w-0">{targetControls}</div>
 
       {/* Center: Prominent Matte Debug Transport Controls */}
-      <div className="inline-flex items-center gap-1 p-[3px] rounded-lg bg-oz-canvas border border-oz-border-strong shrink-0">
+      <div className="inline-flex items-center gap-1 p-[3px] rounded-lg bg-oz-canvas border border-oz-border-strong shrink-0 max-xl:[&_button]:px-1.5">
         {!needsHalt ? (
           <Button
             size="xs"
@@ -272,9 +270,10 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
       </div>
 
       {/* Right: State Readout + Workspace/Snapshot Menu + Density + Theme Picker */}
-      <div className="flex items-center gap-2.5 shrink-0">
-        {/* Keep state changes from moving the transport buttons or wrapping the toolbar. */}
-        <div className="hidden xl:grid w-60 2xl:w-88 grid-cols-[minmax(0,1fr)_auto_10ch_6ch] items-center gap-1 2xl:gap-2 text-xs font-mono tabular-nums text-oz-muted whitespace-nowrap">
+      <div className="flex flex-1 basis-[32rem] min-w-0 items-center justify-end gap-2.5">
+        {/* The reason can use two lines within the transport row. PC and BP
+            keep their own columns even when no PC is safe to display. */}
+        <div data-testid="debug-readout" className="grid flex-1 min-w-0 max-w-[68ch] h-[34px] grid-cols-[minmax(0,1fr)_2ch_10ch_7ch] items-center gap-1.5 text-[11px] xl:text-xs font-mono tabular-nums text-oz-muted whitespace-nowrap">
           {flashing ? (
             <span className="max-w-48 truncate" title={progress?.message}>{progress ? progress.percent + '% · ' + progress.message : tr("下载准备中")}</span>
           ) : offlineDumpActive ? <span>{tr("离线快照")}</span> : !connected ? (
@@ -282,7 +281,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
           ) : waiting ? (
             <span className="truncate text-oz-warning-text" title={stepping}>{stepping}</span>
           ) : status === 'running' ? (
-            <span className="inline-flex items-center gap-1 text-oz-success-text font-medium">
+            <span className="inline-flex min-w-0 items-center gap-1 text-oz-success-text font-medium">
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate" title={tr("Running · 上次快照")}>{tr("Running · 上次快照")}</span>
             </span>
@@ -299,17 +298,17 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
               Fault
             </TextButton>
           ) : (
-            <span className="inline-flex items-center gap-1 text-oz-warning-text font-medium">
+            <span className="inline-flex min-w-0 items-center gap-1 text-oz-warning-text font-medium">
               <CircleStop className="w-3.5 h-3.5 shrink-0" />
-              <span data-testid="stop-reason" className="max-w-56 truncate" title={reason ? workspaceNotice(locale, reason) : undefined}>{reason ? workspaceNotice(locale, reason) : 'Halted'}</span>
+              <span data-testid="stop-reason" className="line-clamp-2 whitespace-normal leading-4 [overflow-wrap:anywhere]" title={stopReason}>{stopReason}</span>
             </span>
           )}
-          <span aria-hidden="true">·</span>
+          <span>PC</span>
           <ToolbarPc hidden={!offlineDumpActive && (!connected || needsHalt || pending)} />
-          <span>BP {breakpointCount}</span>
+          <span className="text-right" data-testid="breakpoint-count">BP {breakpointCount}</span>
         </div>
 
-        <div className="pl-2 border-l border-oz-border flex items-center gap-1.5">
+        <div className="pl-2 border-l border-oz-border flex items-center gap-1.5 shrink-0">
           {/* Hidden file pickers for Workspace Profile & Crash Dump */}
           <Input size="xs"
             ref={profileInputRef}
@@ -338,6 +337,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
           <div ref={workspaceMenuRef} className="relative">
             <Button
               variant={offlineDumpActive ? 'warning' : 'secondary'}
+              aria-label={offlineDumpActive ? t('toolbar.replayActive') : t('toolbar.workspaceMenu')}
               aria-haspopup="menu"
               aria-expanded={workspaceMenuOpen}
               onClick={() => {
@@ -346,8 +346,8 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
               title={tr("工程配置与离线故障快照 (.probex-proj / .probex-dump)")}
             >
               <FolderCog className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden md:inline">
-                {offlineDumpActive ? t('toolbar.replayActive') : t('toolbar.workspaceMenu')}
+              <span className="hidden xl:inline">
+                <StableLabel labels={[t('toolbar.workspaceMenu'), t('toolbar.replayActive')]} index={offlineDumpActive ? 1 : 0} />
               </span>
               <ChevronDown className="w-3 h-3 text-oz-muted" />
             </Button>
@@ -449,7 +449,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
             ) : (
               <Rows3 className="w-3.5 h-3.5 shrink-0" />
             )}
-            <span className="hidden sm:inline">
+            <span className="hidden min-[1440px]:inline">
               <StableLabel labels={[t('toolbar.densityCompact'), t('toolbar.densityStandard')]} index={isCompact ? 0 : 1} />
             </span>
           </Button>
@@ -466,7 +466,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
             title={locale === 'zh-CN' ? '切换内置护眼主题或自定义配色' : 'Switch curated themes or customize palette'}
           >
             <Palette className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
-            <span className="inline-flex items-center gap-0.5 shrink-0">
+            <span className="hidden xl:inline-flex items-center gap-0.5 shrink-0">
               {activeTheme.swatches.map((hex, i) => (
                 <span
                   key={i}
@@ -475,7 +475,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
                 />
               ))}
             </span>
-            <span className="hidden sm:inline-block w-[6em] truncate" title={locale === 'zh-CN' ? activeTheme.name : activeTheme.nameEn}>
+            <span className="hidden min-[1440px]:inline-block w-[6em] truncate" title={locale === 'zh-CN' ? activeTheme.name : activeTheme.nameEn}>
               {locale === 'zh-CN' ? activeTheme.shortName : activeTheme.shortNameEn}
             </span>
             <ChevronDown className="w-3 h-3 text-oz-muted" />

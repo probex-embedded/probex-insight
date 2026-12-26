@@ -96,7 +96,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     <header
       className={`${
         isCompact ? 'h-10 px-4' : 'h-12 px-5'
-      } bg-oz-panel border-b border-oz-border flex items-center justify-between gap-6 shrink-0 relative z-40`}
+      } bg-oz-panel border-b border-oz-border flex items-center justify-between gap-3 xl:gap-6 shrink-0 relative z-40`}
     >
       {/* Zone 1: Brand Icon + Wordmark + Runtime Edition */}
       <div className="inline-flex items-center gap-2 shrink-0">
@@ -159,32 +159,34 @@ export const TopBar: React.FC<TopBarProps> = ({
       )}
 
       {/* Zone 2: Prominent Segmented Perspective Switcher */}
-      <nav className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-oz-canvas border border-oz-border-strong overflow-x-auto">
-        {PERSPECTIVES.map((persp) => {
-          const isActive = activePerspective === persp.id;
-          const isFaultAlert = persp.id === 'post-mortem' && hasActiveFault;
-          const Icon = PERSPECTIVE_ICONS[persp.id];
-          return (
-            <TextButton
-              key={persp.id}
-              type="button"
-              title={persp.description}
-              aria-pressed={isActive}
-              onClick={() => dockController.switchPerspective(persp.id as PerspectiveId)}
-              className={`h-6 px-2.5 rounded-md border inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                isFaultAlert
-                  ? 'bg-oz-danger-soft border-oz-danger-border text-oz-danger-text'
-                  : isActive
-                  ? 'bg-oz-accent-soft border-oz-accent-border text-oz-accent-text shadow-xs'
-                  : 'border-transparent text-oz-secondary hover:text-oz-text hover:bg-oz-surface'
-              }`}
-            >
-              <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive || isFaultAlert ? 'opacity-100' : 'opacity-75'}`} />
-              <span>{persp.label}</span>
-              {isFaultAlert && <span className="sr-only">[!]</span>}
-            </TextButton>
-          );
-        })}
+      <nav className="@container/views flex-1 min-w-0 flex justify-center">
+        <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-oz-canvas border border-oz-border-strong">
+          {PERSPECTIVES.map((persp) => {
+            const isActive = activePerspective === persp.id;
+            const isFaultAlert = persp.id === 'post-mortem' && hasActiveFault;
+            const Icon = PERSPECTIVE_ICONS[persp.id];
+            return (
+              <TextButton
+                key={persp.id}
+                type="button"
+                title={persp.label + ' · ' + tr(persp.description)}
+                aria-pressed={isActive}
+                onClick={() => dockController.switchPerspective(persp.id)}
+                className={`h-6 px-1 @min-[500px]/views:px-2.5 rounded-md border inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isFaultAlert
+                    ? 'bg-oz-danger-soft border-oz-danger-border text-oz-danger-text'
+                    : isActive
+                    ? 'bg-oz-accent-soft border-oz-accent-border text-oz-accent-text shadow-xs'
+                    : 'border-transparent text-oz-secondary hover:text-oz-text hover:bg-oz-surface'
+                }`}
+              >
+                <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive || isFaultAlert ? 'opacity-100' : 'opacity-75'}`} />
+                <span className="@max-[435px]/views:sr-only">{persp.label}</span>
+                {isFaultAlert && <span className="sr-only">[!]</span>}
+              </TextButton>
+            );
+          })}
+        </div>
       </nav>
 
       {/* Zone 3: Window/Panel Menu + Command Palette (Ctrl+K) */}
@@ -208,7 +210,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             <div
               role="menu"
               aria-label={t('nav.panels')}
-              className="absolute right-0 mt-1.5 w-72 max-h-[75vh] overflow-y-auto bg-oz-panel border border-oz-border-strong rounded-lg shadow-2xl py-1.5 z-50"
+              className="absolute right-0 mt-1.5 w-72 max-h-[calc(100dvh-4rem)] overflow-y-auto scroll-safe-end bg-oz-panel border border-oz-border-strong rounded-lg shadow-2xl py-1.5 z-50"
             >
               <div className="px-2.5 pb-1.5 mb-1 border-b border-oz-divider flex items-center gap-1.5">
                 <Button

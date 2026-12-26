@@ -143,7 +143,7 @@ export function WatchTable({
             {tr('类型')}
           </th>
           {showAccess && <th className="w-16 font-medium">{tr('读取')}</th>}
-          <th className="w-6" />
+          <th className="w-[30px]" />
         </tr>
       </thead>
       <tbody className="divide-y divide-oz-divider">
@@ -410,7 +410,7 @@ export function WatchTable({
                     type="button"
                     aria-label={tr('移除观察') + ' ' + w.name}
                     onClick={() => onRemoveWatch(w.id)}
-                    className="text-oz-faint hover:text-oz-danger-text cursor-pointer"
+                    className="size-6 inline-flex items-center justify-center text-oz-faint hover:text-oz-danger-text hover:bg-oz-elevated cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
                   </TextButton>

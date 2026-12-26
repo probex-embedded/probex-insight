@@ -426,7 +426,7 @@ export const SystemViewTimeline: React.FC<SystemViewTimelineProps> = ({
       </div>
 
       {/* High-DPI Timeline Canvas */}
-      <div ref={containerRef} className="flex-1 min-h-[180px] relative">
+      <div ref={containerRef} className="flex-1 min-h-28 relative">
         <canvas
           ref={canvasRef}
           onMouseMove={handleMouseMove}

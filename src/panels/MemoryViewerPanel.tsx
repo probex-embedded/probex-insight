@@ -396,7 +396,7 @@ export const MemoryViewerPanel: React.FC<MemoryViewerPanelProps> = ({
   };
 
   return (
-    <div className="h-full w-full flex flex-col min-h-0 bg-oz-canvas font-mono">
+    <div className="h-full w-full flex flex-col min-h-0 overflow-auto bg-oz-canvas font-mono">
       {/* Toolbar */}
       <div className="px-2.5 py-1.5 bg-oz-surface border-b border-oz-border flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto py-0.5 whitespace-nowrap [&>*]:shrink-0">
@@ -504,7 +504,7 @@ export const MemoryViewerPanel: React.FC<MemoryViewerPanelProps> = ({
         </div>
       )}
       {/* Keep header and rows on the same horizontal scroll axis. */}
-      <div className="flex-1 min-h-0 overflow-x-auto">
+      <div className="flex-1 min-h-24 overflow-x-auto">
         <div className="h-full min-w-[608px] flex flex-col whitespace-nowrap">
           {/* Column Header */}
           <div data-memory-header className="overflow-y-hidden [scrollbar-gutter:stable] px-3 py-1 bg-oz-surface-alt border-b border-oz-border grid grid-cols-[96px_1fr_144px] text-[10px] text-oz-faint shrink-0">

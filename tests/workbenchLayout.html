@@ -1,0 +1,221 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>Workbench layout</title>
+
+<div id="host" style="display:flex;width:1920px;height:937px"></div>
+<div hidden><output>Pending</output></div>
+<script type="module">
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '@fontsource/jetbrains-mono/600.css';
+import '../src/index.css';
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { useI18nStore } from '../src/i18n';
+import { useDebugStore, useSessionStore } from '../src/stores';
+import { WorkbenchDock } from '../src/workbench/WorkbenchDock';
+import { dockController as dock } from '../src/workbench/dockController';
+
+const host = document.querySelector('#host');
+const output = document.querySelector('output');
+const pause = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
+const assert = (value, label) => { if (!value) throw Error(label); };
+const panel = id => dock.api.getPanel(id);
+const group = id => panel(id).group;
+const find = (id, selector) => group(id).element.querySelector(selector);
+const visible = node => {
+  const rect = node.getBoundingClientRect();
+  return node.contains(document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2));
+};
+const resize = async (w,h) => {
+  // Drive Dockview's own viewport inside a fixed host. With --virtual-time-budget
+  // a host ResizeObserver may otherwise replay an older size during the next case.
+  await pause();
+  flushSync(() => {
+    dock.api.layout(w,h);
+    dock.updateDefaultLayout();
+  });
+  assert(dock.api.width === w && dock.api.height === h, 'unexpected dock size '+w+'x'+h);
+};
+const mount = async () => {
+  const root = createRoot(host);
+  flushSync(() => root.render(createElement(WorkbenchDock)));
+  await pause(80);
+  return root;
+};
+const open = async id => { flushSync(() => dock.switchPerspective(id)); await pause(60); };
+const activate = async id => { flushSync(() => panel(id).api.setActive()); await pause(); };
+
+try {
+  useSessionStore.setState({ selectedChipId: 'hpm5100evk' });
+  const snapshot = useDebugStore.getState().snapshot;
+  const watchVariables = Array.from({length: 5}, (_, i) => ({
+    id: 'v'+i, name: 'signal'+i, type: 'u32', address: 0x204d14+4*i, plotEnabled: true, value: NaN,
+  }));
+  const registers = Array.from({length:42}, (_,i) => ({name:'r'+i, group:'core', value:i}));
+  useDebugStore.setState({snapshot: {...snapshot, watchVariables, registers}});
+  let root = await mount();
+  await document.fonts.ready;
+  // Available dock height excludes the localized toolbar and status bar.
+  const sizes = [[1480,743],[1080,503],[1920,937],[1366,591],[1280,623]];
+  for (const locale of ['en-US','zh-CN']) {
+    useI18nStore.getState().setLocale(locale);
+    await open('scope-trace');
+    await pause(320);
+    const scope = panel('live-scope');
+    for (const [w,h] of sizes) {
+      const label = locale+' '+w;
+      await resize(w,h);
+      assert(scope === panel('live-scope'), 'scope recreated '+label);
+      assert(group('live-scope').api.width === w, 'scope not full width '+label);
+      assert(dock.api.groups.length === (w===1080?1:w===1920?3:2), 'wrong group count '+label);
+      const canvas = find('live-scope','canvas');
+      const table = find('live-scope','table');
+      assert(canvas && table, 'missing scope '+label);
+      assert(canvas.clientHeight >= 120 && canvas.getBoundingClientRect().bottom <= table.getBoundingClientRect().top, 'plot overlaps statistics '+label);
+      const boxes = [...table.querySelectorAll('input[type=checkbox]')];
+      assert(boxes.length === 5 && boxes.every(visible), 'inaccessible channel '+label);
+      assert(!table.textContent.includes('NaN'), 'invalid empty readout '+label);
+      await activate('rtt-terminal');
+      const bar = find('rtt-terminal','section').firstElementChild.firstElementChild;
+      assert(bar.scrollWidth <= bar.clientWidth+1, 'clipped RTT controls '+label);
+      await activate('live-scope');
+    }
+    // A user can dock the scope in a much smaller space than the main window.
+    await resize(510,355);
+    const table = find('live-scope','table');
+    assert(find('live-scope','canvas').getBoundingClientRect().bottom <= table.getBoundingClientRect().top, 'narrow scope overlay');
+    const last = table.querySelector('tbody tr:last-child input');
+    last.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
+    assert(visible(last), 'last channel unreachable in narrow scope '+locale);
+    const stats = table.parentElement;
+    assert(stats.scrollWidth > stats.clientWidth, 'missing horizontal scrollbar fixture');
+    assert(stats.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom >= 20,
+      'last checkbox in overlay scrollbar hit area '+locale);
+    await resize(1480,743);
+    await open('debug');
+    for (const [w,h] of sizes) {
+      await resize(w,h);
+      assert(group('code-disasm').api.width >= 890, 'code compressed '+w);
+      assert((group('inspector') === group('watch-locals')) === (w<1440), 'wrong inspector group '+w);
+      if (w>=1440) assert(group('inspector').api.width === 344, 'oversized Debug inspector '+w);
+    }
+    await activate('inspector');
+    const inspectorTab = prefix => [...group('inspector').element.querySelectorAll('aside button')]
+      .find(b => b.textContent.startsWith(prefix));
+    flushSync(() => inspectorTab('Peripherals').click());
+    assert(inspectorTab('Registers').textContent.includes('(42)'), 'lost register count on SVD tab');
+    flushSync(() => inspectorTab('Registers').click());
+    await open('post-mortem');
+    await activate('memory-hex');
+    for (const [w,h] of sizes) {
+      await resize(w,h);
+      assert(group('memory-hex') === group('code-disasm'), 'narrow diagnostics memory '+w);
+      if (w>=1200) assert(group('inspector').api.width === 344, 'oversized Diagnostics inspector '+w);
+      else assert(group('inspector') === group('memory-hex'), 'extra sidebar on small window');
+      const header = find('memory-hex','[data-memory-header]');
+      assert(header && header.clientWidth >= 608 && header.nextElementSibling.clientHeight > 40, 'missing memory rows '+w);
+    }
+    await open('hardware');
+    assert(dock.api.groups.length===1 && dock.api.panels.length===3, 'hardware tabs');
+  }
+
+  // Opening extra panels suspends automatic placement only until the last
+  // one closes. A perspective switch in the meantime must not discard them.
+  await resize(1366,591);
+  await open('scope-trace');
+  const originalHeight = group('live-scope').api.height;
+  const extraMemory = () => dock.api.panels.find(p => p.id.startsWith('memory-hex-'));
+  dock.spawnMemoryWindow(0x204d10);
+  await pause();
+  assert(group('live-scope').api.height < originalHeight, 'temporary split not exercised');
+  dock.openOrFocusPanel('watch-locals');
+  await open('hardware');
+  await open('scope-trace');
+  assert(extraMemory() && panel('watch-locals'), 'extra views lost across perspective switch');
+  panel('watch-locals').api.close();
+  await pause();
+  extraMemory().api.close();
+  await pause();
+  assert(group('live-scope').api.height === originalHeight, 'closing temporary panels changed the default split');
+  await resize(1080,503);
+  assert(dock.api.groups.length === 1, 'temporary panels disabled automatic sizing');
+  await resize(1366,591);
+  dock.spawnMemoryWindow();
+  await pause();
+  panel('live-scope').api.setSize({height:260});
+  await pause();
+  extraMemory().api.close();
+  await pause();
+  await resize(1080,503);
+  assert(dock.api.groups.length === 2, 'lost splitter edit while temporary panel was open');
+  dock.resetActivePerspective();
+
+  // Jumping to an address should never present a different pinned address.
+  await open('debug');
+  dock.spawnMemoryWindow(0x204d10);
+  const pinned = extraMemory();
+  panel('memory-hex').api.close();
+  await activate('code-disasm');
+  useDebugStore.setState({memoryFocusAddr:0x80003100});
+  dock.openOrFocusPanel('memory-hex');
+  await pause();
+  assert(panel('memory-hex') && dock.api.activePanel === panel('memory-hex'), 'jump focused a pinned view');
+  assert(find('memory-hex','input[placeholder="0x80003100"]'), 'wrong memory jump address');
+  assert(pinned === extraMemory() && pinned.params.initialBaseAddr === 0x204d10 &&
+    pinned.params.followGlobalFocus === false, 'jump changed the pinned address');
+
+  await resize(1480,743);
+  await open('scope-trace');
+  group('live-scope').api.maximize();
+  await resize(1920,937);
+  await open('hardware');
+  await open('scope-trace');
+  assert(group('live-scope').api.isMaximized(), 'lost maximized panel');
+  group('live-scope').api.exitMaximized();
+  await pause();
+  assert(dock.api.groups.length===3, 'maximize disabled automatic sizing');
+  await resize(1480,743);
+  panel('rtt-terminal').api.setSize({height:310});
+  await pause();
+  dock.saveActiveLayout();
+  const key='probex.dock.v1.scope-trace';
+  assert(!JSON.parse(localStorage.getItem(key)).responsive, 'edited splitter marked automatic');
+  await resize(1920,937);
+  assert(dock.api.groups.length===2 && group('rtt-terminal').api.height>350, 'splitter overwritten');
+  panel('inspector').api.moveTo({group:group('live-scope'), position:'center'});
+  panel('trace-timeline').api.close();
+  await open('hardware');
+  await open('scope-trace');
+  assert(!panel('trace-timeline') && group('inspector')===group('live-scope'), 'edits lost on switch');
+  dock.saveActiveLayout();
+  root.unmount();
+  root = await mount();
+  assert(!panel('trace-timeline') && group('inspector')===group('live-scope'), 'edits lost on reload');
+  dock.resetActivePerspective();
+  await resize(1080,503);
+  assert(panel('trace-timeline') && dock.api.groups.length===1, 'reset did not restore automatic sizing');
+  await resize(1480,743);
+  dock.saveActiveLayout();
+  const legacy = JSON.parse(localStorage.getItem(key));
+  assert(legacy.responsive, 'automatic resize treated as manual edit');
+  delete legacy.responsive;
+  localStorage.setItem(key+'.legacy', JSON.stringify(legacy));
+  localStorage.setItem('probex.dock.activePerspective.legacy', 'scope-trace');
+  dock.bindWorkspace('legacy', false);
+  await resize(1920,937);
+  assert(dock.api.groups.length===2, 'overwrote a layout saved before responsive sizing');
+  dock.resetActivePerspective();
+  assert(dock.api.groups.length===3, 'could not opt into defaults');
+  panel('inspector').api.moveTo({group:group('live-scope'), position:'center'});
+  await resize(1080,503);
+  assert(dock.api.groups.length===3 && group('inspector')===group('live-scope'), 'overwrote a tab move');
+  root.unmount();
+  output.textContent = 'PASS';
+} catch (error) {
+  console.error(error);
+  output.textContent = String(error);
+}
+</script>

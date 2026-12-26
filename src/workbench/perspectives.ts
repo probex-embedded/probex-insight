@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import type { DockviewApi } from 'dockview-react';
-import { getPanelDefinition } from './panelRegistry';
+import type { DockviewApi, IDockviewPanel } from 'dockview-react';
+import { getPanelDefinition, type PanelId } from './panelRegistry';
 
 export type PerspectiveId = 'debug' | 'scope-trace' | 'post-mortem' | 'hardware';
 
@@ -10,7 +10,7 @@ export interface PerspectiveDefinition {
   description: string;
 }
 
-export const PERSPECTIVES: PerspectiveDefinition[] = [
+export const PERSPECTIVES = [
   {
     id: 'debug',
     label: 'Debug',
@@ -19,7 +19,7 @@ export const PERSPECTIVES: PerspectiveDefinition[] = [
   {
     id: 'scope-trace',
     label: 'Scope & Trace',
-    description: '高速变量示波器 + RTOS 调度时间轴 + 终端与寄存器并排联动',
+    description: '高速变量示波器 · RTOS 调度时间轴 · 终端与寄存器',
   },
   {
     id: 'post-mortem',
@@ -31,182 +31,123 @@ export const PERSPECTIVES: PerspectiveDefinition[] = [
     label: 'Hardware & Flash',
     description: '目标设置、固件下载与 ELF 内存分布',
   },
-];
+] as const satisfies readonly PerspectiveDefinition[];
 
 export function storageKeyForPerspective(id: PerspectiveId): string {
   return `probex.dock.v1.${id}`;
 }
 
-export function buildDefaultPerspectiveLayout(api: DockviewApi, id: PerspectiveId): void {
-  api.clear();
+interface DockGroup {
+  tabs: [PanelId, ...PanelId[]];
+  beside?: PanelId;
+  direction?: 'left' | 'right' | 'below';
+  width?: number;
+  height?: number;
+}
 
+// Use the dock's remaining space after localized toolbars, not the screen size.
+// The first tab is the group's anchor. Keep it stable across breakpoints.
+export function defaultGroups(id: PerspectiveId, width: number, height: number): DockGroup[] {
+  const wide = width >= 1440; // 204 explorer + 344 registers + at least 892 for code
+  const explorerWidth = Math.max(160, Math.min(204, width - 890));
   if (id === 'debug') {
-    const code = api.addPanel({
-      id: 'code-disasm',
-      component: 'code-disasm',
-      title: getPanelDefinition('code-disasm').title,
-    });
-
-    api.addPanel({
-      id: 'explorer',
-      component: 'explorer',
-      title: getPanelDefinition('explorer').title,
-      position: { referencePanel: code, direction: 'left' },
-      initialWidth: 204,
-      minimumWidth: 160,
-    });
-
-    api.addPanel({
-      id: 'inspector',
-      component: 'inspector',
-      title: getPanelDefinition('inspector').title,
-      position: { referencePanel: code, direction: 'right' },
-      initialWidth: 344,
-    });
-
-    const watch = api.addPanel({
-      id: 'watch-locals',
-      component: 'watch-locals',
-      title: getPanelDefinition('watch-locals').title,
-      position: { referencePanel: code, direction: 'below' },
-      initialHeight: 248,
-    });
-
-    api.addPanel({
-      id: 'memory-hex',
-      component: 'memory-hex',
-      title: 'Memory #1',
-      params: { followGlobalFocus: true },
-      position: { referencePanel: watch, direction: 'within' },
-    });
-
-    api.addPanel({
-      id: 'rtt-terminal',
-      component: 'rtt-terminal',
-      title: getPanelDefinition('rtt-terminal').title,
-      position: { referencePanel: watch, direction: 'within' },
-    });
-
-    api.addPanel({
-      id: 'profiling',
-      component: 'profiling',
-      title: getPanelDefinition('profiling').title,
-      position: { referencePanel: watch, direction: 'within' },
-    });
-
-    api.addPanel({
-      id: 'rtos-tasks',
-      component: 'rtos-tasks',
-      title: getPanelDefinition('rtos-tasks').title,
-      position: { referencePanel: watch, direction: 'within' },
-    });
-
-    watch.api.setActive();
-    code.api.setActive();
-    return;
+    const tools: DockGroup['tabs'] = ['watch-locals', 'memory-hex', 'rtt-terminal', 'profiling', 'rtos-tasks'];
+    const groups: DockGroup[] = [
+      { tabs: ['code-disasm'] },
+      { tabs: ['explorer'], beside: 'code-disasm', direction: 'left', width: explorerWidth },
+      { tabs: tools, beside: 'code-disasm', direction: 'below', height: Math.max(205, Math.min(260, Math.round(height * 0.36))) },
+    ];
+    if (wide) groups.push({ tabs: ['inspector'], beside: 'code-disasm', direction: 'right', width: 344 });
+    else tools.splice(1, 0, 'inspector');
+    return groups;
   }
 
   if (id === 'scope-trace') {
-    const scope = api.addPanel({
-      id: 'live-scope',
-      component: 'live-scope',
-      title: getPanelDefinition('live-scope').title,
-    });
-
-    const timeline = api.addPanel({
-      id: 'trace-timeline',
-      component: 'trace-timeline',
-      title: getPanelDefinition('trace-timeline').title,
-      position: { referencePanel: scope, direction: 'below' },
-      initialHeight: 290,
-    });
-
-    api.addPanel({
-      id: 'rtt-terminal',
-      component: 'rtt-terminal',
-      title: getPanelDefinition('rtt-terminal').title,
-      position: { referencePanel: timeline, direction: 'right' },
-      initialWidth: 400,
-    });
-
-    api.addPanel({
-      id: 'inspector',
-      component: 'inspector',
-      title: getPanelDefinition('inspector').title,
-      position: { referencePanel: scope, direction: 'right' },
-      initialWidth: 330,
-    });
-
-    scope.api.setActive();
-    return;
+    // Leave enough room for the trigger, a 120px plot and five channel rows.
+    const available = height - (width >= 1320 ? 430 : 470);
+    if (available < 135) return [{ tabs: ['live-scope', 'rtt-terminal', 'trace-timeline', 'inspector'] }];
+    const tools: DockGroup['tabs'] = ['trace-timeline'];
+    const groups: DockGroup[] = [
+      { tabs: ['live-scope'] },
+      { tabs: tools, beside: 'live-scope', direction: 'below', height: Math.min(available, Math.round(height * 0.28), 270) },
+    ];
+    // The English RTT toolbar alone needs about 730px plus padding.
+    if (width >= 1720) groups.push({ tabs: ['rtt-terminal', 'inspector'], beside: 'trace-timeline', direction: 'right', width: 780 });
+    else tools.push('rtt-terminal', 'inspector');
+    return groups;
   }
 
   if (id === 'post-mortem') {
-    const fault = api.addPanel({
-      id: 'fault-inspector',
-      component: 'fault-inspector',
-      title: getPanelDefinition('fault-inspector').title,
-    });
-
-    api.addPanel({
-      id: 'explorer',
-      component: 'explorer',
-      title: getPanelDefinition('explorer').title,
-      position: { referencePanel: fault, direction: 'left' },
-      initialWidth: 204,
-      minimumWidth: 160,
-    });
-
-    api.addPanel({
-      id: 'code-disasm',
-      component: 'code-disasm',
-      title: getPanelDefinition('code-disasm').title,
-      position: { referencePanel: fault, direction: 'below' },
-      initialHeight: 280,
-    });
-
-    const inspector = api.addPanel({
-      id: 'inspector',
-      component: 'inspector',
-      title: getPanelDefinition('inspector').title,
-      position: { referencePanel: fault, direction: 'right' },
-      initialWidth: 344,
-    });
-
-    api.addPanel({
-      id: 'memory-hex',
-      component: 'memory-hex',
-      title: 'Memory #1',
-      params: { followGlobalFocus: true },
-      position: { referencePanel: inspector, direction: 'below' },
-      initialHeight: 260,
-    });
-
-    fault.api.setActive();
-    return;
+    const tools: DockGroup['tabs'] = ['code-disasm', 'memory-hex'];
+    const groups: DockGroup[] = [
+      { tabs: ['fault-inspector'] },
+      { tabs: tools, beside: 'fault-inspector', direction: 'below', height: Math.min(265, Math.round(height * 0.41)) },
+    ];
+    if (width < 1200) tools.push('inspector', 'explorer');
+    else {
+      const registers: DockGroup['tabs'] = ['inspector'];
+      groups.push({ tabs: registers, beside: 'fault-inspector', direction: 'right', width: 344 });
+      if (wide) groups.push({ tabs: ['explorer'], beside: 'fault-inspector', direction: 'left', width: explorerWidth });
+      else registers.push('explorer');
+    }
+    return groups;
   }
 
-  // 'hardware'
-  const bridge = api.addPanel({
-    id: 'probe-bridge',
-    component: 'probe-bridge',
-    title: getPanelDefinition('probe-bridge').title,
-  });
+  return [{ tabs: ['probe-bridge', 'elf-inspector', 'rtt-terminal'] }];
+}
 
-  const elf = api.addPanel({
-    id: 'elf-inspector',
-    component: 'elf-inspector',
-    title: getPanelDefinition('elf-inspector').title,
-    position: { referencePanel: bridge, direction: 'within' },
-  });
+const edges = { below: 'bottom', left: 'left', right: 'right' } as const;
 
-  api.addPanel({
-    id: 'rtt-terminal',
-    component: 'rtt-terminal',
-    title: getPanelDefinition('rtt-terminal').title,
-    position: { referencePanel: bridge, direction: 'within' },
-  });
+// Reuse mounted panels on resize. Only move tabs when their grouping changes.
+export function arrangeDefaultPerspective(api: DockviewApi, id: PerspectiveId): void {
+  const groups = defaultGroups(id, api.width, api.height);
+  const active = api.activePanel;
+  const openingTools = !active || (active.id === 'live-scope' && api.groups.length !== groups.length);
+  const anchors = new Set<IDockviewPanel['group']>();
+  for (const { tabs, beside, direction, width, height } of groups) {
+    const ref = beside && api.getPanel(beside);
+    const first = api.getPanel(tabs[0]);
+    if (!first) {
+      api.addPanel({
+        id: tabs[0], component: tabs[0], title: getPanelDefinition(tabs[0]).title,
+        position: ref && direction ? { referencePanel: ref, direction } : undefined,
+        initialWidth: width, initialHeight: height,
+      });
+    } else if (ref && direction && anchors.has(first.group)) {
+      first.api.moveTo({ group: ref.group, position: edges[direction], skipSetActive: true });
+    }
+    anchors.add(api.getPanel(tabs[0])!.group);
+  }
 
-  void elf;
-  bridge.api.setActive();
+  for (const { tabs: [head, ...others] } of groups) {
+    const first = api.getPanel(head)!;
+    for (const [i, tab] of others.entries()) {
+      const panel = api.getPanel(tab);
+      if (!panel) {
+        const memory = tab === 'memory-hex';
+        api.addPanel({
+          id: tab, component: tab, title: memory ? 'Memory #1' : getPanelDefinition(tab).title,
+          params: memory ? { followGlobalFocus: true } : undefined,
+          position: { referencePanel: first, direction: 'within' },
+          inactive: true,
+        });
+      } else if (panel.group !== first.group) {
+        panel.api.moveTo({ group: first.group, position: 'center', index: i + 1, skipSetActive: true });
+      }
+    }
+  }
+
+  // Joining groups redistributes free space. Size the right column last so
+  // widening the explorer cannot leave the inspector with the remainder.
+  const splits = groups.filter(group => group.direction);
+  splits.sort((a, b) => Number(a.direction === 'right') - Number(b.direction === 'right'));
+  for (const { tabs: [head], width, height } of splits) {
+    api.getPanel(head)!.group.api.setSize?.({ width, height });
+  }
+
+  if (id === 'scope-trace' && groups.length === 2 && openingTools) {
+    api.getPanel('rtt-terminal')!.api.setActive();
+  }
+  const selected = active ?? api.getPanel(groups[0]!.tabs[0])!;
+  if (api.activePanel !== selected) selected.api.setActive();
 }

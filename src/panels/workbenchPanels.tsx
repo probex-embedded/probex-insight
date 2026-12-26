@@ -296,10 +296,8 @@ export const InspectorPanel: React.FC<IDockviewPanelProps> = () => {
 
   const status = useDebugStore((s) => s.status);
   const tab = useUiStore(s => s.inspectorTab);
-  const registers = useFrameValue(
-    (s) => (tab === 'registers' ? s.snapshot.registers : null),
-    tab === 'registers'
-  );
+  // Keep the tab count when viewing SVD, without subscribing to register frames.
+  const registers = useFrameValue(s => s.snapshot.registers, tab === 'registers');
   const peripherals = useDebugStore((s) => s.snapshot.peripherals);
 
   const hardwareAttachedNow = Boolean(
@@ -313,7 +311,7 @@ export const InspectorPanel: React.FC<IDockviewPanelProps> = () => {
       ? lost.registers
       : frame
         ? callerRegisters(frame)
-        : (registers ?? []);
+        : registers;
   const displayedPeripherals = customSvd ? customSvd.peripherals : peripherals;
 
   return (

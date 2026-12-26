@@ -197,8 +197,8 @@ export const WatchLocalsView: React.FC<Props> = ({
         {/* Left: Variable Watch / Frame Locals Table */}
         <div className="@container/vars min-w-0 border-r border-oz-border flex flex-col min-h-0">
           <div className="p-1.5 border-b border-oz-border space-y-1 bg-oz-surface-alt shrink-0">
-            <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <div className="flex items-center gap-0.5 bg-oz-canvas p-0.5 rounded border border-oz-border">
+            <div className="grid grid-cols-[auto_68px] @min-[432px]/vars:grid-cols-[auto_68px_minmax(0,1fr)] items-center justify-between gap-1.5">
+              <div className="flex justify-self-start items-center gap-0.5 bg-oz-canvas p-0.5 rounded border border-oz-border">
                 <TextButton
                   type="button"
                   onClick={() => onShowLocals(false)}
@@ -208,7 +208,7 @@ export const WatchLocalsView: React.FC<Props> = ({
                       : 'text-oz-faint hover:text-oz-secondary'
                   }`}
                 >
-                  Watch ({watchVariables.length})
+                  Watch <span className="inline-block min-w-[5ch]">({watchVariables.length})</span>
                 </TextButton>
                 <TextButton
                   type="button"
@@ -219,7 +219,7 @@ export const WatchLocalsView: React.FC<Props> = ({
                       : 'text-oz-faint hover:text-oz-secondary'
                   }`}
                 >
-                  Locals ({count})
+                  Locals <span className="inline-block min-w-[5ch]">({count})</span>
                 </TextButton>
               </div>
 
@@ -237,7 +237,7 @@ export const WatchLocalsView: React.FC<Props> = ({
                 <option value="f32">F32</option>
               </MiniSelect>
               {watchSubMode === 'watch' ? (
-                <div className="flex items-center gap-1 flex-[1_1_210px] min-w-0 h-6">
+                <div className="flex items-center gap-1 @max-[432px]/vars:col-span-full min-w-0 h-6">
                   <MiniSelect
                     aria-label={tr('选择符号添加到 Live Watch')}
                     value={selectedAddSym}
@@ -279,7 +279,7 @@ export const WatchLocalsView: React.FC<Props> = ({
                   )}
                 </div>
               ) : (
-                <div className="flex items-center gap-1 flex-[1_1_210px] min-w-0 h-6 text-[11px] font-mono text-oz-muted">
+                <div className="flex items-center gap-1 @max-[432px]/vars:col-span-full min-w-0 h-6 text-[11px] font-mono text-oz-muted">
                   {frames && frames.length > 1 ? (
                     <MiniSelect
                       aria-label={tr('局部变量栈帧')}
@@ -363,7 +363,7 @@ export const WatchLocalsView: React.FC<Props> = ({
             )}
           </div>
 
-          <div className="flex-1 overflow-auto whitespace-nowrap">
+          <div className="flex-1 overflow-auto scroll-safe-end whitespace-nowrap">
             {watchSubMode === 'locals' ? (
               <table className={`w-full ${isCompact ? 'text-[11px]' : 'text-xs'} font-mono`}>
                 <thead className="bg-oz-surface-alt text-[10px] text-oz-faint sticky top-0">

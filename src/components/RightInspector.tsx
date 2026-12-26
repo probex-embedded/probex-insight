@@ -384,7 +384,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           : `${
               widthPx ? '' : useTwoCol ? 'w-[344px]' : isCompact ? 'w-[292px]' : 'w-[310px]'
             } border-l border-oz-border shrink-0`
-      } bg-oz-panel flex flex-col min-h-0`}
+      } @container/inspector bg-oz-panel flex flex-col min-h-0 overflow-y-auto`}
     >
       {/* Hidden CMSIS-SVD & Peripheral Snapshot file pickers */}
       <input
@@ -413,7 +413,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       <div
         className={`${
           isCompact ? 'min-h-8 px-1.5 py-1' : 'min-h-9 px-2 py-1.5'
-        } border-b border-oz-border flex flex-wrap items-center justify-between gap-1.5 shrink-0`}
+        } border-b border-oz-border flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 shrink-0`}
       >
         <div className="flex h-[25px] items-center gap-0.5">
           <button
@@ -445,129 +445,126 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         </div>
 
         {tab === 'registers' && (
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              disabled={radix === 'bin'}
-              onClick={() => setTwoColOverride((prev) => !(prev ?? isCompact))}
-              title={useTwoCol ? tr("切换为单列寄存器视图") : tr("切换为双列高密度一屏寄存器网格")}
-              className={`p-1 rounded border border-oz-border transition-colors cursor-pointer disabled:opacity-40 ${
-                useTwoCol
-                  ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border'
-                  : 'bg-oz-canvas text-oz-muted hover:text-oz-text'
-              }`}
-            >
-              {useTwoCol ? <Columns2 className="w-3 h-3" /> : <Rows3 className="w-3 h-3" />}
-            </button>
-            <div className="flex w-[5.5rem] items-center justify-evenly gap-0.5 bg-oz-canvas p-0.5 rounded border border-oz-border">
-              {regGroup === 'fp' ? (
-                (['float', 'hex'] as FpDisplayFormat[]).map((fmt) => (
-                  <button
-                    key={fmt}
-                    type="button"
-                    onClick={() => setFpFormat(fmt)}
-                    title={fmt === 'float' ? tr("IEEE-754 单精度浮点显示") : tr("IEEE-754 原始十六进制显示")}
-                    className={`px-1.5 py-0.5 text-[10px] font-mono uppercase rounded cursor-pointer ${
-                      fpFormat === fmt
-                        ? 'bg-oz-elevated text-oz-accent-text'
-                        : 'text-oz-faint hover:text-oz-secondary'
-                    }`}
-                  >
-                    {fmt === 'float' ? 'F32' : 'HEX'}
-                  </button>
-                ))
-              ) : (
-                (['hex', 'dec', 'bin'] as RadixFormat[]).map((fmt) => (
-                  <button
-                    key={fmt}
-                    type="button"
-                    onClick={() => setRadix(fmt)}
-                    className={`px-1 py-0.5 text-[10px] font-mono uppercase rounded cursor-pointer ${
-                      radix === fmt
-                        ? 'bg-oz-elevated text-oz-text'
-                        : 'text-oz-faint hover:text-oz-secondary'
-                    }`}
-                  >
-                    {fmt}
-                  </button>
-                ))
-              )}
+          <>
+            <div data-testid="register-context" title={registerStatus}
+              className={`order-last basis-full @min-[940px]/inspector:order-none @min-[940px]/inspector:flex-1 px-2 py-1 text-[11px] truncate ${contextLabel
+                ? 'text-oz-warning-text bg-oz-warning-soft' : editHint ? 'text-oz-accent-text' : 'text-oz-muted'}`}>
+              {registerStatus}
             </div>
-          </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                disabled={radix === 'bin'}
+                onClick={() => setTwoColOverride((prev) => !(prev ?? isCompact))}
+                title={useTwoCol ? tr("切换为单列寄存器视图") : tr("切换为双列高密度一屏寄存器网格")}
+                className={`p-1 rounded border border-oz-border transition-colors cursor-pointer disabled:opacity-40 ${
+                  useTwoCol
+                    ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border'
+                    : 'bg-oz-canvas text-oz-muted hover:text-oz-text'
+                }`}
+              >
+                {useTwoCol ? <Columns2 className="w-3 h-3" /> : <Rows3 className="w-3 h-3" />}
+              </button>
+              <div className="flex w-[5.5rem] items-center justify-evenly gap-0.5 bg-oz-canvas p-0.5 rounded border border-oz-border">
+                {regGroup === 'fp' ? (
+                  (['float', 'hex'] as FpDisplayFormat[]).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => setFpFormat(fmt)}
+                      title={fmt === 'float' ? tr("IEEE-754 单精度浮点显示") : tr("IEEE-754 原始十六进制显示")}
+                      className={`px-1.5 py-0.5 text-[10px] font-mono uppercase rounded cursor-pointer ${
+                        fpFormat === fmt
+                          ? 'bg-oz-elevated text-oz-accent-text'
+                          : 'text-oz-faint hover:text-oz-secondary'
+                      }`}
+                    >
+                      {fmt === 'float' ? 'F32' : 'HEX'}
+                    </button>
+                  ))
+                ) : (
+                  (['hex', 'dec', 'bin'] as RadixFormat[]).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => setRadix(fmt)}
+                      className={`px-1 py-0.5 text-[10px] font-mono uppercase rounded cursor-pointer ${
+                        radix === fmt
+                          ? 'bg-oz-elevated text-oz-text'
+                          : 'text-oz-faint hover:text-oz-secondary'
+                      }`}
+                    >
+                      {fmt}
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+            {/* Sub-group Filter Bar */}
+            <div className="flex h-[25px] items-center justify-between gap-1 basis-full @min-[940px]/inspector:basis-auto @min-[940px]/inspector:gap-3 overflow-x-auto">
+              <div className="flex items-center gap-0.5">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'core', label: 'Core' },
+                    { id: 'fp', label: 'FPU / FP' },
+                    { id: 'special', label: 'CSR' },
+                  ] as Array<{ id: RegGroupTab; label: string }>
+                ).map((g) => (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => setRegGroup(g.id)}
+                    className={`px-1.5 py-0.5 text-[10px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                      regGroup === g.id
+                        ? 'bg-oz-elevated text-oz-text'
+                        : 'text-oz-muted hover:text-oz-text'
+                    }`}
+                  >
+                    {g.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5 min-w-0 @min-[940px]/inspector:w-32 @min-[940px]/inspector:justify-end">
+                {regGroup === 'fp' ? (
+                  <span className="text-[10px] font-mono text-oz-faint truncate">
+                    {fpFormat === 'float' ? 'IEEE-754 F32' : 'IEEE-754 Hex'}
+                  </span>
+                ) : (
+                  useTwoCol && radix === 'hex' && (
+                    <span className="text-[10px] font-mono text-oz-faint truncate">32b Hex</span>
+                  )
+                )}
+                <button
+                  type="button"
+                  aria-pressed={changedOnly}
+                  onClick={() => setChangedOnly((v) => !v)}
+                  title={tr("仅显示与上次停机相比发生变化的寄存器")}
+                  className={`shrink-0 min-w-10 px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                    changedOnly
+                      ? 'bg-oz-warning-soft text-oz-warning-text border-oz-warning-border font-medium'
+                      : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text'
+                  }`}
+                >
+                  Δ {registers.filter((r) => r.changed).length}
+                </button>
+              </div>
+            </div>
+          </>
         )}
       </div>
 
       {/* Registers Tab */}
       {tab === 'registers' && (
-        <div className="flex flex-col flex-1 min-h-0">
-          <div data-testid="register-context" title={registerStatus}
-            className={`shrink-0 px-2 py-1 text-[11px] truncate ${contextLabel
-              ? 'text-oz-warning-text bg-oz-warning-soft' : editHint ? 'text-oz-accent-text' : 'text-oz-muted'}`}>
-            {registerStatus}
-          </div>
-          {/* Sub-group Filter Bar */}
-          <div
-            className={`${
-              isCompact ? 'px-1.5 py-1' : 'px-2.5 py-1.5'
-            } border-b border-oz-border flex items-center justify-between gap-1 shrink-0 overflow-x-auto`}
-          >
-            <div className="flex items-center gap-0.5">
-              {(
-                [
-                  { id: 'all', label: 'All' },
-                  { id: 'core', label: 'Core' },
-                  { id: 'fp', label: 'FPU / FP' },
-                  { id: 'special', label: 'CSR' },
-                ] as Array<{ id: RegGroupTab; label: string }>
-              ).map((g) => (
-                <button
-                  key={g.id}
-                  type="button"
-                  onClick={() => setRegGroup(g.id)}
-                  className={`px-1.5 py-0.5 text-[10px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                    regGroup === g.id
-                      ? 'bg-oz-elevated text-oz-text'
-                      : 'text-oz-muted hover:text-oz-text'
-                  }`}
-                >
-                  {g.label}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-1.5 min-w-0">
-              {regGroup === 'fp' ? (
-                <span className="text-[10px] font-mono text-oz-faint truncate">
-                  {fpFormat === 'float' ? 'IEEE-754 F32' : 'IEEE-754 Hex'}
-                </span>
-              ) : (
-                useTwoCol && radix === 'hex' && (
-                  <span className="text-[10px] font-mono text-oz-faint truncate">32b Hex</span>
-                )
-              )}
-              <button
-                type="button"
-                aria-pressed={changedOnly}
-                onClick={() => setChangedOnly((v) => !v)}
-                title={tr("仅显示与上次停机相比发生变化的寄存器")}
-                className={`shrink-0 min-w-10 px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors cursor-pointer whitespace-nowrap ${
-                  changedOnly
-                    ? 'bg-oz-warning-soft text-oz-warning-text border-oz-warning-border font-medium'
-                    : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text'
-                }`}
-              >
-                Δ {registers.filter((r) => r.changed).length}
-              </button>
-            </div>
-          </div>
-
+        <div className="flex flex-col @min-[940px]/inspector:flex-row-reverse flex-1 min-h-0">
           {changedOnly && !visibleRegs.length && (
-            <div className="p-2 text-oz-muted text-[11px]">
+            <div className="p-2 text-oz-muted text-[11px] @min-[940px]/inspector:w-full">
               {tr("当前分组没有发生变化的寄存器")}
             </div>
           )}
-          {/* Compact Horizontal Inline Bitfield Strip (xPSR / mstatus / misa) */}
+          {/* Wide bottom panels show decoded flags alongside the first register rows. */}
           {useTwoCol && bitfieldRegs.length > 0 && (
-            <div className="px-2 py-1 bg-oz-surface-alt border-b border-oz-border space-y-0.5 shrink-0">
+            <div className="px-2 py-1 bg-oz-surface-alt border-b border-oz-border space-y-0.5 shrink-0 @min-[940px]/inspector:w-[32%] @min-[940px]/inspector:border-l @min-[940px]/inspector:overflow-y-auto">
               {bitfieldRegs.map((reg) => (
                 <div
                   key={`bf-${reg.name}`}
@@ -601,8 +598,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </div>
           )}
 
-          {/* Register Grid (2-Col Dense Single-Screen or 1-Col Detailed) */}
-          <div className="@container flex-1 overflow-y-auto [contain:layout_paint] transform-gpu">
+          {/* Wide bottom tabs can show more registers per row. An explicit
+              two-column selection still wins over the automatic density. */}
+          <div className="@container flex-1 min-h-24 @min-[940px]/inspector:min-h-12 min-w-0 overflow-y-auto [contain:layout_paint] transform-gpu">
             {useTwoCol ? (
               <div>
                 {groupedSections.map((sec) => (
@@ -633,10 +631,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         )}
                       </div>
                     )}
-                    <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] @max-[332px]:grid-cols-1">
-                      {sec.items.map((reg, idx) => (
+                    <div className={twoColOverride === null
+                      ? 'grid grid-cols-[repeat(auto-fill,minmax(min(100%,166px),1fr))]'
+                      : 'grid grid-cols-2 @max-[332px]:grid-cols-1'}>
+                      {sec.items.map((reg) => (
                         <RegisterCell
-                          key={reg.name} reg={reg} idx={idx} radix={radix} fpFormat={fpFormat}
+                          key={reg.name} reg={reg} radix={radix} fpFormat={fpFormat}
                           isHalted={isHalted} isHardwareAttached={isHardwareAttached}
                           editor={editingKey === `reg:${reg.name}` ? { draft: editDraft, commit: commitRegEdit } : null}
                           setEditingKey={setEditingKey} setEditDraft={setEditDraft} setRegCtxMenu={setRegCtxMenu}
@@ -699,8 +699,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       {tab === 'peripherals' && (
         <div className="flex-1 flex flex-col min-h-0">
           {/* SVD Import & Filter Strip */}
-          <div className="@container/snapshot p-1.5 border-b border-oz-border bg-oz-surface space-y-1.5 shrink-0">
-            <div className="flex items-center gap-1.5">
+          <div className="@container/snapshot p-1.5 border-b border-oz-border bg-oz-surface flex flex-col gap-1.5 shrink-0 @min-[940px]/inspector:flex-row @min-[940px]/inspector:items-center">
+            <div className="flex items-center gap-1.5 @min-[940px]/inspector:flex-1 min-w-0">
               <div className="relative flex-1 min-w-0">
                 <Search className="w-3 h-3 text-oz-faint absolute left-2 top-1/2 -translate-y-1/2" />
                 <input
@@ -734,14 +734,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               )}
             </div>
             {svdDeviceName && (
-              <div className="flex items-center justify-between text-[10px] font-mono text-oz-muted px-0.5">
-                <span className="truncate text-oz-success-text">SVD: {svdDeviceName}</span>
+              <div className="flex items-center justify-between text-[10px] font-mono text-oz-muted gap-2 px-0.5 @min-[940px]/inspector:max-w-[22%]">
+                <span className="truncate text-oz-success-text" title={svdDeviceName}>SVD: {svdDeviceName}</span>
                 <span className="tabular-nums shrink-0">{peripherals.length} {tr("外设")}</span>
               </div>
             )}
 
             {/* Peripheral Snapshot Diff Toolbar */}
-            <div className="flex items-center justify-between gap-1 pt-0.5 border-t border-oz-divider overflow-x-auto">
+            <div className="flex items-center justify-between gap-1 pt-0.5 border-t border-oz-divider overflow-x-auto @min-[940px]/inspector:border-t-0 @min-[940px]/inspector:pt-0">
               <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
@@ -823,7 +823,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto divide-y divide-oz-border">
+          <div className="flex-1 min-h-24 @min-[940px]/inspector:min-h-8 overflow-y-auto divide-y divide-oz-border">
             {filteredPeripherals.map((periph) => {
               const isOpen =
                 periphQuery.trim().length > 0
@@ -1374,9 +1374,9 @@ const RegisterRow = React.memo(function RegisterRow({
 });
 
 const RegisterCell = React.memo(function RegisterCell({
-  reg, idx, radix, fpFormat, isHalted, isHardwareAttached,
+  reg, radix, fpFormat, isHalted, isHardwareAttached,
   editor, setEditingKey, setEditDraft, setRegCtxMenu,
-}: RegisterProps & { idx: number }) {
+}: RegisterProps) {
   const tr = useWorkspaceText();
   const isPc = reg.name === 'PC' || reg.name === 'pc';
   const fullHex = '0x' + (reg.value >>> 0).toString(16).padStart(8, '0');
@@ -1402,9 +1402,7 @@ const RegisterCell = React.memo(function RegisterCell({
           y: e.clientY,
         });
       }}
-      className={`h-[21px] px-1.5 flex items-center justify-between gap-1 text-[11px] font-mono tabular-nums border-b border-oz-divider ${
-        idx % 2 === 0 ? 'border-r border-oz-divider' : ''
-      } ${
+      className={`h-[21px] px-1.5 flex items-center justify-between gap-1 text-[11px] font-mono tabular-nums border-b border-r border-oz-divider ${
         reg.changed
           ? 'bg-oz-warning-soft'
           : isPc

@@ -365,6 +365,11 @@
   }
 }
 
+/* WebKitGTK's overlay scrollbar intercepts pointer input beyond its visible
+   thumb. Keep edge actions out of its hit area, even while the thumb fades. */
+.scroll-safe-end { padding-inline-end: 1.25rem; scroll-padding-inline-end: 1.25rem; }
+.scroll-safe-bottom { padding-bottom: 1.25rem; scroll-padding-bottom: 1.25rem; }
+
 /* Data rows stay on one baseline while history and access controls change. */
 [data-watch-table] { table-layout: fixed; }
 [data-watch-table] :is(th, td) {
