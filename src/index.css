@@ -370,6 +370,14 @@
 .scroll-safe-end { padding-inline-end: 1.25rem; scroll-padding-inline-end: 1.25rem; }
 .scroll-safe-bottom { padding-bottom: 1.25rem; scroll-padding-bottom: 1.25rem; }
 
+/* WebKitGTK can paint the editor's overlay scrollbar above a modal dialog. */
+body:has(dialog:modal) [data-code-toolbar] > div { scrollbar-width: none; }
+
+/* In a short dock, show the plot before the wrapping trigger controls. */
+@container scope (max-height: 380px) {
+  .scope-plot { order: -1; }
+}
+
 /* Data rows stay on one baseline while history and access controls change. */
 [data-watch-table] { table-layout: fixed; }
 [data-watch-table] :is(th, td) {

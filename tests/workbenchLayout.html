@@ -104,6 +104,20 @@ try {
     assert(stats.scrollWidth > stats.clientWidth, 'missing horizontal scrollbar fixture');
     assert(stats.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom >= 20,
       'last checkbox in overlay scrollbar hit area '+locale);
+    await resize(480,239);
+    const plot = find('live-scope','canvas');
+    const clear = find('live-scope','button[title="Clear waveform"],button[title="清空波形"]');
+    // Return to the top after scrolling down to the last channel.
+    plot.closest('.scope-plot').parentElement.scrollTop = 0;
+    assert(visible(plot) && visible(clear), 'plot outside short dock '+locale);
+    assert(group('live-scope').element.getBoundingClientRect().right - clear.getBoundingClientRect().right >= 20,
+      'clear action in overlay scrollbar hit area '+locale);
+    await resize(480,179);
+    const scopePanel = plot.closest('.scope-plot').parentElement.parentElement;
+    const headerY = scopePanel.firstElementChild.getBoundingClientRect().top;
+    last.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
+    assert(visible(last) && scopePanel.firstElementChild.getBoundingClientRect().top === headerY,
+      'scrolling channels moved capture controls '+locale);
     await resize(1480,743);
     await open('debug');
     await activate('watch-locals');
@@ -124,6 +138,21 @@ try {
       assert((group('inspector') === group('watch-locals')) === (w<1440), 'wrong inspector group '+w);
       if (w>=1440) assert(group('inspector').api.width === 344, 'oversized Debug inspector '+w);
     }
+    // A display change can cross several breakpoints without remounting the dock.
+    await resize(1920,937);
+    const inspector = panel('inspector');
+    await activate('inspector');
+    for (const [w,h] of [[960,823],[640,431],[480,230],[768,610]]) {
+      await resize(w,h);
+      assert(dock.api.activePanel === inspector, 'lost active register view '+w);
+      assert(group('explorer') === group('code-disasm') && group('code-disasm').api.width === w, 'half-width editor '+w);
+      assert(dock.api.groups.length === (h < 410 ? 1 : 2), 'wrong snapped dock '+w);
+      assert(group('inspector') === group('watch-locals'), 'extra register column '+w);
+    }
+    await resize(1920,937);
+    assert(group('explorer').api.width === 240 && group('explorer').api.height === 937 &&
+      group('inspector').api.width === 344 && group('watch-locals').api.height === 260,
+      'splits not restored after snapping '+locale);
     await activate('inspector');
     const inspectorTab = prefix => [...group('inspector').element.querySelectorAll('aside button')]
       .find(b => b.textContent.startsWith(prefix));
@@ -214,7 +243,10 @@ try {
   assert(dock.api.groups.length===2 && group('rtt-terminal').api.height>350, 'splitter overwritten');
   await resize(3840,2017);
   assert(dock.api.groups.length===2 && group('rtt-terminal').api.height>600, '4K resize reset the custom split');
+  await resize(640,431);
+  assert(dock.api.groups.length===2 && group('rtt-terminal')!==group('live-scope'), 'snapping reset a custom split');
   await resize(1920,937);
+  assert(group('rtt-terminal').api.height>350, 'lost splitter proportions after unsnapping');
   panel('inspector').api.moveTo({group:group('live-scope'), position:'center'});
   panel('trace-timeline').api.close();
   await open('hardware');

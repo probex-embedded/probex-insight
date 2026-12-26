@@ -88,7 +88,7 @@ function checkLanguageSwitch() {
     if ((useI18nStore.getState().locale === locale) !== (i === 1)) throw Error('Language did not switch');
     if (measure() !== before) throw Error('Language switch moved toolbar at ' + innerWidth + ': ' + before + ' to ' + measure());
     checkText(model.querySelector('.truncate'), 'HPM5100EVK · HPM5151xPEx');
-    if ((target().getBoundingClientRect().y === download.getBoundingClientRect().y) !== (innerWidth >= 1440))
+    if ((target().getBoundingClientRect().y === download.getBoundingClientRect().y) !== (innerWidth < 1080 || innerWidth >= 1440))
       throw Error('Unexpected download row at ' + innerWidth);
   }
 }
@@ -102,6 +102,18 @@ async function check(locale, density) {
   await sleep();
   await document.fonts.ready;
   const before = geometry();
+  const toolbar = document.querySelector('header').nextElementSibling;
+  const workspace = toolbar.querySelector('[aria-haspopup=menu]');
+  const transport = toolbar.querySelector('button[title*="(F5)"]');
+  if (innerWidth < 900 && Math.abs(workspace.getBoundingClientRect().y - transport.getBoundingClientRect().y) > 3)
+    throw Error('Workspace wrapped below debug controls at '+innerWidth);
+  flushSync(() => workspace.click());
+  const menu = toolbar.querySelector('[role=menu]').getBoundingClientRect();
+  if (menu.left < 0 || menu.right > innerWidth) throw Error('Clipped workspace menu at '+innerWidth);
+  flushSync(() => workspace.click());
+  for (const el of toolbar.querySelectorAll('button, select')) {
+    if (el.offsetWidth && !visible(el)) throw Error('Blocked toolbar control '+el.outerHTML);
+  }
   const stable = async label => {
     await sleep();
     const after = geometry();
@@ -208,12 +220,12 @@ async function check(locale, density) {
 async function checkNavigation(locale) {
   const header = document.querySelector('header');
   const nav = header.querySelector('nav');
-  for (const width of [1080, 920]) {
+  for (const width of [innerWidth, Math.min(innerWidth, 920)]) {
     header.style.width = width+'px';
     if (nav.scrollWidth > nav.clientWidth || header.scrollWidth > header.clientWidth ||
         ![...nav.querySelectorAll('button')].every(visible)) throw Error('Inaccessible perspectives at '+width);
   }
-  header.style.width = '1080px';
+  header.style.width = '';
   const panels = header.querySelector('[aria-haspopup=menu]');
   flushSync(() => panels.click());
   const menu = header.querySelector('[role=menu]');

@@ -116,7 +116,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={() => dockController.switchPerspective('debug')}
           title={runtimeTitle}
-          className="inline-flex items-baseline gap-1.5 font-display text-base font-semibold tracking-tight text-oz-text hover:text-oz-accent-text transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="hidden min-[800px]:inline-flex items-baseline gap-1.5 font-display text-base font-semibold tracking-tight text-oz-text hover:text-oz-accent-text transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <span>ProbeX Insight</span>
           <span
@@ -128,7 +128,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </span>
         </TextButton>
         {isTauriDesktop && updateVersion && (
-          <Button size="xs" variant="accent" onClick={() => setAboutOpen(true)}>
+          <Button size="xs" variant="accent" className="max-[720px]:hidden" onClick={() => setAboutOpen(true)}>
             {tr("新版本")} v{updateVersion}
           </Button>
         )}
@@ -313,7 +313,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             className="text-oz-muted hover:text-oz-text border-oz-border"
           >
             <Search className="w-3.5 h-3.5 text-oz-faint" />
-            <span className="hidden md:inline font-sans">{t('nav.cmdPalette')}</span>
+            <span className="hidden min-[960px]:inline font-sans">{t('nav.cmdPalette')}</span>
             <kbd className="text-[10px] text-oz-faint">Ctrl+K</kbd>
           </Button>
         )}

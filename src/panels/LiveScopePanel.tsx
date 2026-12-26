@@ -95,6 +95,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
   const captureButton = (
     <Button
       size="xs"
+      className="w-28"
       variant={probexSession?.streaming ? 'warning' : 'accent'}
       disabled={!hardwareAttachedNow || (!probexSession?.streaming && (!canStart || status !== 'running' || rates.blocked))}
       onClick={() => {
@@ -120,7 +121,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
     </Badge>
   );
   return (
-    <div className="h-full w-full flex flex-col min-h-0 overflow-auto">
+    <div className="h-full w-full flex flex-col min-h-0 overflow-auto [container:scope_/_size]">
       {isChannelView ? (
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-oz-panel border-b border-oz-border text-xs text-oz-secondary shrink-0">
           <div className="flex items-center gap-2 flex-1 basis-56 min-w-0 min-h-5">
@@ -206,6 +207,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
           <Button
             size="xs"
             variant="secondary"
+            className="w-26"
             disabled={addingChannel || !!probexSession?.streaming}
             onClick={() => { void submitChannel(); }}
           >
@@ -213,7 +215,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             {tr('添加通道')}
           </Button>
           <ScopeRateSelect rates={rates} />
-          <div className="flex items-center gap-2 flex-1 basis-56 min-w-0">
+          <div className="flex items-center gap-2 flex-1 basis-52 min-w-0">
             {captureButton}
             <div className="min-w-0 flex-1">{captureHealth}</div>
           </div>

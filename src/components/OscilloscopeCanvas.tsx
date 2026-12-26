@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { observeDisplaySize } from '../ui/observeDisplaySize';
 import { useWorkspaceText } from '../i18n';
 import { StableLabel } from '../ui';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -434,20 +435,16 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       if (w <= 0 || h <= 0) return;
       const prev = sizeRef.current;
       if (prev.width !== w || prev.height !== h || prev.dpr !== dpr) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
         sizeRef.current = { width: w, height: h, dpr, version: prev.version + 1 };
       }
     };
 
     syncCanvasSizeRef.current = syncSize;
-    syncSize();
-    const ro = new ResizeObserver(syncSize);
-    ro.observe(container);
-    window.addEventListener('resize', syncSize);
+    const stopObserving = observeDisplaySize(container, syncSize);
     return () => {
-      ro.disconnect();
-      window.removeEventListener('resize', syncSize);
+      stopObserving();
       syncCanvasSizeRef.current = () => {};
     };
   }, []);
@@ -1135,10 +1132,10 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
   return (
     <div className="flex flex-col flex-auto shrink-0 min-w-0 bg-oz-code-bg">
       {/* Oscilloscope Control Header */}
-      <div className="@container min-h-8 px-1.5 py-0.5 bg-oz-panel border-b border-oz-border flex flex-wrap items-center justify-between gap-x-1 shrink-0">
+      <div className="@container min-h-8 pl-1.5 scroll-safe-end py-0.5 bg-oz-panel border-b border-oz-border flex flex-wrap items-center justify-between gap-x-1 shrink-0">
         {/* Keep the readouts above WebKitGTK's overlay scrollbar, including
             when larger sample values cause horizontal overflow mid-capture. */}
-        <div data-scope-legend className="flex grow basis-40 h-7 pt-0.5 items-start gap-3 text-[11px] leading-4 font-mono tabular-nums min-w-0 overflow-x-auto empty:hidden">
+        <div data-scope-legend className="flex grow basis-40 @max-[500px]:basis-16 h-7 pt-0.5 items-start gap-3 text-[11px] leading-4 font-mono tabular-nums min-w-0 overflow-x-auto empty:hidden">
           {plottedVars.map((w) => {
             const val = readoutValues[w.id] ?? w.value;
             return (
@@ -1170,7 +1167,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
               onClick={onToggleSplitChannels}
               title={tr('切换垂直分轨 / 叠加波形')}
               data-testid="inline-scope-track-mode"
-              className={`px-1.5 py-0.5 inline-flex items-center gap-1 text-[10px] font-mono rounded cursor-pointer whitespace-nowrap border ${
+              className={`w-20 justify-center px-1.5 py-0.5 inline-flex items-center gap-1 text-[10px] font-mono rounded cursor-pointer whitespace-nowrap border ${
                 splitChannels
                   ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border'
                   : 'text-oz-muted border-transparent hover:text-oz-text hover:bg-oz-elevated'

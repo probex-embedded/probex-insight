@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { observeDisplaySize } from '../ui/observeDisplaySize';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, Download, Trash2 } from 'lucide-react';
 import { useWorkspaceText } from '../i18n';
@@ -89,16 +90,13 @@ export const SystemViewTimeline: React.FC<SystemViewTimelineProps> = ({
       if (w <= 0 || h <= 0) return;
       const prev = sizeRef.current;
       if (prev.width !== w || prev.height !== h || prev.dpr !== dpr) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
         sizeRef.current = { width: w, height: h, dpr };
         setSizeVersion((v) => v + 1);
       }
     };
-    syncSize();
-    const ro = new ResizeObserver(syncSize);
-    ro.observe(container);
-    return () => ro.disconnect();
+    return observeDisplaySize(container, syncSize);
   }, []);
 
   useEffect(() => {

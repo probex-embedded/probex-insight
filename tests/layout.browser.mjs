@@ -9,3 +9,6 @@ for (const panel of ['inspector', 'editor', 'capture', 'connection']) {
 
 test('Workbench defaults fit the dock and preserve edited layouts across resizes and reloads', t =>
   checkInChromium(t, 'workbenchLayout.html', { width: 1920 }));
+
+test('Chinese and English dialogs and context menus fit after snapping a window', t =>
+  checkInChromium(t, 'compactWindows.html'));

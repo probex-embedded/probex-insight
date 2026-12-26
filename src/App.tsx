@@ -233,59 +233,60 @@ export default function App() {
         connected={hardwareAttachedNow}
         targetControls={
           <>
-            <Button
-              variant="secondary"
-              mono
-              onClick={() => openWorkspaceFiles('elf', fileInputRef.current)}
-              data-debug-engine={fw.elf.fileSize ? (fw.elf.nativeImageId ? 'native' : fw.elf.wasmImageId ? 'wasm' : 'typescript') : undefined}
-              title={fw.elf.restoredFromCache ? tr("本机缓存副本，未检查磁盘更新。点击重新选择 ELF。") :
-                fw.elf.fileSize ? tr("切换 ELF 固件") + ' · ' + fw.elf.fileName + (fw.elf.wasmImageId ? ' · Rust/WASM' : '') : t('nav.openElf')}
-              className="w-[168px] max-[1152px]:w-28 min-[1440px]:max-[1504px]:w-28"
-            >
-              <FileCode2 className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
-              {fw.elf.restoredFromCache && <span className="text-[10px] text-oz-warning-text shrink-0">{tr("缓存")}</span>}
-              <span className="truncate">{fw.elf.fileSize ? fw.elf.fileName : t('nav.openElf')}</span>
-            </Button>
-            <Select
-              aria-label={t('toolbar.selectProbe')}
-              data-testid="probe-selector"
-              title={probeTitle}
-              className="w-[196px] shrink-0 disabled:opacity-100 disabled:text-oz-secondary"
-              disabled={probeSelectionLocked}
-              value={sess.selectedProbeSerial}
-              onChange={(e) => void selectProbeSerial(e.target.value)}
-            >
-              <option value="">{t('toolbar.selectProbe')}</option>
-              {sess.selectedProbeSerial && !selectedProbe && (
-                <option value={sess.selectedProbeSerial}>{offline ? tr('离线') + ' · ' : ''}{probeId}</option>
-              )}
-              {sess.discoveredProbes.map((d) => (
-                <option key={d.id} value={d.serialNumber}>
-                  {d === selectedProbe ? probeId : `${d.networkAddress ?? d.serialNumber} · ${d.productName}`}
-                </option>
-              ))}
-            </Select>
-            <IconButton
-              variant="secondary"
-              title={sess.hostEnvironment === 'tauri' ? t('toolbar.refreshProbe') : tr('授权 / 扫描 ProbeX WebUSB 设备')}
-              aria-label={t('toolbar.refreshProbe')}
-              disabled={probeSelectionLocked}
-              onClick={sess.hostEnvironment === 'tauri' ? scanProbes : requestWebUsbProbe}
-            >
-              <RefreshCw className="w-3.5 h-3.5 text-oz-muted" />
-            </IconButton>
-            {sess.hostEnvironment === 'tauri' && (
+            <ConnectionSettings>
+              <Button
+                variant="secondary"
+                mono
+                onClick={() => openWorkspaceFiles('elf', fileInputRef.current)}
+                data-debug-engine={fw.elf.fileSize ? (fw.elf.nativeImageId ? 'native' : fw.elf.wasmImageId ? 'wasm' : 'typescript') : undefined}
+                title={fw.elf.restoredFromCache ? tr("本机缓存副本，未检查磁盘更新。点击重新选择 ELF。") :
+                  fw.elf.fileSize ? tr("切换 ELF 固件") + ' · ' + fw.elf.fileName + (fw.elf.wasmImageId ? ' · Rust/WASM' : '') : t('nav.openElf')}
+                className="w-[168px] max-[1080px]:flex-1 min-w-0 max-[1152px]:w-28 min-[1440px]:max-[1504px]:w-28"
+              >
+                <FileCode2 className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
+                {fw.elf.restoredFromCache && <span className="text-[10px] text-oz-warning-text shrink-0">{tr("缓存")}</span>}
+                <span className="truncate">{fw.elf.fileSize ? fw.elf.fileName : t('nav.openElf')}</span>
+              </Button>
+              <Select
+                aria-label={t('toolbar.selectProbe')}
+                data-testid="probe-selector"
+                title={probeTitle}
+                className="w-[196px] shrink-0 disabled:opacity-100 disabled:text-oz-secondary"
+                disabled={probeSelectionLocked}
+                value={sess.selectedProbeSerial}
+                onChange={(e) => void selectProbeSerial(e.target.value)}
+              >
+                <option value="">{t('toolbar.selectProbe')}</option>
+                {sess.selectedProbeSerial && !selectedProbe && (
+                  <option value={sess.selectedProbeSerial}>{offline ? tr('离线') + ' · ' : ''}{probeId}</option>
+                )}
+                {sess.discoveredProbes.map((d) => (
+                  <option key={d.id} value={d.serialNumber}>
+                    {d === selectedProbe ? probeId : `${d.networkAddress ?? d.serialNumber} · ${d.productName}`}
+                  </option>
+                ))}
+              </Select>
               <IconButton
                 variant="secondary"
-                title={locale === 'zh-CN' ? '局域网 / TCP 探针' : 'LAN / TCP Probes'}
-                aria-label={locale === 'zh-CN' ? '局域网 / TCP 探针' : 'LAN / TCP Probes'}
+                title={sess.hostEnvironment === 'tauri' ? t('toolbar.refreshProbe') : tr('授权 / 扫描 ProbeX WebUSB 设备')}
+                aria-label={t('toolbar.refreshProbe')}
                 disabled={probeSelectionLocked}
-                onClick={() => setLanDialogOpen(true)}
+                onClick={sess.hostEnvironment === 'tauri' ? scanProbes : requestWebUsbProbe}
               >
-                <Network className="w-3.5 h-3.5 text-oz-muted" />
+                <RefreshCw className="w-3.5 h-3.5 text-oz-muted" />
               </IconButton>
-            )}
-            <ConnectionSettings />
+              {sess.hostEnvironment === 'tauri' && (
+                <IconButton
+                  variant="secondary"
+                  title={locale === 'zh-CN' ? '局域网 / TCP 探针' : 'LAN / TCP Probes'}
+                  aria-label={locale === 'zh-CN' ? '局域网 / TCP 探针' : 'LAN / TCP Probes'}
+                  disabled={probeSelectionLocked}
+                  onClick={() => setLanDialogOpen(true)}
+                >
+                  <Network className="w-3.5 h-3.5 text-oz-muted" />
+                </IconButton>
+              )}
+            </ConnectionSettings>
             <Button
               variant={hardwareAttachedNow ? 'secondary' : 'accent'}
               className="w-38"
@@ -302,26 +303,27 @@ export default function App() {
             </Button>
             {/* Start a new row by window width, never by the current translation
                 or the transient connection / verification state. */}
-            <div className="flex w-full min-[1440px]:w-0 min-[1440px]:grow min-w-0 items-center gap-1.5">
+            <div className="flex flex-1 min-[1080px]:max-[1440px]:flex-none min-[1080px]:max-[1440px]:w-full min-w-0 items-center gap-1.5 max-[800px]:gap-1">
               <Button
                 variant="secondary"
-                className="w-40"
+                className="w-40 max-[800px]:w-9"
+                aria-label={t('toolbar.downloadDebug')}
                 title={`${t('toolbar.downloadDebug')} (Ctrl+F5)`}
                 disabled={entryDisabled || !canDownload}
                 onClick={() => void flashCurrentElf(true, true)}
               >
                 <Download className="w-3.5 h-3.5" />
-                {t('toolbar.downloadDebug')}
+                <span className="max-[800px]:sr-only">{t('toolbar.downloadDebug')}</span>
               </Button>
               {destination && (
                 <Badge tone="neutral" data-testid="destination" className="min-w-0 shrink!"
                   title={[destination, destinationHint].filter(Boolean).join(' · ')}>
-                  <span className="truncate"><span className="min-[1440px]:max-[1720px]:hidden">{t('toolbar.destination')} · </span>{destination}</span>
+                  <span className="truncate"><span className="max-[1080px]:hidden min-[1440px]:max-[1720px]:hidden">{t('toolbar.destination')} · </span>{destination}</span>
                 </Badge>
               )}
               {/* A probe can report a session before attaching to the target.
                   Keep these transient controls out of the connection button row's sizing. */}
-              <div className="flex items-center gap-1.5 shrink-0 h-7 w-44 min-[1440px]:max-[1720px]:w-24">
+              <div className="flex items-center gap-1.5 shrink-0 h-7 w-44 max-[1080px]:w-24 min-[1440px]:max-[1720px]:w-24">
                 {sess.probexSession && !hardwareAttachedNow && (
                   <IconButton data-testid="disconnect-probe" variant="secondary" title={t('toolbar.disconnect')} onClick={asyncCallback(disconnectProbeX)}
                     disabled={entryBusy || sess.isFlashing || sess.connectionStatus === 'connecting'}>
@@ -329,13 +331,13 @@ export default function App() {
                   </IconButton>
                 )}
                 {sess.probexSession?.targetLost && <Badge tone="neutral" title={t('toolbar.unavailable')}>
-                  <span className="hidden min-[1440px]:max-[1720px]:inline">{locale === 'zh-CN' ? '失联' : 'Lost'}</span>
-                  <span className="min-[1440px]:max-[1720px]:hidden">{t('toolbar.unavailable')}</span>
+                  <span className="hidden max-[1080px]:inline min-[1440px]:max-[1720px]:inline">{locale === 'zh-CN' ? '失联' : 'Lost'}</span>
+                  <span className="max-[1080px]:hidden min-[1440px]:max-[1720px]:hidden">{t('toolbar.unavailable')}</span>
                 </Badge>}
                 {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone={verified ? 'success' : 'neutral'}
                   title={verified ? t('toolbar.verified') : t('toolbar.unverified')}>
-                  <span className="hidden min-[1440px]:max-[1720px]:inline">{verified ? tr('已校验') : tr('未校验')}</span>
-                  <span className="min-[1440px]:max-[1720px]:hidden">{verified ? t('toolbar.verified') : t('toolbar.unverified')}</span>
+                  <span className="hidden max-[1080px]:inline min-[1440px]:max-[1720px]:inline">{verified ? tr('已校验') : tr('未校验')}</span>
+                  <span className="max-[1080px]:hidden min-[1440px]:max-[1720px]:hidden">{verified ? t('toolbar.verified') : t('toolbar.unverified')}</span>
                 </Badge>}
               </div>
             </div>

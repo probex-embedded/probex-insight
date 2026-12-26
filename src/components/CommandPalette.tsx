@@ -259,7 +259,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-start justify-center pt-[12vh] px-4"
+      className="fixed inset-0 z-50 bg-black/55 flex items-start justify-center pt-[12dvh] pb-3 px-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -269,10 +269,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         aria-modal="true"
         aria-label={tr('全局命令与符号搜索面板')}
         onKeyDown={handleKeyDown}
-        className="w-full max-w-[620px] bg-oz-panel border border-oz-border-strong rounded-md shadow-2xl overflow-hidden flex flex-col"
+        className="w-full max-w-[620px] max-h-full bg-oz-panel border border-oz-border-strong rounded-md shadow-2xl overflow-hidden flex flex-col"
       >
         {/* Search Input */}
-        <div className="px-3.5 py-2.5 border-b border-oz-border flex items-center gap-2.5 bg-oz-surface">
+        <div className="shrink-0 px-3.5 py-2.5 border-b border-oz-border flex items-center gap-2.5 bg-oz-surface">
           <Search className="w-4 h-4 text-oz-accent-text shrink-0" />
           <input
             ref={inputRef}
@@ -288,7 +288,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         </div>
 
         {/* Results */}
-        <div ref={listRef} className="max-h-[400px] overflow-y-auto divide-y divide-oz-divider">
+        <div ref={listRef} className="min-h-0 max-h-[400px] overflow-y-auto divide-y divide-oz-divider">
           {items.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs font-mono text-oz-faint">
               {tr('未找到匹配项')} “{query}”
@@ -340,7 +340,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         </div>
 
         {/* Footer Hint */}
-        <div className="px-3.5 py-1.5 bg-oz-surface border-t border-oz-border flex items-center justify-between text-[10px] font-mono text-oz-faint">
+        <div className="shrink-0 px-3.5 py-1.5 bg-oz-surface border-t border-oz-border flex items-center justify-between text-[10px] font-mono text-oz-faint">
           <span>{tr('↑↓ 选择 · Enter 执行 · 支持 0x 地址直达')}</span>
           <span className="tabular-nums">{tr('结果')} · {items.length}</span>
         </div>

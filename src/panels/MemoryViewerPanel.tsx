@@ -4,7 +4,7 @@ import { useWorkspaceText } from '../i18n';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from 'zustand';
 import { ArrowRight, Camera, Download, RefreshCw, Search, X } from 'lucide-react';
-import { Button, Input, SegmentedControl, StableLabel, VirtualList } from '../ui';
+import { Button, Input, SegmentedControl, Select, StableLabel, VirtualList } from '../ui';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { telemetryBus } from '../services/telemetryBus';
 import { defaultRamAddress } from '../engine/inspection';
@@ -395,11 +395,16 @@ export const MemoryViewerPanel: React.FC<MemoryViewerPanelProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  // XIP images can have boot metadata and vectors before the code.
+  const shortcuts = elf.sections
+    .filter(s => s.region !== 'META' && s.size > 0)
+    .filter((s, index) => index < 4 || s.name === '.text');
+
   return (
-    <div className="h-full w-full flex flex-col min-h-0 overflow-auto bg-oz-canvas font-mono">
+    <div className="@container/memory h-full w-full flex flex-col min-h-0 overflow-auto bg-oz-canvas font-mono">
       {/* Toolbar */}
       <div className="px-2.5 py-1.5 bg-oz-surface border-b border-oz-border flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto py-0.5 whitespace-nowrap [&>*]:shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 py-0.5 whitespace-nowrap [&>*]:shrink-0">
           <form onSubmit={handleJump} className="flex items-center gap-1">
             <Input
               size="xs"
@@ -431,24 +436,26 @@ export const MemoryViewerPanel: React.FC<MemoryViewerPanelProps> = ({
               <Search className="w-3 h-3" />
             </Button>
           </form>
-          {elf.sections
-            .filter((s) => s.region !== 'META' && s.size > 0)
-            // XIP images can have boot metadata and vectors before the code.
-            .filter((s, index) => index < 4 || s.name === '.text')
-            .map((sec) => (
-              <Button
-                key={sec.name}
-                size="xs"
-                variant="secondary"
-                mono
-                onClick={() => go(sec.addr)}
-              >
-                {sec.name}
-              </Button>
-            ))}
+          {/* Keep the overlay scrollbar away from the two input fields. */}
+          {shortcuts.length > 0 && (
+            <Select size="xs" aria-label={tr('ELF 节区')} className="w-30 @min-[800px]/memory:hidden"
+              value="" onChange={e => {
+                const section = shortcuts[e.currentTarget.selectedIndex - 1];
+                if (section) go(section.addr);
+              }}>
+              <option value="" disabled>{tr('ELF 节区')}</option>
+              {shortcuts.map(sec => <option key={sec.name} value={sec.name}>{sec.name}</option>)}
+            </Select>
+          )}
+          {shortcuts.map(sec => (
+            <Button key={sec.name} size="xs" variant="secondary" mono
+              className="@max-[800px]/memory:hidden" onClick={() => go(sec.addr)}>
+              {sec.name}
+            </Button>
+          ))}
         </div>
 
-        <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto py-0.5 whitespace-nowrap [&>*]:shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 py-0.5 whitespace-nowrap [&>*]:shrink-0">
           <SegmentedControl<MemoryWordFormat>
             value={format}
             onChange={setFormat}

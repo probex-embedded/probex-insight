@@ -54,7 +54,7 @@ export const StatusBar: React.FC = () => {
           type="button"
           onClick={() => dockController.openOrFocusPanel('probe-bridge')}
           title={tr("打开 Probe & Flash 面板")}
-          className="inline-flex items-center gap-1.5 hover:text-oz-text cursor-pointer whitespace-nowrap min-w-0 sm:w-[29ch] sm:shrink-0"
+          className="inline-flex items-center gap-1.5 hover:text-oz-text cursor-pointer whitespace-nowrap min-w-0 w-[29ch] sm:shrink-0"
         >
           <span
             className={`w-2 h-2 rounded-full ${
@@ -114,7 +114,7 @@ export const StatusBar: React.FC = () => {
             {elf.fileName} · {elf.header.machineName}
           </span>
         )}
-        <span className="px-1.5 py-0.5 text-[10px] sm:min-w-[19ch] text-center rounded bg-oz-surface border border-oz-border text-oz-accent-text">
+        <span className="px-1.5 py-0.5 text-[10px] min-w-[19ch] text-center rounded bg-oz-surface border border-oz-border text-oz-accent-text">
           {perspectiveLabel}
         </span>
       </div>

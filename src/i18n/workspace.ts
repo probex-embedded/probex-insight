@@ -679,6 +679,7 @@ export const workspaceEnglish = {
   静态栈深: 'Static Stack',
   '已叠加 GCC .su:': 'Merged GCC .su:',
   '导入 GCC -fstack-usage (.su)': 'Import GCC -fstack-usage (.su)',
+  'ELF 节区': 'ELF sections',
   '过滤符号名、节区或地址...': 'Filter symbol, section, or address…',
   '符号体积占比（点击任意色块直接跳转代码或内存）':
     'symbol footprint (click any tile to jump to code or memory)',

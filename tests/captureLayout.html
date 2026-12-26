@@ -177,7 +177,7 @@ async function check(locale) {
     }
   }
   const cases = [[TraceTimelinePanel, {}], [LiveScopePanel, { params: { channelId: 'v0' } }], [LiveScopePanel, {}]];
-  for (const width of [320, 420, 540, 720, 1080]) {
+  for (const width of [320, 420, 480, 540, 720, 1080]) {
     panel.style.width = width + 'px';
     for (const [component, props] of cases) {
       render(component, props);
@@ -185,6 +185,12 @@ async function check(locale) {
       const startLabel = locale === 'en-US' ? /^Start capture$/ : /^开始采集$/;
       const stopLabel = locale === 'en-US' ? /^Stop capture$/ : /^停止采集$/;
       const start = button(startLabel);
+      if (component === LiveScopePanel && !props.params) {
+        const before = rect(start);
+        flushSync(() => useI18nStore.getState().setLocale(locale === 'zh-CN' ? 'en-US' : 'zh-CN'));
+        if (rect(start) !== before) throw Error('Language switch moved capture at '+width);
+        flushSync(() => useI18nStore.getState().setLocale(locale));
+      }
       for (const streaming of [true, false]) {
         await stable(locale + ' ' + width + ' ' + component.name, () => {
           telemetryBus.traceCapture = telemetryBus.traceArchive = streaming && component === TraceTimelinePanel ? archive : null;
@@ -259,7 +265,37 @@ async function check(locale) {
     for (const [store, state] of saved) store.setState(state);
   }
 }
+async function checkDisplayScale() {
+  const original = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
+  const plot = component => h('div', { className: 'flex flex-col h-1/2' }, h(component));
+  panel.style.width = '641px';
+  try {
+    render(() => h('div', { className: 'h-full' }, plot(InlineScope), plot(Timeline)));
+    await sleep();
+    const canvases = [...panel.querySelectorAll('canvas')];
+    const boxes = canvases.map(rect);
+    if (canvases.length !== 2) throw Error('Expected both scope and timeline');
+    for (const dpr of [1.25, 1.5, 2, 1]) {
+      Object.defineProperty(window, 'devicePixelRatio', { value: dpr, configurable: true });
+      // A monitor change can leave the CSS viewport unchanged and send no events.
+      if (dpr === 1.25) await new Promise(resolve => setTimeout(resolve, 300));
+      else window.dispatchEvent(new Event('resize'));
+      canvases.forEach((canvas, i) => {
+        if (rect(canvas) !== boxes[i] || !canvas.clientHeight ||
+            canvas.width !== Math.round(canvas.clientWidth*dpr) ||
+            canvas.height !== Math.round(canvas.clientHeight*dpr))
+          throw Error('Canvas '+i+' failed at '+dpr+'x');
+      });
+    }
+  } finally {
+    flushSync(() => root.render(null));
+    panel.style.width = '1200px';
+    if (original) Object.defineProperty(window, 'devicePixelRatio', original);
+    else delete window.devicePixelRatio;
+  }
+}
 async function run() {
+  await checkDisplayScale();
   for (const locale of ['zh-CN', 'en-US']) await check(locale);
 }
 run().then(() => { output.textContent = 'PASS'; }, e => { output.textContent = String(e); });

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { observeDisplaySize } from '../ui/observeDisplaySize';
+import { contextMenuPosition } from '../ui/contextMenuPosition';
 import { asyncCallback } from '../engine/asyncCallback';
 import { useDwarfSource } from '../controllers/useDwarfSource';
 import { useDebugStore } from '../stores/useDebugStore';
@@ -342,16 +344,21 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
     if (!el) return;
     const updateHeight = () => {
       const h = el.clientHeight;
-      if (h > 0) setViewportH(h);
+      if (!h) return;
+      // When Dockview reparents the editor, WebKit can drop the native scroll
+      // offset without a scroll event. The virtual rows still start at the
+      // committed offset. Don't interrupt a user scroll waiting for its frame.
+      if (scrollRafRef.current === null && lastScrollTop.current && el.scrollTop === 0) {
+        el.scrollTo({ top: lastScrollTop.current, behavior: 'instant' });
+      }
+      setViewportH(h);
     };
     el.style.setProperty('overflow-anchor', 'none');
     el.style.contain = 'layout paint';
     lastScrollTop.current = el.scrollTop;
-    updateHeight();
-    const ro = new ResizeObserver(updateHeight);
-    ro.observe(el);
+    const stopObserving = observeDisplaySize(el, updateHeight);
     return () => {
-      ro.disconnect();
+      stopObserving();
       if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     };
   }, [viewMode]);
@@ -643,12 +650,12 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
   }, [startIdx, viewMode, cancelHoverInspect]);
 
   return (
-    <section ref={panel} className="flex-1 flex flex-col min-w-0 min-h-0 bg-oz-canvas">
+    <section ref={panel} className="@container/editor flex-1 flex flex-col min-w-0 min-h-0 bg-oz-canvas">
       {/* Code Pane Header Bar */}
       <div data-code-toolbar
         className={`${
           isCompact ? 'min-h-8 px-2.5' : 'min-h-9 px-3'
-        } bg-oz-panel border-b border-oz-border flex items-center gap-3 overflow-x-auto whitespace-nowrap [&>*]:shrink-0 py-1 shrink-0`}
+        } bg-oz-panel border-b border-oz-border flex items-center gap-3 overflow-x-auto whitespace-nowrap [&>*]:shrink-0 py-1 shrink-0 @max-[900px]/editor:flex-wrap @max-[900px]/editor:gap-y-1`}
       >
         <div className="flex items-center gap-2 [&>*]:shrink-0">
           <FileInput multiple hidden aria-label={tr("打开源码文件")} ref={picker}
@@ -760,7 +767,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
         </div>
 
         {/* Jump to Address + Coverage / Trace Toggles */}
-        <form onSubmit={handleJumpSubmit} className="flex items-center gap-1.5 shrink-0">
+        <form onSubmit={handleJumpSubmit} className="flex items-center gap-1.5 shrink-0 @max-[900px]/editor:basis-full @max-[540px]/editor:gap-1">
           {(['back', 'forward'] as const).map(dir => (
             <TextButton type="button" key={dir} title={dir === 'back' ? tr("后退") : tr("前进")} disabled={!trail[dir].length}
               className="px-1 text-oz-secondary disabled:opacity-30" onClick={() => traverse(dir)}>
@@ -1457,12 +1464,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
       {/* Right-Click Context Menu: Run to Cursor / Set Next Statement */}
       {ctxMenu && (
         <div
-          style={{
-            position: 'fixed',
-            left: Math.min(window.innerWidth - 220, ctxMenu.x),
-            top: Math.min(window.innerHeight - 215, ctxMenu.y),
-            zIndex: 70,
-          }}
+          style={{ ...contextMenuPosition(ctxMenu), zIndex: 70 }}
           onClick={(e) => e.stopPropagation()}
           className="w-52 bg-oz-panel border border-oz-border-strong rounded shadow-xl py-1 text-xs font-mono"
         >

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { contextMenuPosition } from '../ui/contextMenuPosition';
 import { useWorkspaceText } from '../i18n';
 import { parseRegisterValue } from '../engine/registers';
 import React, { useMemo, useRef, useState } from 'react';
@@ -1129,12 +1130,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       )}
       {regCtxMenu && (
         <div
-          style={{
-            position: 'fixed',
-            left: Math.min(window.innerWidth - 230, regCtxMenu.x),
-            top: Math.min(window.innerHeight - 210, regCtxMenu.y),
-            zIndex: 75,
-          }}
+          style={{ ...contextMenuPosition(regCtxMenu), zIndex: 75 }}
           onClick={(e) => e.stopPropagation()}
           className="w-56 bg-oz-panel border border-oz-border-strong rounded shadow-2xl py-1 text-xs font-mono"
         >

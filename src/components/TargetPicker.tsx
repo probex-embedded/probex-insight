@@ -281,8 +281,10 @@ export function TargetSelectorDialog({
           : (pending || (resolveId && !selectedBoard)) && <div role="status" className="text-xs text-oz-muted">{en ? 'Loading device details…' : '正在加载器件详情…'}</div>}
         {/* Cascading Columns: Vendor -> Family -> Device (Chip) OR Vendor -> Board List (Board) */}
         <div
-          className={`grid border border-oz-border rounded bg-oz-canvas overflow-hidden h-[230px] ${
-            category === 'chip' ? 'grid-cols-[170px_190px_1fr]' : 'grid-cols-[190px_1fr]'
+          className={`@container/picker grid border border-oz-border rounded bg-oz-canvas overflow-hidden h-[230px] ${
+            category === 'chip'
+              ? 'grid-cols-[min(24%,170px)_min(26%,190px)_minmax(0,1fr)]'
+              : 'grid-cols-[min(32%,190px)_minmax(0,1fr)]'
           }`}
         >
           {/* Level 1: Vendor */}
@@ -299,7 +301,7 @@ export function TargetSelectorDialog({
                     key={v} aria-pressed={active}
                     type="button" title={v}
                     onClick={() => setVendor(v)}
-                    className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded text-left transition-colors ${
+                    className={`w-full flex items-center justify-between gap-2 px-2 @max-[540px]/picker:px-1 @max-[540px]/picker:gap-1 py-1.5 rounded text-left transition-colors ${
                       active
                         ? 'bg-oz-accent-soft text-oz-accent-text font-medium'
                         : 'text-oz-text hover:bg-oz-hover'
@@ -320,7 +322,7 @@ export function TargetSelectorDialog({
             <>
               {/* Level 2: Chip Family */}
               <div className="border-r border-oz-border flex flex-col min-h-0" data-target-col="family">
-                <div className="px-2.5 py-1.5 text-[11px] font-semibold text-oz-muted bg-oz-panel border-b border-oz-border uppercase tracking-wide">
+                <div className="px-2.5 py-1.5 text-[11px] font-semibold text-oz-muted bg-oz-panel border-b border-oz-border uppercase tracking-wide @max-[540px]/picker:px-1 @max-[540px]/picker:tracking-normal">
                   2 · {tr('芯片家族')}
                 </div>
                 <div className="overflow-y-auto flex-1 p-1 space-y-0.5">
@@ -331,8 +333,9 @@ export function TargetSelectorDialog({
                       <button
                         key={f} aria-pressed={active}
                         type="button"
+                        title={f}
                         onClick={() => setFamily(f)}
-                        className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded text-left transition-colors ${
+                        className={`w-full flex items-center justify-between gap-2 px-2 @max-[540px]/picker:px-1 @max-[540px]/picker:gap-1 py-1.5 rounded text-left transition-colors ${
                           active
                             ? 'bg-oz-accent-soft text-oz-accent-text font-medium'
                             : 'text-oz-text hover:bg-oz-hover'
@@ -363,14 +366,14 @@ export function TargetSelectorDialog({
                         type="button"
                         onClick={() => setSelectedId(chip.id)}
                         onDoubleClick={() => confirm(chip)}
-                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left transition-colors ${
+                        className={`w-full flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1.5 rounded text-left transition-colors ${
                           active
                             ? 'bg-oz-accent-soft text-oz-accent-text font-medium'
                             : 'text-oz-text hover:bg-oz-hover'
                         }`}
                       >
-                        <span className="truncate font-mono">{chip.name}</span>
-                        <div className="flex items-center gap-1 shrink-0">
+                        <span className="font-mono [overflow-wrap:anywhere]">{chip.name}</span>
+                        <div className="flex flex-wrap items-center gap-1">
                           {chip.wch?.core && <Badge tone="neutral">{chip.wch.core}</Badge>}
                           {chip.package && <Badge tone="neutral">{chip.package}</Badge>}
                           {(chip.preview || targetProfile(chip.id).cortexM) && <Badge tone="neutral">SWD</Badge>}
@@ -401,19 +404,19 @@ export function TargetSelectorDialog({
                       type="button"
                       onClick={() => setSelectedId(board.id)}
                       onDoubleClick={() => confirm(board)}
-                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left transition-colors ${
+                      className={`w-full flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1.5 rounded text-left transition-colors ${
                         active
                           ? 'bg-oz-accent-soft text-oz-accent-text font-medium'
                           : 'text-oz-text hover:bg-oz-hover'
                       }`}
                     >
                       <div className="min-w-0">
-                        <div className="truncate font-mono">{board.name}</div>
+                        <div className="font-mono [overflow-wrap:anywhere]">{board.name}</div>
                         <div className="truncate text-[11px] opacity-75">
                           {board.preview ? board.package : board.family + ' · Flash ' + flashSize(board.flashSizeKB)}
                         </div>
                       </div>
-                      <div className="flex items-center gap-1 shrink-0">
+                      <div className="flex flex-wrap items-center gap-1">
                         {board.preview && <>
                           {board.flashSizeKB > 0 && <span className="mr-2 text-[11px] font-mono opacity-75">{flashSize(board.flashSizeKB)}</span>}
                           <Badge tone="neutral">{board.coreArch}</Badge>
@@ -707,7 +710,7 @@ export function TargetSelect({
             ? `${current.vendor} › ${current.category === 'chip' ? current.family : tr('开发板')} › ${current.name}`
             : tr('选择目标设备')
         }
-        className="w-[240px] min-[1720px]:w-[268px] disabled:opacity-100 disabled:text-oz-secondary"
+        className="w-[240px] max-[640px]:w-[calc(100%-232px)] min-[1720px]:w-[268px] disabled:opacity-100 disabled:text-oz-secondary"
         onClick={() => setOpen(true)}
       >
         <Cpu className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />

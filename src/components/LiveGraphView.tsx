@@ -130,7 +130,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-24 overflow-auto bg-oz-canvas">
+    <div className="flex-1 flex flex-col min-h-16 overflow-auto bg-oz-canvas">
       {/* SignalWave Hardware Trigger & Stimulus Bar */}
       <div className="px-4 py-2 bg-oz-panel border-b border-oz-border flex flex-wrap items-center justify-between gap-3 shrink-0">
         {/* Left: SignalWave Trigger Controls */}
@@ -291,7 +291,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
       </div>
 
       {/* Main Expanded SignalWave Oscilloscope */}
-      <div className="flex-auto shrink-0 flex flex-col">
+      <div className="scope-plot flex-auto shrink-0 flex flex-col">
         <OscilloscopeCanvas
           samples={samples}
           ringBuffer={ringBuffer}

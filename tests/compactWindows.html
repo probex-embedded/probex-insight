@@ -1,0 +1,90 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>Dialogs and menus across window resizes</title>
+<div hidden><output>Pending</output></div>
+<div id="root"></div>
+<script type="module">
+import '@fontsource/jetbrains-mono/400.css';
+import '../src/index.css';
+import { createElement as h } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { useI18nStore } from '../src/i18n';
+import { RightInspector } from '../src/components/RightInspector';
+import { TargetSelectorDialog } from '../src/components/TargetPicker';
+import { CommandPalette } from '../src/components/CommandPalette';
+
+const assert = (ok, label) => { if (!ok) throw Error(label); };
+const noop = () => {};
+function reachable(node) {
+  const r = node.getBoundingClientRect();
+  return r.width && r.height && r.right <= innerWidth && r.bottom <= innerHeight &&
+    node.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+}
+function resize(width, height) {
+  frameElement.width = width;
+  frameElement.height = height;
+  frameElement.getBoundingClientRect();
+  assert(innerWidth === width && innerHeight === height, 'Unexpected frame size');
+}
+async function run() {
+  const root = createRoot(document.querySelector('#root'));
+  const render = (view, props) => flushSync(() => root.render(h(view, props)));
+  for (const locale of ['zh-CN','en-US']) {
+    useI18nStore.getState().setLocale(locale);
+    resize(960, 800);
+    render(RightInspector, {
+      tab: 'registers', onTabChange: noop, peripherals: [], density: 'compact', fillContainer: true,
+      registers: [{ name: 'r0', value: 0, group: 'core' }],
+      onJumpToMemory: noop, onOpenMemoryAt: noop, onJumpToCode: noop, onAddWatchpointAt: noop,
+    });
+    await document.fonts.ready;
+    flushSync(() => document.querySelector('[data-register]').dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles:true, clientX:910, clientY:660 })));
+    const actions = document.querySelectorAll('aside [style*="position: fixed"] button');
+    assert(actions.length === 5, 'Incomplete register menu');
+    resize(480,420);
+    assert([...actions].every(reachable), 'Register actions outside resized viewport');
+
+    resize(960,800);
+    render(TargetSelectorDialog, {value:'hpm5100evk', onSelect:noop, onDismiss:noop});
+    const chips = [...document.querySelectorAll('dialog button')].find(b => /^(Chip|芯片)/.test(b.textContent));
+    flushSync(() => chips.click());
+    const models = document.querySelector('[data-target-col="model"]');
+    const names = [...models.querySelectorAll('button > span:first-child')];
+    assert(names.some(el => el.textContent === 'HPM5151xPEx'), 'Missing HPM5100 family');
+    for (const width of [640,540,480,960]) {
+      resize(width,480);
+      const grid = models.parentElement;
+      assert(grid.scrollWidth <= grid.clientWidth, 'Clipped model list at '+width);
+      for (const name of names) {
+        name.scrollIntoView({ block:'nearest', behavior:'instant' });
+        assert(name.clientWidth >= name.scrollWidth && reachable(name), 'Unreadable model '+name.textContent);
+      }
+    }
+
+    render(CommandPalette, {
+      open:true, onClose:noop, peripherals:[], symbols:[], sourceFiles:[],
+      actions:Array.from({length:35}, (_,i) => ({id:String(i),label:'Action '+i,category:'Tools',run:noop})),
+    });
+    const dialog = document.querySelector('[role=dialog]');
+    const last = [...dialog.querySelectorAll('[data-idx]')].at(-1);
+    resize(480,420);
+    last.parentElement.scrollTop = last.parentElement.scrollHeight;
+    assert(reachable(last) && reachable(dialog.querySelector('input')) && reachable(dialog.lastElementChild),
+      'Palette extends below short window');
+  }
+  root.unmount();
+}
+
+// Resize the same live viewport with each overlay open.
+if (window === top) {
+  const frame = document.createElement('iframe');
+  frame.src = 'compactWindows.html?embedded';
+  document.body.append(frame);
+} else {
+  const result = parent.document.querySelector('output');
+  run().then(() => result.textContent = 'PASS', e => result.textContent = String(e));
+}
+</script>

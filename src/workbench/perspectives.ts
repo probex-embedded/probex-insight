@@ -62,6 +62,14 @@ export function defaultGroups(id: PerspectiveId, width: number, height: number):
   };
   if (id === 'debug') {
     const tools: DockGroup['tabs'] = ['watch-locals', 'memory-hex', 'rtt-terminal', 'profiling', 'rtos-tasks'];
+    // A snapped window should keep code and its jump controls usable.
+    // Use tabs for the explorer, or for every tool in a short viewport.
+    if (height < 410) return [{ tabs: ['code-disasm', 'explorer', 'inspector', ...tools] }];
+    if (width < 1024) return [
+      { tabs: ['code-disasm', 'explorer'] },
+      { tabs: ['watch-locals', 'inspector', ...tools.slice(1)], beside: 'code-disasm',
+        direction: 'below', height: bottomHeight(0.42, 260, 0.27) },
+    ];
     const groups: DockGroup[] = [
       { tabs: ['code-disasm'] },
       { tabs: ['explorer'], beside: 'code-disasm', direction: 'left', width: explorerWidth },
@@ -75,7 +83,7 @@ export function defaultGroups(id: PerspectiveId, width: number, height: number):
 
   if (id === 'scope-trace') {
     // Leave enough room for the trigger, a 120px plot and five channel rows.
-    const available = height - (width >= 1320 ? 430 : 470);
+    const available = height - (width >= 1320 ? 430 : width >= 900 ? 470 : 550);
     if (available < 135) return [{ tabs: ['live-scope', 'rtt-terminal', 'trace-timeline', 'inspector'] }];
     const tools: DockGroup['tabs'] = ['trace-timeline'];
     const groups: DockGroup[] = [
@@ -92,6 +100,7 @@ export function defaultGroups(id: PerspectiveId, width: number, height: number):
 
   if (id === 'post-mortem') {
     const tools: DockGroup['tabs'] = ['code-disasm', 'memory-hex'];
+    if (height < 410) return [{ tabs: ['fault-inspector', ...tools, 'inspector', 'explorer'] }];
     const groups: DockGroup[] = [
       { tabs: ['fault-inspector'] },
       { tabs: tools, beside: 'fault-inspector', direction: 'below',
@@ -128,7 +137,14 @@ export function arrangeDefaultPerspective(api: DockviewApi, id: PerspectiveId): 
         initialWidth: width, initialHeight: height,
       });
     } else if (ref && direction && anchors.has(first.group)) {
-      first.api.moveTo({ group: ref.group, position: edges[direction], skipSetActive: true });
+      // Debug's explorer spans both code and tools. When tools are already
+      // below code, a split relative to code alone would stop at the tools.
+      if (id === 'debug' && tabs[0] === 'explorer') {
+        const group = api.addGroup({ direction: 'left', skipSetActive: true });
+        first.api.moveTo({ group, position: 'center', skipSetActive: true });
+      } else {
+        first.api.moveTo({ group: ref.group, position: edges[direction], skipSetActive: true });
+      }
     }
     anchors.add(api.getPanel(tabs[0])!.group);
   }

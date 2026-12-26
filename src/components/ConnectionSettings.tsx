@@ -78,7 +78,7 @@ export function useLinkSettings() {
     activeTransportRecord, preselect, preference, connecting };
 }
 
-export function ConnectionSettings() {
+export function ConnectionSettings({ children }: { children: React.ReactNode }) {
   const tr = useWorkspaceText();
   const target = useSessionStore(s => s.selectedChipId);
   const setTarget = useSessionStore(s => s.setSelectedChipId);
@@ -91,14 +91,19 @@ export function ConnectionSettings() {
   const disabled = locked || connecting || !canConfigureLink;
   const hasFreqs = freqChoices.length > 0;
   return <>
-    <TargetSelect value={target} onChange={setTarget} disabled={locked || connecting} />
+    {/* Keep the device on the probe row when possible. In very narrow
+        windows it shares the next row with the transport and clock. */}
+    <div className="contents min-[640px]:max-[1080px]:flex w-full items-center gap-1.5">
+      <div className="contents max-[640px]:flex w-full items-center gap-1.5">{children}</div>
+      <TargetSelect value={target} onChange={setTarget} disabled={locked || connecting} />
+    </div>
     <Select className="w-[128px]" aria-label={tr('调试接口')} value={needsChoice ? '' : selectedKind}
       disabled={disabled || (!needsChoice && transports.length < 2)} onChange={e => choose(Number(e.target.value), selectedFreqHz)}>
       {needsChoice && <option value="" disabled>{tr('接口')}</option>}
       {!transports.length && <option>{tr('接口')}</option>}
       {transports.map(t => <option key={t.kind} value={t.kind}>{t.name}</option>)}
     </Select>
-    <Select className="w-[112px]" aria-label={tr('调试时钟频率')} value={target && hasFreqs ? selectedFreqHz : ''}
+    <Select className="w-[112px] max-[800px]:w-24" aria-label={tr('调试时钟频率')} value={target && hasFreqs ? selectedFreqHz : ''}
       disabled={disabled || !hasFreqs} onChange={e => choose(selectedKind, Number(e.target.value))}>
       {(!target || !hasFreqs) && <option value="">{tr('时钟')}</option>}
       {freqChoices.map(hz => <option key={hz} value={hz}>{formatHzShort(hz)}</option>)}

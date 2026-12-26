@@ -34,15 +34,15 @@ const mountedFiles = Array.from({ length: 134 }, (_, i) =>
 const elf = {
   ...useFirmwareStore.getState().elf, sourceFiles, dwarfStats: { mappedAddresses: 2 },
   instructions: sourceFiles.map((_, i) => ({ address: pc + i * 4, mnemonic: 'nop', operands: '', bytesHex: '00000013', size: 4 })),
-  sections: ['.nor_cfg_option', '.boot_header', '.start', '.vectors', '.text'].map(name =>
-    ({ name, addr: pc, size: 16, region: 'RAM' })),
+  sections: ['.nor_cfg_option', '.boot_header', '.start', '.vectors', '.text'].map((name, i) =>
+    ({ name, addr: pc + i * 16, size: 16, region: 'RAM' })),
 };
-function Code({initial = 'mixed', address = pc}) {
+function Code({initial = 'mixed', address = pc, image = elf}) {
   const [viewMode, setMode] = useState(initial);
   const [autoSplitSource, setAutoSplit] = useState(true);
   const [followPc, onFollowPc] = useState(true);
   return h(CodeDisasmView, {
-    elf, sourceFiles, viewMode, autoSplitSource, onChooseSourceLayout: setAutoSplit,
+    elf: image, sourceFiles, viewMode, autoSplitSource, onChooseSourceLayout: setAutoSplit,
     followPc, onFollowPc, pc: address, cycle: 0, frame: null, breakpoints: [], focusAddress: null,
     density: 'compact', riscvSubset: useFirmwareStore.getState().riscvSubset, onChangeViewMode: setMode,
     selectedSourcePath: sourceFiles[0].path, openSourcePaths: sourceFiles.map(f => f.path),
@@ -79,6 +79,25 @@ function click(button, items, label) {
 function testMemory(width) {
   memory.style.width = width + 'px';
   const toolbar = memory.firstElementChild.firstElementChild;
+  const address = toolbar.querySelector('form input');
+  const shortcuts = toolbar.querySelector('select');
+  const narrow = width < 800;
+  if (!!shortcuts.offsetWidth !== narrow || !!byText(toolbar, '.text').offsetWidth === narrow)
+    throw Error('Incorrect ELF shortcuts at '+width);
+  if (narrow) {
+    const row = address.closest('form').parentElement;
+    if (row.scrollWidth > row.clientWidth) throw Error('Scrollbar over address field at '+width);
+    for (const input of toolbar.querySelectorAll('form input')) {
+      const [x,y,w,h] = rect(input);
+      if (document.elementFromPoint(x+w/2, y+h/2) !== input) throw Error('Blocked memory field at '+width);
+    }
+    for (const section of [elf.sections.at(-1), elf.sections[0]]) {
+      shortcuts.value = section.name;
+      flushSync(() => shortcuts.dispatchEvent(new Event('change', {bubbles:true})));
+      if (Number(address.value) !== section.addr || shortcuts.value !== '')
+        throw Error('Lost section jump to '+section.name);
+    }
+  }
   const items = controls(toolbar);
   const diff = byText(toolbar, 'Diff');
   click(diff, items, width + ' capture');
@@ -105,6 +124,8 @@ function testCode(width) {
   editor.style.width = width + 'px';
   const bar = editor.querySelector('[data-code-toolbar]');
   const items = controls(bar);
+  if (bar.scrollWidth > bar.clientWidth || bar.querySelector('form').getBoundingClientRect().right > bar.getBoundingClientRect().right)
+    throw Error('Code navigation clipped at ' + width);
   const follow = bar.querySelector('button[title="Follow PC"], button[title="跟随 PC"]');
   for (const action of ['pin', 'follow']) click(follow, items, width + ' ' + action);
   for (const mode of ['Split', 'Source', 'Disassembly', 'Mixed']) click(byText(bar, mode), items, width + ' ' + mode);
@@ -112,6 +133,43 @@ function testCode(width) {
     const button = items.find(b => b.textContent.includes(token));
     for (let i = 0; i < 2; i++) click(button, items, width + ' ' + token);
   }
+}
+function testRestoredScroll(root) {
+  // WebKit can reset the DOM offset without emitting scroll when a split
+  // disappears. Keep the same virtual window and simulate that reset.
+  const image = { ...elf, instructions: Array.from({length:5000}, (_, i) => ({
+    ...elf.instructions[0], address: pc + (i - 4500) * 4,
+  })) };
+  const NativeObserver = window.ResizeObserver;
+  let notify;
+  window.ResizeObserver = class extends NativeObserver {
+    constructor(callback) { super(callback); this.callback = callback; }
+    observe(node, options) {
+      if (node.matches('[data-code-viewport]')) notify = this.callback;
+      else super.observe(node, options);
+    }
+  };
+  try {
+    flushSync(() => root.render(h(Code, {key: 'snap', initial: 'disassembly', image})));
+  } finally {
+    window.ResizeObserver = NativeObserver;
+  }
+  const viewport = editor.querySelector('[data-code-viewport]');
+  if (viewport.scrollTop < 80000) throw Error('Deep disassembly fixture did not scroll');
+  for (const width of [960, 640, 1320]) {
+    editor.style.width = width+'px';
+    viewport.scrollTop = 0;
+    flushSync(() => notify());
+    const rect = viewport.getBoundingClientRect();
+    const row = viewport.querySelector('[aria-current=step]').getBoundingClientRect();
+    // The wrapped toolbar can shorten the viewport enough to recenter the PC.
+    if (viewport.scrollTop < 80000 || row.top < rect.top || row.bottom > rect.bottom)
+      throw Error('PC outside resized editor at '+width);
+  }
+  viewport.scrollTop = 0;
+  viewport.dispatchEvent(new Event('scroll'));
+  flushSync(() => notify());
+  if (viewport.scrollTop !== 0) throw Error('Interrupted manual scroll to start');
 }
 function testWideSource(root, locale) {
   const split = () => editor.querySelector('[data-code-split]');
@@ -186,14 +244,15 @@ async function run() {
   for (const locale of ['en-US', 'zh-CN']) {
     flushSync(() => useI18nStore.getState().setLocale(locale));
     await document.fonts.ready;
-    for (const width of [680, 1100, 1160, 1320]) testMemory(width);
-    for (const width of [680, 980, 1320]) testCode(width);
+    for (const width of [480, 540, 640, 680, 800, 1100, 1160, 1320]) testMemory(width);
+    for (const width of [480, 640, 680, 768, 899, 900, 980, 1320]) testCode(width);
     for (const width of [204, 226, 280]) testSidebar(width);
   }
   for (const locale of ['en-US', 'zh-CN']) {
     flushSync(() => useI18nStore.getState().setLocale(locale));
     testWideSource(codeRoot, locale);
   }
+  testRestoredScroll(codeRoot);
 }
 run().then(() => { output.textContent = 'PASS'; }, err => { output.textContent = String(err); });
 </script>

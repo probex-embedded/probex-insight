@@ -15,8 +15,8 @@
         "title": "ProbeX Insight — Embedded ELF Debugger",
         "width": 1480,
         "height": 920,
-        "minWidth": 1080,
-        "minHeight": 680,
+        "minWidth": 480,
+        "minHeight": 420,
         "resizable": true,
         "fullscreen": false
       }

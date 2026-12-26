@@ -170,11 +170,11 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
   return (
     <div
       className={`${
-        isCompact ? 'min-h-9 px-3 py-1 gap-2' : 'min-h-11 px-4 py-1.5 gap-3'
-      } bg-oz-surface border-b border-oz-border flex flex-wrap items-center justify-between shrink-0 relative z-30`}
+        isCompact ? 'min-h-9 min-[900px]:px-3 py-1 min-[900px]:gap-2' : 'min-h-11 min-[900px]:px-4 py-1.5 min-[900px]:gap-3'
+      } bg-oz-surface border-b border-oz-border flex flex-wrap items-center justify-between shrink-0 relative z-30 px-2 gap-1`}
     >
       {/* Left: Target Firmware & Probe Link */}
-      <div className="flex w-full flex-wrap items-center gap-1.5 min-w-0">{targetControls}</div>
+      <div className="flex w-full flex-wrap items-center gap-1.5 max-[800px]:gap-1 min-w-0">{targetControls}</div>
 
       {/* Center: Prominent Matte Debug Transport Controls */}
       <div className="inline-flex items-center gap-1 p-[3px] rounded-lg bg-oz-canvas border border-oz-border-strong shrink-0 max-xl:[&_button]:px-1.5">
@@ -215,7 +215,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
           className="h-[26px] px-2.5 rounded-md bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong hover:border-oz-accent-border text-oz-text shadow-xs"
         >
           <StepForward className="w-3.5 h-3.5 text-oz-accent-text" />
-          <span className="hidden lg:inline">{t('toolbar.stepOver')}</span>
+          <span className="hidden min-[1080px]:inline">{t('toolbar.stepOver')}</span>
         </Button>
 
         <Button
@@ -227,7 +227,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
           className="h-[26px] px-2.5 rounded-md bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong hover:border-oz-accent-border text-oz-text shadow-xs"
         >
           <CornerDownRight className="w-3.5 h-3.5 text-oz-accent-text" />
-          <span className="hidden lg:inline">{t('toolbar.stepInto')}</span>
+          <span className="hidden min-[1080px]:inline">{t('toolbar.stepInto')}</span>
         </Button>
 
         <Button
@@ -239,7 +239,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
           className="h-[26px] px-2.5 rounded-md bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong hover:border-oz-accent-border text-oz-text shadow-xs"
         >
           <CornerUpLeft className="w-3.5 h-3.5 text-oz-accent-text" />
-          <span className="hidden lg:inline">{t('toolbar.stepOut')}</span>
+          <span className="hidden min-[1080px]:inline">{t('toolbar.stepOut')}</span>
         </Button>
 
         <Button
@@ -251,7 +251,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
           className="h-[26px] px-2.5 rounded-md bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong hover:border-oz-accent-border text-oz-text shadow-xs"
         >
           <ArrowRight className="w-3.5 h-3.5 text-oz-code-kw" />
-          <span>{t('toolbar.inst')}</span>
+          <span className="max-[600px]:sr-only">{t('toolbar.inst')}</span>
         </Button>
 
         <div className="w-px h-3.5 bg-oz-border-strong mx-0.5" />
@@ -270,10 +270,10 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
       </div>
 
       {/* Right: State Readout + Workspace/Snapshot Menu + Density + Theme Picker */}
-      <div className="flex flex-1 basis-[32rem] min-w-0 items-center justify-end gap-2.5">
+      <div className="flex max-[900px]:contents flex-1 basis-[32rem] min-w-0 items-center justify-end gap-2.5">
         {/* The reason can use two lines within the transport row. PC and BP
             keep their own columns even when no PC is safe to display. */}
-        <div data-testid="debug-readout" className="grid flex-1 min-w-0 max-w-[68ch] h-[34px] grid-cols-[minmax(0,1fr)_2ch_10ch_7ch] items-center gap-1.5 text-[11px] xl:text-xs font-mono tabular-nums text-oz-muted whitespace-nowrap">
+        <div data-testid="debug-readout" className="grid flex-1 min-w-0 max-w-[68ch] max-[900px]:order-last max-[900px]:basis-full max-[900px]:max-w-none h-[34px] grid-cols-[minmax(0,1fr)_2ch_10ch_7ch] items-center gap-1.5 text-[11px] xl:text-xs font-mono tabular-nums text-oz-muted whitespace-nowrap">
           {flashing ? (
             <span className="max-w-48 truncate" title={progress?.message}>{progress ? progress.percent + '% · ' + progress.message : tr("下载准备中")}</span>
           ) : offlineDumpActive ? <span>{tr("离线快照")}</span> : !connected ? (
@@ -308,7 +308,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
           <span className="text-right" data-testid="breakpoint-count">BP {breakpointCount}</span>
         </div>
 
-        <div className="pl-2 border-l border-oz-border flex items-center gap-1.5 shrink-0">
+        <div className="pl-2 border-l border-oz-border flex items-center gap-1.5 shrink-0 max-[600px]:gap-1 max-[600px]:pl-0 max-[600px]:border-0">
           {/* Hidden file pickers for Workspace Profile & Crash Dump */}
           <Input size="xs"
             ref={profileInputRef}
@@ -349,14 +349,14 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
               <span className="hidden xl:inline">
                 <StableLabel labels={[t('toolbar.workspaceMenu'), t('toolbar.replayActive')]} index={offlineDumpActive ? 1 : 0} />
               </span>
-              <ChevronDown className="w-3 h-3 text-oz-muted" />
+              <ChevronDown className="w-3 h-3 text-oz-muted max-[600px]:hidden" />
             </Button>
 
             {workspaceMenuOpen && (
               <div
                 role="menu"
                 aria-label={t('toolbar.workspaceMenu')}
-                className="absolute right-0 mt-1.5 w-60 bg-oz-panel border border-oz-border-strong rounded-lg shadow-xl py-1.5 z-50"
+                className="absolute right-0 max-[900px]:-right-20 mt-1.5 max-h-[50vh] overflow-y-auto w-60 bg-oz-panel border border-oz-border-strong rounded-lg shadow-xl py-1.5 z-50"
               >
                 <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-oz-faint">
                   .probex-proj
@@ -478,7 +478,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
             <span className="hidden min-[1440px]:inline-block w-[6em] truncate" title={locale === 'zh-CN' ? activeTheme.name : activeTheme.nameEn}>
               {locale === 'zh-CN' ? activeTheme.shortName : activeTheme.shortNameEn}
             </span>
-            <ChevronDown className="w-3 h-3 text-oz-muted" />
+            <ChevronDown className="w-3 h-3 text-oz-muted max-[600px]:hidden" />
           </Button>
 
           {themeMenuOpen && (
