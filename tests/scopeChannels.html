@@ -33,7 +33,7 @@ const refresh = () => flushSync(() => useDebugStore.getState().setSnapshot(cache
 const samples = [];
 function Scope() {
   const watchVariables = useDebugStore(s => s.snapshot.watchVariables);
-  return h(LiveGraphView, { activeTheme: theme, watchVariables, ringBuffer: ring, samples });
+  return h(LiveGraphView, { activeTheme: theme, watchVariables, ringBuffer: ring, samples, onDockChannelScope() {} });
 }
 
 let next;
@@ -71,8 +71,12 @@ try {
   click(pause);
   tick();
   const before = JSON.stringify(canvas.getBoundingClientRect());
+  const geometry = () => JSON.stringify([...panel.querySelectorAll(
+    '[data-scope-legend] button, tbody tr:first-child td, tbody [data-dock-channel]'
+  )].map(node => node.getBoundingClientRect()));
   for (const zh of [true, false]) {
     flushSync(() => useI18nStore.getState().setLocale(zh ? 'zh-CN' : 'en-US'));
+    const initial = geometry();
     click(edit());
     const dialog = document.querySelector('dialog[open]');
     assert(dialog.getAttribute('aria-label') === (zh ? '通道显示设置' : 'Channel display'), 'incorrect dialog language');
@@ -98,6 +102,7 @@ try {
     assert(edit().textContent === name && edit().title.includes('adc_raw') && legend.textContent.includes(' A'), 'identity or unit lost');
     assert(panel.querySelector('table').textContent.includes(name), 'table missing alias');
     assert(before === JSON.stringify(canvas.getBoundingClientRect()), 'editing moved the plot');
+    assert(initial === geometry(), 'editing moved the legend, statistics or Dock controls');
     click(panel.querySelector('table [aria-haspopup=dialog]'));
     click(button(zh ? '重置' : 'Reset'));
     click(button(zh ? '取消' : 'Cancel'));

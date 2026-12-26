@@ -12,7 +12,7 @@ import {
   WaveformSample,
 } from '../types/debugger';
 import { displayRange, resolveSweep, scopeRange, type ScopeRange } from '../engine/scopeDisplay';
-import { ScopeChannelLabel } from './ScopeChannelLabel';
+import { ScopeChannelLabel, ScopeReadout } from './ScopeChannelLabel';
 import { ScopePersistence, type ScopeTraces } from './scopePersistence';
 import { ScopeHistory, type HistoryWindow, type TraceCache } from '../engine/scopeHistory';
 import { WaveformRingBuffer } from '../engine/waveformRingBuffer';
@@ -1195,8 +1195,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
                 )}
                 <ScopeChannelLabel watch={w} />
                 <span className="text-oz-text font-semibold">
-                  {Number.isFinite(val) ? val.toFixed(2) : '—'}
-                  {w.unit ? ` ${w.unit}` : ''}
+                  <ScopeReadout value={val} unit={w.unit} legend />
                 </span>
               </span>
             );

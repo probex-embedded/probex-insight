@@ -10,6 +10,8 @@ export function rvCapabilities({ caps0, caps1, caps2 = 0, dmi }: Pick<RiscvInter
     step: !!(caps0 & (1 << 6)),
     periodic: !!(caps1 & (1 << 3)),
     fixedWordWithRegionFallback: !!(caps2 & 1),
+    fixedRegions20MHz: !!(caps2 & 2),
+    timerRegions20MHz: !!(caps2 & 4),
     // Live reads require MEMORY_SBA_ONLY, not just SBA_MEMORY (bit 8).
     sba,
     rttRead: sba && !!(caps1 & (1 << 15)),

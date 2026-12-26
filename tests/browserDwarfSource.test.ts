@@ -17,6 +17,22 @@ import { deflateSync } from 'node:zlib';
 import { parseElfAsync } from '../src/engine/elfAsyncLoader';
 import { decompressElfDebugSections, MAX_DEBUG_SECTION_BYTES } from '../src/engine/elfDecompress';
 import { sourceCandidates } from '../src/engine/sourcePaths';
+import { dwarfSourceAccess } from '../src/engine/workspaceFiles';
+
+test('desktop source lookup requires its native ELF index, never browser directory access', () => {
+  const key = '__TAURI_INTERNALS__';
+  const old = Object.getOwnPropertyDescriptor(globalThis, key);
+  try {
+    Object.defineProperty(globalThis, key, { configurable: true, value: { invoke() {} } });
+    assert.equal(dwarfSourceAccess(1), 'native');
+    for (const id of [undefined, 0, -1]) assert.equal(dwarfSourceAccess(id), 'missing-index');
+    Reflect.deleteProperty(globalThis, key);
+    assert.equal(dwarfSourceAccess(), 'browser');
+  } finally {
+    if (old) Object.defineProperty(globalThis, key, old);
+    else Reflect.deleteProperty(globalThis, key);
+  }
+});
 
 function makeMockDir(name: string, tree: Record<string, unknown>): BrowserDirectoryHandleLike {
   return {

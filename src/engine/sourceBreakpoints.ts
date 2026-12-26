@@ -3,7 +3,7 @@ import { md5 } from 'js-md5';
 import type { Breakpoint, ParsedElfImage, SourceAnchor, SourceFile, SourcePathRule } from '../types/debugger';
 import { sourceIndex, sourceVersion } from './sourceIndex';
 import { sourceCandidates, sourcePath } from './sourcePaths';
-import { readDwarfSource } from './workspaceFiles';
+import { dwarfSourceAccess, readDwarfSource } from './workspaceFiles';
 import { hasBrowserSourceRoots, readBrowserDwarfSource } from './browserSourceFs';
 import { sourceText } from './sourceText';
 
@@ -73,11 +73,12 @@ export async function breakpointSources(elf: ParsedElfImage, points: Breakpoint[
     const path = index.resolve(raw);
     const entry = index.entries.get(path);
     if (!entry) continue;
-    if (!elf.nativeImageId && !hasBrowserSourceRoots()) continue;
+    const access = dwarfSourceAccess(elf.nativeImageId);
+    if (access === 'missing-index' || (access === 'browser' && !hasBrowserSourceRoots())) continue;
     try {
       const unique = index.counts.get(path.split('/').pop()!) === 1;
       const candidates = sourceCandidates(raw, path, rules, unique);
-      const file = elf.nativeImageId
+      const file = access === 'native' && elf.nativeImageId
         ? await readDwarfSource(elf.nativeImageId, entry.first, candidates, elf.disk?.id, path === sourcePath(raw))
         : await readBrowserDwarfSource(raw, candidates, unique);
       if (file) files.set(raw, await sourceText(file));

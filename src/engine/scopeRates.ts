@@ -121,6 +121,11 @@ export function scopeRatesFor(
     const wire = wireUs((2 * words + 14) * scan);
     const dual = !!link.rv?.fixedWordWithRegionFallback;
     const hasFixed = words === 1 && (dual || !ethernetRegionOnly(session.firmware.version));
+    const regionDma = link.rv?.fixedRegions20MHz && hz === 20e6 && words >= 2 && words <= 8;
+    const timerDma = link.rv?.timerRegions20MHz && hz === 20e6 && words >= 1 && words <= 8;
+    // One rewind per contiguous group, or one address per scattered word.
+    // Each SBA scan needs 56 clocks. The final SBCS check needs DMI idle.
+    const regionTicks = (regions.length === 1 ? words + 1 : 2 * words) * 56 + 46 + idle;
     const periods: number[] = [];
     const fixedPeriods: number[] = [];
     const minimum = 46 + Math.max(idle, hz === 50_000_000 ? 20 : hz === 20_000_000 ? 10 : 0);
@@ -128,7 +133,10 @@ export function scopeRatesFor(
       const ticks = us * hz / 1e6;
       // Match plb6e_capture_period_too_long. Only long intervals can use
       // the region sampler. Never substitute it for invalid fast periods.
-      if (hasFixed && us <= 3000 && ticks <= 8192) {
+      if ((regionDma && us <= 250) || (timerDma && us >= 500)) {
+        if (us < 20 || dmi?.addressBits !== 7 || idle > 10 || ticks < regionTicks) continue;
+        fixedPeriods.push(us);
+      } else if (hasFixed && us <= 3000 && ticks <= 8192) {
         if (hz > 50_000_000 || hz % 1000 || idle > 54 || (dmi?.addressBits && dmi.addressBits !== 7) ||
             !Number.isInteger(ticks) || ticks < minimum) continue;
         fixedPeriods.push(us);
@@ -140,7 +148,7 @@ export function scopeRatesFor(
     // the wire. Round the remaining 165/185 us up for advice only.
     const frameMarginUs = 200;
     const recommendedUs = periods.filter(us => !fixedPeriods.includes(us) && us >= wire + frameMarginUs).at(-1);
-    return { periods, fixedPeriods, recommendedUs, frameCapacity };
+    return { periods, fixedPeriods, recommendedUs, frameCapacity: regionDma ? Math.min(frameCapacity, 64) : frameCapacity };
   }
   // Other engines may pipeline data. Only enforce the physical wire floor.
   return atLeast(wireUs(words * scan));

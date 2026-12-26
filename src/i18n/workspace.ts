@@ -232,6 +232,8 @@ export const workspaceEnglish = {
   '当前地址没有源码映射，显示反汇编。': 'No source mapping at this address. Showing disassembly.',
   重试: 'Retry',
   定位源码目录: 'Locate source directory',
+  '桌面调试索引未加载，请重新打开 ELF 文件。': 'Reopen the ELF file to load the desktop debug index.',
+  '请点击「定位源码目录」授权浏览器读取本地源码。': 'Click “Locate source directory” to give the browser access to local source files.',
   '按列表顺序匹配，优先使用第一条命中的目录映射。': 'Directory mappings are applied in order. The first match wins.',
   源码未加载: 'Source unavailable',
   离线快照: 'Offline snapshot',

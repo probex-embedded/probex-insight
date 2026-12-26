@@ -120,13 +120,13 @@ test('Ethernet without the dual sampler bit keeps legacy and region-only builds 
   assert.ok(periods('0.5.1').includes(10000));
 });
 
-function enableDualSampler(session: ProbeXDiscoveredSession) {
-  session.firmware.version = '0.5.1';
+function enableDualSampler(session: ProbeXDiscoveredSession, regions = false) {
+  session.firmware.version = regions ? '0.5.2' : '0.5.1';
   const info = new Uint8Array(41);
   info[10] = 0x40; // SBA_ONLY
   info.set([7, 7, 0, 0], 20);
   info[25] = 8; // PERIODIC_REGION_DUMP
-  info[29] = 1; // word 2, bit 0
+  info[29] = regions ? 3 : 1; // word 2, fixed word and optional fixed regions
   session.activeTransport!.rv = rvCapabilities(parseRiscvInterfaceInfoResponse(info));
 }
 
@@ -156,6 +156,52 @@ test('Dual sampler routes by TCK and period, including the fixed counter boundar
   assert.ok(!pair.periods.includes(8) && pair.periods.includes(1000) && pair.periods.includes(10000));
   assert.match(scopeRateWarning(pair, 8, 'zh-CN')!, /降低采样频率/);
   assert.equal(rvCapabilities(parseRiscvInterfaceInfoResponse(new Uint8Array(25))).fixedWordWithRegionFallback, false);
+});
+
+test('Ethernet fixed region DMA budgets the merged spans, SBA guard and final status scan', () => {
+  const session = scopeProbe(7, 20e6).client.getSession()!;
+  enableDualSampler(session);
+  const rates = (...sizes: number[]) => scopeRatesFor(session, sizes.map(bytes => ({ bytes })));
+  assert.deepEqual(rates(16).fixedPeriods, []);
+  enableDualSampler(session, true);
+  const rv = session.activeTransport!.rv!;
+  const four = rates(16);
+  assert.equal(four.periods.at(-1), 20);
+  assert.equal(scopeRateWarning(four, 20, 'zh-CN'), null);
+  assert.equal(scopeFrameSamples(four, 20), 0);
+  assert.equal(scopeFrameSamples(four, 1000), 16);
+  assert.equal(rates(4, 4, 4, 4).periods.at(-1), 40);
+  assert.equal(rates(4).periods.at(-1), 5);
+  assert.deepEqual(rates(36).fixedPeriods, []);
+  rv.dmi!.idle = 5;
+  assert.equal(rates(4, 4, 4, 4).periods.at(-1), 25);
+  rv.dmi!.extraIdle = 5;
+  assert.ok(!rates(16).periods.includes(250));
+  assert.ok(rates(16).periods.includes(500));
+  session.activeTransport!.clockHz = 10e6;
+  assert.deepEqual(rates(16).fixedPeriods, []);
+});
+
+test('Ethernet timer notifications cover slow presets without changing single-word high speed frames', () => {
+  const session = scopeProbe(7, 20e6).client.getSession()!;
+  enableDualSampler(session, true);
+  const rv = session.activeTransport!.rv!;
+  const rates = (...sizes: number[]) => scopeRatesFor(session, sizes.map(bytes => ({ bytes })));
+  const fast = scopeFrameSamples(rates(4), 5);
+  assert.ok(!rates(16).fixedPeriods?.includes(1000));
+  const info = new Uint8Array(41);
+  info.set([7, 7, 0, 0], 20);
+  info[29] = 7;
+  Object.assign(rv, rvCapabilities(parseRiscvInterfaceInfoResponse(info)));
+  for (const plan of [rates(4), rates(16), rates(4, 4, 4, 4), rates(32)]) {
+    assert.deepEqual(plan.periods, plan.fixedPeriods);
+    for (const us of [500, 1000, 2000, 10000]) assert.ok(plan.periods.includes(us));
+  }
+  assert.equal(scopeFrameSamples(rates(4), 5), fast);
+  assert.equal(scopeFrameSamples(rates(16), 10000), 1);
+  assert.deepEqual(rates(36).fixedPeriods, []);
+  session.activeTransport!.clockHz = 10e6;
+  assert.deepEqual(rates(16).fixedPeriods, []);
 });
 
 test('OB budgets contiguous, scattered and burst reads using the merged regions', () => {
@@ -297,6 +343,44 @@ for (const [profile, clock, period, frame] of [
     assert.equal(payload.readUInt32LE(23), 4);
   });
 }
+
+test('Ethernet sends adjacent RAM words as one 50 kHz span, preserving channel order', t => {
+  const { client, sent } = liveScope(t, 20e6);
+  enableDualSampler(client.getSession()!, true);
+  for (const address of ['0x204d1c', '0x204d14', '0x204d10', '0x204d18'])
+    assert.equal(addScopeChannel(address, 'u32'), null);
+  selectScopePeriod(20);
+  const plan = currentScopePlan();
+  assert.deepEqual(plan.regions, [{ addr: 0x204d10, bytes: 16 }]);
+  assert.deepEqual(plan.layout.offsets, [12, 4, 0, 8]);
+  assert.equal(useUiStore.getState().errorBanner, null);
+  togglePeriodicStream(true, 20, false);
+  const body = Buffer.from(sent[0]!.payload);
+  assert.equal(body[0], 1);
+  assert.equal(body.readUInt32LE(3), 20);
+  assert.equal(body.readUInt32LE(7), 0);
+  assert.equal(body.readBigUInt64LE(15), 0x204d10n);
+  assert.equal(body.readUInt32LE(23), 16);
+});
+
+test('Ethernet keeps the selected rate and blocks an over-budget scattered set', t => {
+  const { client, sent } = liveScope(t, 20e6);
+  enableDualSampler(client.getSession()!, true);
+  selectScopePeriod(20);
+  for (const address of ['0x204d10', '0x204d18', '0x204d20', '0x204d28'])
+    assert.equal(addScopeChannel(address, 'u32'), null);
+  assert.equal(useUiStore.getState().samplePeriod, 20);
+  assert.match(scopeRateWarning(currentScopePlan().rates, 20, 'zh-CN')!, /降低采样频率至 25 KHz/);
+  assert.match(scopeRateWarning(currentScopePlan().rates, 20, 'en-US')!, /25 KHz/);
+  togglePeriodicStream(true, 20, false);
+  assert.equal(sent.length, 0);
+  assert.match(useUiStore.getState().errorBanner!, /降低采样频率至 25 KHz/);
+  selectScopePeriod(40);
+  togglePeriodicStream(true, 40, false);
+  const body = Buffer.from(sent[0]!.payload);
+  assert.equal(body[0], 4);
+  assert.equal(body.readUInt32LE(3), 40);
+});
 
 test('full OB frames survive sequence rollover, short ring wrap and partial final frames', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

@@ -22,7 +22,7 @@ import { getThemeChannelColor, ThemeDefinition } from '../theme/themes';
 import type { HistoryWindow } from '../engine/scopeHistory';
 import { WaveformRingBuffer } from '../engine/waveformRingBuffer';
 import { CursorMeasurement, OscilloscopeCanvas } from './OscilloscopeCanvas';
-import { ScopeChannelLabel } from './ScopeChannelLabel';
+import { ScopeChannelLabel, ScopeReadout } from './ScopeChannelLabel';
 import { StableLabel } from '../ui';
 
 interface LiveGraphViewProps {
@@ -340,7 +340,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
               </div>
               <div className="flex items-center gap-3">
                 <span className="text-oz-accent-text font-semibold">
-                  {Number.isFinite(curVal) ? curVal.toFixed(3) : '—'} {w.unit ?? ''}
+                  <ScopeReadout value={curVal} unit={w.unit} />
                 </span>
                 <span className="text-oz-secondary">Min {statText(st.min)}</span>
                 <span className="text-oz-secondary">Max {statText(st.max)}</span>
@@ -410,9 +410,8 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                     <td className="py-1 text-oz-faint">
                       0x{(w.address >>> 0).toString(16).padStart(8, '0')}
                     </td>
-                    {/* Reserve the signed 32-bit readout width before the first sample arrives. */}
-                    <td className="py-1 text-right text-oz-accent-text font-semibold min-w-[17ch]">
-                      {Number.isFinite(curVal) ? curVal.toFixed(3) : '—'} {w.unit ?? ''}
+                    <td className="py-1 text-right text-oz-accent-text font-semibold">
+                      <ScopeReadout value={curVal} unit={w.unit} />
                     </td>
                     <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{statText(st.min)}</td>
                     <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{statText(st.max)}</td>

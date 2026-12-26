@@ -78,7 +78,7 @@ export function ScopeChannelLabel({ watch, showSymbol }: { watch: WatchVariable;
   const title = [tr('通道显示设置'), watch.alias, watch.name].filter(Boolean).join(' · ');
   return (
     <>
-      <TextButton className="inline-flex min-w-0 items-center gap-1 hover:text-oz-accent-text"
+      <TextButton className={`inline-flex min-w-0 items-center gap-1 hover:text-oz-accent-text ${showSymbol ? '' : 'w-[16ch] justify-between'}`}
         title={title} aria-label={title} aria-haspopup="dialog" onClick={() => setEditing(true)}>
         <span className="max-w-[20ch] truncate">
           {watch.alias ?? watch.name}
@@ -88,5 +88,18 @@ export function ScopeChannelLabel({ watch, showSymbol }: { watch: WatchVariable;
       </TextButton>
       {editing && createPortal(<ChannelDialog watch={watch} dismiss={() => setEditing(false)} />, document.body)}
     </>
+  );
+}
+
+// Keep the next channel and the table actions stationary when a value changes
+// sign or a unit is added. Preserve the number if the unit needs truncation.
+export function ScopeReadout({ value, unit, legend }: { value: number; unit?: string; legend?: boolean }) {
+  const number = Number.isFinite(value) ? value.toFixed(legend ? 2 : 3) : '—';
+  const label = unit ? number + ' ' + unit : number;
+  return (
+    <span title={label} className={`inline-flex w-[20ch] items-baseline align-bottom ${legend ? '' : 'justify-end'}`}>
+      <span className="shrink-0">{number.length > 15 ? value.toExponential(6) : number}</span>
+      {unit && <span className="overflow-hidden text-ellipsis whitespace-pre">{' ' + unit}</span>}
+    </span>
   );
 }
