@@ -64,7 +64,7 @@ class TelemetryBus {
   lastLivePublish = 0;
   streamLayout = scopeLayout([]);
   streamWatches: ReturnType<typeof blankSnapshot>['watchVariables'] = [];
-  sampleMetrics: { seq: number | undefined; gaps: number; late: number } = {
+  sampleMetrics: { seq: number | undefined; gaps: number; late: number; syncTimer?: ReturnType<typeof setTimeout> } = {
     seq: undefined,
     gaps: 0,
     late: 0,

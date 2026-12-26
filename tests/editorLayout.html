@@ -1,0 +1,152 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>ProbeX editor control layout regression</title>
+<output>Pending</output>
+<div id="memory" style="height:320px"></div>
+<div id="editor" style="display:flex;height:320px"></div>
+<div id="sidebar" style="display:flex;height:300px"></div>
+<script type="module">
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '../src/index.css';
+import { createElement as h, useState } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { CodeDisasmView } from '../src/components/CodeDisasmView';
+import { LeftSidebar } from '../src/components/LeftSidebar';
+import { MemoryViewerPanel } from '../src/panels/MemoryViewerPanel';
+import { useDebugStore, useFirmwareStore, useSessionStore } from '../src/stores';
+import { useI18nStore } from '../src/i18n';
+import { telemetryBus } from '../src/services/telemetryBus';
+
+const output = document.querySelector('output');
+const memory = document.querySelector('#memory');
+const editor = document.querySelector('#editor');
+const sidebar = document.querySelector('#sidebar');
+const pc = 0x200000;
+const sourceFiles = ['main.c', 'driver.c'].map((name, i) => ({
+  name, path: 'src/' + name, language: 'c',
+  lines: [{ file: name, text: 'return 0;', line: 1, addresses: [pc + i * 4] }],
+}));
+const mountedFiles = Array.from({ length: 134 }, (_, i) =>
+  ({ name: i + '.c', path: 'src/' + i + '.c', language: 'c', lines: [] }));
+const elf = {
+  ...useFirmwareStore.getState().elf, sourceFiles, dwarfStats: { mappedAddresses: 2 },
+  instructions: sourceFiles.map((_, i) => ({ address: pc + i * 4, mnemonic: 'nop', operands: '', bytesHex: '00000013', size: 4 })),
+  sections: ['.nor_cfg_option', '.boot_header', '.start', '.vectors', '.text'].map(name =>
+    ({ name, addr: pc, size: 16, region: 'RAM' })),
+};
+function Code() {
+  const [viewMode, setMode] = useState('mixed');
+  const [followPc, onFollowPc] = useState(true);
+  return h(CodeDisasmView, {
+    elf, sourceFiles, viewMode, followPc, onFollowPc, pc, cycle: 0, frame: null, breakpoints: [], focusAddress: null,
+    density: 'compact', riscvSubset: useFirmwareStore.getState().riscvSubset, onChangeViewMode: setMode,
+    selectedSourcePath: sourceFiles[0].path, openSourcePaths: sourceFiles.map(f => f.path),
+    onSelectSourceFile: (_, mode) => setMode(mode), onJumpToAddress: () => {},
+  });
+}
+function Sidebar() {
+  const [tab, onSelectTab] = useState('files');
+  const [hasLocalMountedFiles, mount] = useState(false);
+  return h(LeftSidebar, {
+    tab, onSelectTab, sourceFiles: hasLocalMountedFiles ? mountedFiles : sourceFiles,
+    hasLocalMountedFiles, pcFiles: new Set(), selectedSourcePath: null,
+    symbols: [], breakpoints: [], watchpoints: [], stackFrames: [], architecture: 'RISCV_RV32',
+    density: 'compact', fillContainer: true, onOpenFolder: () => mount(true), onClearLocalFolder: () => mount(false),
+  });
+}
+
+const rect = el => {
+  const { x, y, width, height } = el.getBoundingClientRect();
+  return [x, y, width, height];
+};
+const controls = node => [...node.querySelectorAll('button,input:not([type=file])')];
+const byText = (node, text) => controls(node).find(b => b.textContent.trim() === text);
+function click(button, items, label) {
+  if (!button || button.disabled) throw Error('Unavailable control ' + label);
+  const before = items.map(rect);
+  flushSync(() => button.click());
+  items.forEach((el, i) => {
+    const after = rect(el);
+    if (after.some((x, j) => x !== before[i][j]))
+      throw Error(useI18nStore.getState().locale + ' ' + label + ' control ' + i + ' moved from ' + before[i] + ' to ' + after);
+  });
+}
+function testMemory(width) {
+  memory.style.width = width + 'px';
+  const toolbar = memory.firstElementChild.firstElementChild;
+  const items = controls(toolbar);
+  const diff = byText(toolbar, 'Diff');
+  click(diff, items, width + ' capture');
+  if (!/清基准|Clear Diff/.test(diff.textContent)) throw Error('Diff capture failed');
+  click(diff, items, width + ' clear');
+  for (const format of ['16b', 'BE', 'LE', '32b', 'F32', '8b']) {
+    const endian = format === 'BE' || format === 'LE';
+    const button = byText(toolbar, endian ? (format === 'BE' ? 'LE' : 'BE') : format);
+    click(button, items, width + ' ' + format);
+  }
+  const search = toolbar.querySelectorAll('form')[1];
+  for (const q of ['5a', 'ff', '']) {
+    const input = search.querySelector('input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, q);
+    flushSync(() => input.dispatchEvent(new Event('input', { bubbles: true })));
+    click(search.querySelector('button'), items, width + ' search ' + q);
+    const result = memory.querySelector('[role=status]');
+    const expected = q === '5a' ? /Matches: 256|命中 256/ : q ? /No matches|无匹配/ : /^$/;
+    if (!expected.test(result.textContent) || result.scrollWidth > result.clientWidth)
+      throw Error('Missing or clipped search result for ' + q);
+  }
+}
+function testCode(width) {
+  editor.style.width = width + 'px';
+  const bar = editor.querySelector('[data-code-toolbar]');
+  const items = controls(bar);
+  const follow = bar.querySelector('[aria-pressed]');
+  for (const action of ['pin', 'follow']) click(follow, items, width + ' ' + action);
+  for (const mode of ['Split', 'Source', 'Disassembly', 'Mixed']) click(byText(bar, mode), items, width + ' ' + mode);
+  for (const token of ['Cov', 'Trace']) {
+    const button = items.find(b => b.textContent.includes(token));
+    for (let i = 0; i < 2; i++) click(button, items, width + ' ' + token);
+  }
+}
+function testSidebar(width) {
+  sidebar.style.width = width + 'px';
+  const tabs = [...sidebar.querySelector('aside > div').querySelectorAll('button')];
+  const files = controls(sidebar).slice(tabs.length);
+  const [, open, reset, collapse] = files;
+  click(collapse, [open, collapse], width + ' collapse');
+  click(collapse, [open, collapse], width + ' expand');
+  click(open, [...tabs, open, reset, collapse], width + ' mount');
+  click(reset, [...tabs, open, reset, collapse], width + ' reset');
+  for (const i of [1, 2, 3, 0]) {
+    click(tabs[i], tabs, width + ' tab ' + i);
+    if (i === 1) {
+      const filters = controls(sidebar).slice(tabs.length + 1, tabs.length + 4);
+      for (const filter of filters) click(filter, filters, width + ' symbol filter');
+    }
+  }
+}
+async function run() {
+  // A running mock makes the Read button visible without starting any hardware requests.
+  telemetryBus.probexClient = { isConnected: () => true };
+  useSessionStore.setState({ selectedChipId: 'hpm5100evk', probexSession: { activeTransport: { arch: 'RISCV_RV32' } } });
+  useFirmwareStore.setState({ elf });
+  useDebugStore.setState(s => ({ status: 'running', snapshot: { ...s.snapshot,
+    memoryRegions: [{ name: 'SRAM', baseAddr: pc, data: new Uint8Array(256).fill(0x5a) }] } }));
+  flushSync(() => {
+    createRoot(memory).render(h(MemoryViewerPanel, { initialBaseAddr: pc, followGlobalFocus: false }));
+    createRoot(editor).render(h(Code));
+    createRoot(sidebar).render(h(Sidebar));
+  });
+  for (const locale of ['en-US', 'zh-CN']) {
+    flushSync(() => useI18nStore.getState().setLocale(locale));
+    await document.fonts.ready;
+    for (const width of [680, 1100, 1160, 1320]) testMemory(width);
+    for (const width of [680, 980, 1320]) testCode(width);
+    for (const width of [204, 226, 280]) testSidebar(width);
+  }
+}
+run().then(() => { output.textContent = 'PASS'; }, err => { output.textContent = String(err); });
+</script>

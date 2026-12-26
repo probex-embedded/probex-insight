@@ -9,19 +9,21 @@ import {
     Download,
     FileCode2,
     History,
+    Network,
     Plug,
     RefreshCw,
     Unplug,
     Upload,
     X,
 } from 'lucide-react';
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useStore } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectionSettings } from './components/ConnectionSettings';
 import { CortexQueryDialog } from './components/CortexQueryDialog';
 import { DebugToolbar } from './components/DebugToolbar';
+import { LanProbeDialog } from './components/LanProbeDialog';
 import { StatusBar } from './components/StatusBar';
 import { TopBar } from './components/TopBar';
 import {
@@ -44,6 +46,7 @@ import {
     runProbeQuickAction,
     runTarget,
     scanProbes,
+    selectProbeSerial,
     selectSourceFile,
     useWorkbenchEffects,
 } from './controllers';
@@ -57,7 +60,7 @@ import {
     useSessionStore,
     useUiStore,
 } from './stores';
-import { getThemeById } from './theme/themes';
+import { getThemeById, getThemesVersion, subscribeThemes } from './theme/themes';
 import { Badge, Banner, Button, IconButton, Select } from './ui';
 import { dockController } from './workbench/dockController';
 import { WorkbenchDock } from './workbench/WorkbenchDock';
@@ -71,6 +74,7 @@ export default function App() {
   const tr = useWorkspaceText();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { t, locale } = useI18n();
+  const [lanDialogOpen, setLanDialogOpen] = useState(false);
 
   const ui = useUiStore();
   // Opening a source tab during a step only invalidates the code panel.
@@ -86,7 +90,6 @@ export default function App() {
     selectedChipId: s.selectedChipId, probexSession: s.probexSession, isFlashing: s.isFlashing,
     hostEnvironment: s.probe.hostEnvironment, connectionStatus: s.probe.status,
     discoveredProbes: s.discoveredProbes, selectedProbeSerial: s.selectedProbeSerial,
-    setSelectedProbeSerial: s.setSelectedProbeSerial,
   })));
   const receipt = sess.verifiedDownload;
   const verified = receipt && receipt.elf === fw.elf && !fw.diskElfPending && !fw.isParsingElf &&
@@ -99,7 +102,11 @@ export default function App() {
     breakpoints: s.breakpoints, setStatus: s.setStatus,
   })));
 
-  const activeTheme = useMemo(() => getThemeById(ui.themeId), [ui.themeId]);
+  const themesVersion = useSyncExternalStore(subscribeThemes, getThemesVersion, getThemesVersion);
+  const activeTheme = useMemo(() => {
+    void themesVersion;
+    return getThemeById(ui.themeId);
+  }, [ui.themeId, themesVersion]);
   const activeSourceFiles = useMemo(
     () => computeActiveSourceFiles(fw.elf, fw.localSourceFiles, fw.pathRules),
     [fw.elf, fw.localSourceFiles, fw.pathRules]
@@ -145,6 +152,12 @@ export default function App() {
   );
 
   const entryBusy = useStore(probeEntryBusy);
+  const probeSelectionLocked =
+    sess.isFlashing ||
+    entryBusy ||
+    sess.connectionStatus === 'connecting' ||
+    Boolean(sess.probexSession?.activeTransport) ||
+    Boolean(sess.probexSession?.reconnectRequired);
   const controlPending = useStore(telemetryBus.pendingControls, count => count > 0);
   const gdbRunning = useSessionStore(s => s.gdbServerStatus.running);
   const entryDisabled = entryBusy || sess.isFlashing || fw.isParsingElf || sess.connectionStatus === 'connecting' ||
@@ -229,16 +242,16 @@ export default function App() {
             </Button>
             <Select
               aria-label={t('toolbar.selectProbe')}
-              className="max-w-[180px]"
-              disabled={sess.isFlashing || !!sess.probexSession || sess.connectionStatus === 'connecting'}
+              className="w-[180px]"
+              disabled={probeSelectionLocked}
               value={sess.selectedProbeSerial}
-              onChange={(e) => sess.setSelectedProbeSerial(e.target.value)}
+              onChange={(e) => void selectProbeSerial(e.target.value)}
             >
               <option value="">{t('toolbar.selectProbe')}</option>
               {offline && <option value={sess.selectedProbeSerial}>{tr('离线')} · {sess.selectedProbeSerial}</option>}
               {sess.discoveredProbes.map((d) => (
                 <option key={d.id} value={d.serialNumber}>
-                  {d.productName} · {d.serialNumber}
+                  {d.productName} · {d.networkAddress ?? d.serialNumber}
                 </option>
               ))}
             </Select>
@@ -246,20 +259,26 @@ export default function App() {
               variant="secondary"
               title={sess.hostEnvironment === 'tauri' ? t('toolbar.refreshProbe') : tr('授权 / 扫描 ProbeX WebUSB 设备')}
               aria-label={t('toolbar.refreshProbe')}
-              disabled={sess.isFlashing || !!sess.probexSession || sess.connectionStatus === 'connecting'}
+              disabled={probeSelectionLocked}
               onClick={sess.hostEnvironment === 'tauri' ? scanProbes : requestWebUsbProbe}
             >
               <RefreshCw className="w-3.5 h-3.5 text-oz-muted" />
             </IconButton>
-            <ConnectionSettings />
-            {sess.probexSession && !hardwareAttachedNow && (
-              <IconButton data-testid="disconnect-probe" variant="secondary" title={t('toolbar.disconnect')} onClick={asyncCallback(disconnectProbeX)}
-                disabled={entryBusy || sess.isFlashing || sess.connectionStatus === 'connecting'}>
-                <Unplug className="w-3.5 h-3.5" />
+            {sess.hostEnvironment === 'tauri' && (
+              <IconButton
+                variant="secondary"
+                title={locale === 'zh-CN' ? '局域网 / TCP 探针' : 'LAN / TCP Probes'}
+                aria-label={locale === 'zh-CN' ? '局域网 / TCP 探针' : 'LAN / TCP Probes'}
+                disabled={probeSelectionLocked}
+                onClick={() => setLanDialogOpen(true)}
+              >
+                <Network className="w-3.5 h-3.5 text-oz-muted" />
               </IconButton>
             )}
+            <ConnectionSettings />
             <Button
               variant={hardwareAttachedNow ? 'secondary' : 'accent'}
+              className={locale === 'zh-CN' ? 'w-28' : 'w-38'}
               data-testid={hardwareAttachedNow ? 'release-target' : 'attach-target'}
               disabled={entryDisabled || (hardwareAttachedNow && (controlPending || gdbRunning))}
               onClick={asyncCallback(async () => {
@@ -271,24 +290,36 @@ export default function App() {
               {hardwareAttachedNow ? t('toolbar.release') : wch ? (locale === 'en-US' ? 'Connect and Halt' : '连接并暂停') : sess.probexSession?.targetLost
                 ? t('toolbar.reattach') : t('toolbar.attach')}
             </Button>
-            <Button
-              variant="secondary"
-              title={`${t('toolbar.downloadDebug')} (Ctrl+F5)`}
-              disabled={entryDisabled || !canDownload}
-              onClick={() => void flashCurrentElf(true, true)}
-            >
-              <Download className="w-3.5 h-3.5" />
-              {t('toolbar.downloadDebug')}
-            </Button>
-            {sess.probexSession?.targetLost && <Badge tone="neutral">{t('toolbar.unavailable')}</Badge>}
-            {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone={verified ? 'success' : 'neutral'}>
-              {verified ? t('toolbar.verified') : t('toolbar.unverified')}
-            </Badge>}
-            {destination && (
-              <Badge tone="neutral" data-testid="destination" title={destinationHint}>
-                {t('toolbar.destination')} · {destination}
-              </Badge>
-            )}
+            <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
+              <Button
+                variant="secondary"
+                title={`${t('toolbar.downloadDebug')} (Ctrl+F5)`}
+                disabled={entryDisabled || !canDownload}
+                onClick={() => void flashCurrentElf(true, true)}
+              >
+                <Download className="w-3.5 h-3.5" />
+                {t('toolbar.downloadDebug')}
+              </Button>
+              {destination && (
+                <Badge tone="neutral" data-testid="destination" title={destinationHint}>
+                  {t('toolbar.destination')} · {destination}
+                </Badge>
+              )}
+              {/* A probe can report a session before attaching to the target.
+                  Keep these transient controls out of the connection button row's sizing. */}
+              <div className={`flex items-center gap-1.5 shrink-0 h-7 ${locale === 'zh-CN' ? 'w-28' : 'w-44'}`}>
+                {sess.probexSession && !hardwareAttachedNow && (
+                  <IconButton data-testid="disconnect-probe" variant="secondary" title={t('toolbar.disconnect')} onClick={asyncCallback(disconnectProbeX)}
+                    disabled={entryBusy || sess.isFlashing || sess.connectionStatus === 'connecting'}>
+                    <Unplug className="w-3.5 h-3.5" />
+                  </IconButton>
+                )}
+                {sess.probexSession?.targetLost && <Badge tone="neutral">{t('toolbar.unavailable')}</Badge>}
+                {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone={verified ? 'success' : 'neutral'}>
+                  {verified ? t('toolbar.verified') : t('toolbar.unverified')}
+                </Badge>}
+              </div>
+            </div>
           </>
         }
         onRun={runTarget}
@@ -386,6 +417,7 @@ export default function App() {
         <Banner
           tone="danger"
           role="alert"
+          className="absolute bottom-8 inset-x-3 z-20 mx-auto w-fit max-w-[min(42rem,calc(100%-1.5rem))] rounded border bg-oz-panel! shadow-lg"
           icon={<AlertTriangle className="w-4 h-4" />}
           actions={
             <IconButton
@@ -399,7 +431,7 @@ export default function App() {
             </IconButton>
           }
         >
-          <span>{ui.errorBanner}</span>
+          <span className="block max-h-[30vh] overflow-y-auto [overflow-wrap:anywhere]">{ui.errorBanner}</span>
         </Banner>
       )}
 
@@ -432,6 +464,7 @@ export default function App() {
       />
 
       <CortexQueryDialog />
+      {lanDialogOpen && <LanProbeDialog onClose={() => setLanDialogOpen(false)} />}
 
       {/* Drag & Drop Overlay */}
       {ui.isDraggingFile && (

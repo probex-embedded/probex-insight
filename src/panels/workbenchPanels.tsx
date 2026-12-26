@@ -51,6 +51,7 @@ import {
   writeRegister,
 } from '../controllers';
 import { callerRegisters } from '../engine/codeNavigation';
+import { useWorkspaceText } from '../i18n';
 import { telemetryBus } from '../services/telemetryBus';
 import {
   computeActiveSourceFiles,
@@ -286,6 +287,7 @@ export const CodeDisasmPanel: React.FC<IDockviewPanelProps> = () => {
 };
 
 export const InspectorPanel: React.FC<IDockviewPanelProps> = () => {
+  const tr = useWorkspaceText();
   const density = useUiStore((s) => s.density);
   const customSvd = useFirmwareStore((s) => s.customSvd);
   const offlineCrashDump = useFirmwareStore((s) => s.offlineCrashDump);
@@ -325,17 +327,17 @@ export const InspectorPanel: React.FC<IDockviewPanelProps> = () => {
       registers={displayedRegisters}
       contextLabel={
         offlineCrashDump
-          ? '离线快照'
+          ? tr('离线快照')
           : lost
             ? hardwareAttachedNow
-              ? '已重连 · 断线前快照（只读）'
-              : '连接丢失 · 上次快照（只读）'
+              ? tr('已重连 · 断线前快照（只读）')
+              : tr('连接丢失 · 上次快照（只读）')
             : frame
-              ? '#' + frame.level + ' ' + frame.functionName + ' · PC / SP（只读）'
+              ? '#' + frame.level + ' ' + frame.functionName + ' · ' + tr('PC / SP（只读）')
               : status === 'running'
-                ? '运行中 · 上次停机快照（只读）'
+                ? tr('运行中 · 上次停机快照（只读）')
                 : status === 'uncertain'
-                  ? '状态未知 · 只读'
+                  ? tr('状态未知 · 只读')
                   : undefined
       }
       peripherals={displayedPeripherals}

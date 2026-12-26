@@ -1,0 +1,132 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>Connection control geometry</title>
+<output>Pending</output>
+<div id="root"></div>
+<script type="module">
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '../src/index.css';
+import { createElement as h } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { LanProbeDialog } from '../src/components/LanProbeDialog';
+import { McpSettings, McpActivity } from '../src/components/Mcp';
+import { ProbeBridgeView } from '../src/components/ProbeBridgeView';
+import { CortexPackPicker } from '../src/components/CortexPackPicker';
+import { Dialog } from '../src/ui';
+import { useDebugStore, useSessionStore } from '../src/stores';
+import { useI18nStore } from '../src/i18n';
+import { telemetryBus } from '../src/services/telemetryBus';
+
+const $ = selector => document.querySelector(selector);
+const button = pattern => [...document.querySelectorAll('button')].find(b => pattern.test(b.textContent));
+const root = createRoot($('#root'));
+const wait = (ms = 50) => new Promise(resolve => setTimeout(resolve, ms));
+const render = node => flushSync(() => root.render(node));
+const idle = { scanning: false, total: 0, done: 0, found: [] };
+let scan, finishSwd;
+window.__TAURI_INTERNALS__ = {
+  transformCallback: () => 1,
+  unregisterCallback: () => {},
+  async invoke(cmd) {
+    switch (cmd) {
+      case 'probex_lan_interfaces': return [];
+      case 'probex_lan_scan_status': return scan;
+      case 'probex_lan_scan_start': return scan = { ...idle, scanning: true, total: 254 };
+      case 'probex_swd_check': return new Promise(resolve => { finishSwd = resolve; });
+      case 'mcp_start': return { configs: [{ url: 'http://127.0.0.1:12345/mcp' }] };
+      case 'mcp_stats': return [];
+      case 'mcp_stop': case 'mcp_update_policy': return true;
+      case 'cortex_pack_list': return [{ id: 'demo', fileName: 'Mock.pack', deviceCount: 0 }];
+      case 'cortex_bundled_targets': case 'cortex_catalog_search': return [];
+      default: throw Error('Unexpected IPC ' + cmd);
+    }
+  },
+};
+
+async function click(control, ...neighbors) {
+  if (!control || control.disabled) throw Error('Expected an enabled control');
+  const geometry = () => [control, ...neighbors].map(el => {
+    const { x, y, width, height } = el.getBoundingClientRect();
+    return [x, y, width, height].join(',');
+  }).join(' / ');
+  const before = geometry();
+  control.click();
+  await wait();
+  const check = () => {
+    if (before !== geometry()) throw Error(control.textContent + ' moved from ' + before + ' to ' + geometry());
+  };
+  check();
+  return check;
+}
+
+async function checkLocale(locale) {
+  useI18nStore.getState().setLocale(locale);
+  scan = idle;
+  render(h(LanProbeDialog));
+  await wait();
+  await document.fonts.ready;
+  const scanButton = $('dialog select').nextElementSibling;
+  const checkScan = await click(scanButton, $('dialog select'), $('dialog input'));
+  if (!scan.scanning) throw Error('Scan did not start');
+  scan = { ...scan, done: 254, scanning: false, found: [{ endpoint: 'mock', product: 'Mock probe' }] };
+  await wait(300);
+  if (!$('dialog').textContent.includes('Mock probe')) throw Error('Scan did not finish');
+  checkScan();
+
+  render(h('div', {}, h(McpSettings), h(McpActivity)));
+  const launcher = $('button');
+  await click(launcher);
+  await click($('dialog input[type=checkbox]'), $('dialog header button'));
+  await click(button(/Multi-RAM|多 RAM/));
+  const launcherWidth = launcher.getBoundingClientRect().width;
+  button(/Start local service|开启本机服务/).click();
+  await wait();
+  if (launcher.getBoundingClientRect().width !== launcherWidth) throw Error('MCP launcher resized');
+  button(/^Done$|^完成$/).click();
+  await wait();
+  const mode = $('section button');
+  const previous = mode.textContent;
+  await click(mode, $('section [aria-expanded]'));
+  if (mode.textContent === previous) throw Error('MCP mode unchanged');
+  $('section button:last-child').click();
+  await wait();
+
+  render(h(Dialog, { title: 'Cortex-M', className: 'w-[780px]' }, h(CortexPackPicker)));
+  await wait();
+  await click(button(/Mock.pack/), $('input[placeholder="TARGETSEL"]'), $('input[placeholder="APs 0,1"]'));
+  if (!button(/Support files|支持文件目录/)) throw Error('Pack controls missing');
+
+  const swd = { name: 'SWD', kind: 3, available: true, supportedFrequenciesHz: [4000000] };
+  const selectedChipId = 'stm32f103zet6';
+  const probexSession = {
+    link: 'tauri-usb', transports: [swd], tunnels: [], firmware: {}, hello: { nonce: 1 }, limits: {},
+    activeTransport: { ...swd, arch: 'ARM_CORTEX_M', clockHz: 4000000 },
+  };
+  useDebugStore.setState({ status: 'halted' });
+  useSessionStore.setState({ selectedChipId, probexSession });
+  telemetryBus.probexClient = { getDesktopSessionId: () => 1 };
+  render(h(ProbeBridgeView, {
+    selectedChipId, probexSession, probe: useSessionStore.getState().probe,
+    gdbServerStatus: { port: 3333 }, coreSlots: [], activeCoreIndex: 0,
+  }));
+  $('summary').click();
+  await wait();
+  const link = button(/SWD/);
+  const checkLink = await click(link, link.nextElementSibling);
+  if (!link.disabled) throw Error('SWD check did not start');
+  finishSwd('ok');
+  await wait();
+  checkLink();
+  render(null);
+}
+
+try {
+  for (const locale of ['en-US', 'zh-CN']) await checkLocale(locale);
+  $('output').textContent = 'PASS';
+} catch (error) {
+  $('output').textContent = useI18nStore.getState().locale + ' ' + error;
+}
+</script>

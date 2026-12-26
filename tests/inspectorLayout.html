@@ -1,0 +1,81 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>Register, peripheral and watch controls</title>
+<output>Pending</output>
+<div id="panel" style="height:480px"></div>
+<script type="module">
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '../src/index.css';
+import { createElement as h, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { useI18nStore } from '../src/i18n';
+import { RightInspector } from '../src/components/RightInspector';
+import '../src/workbench/panelRegistry';
+import { WatchLocalsPanel } from '../src/panels/WatchLocalsPanel';
+
+const panel = document.querySelector('#panel');
+const root = createRoot(panel);
+const button = text => [...panel.querySelectorAll('button')].find(e => e.textContent.trim().startsWith(text));
+const registers = Array.from({ length: 42 }, (_, i) => ({
+  name: 'r' + i, group: i < 32 ? 'core' : 'fp', value: i, prevValue: 0, changed: i === 1,
+}));
+function Inspector({ density, contextLabel }) {
+  const [tab, onTabChange] = useState('registers');
+  return h(RightInspector, { registers, peripherals: [], density, tab, onTabChange, contextLabel, fillContainer: true });
+}
+
+function stable(label, change, ...stationary) {
+  const rects = () => stationary.map(el => {
+    const { x, y, width, height } = el.getBoundingClientRect();
+    if (!width || !height) throw Error('Missing control ' + el.textContent);
+    return [x, y, width, height];
+  });
+  const before = rects();
+  flushSync(change);
+  const after = rects();
+  if (String(before) !== String(after)) throw Error(label + ' moved ' + before + ' to ' + after);
+}
+function click(control, ...stationary) {
+  stable(control.textContent, () => control.click(), ...stationary);
+}
+
+async function run() {
+  for (const locale of ['zh-CN', 'en-US']) {
+    useI18nStore.getState().setLocale(locale);
+    for (const density of ['standard', 'compact']) for (const width of [260, 310, 344, 520]) {
+      panel.style.width = width + 'px';
+      const render = contextLabel => root.render(h(Inspector, { density, key: density + width, contextLabel }));
+      flushSync(() => render());
+      await document.fonts.ready;
+      const columns = panel.querySelector('button[title]');
+      const running = locale === 'en-US' ? 'Running · Last halt snapshot (read only)' : '运行中 · 上次停机快照（只读）';
+      for (const status of [running, undefined]) {
+        stable('Register context', () => render(status), columns, button('All'), button('FPU'), button('Δ'));
+      }
+      for (const action of ['dec', 'bin', 'hex', 'FPU', 'Core']) {
+        click(button(action), columns, button('All'), button('Δ'));
+      }
+      click(button('Peripherals'), button('Registers'), button('Peripherals'));
+      const capture = panel.querySelector('button[aria-label]');
+      const controls = [...capture.parentElement.children];
+      click(capture, ...controls);
+      const diff = panel.querySelector('button[aria-label^="差异"],button[aria-label^="Differences"]');
+      if (!diff || diff.getBoundingClientRect().left < controls.at(-1).getBoundingClientRect().right ||
+          diff.getBoundingClientRect().right > panel.getBoundingClientRect().right) throw Error('Snapshot controls overlap');
+      click(diff, diff, ...controls);
+    }
+    flushSync(() => root.render(h(WatchLocalsPanel)));
+    for (const width of [410, 680, 940]) {
+      panel.style.width = width + 'px';
+      for (const tab of ['Locals', 'Watch']) {
+        click(button(tab), button('Watch'), button('Locals'), panel.querySelector('select'), panel.querySelector('form input'));
+      }
+    }
+  }
+}
+const output = document.querySelector('output');
+run().then(() => { output.textContent = 'PASS'; }, e => { output.textContent = useI18nStore.getState().locale + ' ' + e; });
+</script>

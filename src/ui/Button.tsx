@@ -14,19 +14,19 @@ export type ControlSize = 'xs' | 'sm';
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    'text-oz-on-accent bg-oz-accent hover:bg-oz-accent-hover border border-transparent font-medium',
+    'text-oz-on-accent bg-oz-accent hover:bg-oz-accent-hover border border-transparent font-medium shadow-xs',
   secondary:
-    'text-oz-text bg-oz-canvas hover:bg-oz-elevated border border-oz-border-strong',
+    'text-oz-text bg-oz-canvas/80 hover:bg-oz-elevated border border-oz-border-strong',
   ghost:
-    'text-oz-secondary hover:text-oz-text hover:bg-oz-elevated border border-transparent',
+    'text-oz-secondary hover:text-oz-text hover:bg-oz-elevated/85 border border-transparent',
   accent:
-    'text-oz-accent-text bg-oz-accent-soft hover:opacity-90 border border-oz-accent-border font-medium',
+    'text-oz-accent-text bg-oz-accent-soft hover:bg-oz-accent/20 border border-oz-accent-border font-medium',
   success:
-    'text-oz-success-text bg-oz-success-soft hover:opacity-90 border border-oz-success-border font-medium',
+    'text-oz-success-text bg-oz-success-soft hover:bg-oz-success/20 border border-oz-success-border font-medium',
   warning:
-    'text-oz-warning-text bg-oz-warning-soft hover:opacity-90 border border-oz-warning-border font-medium',
+    'text-oz-warning-text bg-oz-warning-soft hover:bg-oz-warning/20 border border-oz-warning-border font-medium',
   danger:
-    'text-oz-danger-text bg-oz-danger-soft hover:opacity-90 border border-oz-danger-border font-medium',
+    'text-oz-danger-text bg-oz-danger-soft hover:bg-oz-danger/20 border border-oz-danger-border font-medium',
 };
 
 const SIZE_CLASSES: Record<ControlSize, string> = {
@@ -57,13 +57,13 @@ export const Button: React.FC<ButtonProps> = ({
   ...rest
 }) => {
   const activeStyle = active
-    ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border font-medium'
+    ? 'bg-oz-accent-soft text-oz-accent-text border border-oz-accent-border'
     : VARIANT_CLASSES[variant];
 
   return (
     <button
       type={type}
-      className={`inline-flex items-center justify-center rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${SIZE_CLASSES[size]} ${activeStyle} ${mono ? 'font-mono tabular-nums' : ''} ${className}`}
+      className={`inline-flex items-center justify-center rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${SIZE_CLASSES[size]} ${activeStyle} ${mono ? 'font-mono tabular-nums' : ''} ${className}`}
       {...rest}
     >
       {children}
@@ -87,13 +87,13 @@ export const IconButton: React.FC<IconButtonProps> = ({
   ...rest
 }) => {
   const activeStyle = active
-    ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border'
+    ? 'bg-oz-accent-soft text-oz-accent-text border border-oz-accent-border'
     : VARIANT_CLASSES[variant];
 
   return (
     <button
       type={type}
-      className={`inline-flex items-center justify-center rounded transition-colors shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${ICON_SIZE_CLASSES[size]} ${activeStyle} ${className}`}
+      className={`inline-flex items-center justify-center rounded-md transition-colors duration-150 shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${ICON_SIZE_CLASSES[size]} ${activeStyle} ${className}`}
       {...rest}
     >
       {children}

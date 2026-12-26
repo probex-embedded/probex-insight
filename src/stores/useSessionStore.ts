@@ -238,7 +238,12 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   setWireCaptureEnabled: (wireCaptureEnabled) => set({ wireCaptureEnabled }),
   setSelectedChipId: (chipId) =>
     set((s) => {
-      if (s.probexSession || s.isFlashing || s.probe.status === 'connecting') return s;
+      if (
+        s.probexSession?.activeTransport ||
+        s.probexSession?.reconnectRequired ||
+        s.isFlashing ||
+        s.probe.status === 'connecting'
+      ) return s;
       const selectedChipId = typeof chipId === 'function' ? chipId(s.selectedChipId) : chipId;
       if (selectedChipId && !supportedTarget(selectedChipId)) return s;
       persistSelection(targetKey, selectedChipId);

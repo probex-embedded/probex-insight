@@ -6,6 +6,7 @@ import { applicationCode } from '../hpmStep';
 import type { NativeRule } from '../nativeBreakpoint';
 import { memoryProfile } from '../targetRegions';
 import { ramPolicy, sbaAddress } from '../targetMemory';
+import { watchSpan } from '../watchTypes';
 import { cortexDebugProfile, cortexTargetAp, targetProfile } from '../targetProfile';
 import {
   buildArmCoreRegBatchPayload,
@@ -1831,8 +1832,29 @@ export abstract class RiscvDebug extends SessionState {
     await this.removeRvTrigger('wp:' + slot);
   }
 
-  public async readMemoryPage(baseAddr: number, size = 256): Promise<Uint8Array> {
-    return this.readMemory(baseAddr >>> 0, size);
+  public async readMemoryPage(
+    addr: number,
+    size = 256,
+    noncacheable?: readonly [number, number][],
+  ): Promise<Uint8Array> {
+    const active = this.session?.activeTransport;
+    if (active?.arch === 'RISCV_RV32') {
+      if (this.features.progbuf && active.rv?.progbufMethod) {
+        return applicationCode(this, addr, await this.readProgbuf(addr, size));
+      }
+      const ram = ramPolicy(this.targetId, addr, size, this.activeCoreIndex);
+      if (ram) {
+        // Without a CPU-side read, the whole aligned span must be known uncached.
+        const span = watchSpan(addr, size);
+        if (!ram.uncached && !noncacheable?.some(([start, end]) =>
+          start <= span.address && span.address + span.length <= end)) {
+          throw Error('Halted Program Buffer required for cacheable RAM');
+        }
+        if (active.rv?.sba) return applicationCode(this, addr, await this.readSba(addr, size));
+        if (ram.bus !== addr) throw Error('SBA required for hart-local RAM');
+      }
+    }
+    return this.readMemory(addr, size);
   }
 
 }

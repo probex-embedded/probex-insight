@@ -22,7 +22,7 @@ import {
     UiDensity,
     WatchValueType,
 } from '../types/debugger';
-import { FileInput, Input, TextButton, VirtualList } from '../ui';
+import { FileInput, Input, StableLabel, TextButton, VirtualList } from '../ui';
 
 interface CodeDisasmViewProps {
   elf: ParsedElfImage;
@@ -113,7 +113,7 @@ function renderHighlightedLine(text: string, lang: SourceFile['language']): Reac
     trimmed.startsWith('/*') ||
     (lang === 'asm' && trimmed.startsWith('#'))
   ) {
-    return <span className="text-oz-faint italic">{text}</span>;
+    return <span className="text-oz-code-cmt italic">{text}</span>;
   }
 
   let codePart = text;
@@ -160,8 +160,8 @@ function renderHighlightedLine(text: string, lang: SourceFile['language']): Reac
   for (const match of codePart.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b|0x[0-9A-Fa-f]+[UuLl]*|\b\d+(?:\.\d+)?[fFuUlL]*\b|"[^"]*"/g)) {
     const token = match[0];
     const style = token.startsWith('"') ? 'text-oz-code-src'
-      : /^\d/.test(token) ? 'text-oz-warning-text'
-      : C_KEYWORDS.has(token) ? 'text-oz-code-branch font-medium' : null;
+      : /^\d/.test(token) ? 'text-oz-code-num'
+      : C_KEYWORDS.has(token) ? 'text-oz-code-kw font-medium' : null;
 
     const gap = codePart.slice(from, match.index);
     const index = path && gap.trim() === '[' && /^\d+$/.test(token) && /^\s*\]/.test(codePart.slice(match.index + token.length))
@@ -629,7 +629,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
           isCompact ? 'min-h-8 px-2.5' : 'min-h-9 px-3'
         } bg-oz-panel border-b border-oz-border flex items-center gap-3 overflow-x-auto whitespace-nowrap [&>*]:shrink-0 py-1 shrink-0`}
       >
-        <div className="flex items-center gap-2 flex-auto [&>*]:shrink-0">
+        <div className="flex items-center gap-2 [&>*]:shrink-0">
           <FileInput multiple hidden aria-label={tr("打开源码文件")} ref={picker}
             onChange={e => {
               const files = e.currentTarget.files;
@@ -667,9 +667,14 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
             title={tr("选择一个或多个本地源码文件")} onClick={() => pick(viewMode === 'disassembly' ? 'source' : viewMode)}>
             {tr("+ 源码")}
           </TextButton>
+        </div>
+        {/* Let tabs and diagnostics scroll without moving the navigation controls. */}
+        <div className={`flex flex-1 items-center gap-2 overflow-x-auto [&>*]:shrink-0 ${
+          hasSource || elf.dwarfStats?.mappedAddresses || firstViolation ? 'basis-32 h-8' : ''
+        }`}>
           {/* Open File Tabs for Source & Split modes */}
           {hasSource && (viewMode === 'source' || viewMode === 'split') && (
-            <div className="flex items-center gap-1 overflow-x-auto min-w-0">
+            <div className="flex items-center gap-1">
               {openTabs.map((sf) => {
                 const key = sf.path || sf.name;
                 const isActive = (activeSourceFile?.path || activeSourceFile?.name) === key;
@@ -743,7 +748,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
           <TextButton type="button" title={tr("跟随 PC")} aria-pressed={followPc}
             className={`text-[11px] ${followPc ? 'text-oz-muted' : 'text-oz-warning-text'}`}
             onClick={() => followPc ? onFollowPc(false) : returnToPc()}>
-            {followPc ? tr("跟随") : tr("已固定")}
+            <StableLabel labels={[tr("跟随"), tr("已固定")]} index={followPc ? 0 : 1} />
           </TextButton>
           <TextButton
             type="button"

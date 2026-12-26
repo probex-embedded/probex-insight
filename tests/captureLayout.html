@@ -1,0 +1,255 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>Capture panel layout</title>
+<output>Pending</output>
+<div id="panel" style="width:1200px;height:520px"></div>
+<script type="module">
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '@fontsource/jetbrains-mono/600.css';
+import '../src/index.css';
+import { createElement as h, useState } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { RttTerminalView } from '../src/components/RttTerminalView';
+import { ProfilingView } from '../src/components/ProfilingView';
+import { LiveGraphView } from '../src/components/LiveGraphView';
+import { StatusBar } from '../src/components/StatusBar';
+import { OscilloscopeCanvas } from '../src/components/OscilloscopeCanvas';
+import { SystemViewTimeline } from '../src/components/SystemViewTimeline';
+import '../src/workbench/panelRegistry';
+import { LiveScopePanel } from '../src/panels/LiveScopePanel';
+import { TraceTimelinePanel } from '../src/panels/TraceTimelinePanel';
+import { getThemeById } from '../src/theme/themes';
+import { useI18nStore } from '../src/i18n';
+import { telemetryBus } from '../src/services/telemetryBus';
+import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../src/stores';
+
+const panel = document.querySelector('#panel');
+const root = createRoot(panel);
+const output = document.querySelector('output');
+const empty = () => {};
+const activeTheme = getThemeById('obsidian');
+const watchVariables = [0, 1].map(i => ({ id: 'v' + i, name: 'value' + i, address: 4 * i, plotEnabled: true, value: i }));
+Object.defineProperty(navigator, 'serial', { value: { requestPort: async () => ({ open: async () => {}, close: async () => {} }) } });
+function Terminal({ attached = true, writable = true }) {
+  const [poll, setPoll] = useState(false);
+  return h(RttTerminalView, { density: 'compact', rttLogs: [], isHardwareAttached: attached, showSwo: true, onSwoBytes: empty,
+    terminalChannel: 0, rttAutoPoll: poll, onToggleRttAutoPoll: attached ? () => setPoll(!poll) : undefined,
+    onSendRttCommand: attached && writable ? empty : undefined, period: 100, onPeriod: empty });
+}
+function Timeline() {
+  const [paused, setPaused] = useState(false);
+  return h(SystemViewTimeline, { activeTheme, minUs: 0, windowUs: 200, paused, togglePause: () => setPaused(!paused),
+    segments: [], lanes: [], events: [] });
+}
+function Profile() {
+  const [count, setCount] = useState(1234567);
+  return h(ProfilingView, { density: 'compact', profilingTotalSamples: count, onResetProfiling: () => setCount(0) });
+}
+function InlineScope() {
+  const [split, setSplit] = useState(false);
+  return h(OscilloscopeCanvas, { activeTheme, samples: [], watchVariables, showSplitToggle: true,
+    splitChannels: split, onToggleSplitChannels: () => setSplit(!split) });
+}
+
+const sleep = () => new Promise(resolve => setTimeout(resolve, 35));
+const button = re => [...panel.querySelectorAll('button')].find(b => re.test(b.textContent.trim()));
+const render = (component, props = {}) => flushSync(() => root.render(h(component, props)));
+const rect = b => {
+  const { x, y, width, height } = b.getBoundingClientRect();
+  return [x, y, width, height].join(',');
+};
+async function stable(label, change, ...controls) {
+  const before = controls.map(rect).join(' ');
+  change();
+  await sleep();
+  const after = controls.map(rect).join(' ');
+  if (before !== after) throw Error(label + ' moved from ' + before + ' to ' + after);
+}
+async function check(locale) {
+  useI18nStore.getState().setLocale(locale);
+  render(Terminal, { attached: false });
+  await document.fonts.ready;
+  const click = (b, ...others) => stable(locale + ' ' + b.textContent, () => b.click(), b, ...others);
+  const logs = panel.querySelector('button[title="导出日志"],button[title="Export logs"]');
+  const poll = button(/自动轮询|Auto poll/);
+  const period = panel.querySelector('select');
+  const command = panel.querySelector('form input'), send = panel.querySelector('form button');
+  const timestamp = button(/时间戳|Timestamp/);
+  for (const [attached, writable] of [[true, true], [false, false], [true, false], [true, true]]) {
+    await stable(locale + ' RTT attach/release', () => render(Terminal, { attached, writable }),
+      timestamp, logs, poll, period, command, send, panel.querySelector('[data-terminal-log]'));
+    if (poll.disabled === attached || period.disabled === attached || send.disabled === writable || command.disabled === writable)
+      throw Error('Wrong RTT capabilities');
+  }
+  await click(poll, timestamp);
+  if (poll.getAttribute('aria-pressed') !== 'true') throw Error('RTT polling did not start');
+  await click(button(/终端模式|Terminal mode/), logs);
+  await click(button(/终端模式|Terminal mode/), logs);
+  button(/^SERIAL$/).click();
+  await sleep();
+  await click(button(/SWO 解码|SWO decode/), button(/WebSerial/));
+  await click(button(/WebSerial/), button(/时间戳|Timestamp/));
+  await click(button(/断开串口|Close UART/), logs);
+  render(Profile);
+  await click(panel.querySelector('button'));
+  render(Timeline);
+  await click(button(/^Live$/), button(/^200 µs$/));
+  await click(button(/^Frozen$/), button(/^200 µs$/));
+  render(InlineScope);
+  await click(panel.querySelector('[data-testid=inline-scope-track-mode]'), button(/^CSV$/));
+  useUiStore.setState({ scopeTrackMode: 'overlay' });
+  render(LiveGraphView, { activeTheme, samples: [], watchVariables, onSplitDockPanels: empty });
+  await click(button(/^single$/), button(/^Tracks:/));
+  await click(button(/^Y-Axis:/), panel.querySelector('[data-testid=scope-dock-split]'));
+  await click(button(/^Tracks:/), button(/^Y-Axis:/));
+
+  // Two packets in one 100 ms readout window, then no more DMA traffic.
+  const originalFrame = window.requestAnimationFrame;
+  const ringBuffer = telemetryBus.waveformRing;
+  let frame;
+  try {
+    window.requestAnimationFrame = callback => { frame = callback; return 0; };
+    panel.style.display = 'flex';
+    ringBuffer.clear();
+    render(OscilloscopeCanvas, { activeTheme, watchVariables, samples: [], ringBuffer });
+    ringBuffer.push(0, 0, { v0: 123 });
+    flushSync(() => frame(1000));
+    ringBuffer.push(10, 1, { v0: 133 });
+    flushSync(() => frame(1020));
+    if (!panel.textContent.includes('123.00')) throw Error('Readout throttle not exercised');
+    flushSync(() => frame(1120));
+    if (!panel.textContent.includes('133.00') || !panel.textContent.includes('2/65k'))
+      throw Error('Scope header missed the last sample in the burst');
+  } finally {
+    window.requestAnimationFrame = originalFrame;
+    panel.style.display = '';
+    ringBuffer.clear();
+  }
+
+  // A live value grows from an empty readout to a full 32-bit tick counter.
+  const tick = { ...watchVariables[0], name: 'xTickCount', value: NaN };
+  const graph = value => render(LiveGraphView, {
+    activeTheme, watchVariables: [{ ...tick, value }], onDockChannelScope: empty,
+    samples: Number.isFinite(value) ? [{ timestampMs: 10, values: { v0: value } }] : [],
+  });
+  for (const width of [510, 1150]) {
+    panel.style.width = width + 'px';
+    graph(NaN);
+    await sleep();
+    const controls = [...panel.querySelectorAll('th, canvas, [data-dock-channel]'), button(/^CSV$/), button(/^150pt$/)];
+    for (const value of [8038999, 4294967295, NaN]) {
+      await stable(locale + ' waveform ' + width, () => graph(value), ...controls);
+      if (Number.isFinite(value) && !panel.querySelector('tbody').textContent.includes(String(value)))
+        throw Error('Missing live sample');
+    }
+  }
+
+  // Drive status updates directly, without invoking the acquisition controller.
+  const archive = { total: 123, duration: 10, lanes: [], range: async () => ({ segments: [], events: [] }) };
+  render(StatusBar);
+  const footer = panel.querySelector('footer');
+  const coverage = [...footer.querySelectorAll('span')].find(e => e.textContent.startsWith('Cov '));
+  for (const width of [1024, 1400]) {
+    panel.style.width = width + 'px';
+    for (const rate of [0, 10000, 200000, 'trace', null]) {
+      await stable(locale + ' status ' + rate, () => {
+        telemetryBus.traceCapture = rate === 'trace' ? archive : null;
+        useSessionStore.setState({ probexSession: { streaming: rate !== null },
+          sampleHealth: { rate: Number(rate) || 0, gaps: 1000, late: 0 } });
+      }, coverage, footer.querySelector('button'), footer.lastElementChild);
+      if (rate !== null && !footer.textContent.includes(rate === 'trace' ? 'Trace' : 'Scope'))
+        throw Error('Missing stream status');
+      if (!coverage.offsetWidth || footer.scrollWidth > footer.clientWidth) throw Error('Overflowing status bar');
+    }
+  }
+  const cases = [[TraceTimelinePanel, {}], [LiveScopePanel, { params: { channelId: 'v0' } }], [LiveScopePanel, {}]];
+  for (const width of [320, 420, 540, 720, 1080]) {
+    panel.style.width = width + 'px';
+    for (const [component, props] of cases) {
+      render(component, props);
+      const header = panel.firstElementChild.firstElementChild;
+      const startLabel = locale === 'en-US' ? /^Start capture$/ : /^开始采集$/;
+      const stopLabel = locale === 'en-US' ? /^Stop capture$/ : /^停止采集$/;
+      const start = button(startLabel);
+      for (const streaming of [true, false]) {
+        await stable(locale + ' ' + width + ' ' + component.name, () => {
+          telemetryBus.traceCapture = telemetryBus.traceArchive = streaming && component === TraceTimelinePanel ? archive : null;
+          useSessionStore.setState({ probexSession: { streaming } });
+        }, start, header);
+        if (!button(streaming ? stopLabel : startLabel)) throw Error('Missing capture transition');
+        if (streaming && component === LiveScopePanel && !header.querySelector('select[aria-label="采样频率"],select[aria-label="Sample rate"]')?.disabled)
+          throw Error('Rate must be locked during capture');
+        if (streaming && component === TraceTimelinePanel &&
+            (!panel.querySelector('[data-testid=stop-trace]') ||
+             panel.querySelector('[data-trace-count]')?.dataset.traceCount !== '123')) throw Error('Missing trace status');
+      }
+    }
+  }
+  panel.style.width = '1200px';
+  const saved = [useSessionStore, useDebugStore, useUiStore, useFirmwareStore].map(store => [store, store.getState()]);
+  try {
+    const session = { firmware: { profileId: 7, version: '0.5.0' }, activeTransport: { arch: 'RISCV_RV32', kind: 1, clockHz: 10e6,
+      idcodeOrDpidr: 0x1000563d, rv: { periodic: true, dmi: { addressBits: 7, idle: 7, extraIdle: 0 } } } };
+    telemetryBus.probexClient = { isConnected: () => true };
+    useSessionStore.setState({ probexSession: session, selectedChipId: 'hpm5100evk' });
+    useUiStore.setState({ samplePeriod: 8 });
+    const words = watchVariables.map((w,i) => ({ ...w, address: 0x204d14 + i*4, type: 'u32' }));
+    const update = count => useDebugStore.setState({ status: 'running', snapshot: {
+      ...useDebugStore.getState().snapshot, watchVariables: words.slice(0, count) } });
+    update(1);
+    render(LiveScopePanel);
+    const header = panel.firstElementChild.firstElementChild;
+    const start = button(/^(开始采集|Start capture)$/);
+    const select = header.querySelector('select[aria-label="采样频率"],select[aria-label="Sample rate"]');
+    const disabled = us => select.querySelector('option[value="' + us + '"]').disabled;
+    if (start.disabled || disabled(8) || !disabled(1000) || !disabled(10000)) throw Error('Single word limits');
+    await stable('Second word', () => update(2), header, start, select);
+    const warning = header.querySelector('[role=alert]')?.textContent;
+    if (!start.disabled || select.value !== '8' || !disabled(8) || disabled(1000) ||
+        !warning?.includes(locale === 'zh-CN' ? '降低采样频率' : 'Lower the sample rate'))
+      throw Error('Missing rate warning: ' + warning);
+    await stable('Choose native 1 kHz', () => {
+      select.value = '1000';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }, header, start, select);
+    if (start.disabled || header.querySelector('[role=alert]') || useUiStore.getState().samplePeriod !== 1000)
+      throw Error('Valid rate did not restore capture');
+    await stable('Return to single word', () => update(1), header, start, select);
+    if (!start.disabled || select.value !== '1000' || !header.querySelector('[role=alert]')?.textContent.includes('2 KHz'))
+      throw Error('Invalid selection silently changed');
+    const firmware = { profileId: 7, version: '0.5.1' };
+    await stable('Ethernet without fixed DMA', () => {
+      useSessionStore.setState({ probexSession: { ...session, firmware } });
+    }, header, start, select);
+    if (start.disabled || select.value !== '1000' || header.querySelector('[role=alert]') ||
+        disabled(10000) || disabled(2000) || disabled(1000) || !disabled(8))
+      throw Error('Ethernet region-only single-word limits');
+    await stable('Ethernet with both samplers', () => {
+      const rv = { ...session.activeTransport.rv, fixedWordWithRegionFallback: true };
+      useSessionStore.setState({ probexSession: { firmware, activeTransport: { ...session.activeTransport, rv } } });
+    }, header, start, select);
+    if (start.disabled || select.value !== '1000' || !disabled(5) || [8, 500, 1000, 2000, 10000].some(disabled))
+      throw Error('Missing fixed or region sampler presets');
+    await stable('Choose fixed DMA at 125 kHz', () => {
+      select.value = '8';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }, header, start, select);
+    if (start.disabled || header.querySelector('[role=alert]') || useUiStore.getState().samplePeriod !== 8)
+      throw Error('Fixed DMA rate rejected');
+    await stable('Add a word during fixed DMA setup', () => update(2), header, start, select);
+    if (!start.disabled || select.value !== '8' || !disabled(8) || disabled(1000) ||
+        !header.querySelector('[role=alert]')?.textContent.includes(locale === 'zh-CN' ? '降低采样频率' : 'Lower the sample rate'))
+      throw Error('Two-word selection did not keep the rate and warn');
+  } finally {
+    telemetryBus.probexClient = null;
+    for (const [store, state] of saved) store.setState(state);
+  }
+}
+async function run() {
+  for (const locale of ['zh-CN', 'en-US']) await check(locale);
+}
+run().then(() => { output.textContent = 'PASS'; }, e => { output.textContent = String(e); });
+</script>

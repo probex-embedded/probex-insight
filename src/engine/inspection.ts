@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { readScalar, widthOf, scalarType } from './watchTypes';
 import { ramPolicy } from './targetMemory';
+import { regionsFor } from './targetRegions';
+import { findChipById } from './chipDatabase';
 import type { WatchValueType } from '../types/debugger';
 
 export function ramRange(chipId: string, address: number, length: number) {
@@ -8,11 +10,18 @@ export function ramRange(chipId: string, address: number, length: number) {
 }
 
 // Stop at the RAM boundary, even for a pointer to the last word of the bank.
-export function ramPageSize(chipId: string, base: number) {
+export function ramPageSize(chipId: string, base: number, hart?: number) {
   for (let size = 256; size >= 16; size -= 16) {
-    if (ramRange(chipId, base, size)) return size;
+    if (ramPolicy(chipId, base, size, hart)) return size;
   }
   return 0;
+}
+
+export function defaultRamAddress(chipId: string, hart: number) {
+  const regions = regionsFor(chipId);
+  if (regions) return regions.find(r => ramPolicy(chipId, r.start, 64, hart))?.start;
+  const base = findChipById(chipId)?.ramBase;
+  return base !== undefined && ramPolicy(chipId, base, 64, hart) ? base : undefined;
 }
 
 export type DisplayFormat = 'auto' | 'hex' | 'dec' | 'bin' | 'f32';

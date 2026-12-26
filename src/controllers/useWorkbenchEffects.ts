@@ -7,7 +7,7 @@ import { executePopoutRpcCommand } from './popoutController';
 import { stoppedWatches } from '../engine/watchTypes';
 import { sourceRow } from '../engine/sourceLineIndex';
 import { useEffect, useLayoutEffect } from 'react';
-import { getThemeById } from '../theme/themes';
+import { applyThemeToDocument, getThemesVersion, subscribeThemes } from '../theme/themes';
 import { SourceFile } from '../types/debugger';
 import { telemetryBus } from '../services/telemetryBus';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
@@ -17,7 +17,7 @@ import {
   appendRttInfo,
   controlStep,
   haltTarget,
-  inspectRam,
+  readMemoryWindow,
   runTarget,
 } from './debugExecutionController';
 import { dockController } from '../workbench/dockController';
@@ -67,16 +67,14 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
   const watchpoints = useDebugStore((s) => s.watchpoints);
   const liveRunningWatch = useDebugStore((s) => s.liveRunningWatch);
 
-  // 1. Sync visual theme to DOM root
+  // 1. Sync visual theme (built-in or custom) to DOM root
   useEffect(() => {
-    const activeTheme = getThemeById(themeId);
-    document.documentElement.dataset.theme = activeTheme.id;
-    document.documentElement.style.colorScheme = activeTheme.isDark ? 'dark' : 'light';
-    if (activeTheme.isDark) {
-      document.documentElement.classList.add('dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-    }
+    const sync = () => {
+      void getThemesVersion();
+      applyThemeToDocument(themeId);
+    };
+    sync();
+    return subscribeThemes(sync);
   }, [themeId]);
 
   // 2. Sync window title
@@ -94,7 +92,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
       if (cmd.op === 'jumpToAddress') {
         dockController.openOrFocusPanel(cmd.isData ? 'memory-hex' : 'code-disasm');
       }
-    }, inspectRam, addScopeChannel);
+    }, readMemoryWindow, addScopeChannel);
     return () => {
       window.clearInterval(discovery);
       stopSync();

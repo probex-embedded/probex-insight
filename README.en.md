@@ -57,7 +57,7 @@ Both clients use the same debug and programming algorithms. Each manages its own
 
 | Feature | Desktop | WebUI |
 | --- | --- | --- |
-| Probe access | Native USB on Windows, macOS and Linux, or ProbeX Ethernet TCP. Set `PROBEX_TCP` to the probe’s IP address and port (for example, `192.0.2.10:7799`) before launching Desktop. | WebUSB with Rust/WASM. Grant device access in a compatible browser over HTTPS or localhost |
+| Probe access | Native USB on Windows, macOS and Linux. For Ethernet, open **LAN / TCP Probes** to scan or enter an address, or set `PROBEX_TCP` to the probe’s IP address and port (such as `192.0.2.10:7799`) before launching Desktop. | WebUSB with Rust/WASM. Grant device access in a compatible browser over HTTPS or localhost |
 | Cortex-M programming | Built-in algorithms and external CMSIS DFP / J-Link pack import | Built-in algorithms in browsers with WebAssembly JSPI |
 | Source files | On-demand lookup in authorized directories | Mount a local source directory once for on-demand lookup, or add files manually |
 | GDB / MCP | Live local services | The [optional bridge](docs/web-parity.md) exposes read-only snapshots of halted RV32 targets. No execution control or writes |

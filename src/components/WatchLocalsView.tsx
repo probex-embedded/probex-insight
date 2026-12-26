@@ -237,7 +237,7 @@ export const WatchLocalsView: React.FC<Props> = ({
                 <option value="f32">F32</option>
               </MiniSelect>
               {watchSubMode === 'watch' ? (
-                <div className="flex items-center gap-1 flex-[1_1_210px] min-w-0">
+                <div className="flex items-center gap-1 flex-[1_1_210px] min-w-0 h-6">
                   <MiniSelect
                     aria-label={tr('选择符号添加到 Live Watch')}
                     value={selectedAddSym}
@@ -279,7 +279,7 @@ export const WatchLocalsView: React.FC<Props> = ({
                   )}
                 </div>
               ) : (
-                <div className="flex items-center gap-1 min-w-0 max-w-full flex-1 text-[11px] font-mono text-oz-muted">
+                <div className="flex items-center gap-1 flex-[1_1_210px] min-w-0 h-6 text-[11px] font-mono text-oz-muted">
                   {frames && frames.length > 1 ? (
                     <MiniSelect
                       aria-label={tr('局部变量栈帧')}

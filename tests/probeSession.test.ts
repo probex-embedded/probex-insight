@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import { ProbeXSessionClient, ProbeXTauriUsbTransport, type ProbeXClientCallbacks, type ProbeXDiscoveredSession } from '../src/engine/probexClient';
+import {
+  decodeProbeXFrame, encodeProbeXFrame, parseRiscvInterfaceInfoResponse, ProbeXArmOp, ProbeXDebugTransportKind as Link,
+  ProbeXFlags, type ProbeXFrame, ProbeXRiscvOp, ProbeXStatus, PROBEX_USB_PID, PROBEX_USB_VID,
+} from '../src/engine/probexProtocol';
+import { WaveformRingBuffer } from '../src/engine/waveformRingBuffer';
+import { scopeLayout } from '../src/engine/watchTypes';
+import { scopeRatesFor, scopePeriodsUs } from '../src/engine/scopeRates';
+import { rvCapabilities } from '../src/engine/rvCapabilities';
+import { emptyElf } from '../src/engine/workbenchSnapshot';
+import { useI18nStore } from '../src/i18n';
+import { mergeLanProbes, registerTcpEndpoint } from '../src/services/lanDiscovery';
+import { telemetryBus } from '../src/services/telemetryBus';
+import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../src/stores';
+
+Object.defineProperty(globalThis, 'localStorage', {
+  value: { getItem: () => null, setItem() {}, removeItem() {} }, configurable: true,
+});
+const {
+  connectProbeX, connectUnderReset, disconnectProbeX, ensureProbeTransports,
+  handlePeriodicProbeBatch, probeEntryBusy, requestWebUsbProbe, selectProbeSerial, togglePeriodicStream,
+} = await import('../src/controllers/probeSessionController');
+
+const { currentScopePlan, scopeRateWarning, selectScopePeriod } = await import('../src/controllers/scopeSampling');
+const { addScopeChannel, addEvaluatedWatch, watchedSpans, toggleWatchPlot, removeWatch, changeWatchType, toggleLiveRunningWatch } =
+  await import('../src/controllers/debugExecutionController');
+
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+const tickWord = { addr: 0x00204d14, bytes: 4 };
+
+function scopeProbe(profileId = 7, clockHz = 10_000_000, kind = Link.RiscvJtag) {
+  const sent: ProbeXFrame[] = [];
+  const errors: string[] = [];
+  class Session extends ProbeXSessionClient {
+    attach() {
+      this.session = {
+        firmware: { profileId, version: '0.5.0' }, streaming: false, streamSamplesRx: 0,
+        activeTransport: { kind, clockHz, arch: 'RISCV_RV32', idcodeOrDpidr: 0x1000563d, rv: { periodic: true, sba: true } },
+      } as ProbeXDiscoveredSession;
+    }
+    receive(frame: ProbeXFrame) { this.handleIncomingBytes(encodeProbeXFrame(frame)); }
+  }
+  const client = new Session({
+    label: 'ProbeX', linkKind: 'tauri-usb', isOpen: () => true, async open() {}, async close() {},
+    async sendFrame(bytes) { sent.push(decodeProbeXFrame(bytes)!); },
+  }, {
+    targetChipId: () => 'hpm5100evk', onSessionUpdate() {}, onWireLog() {}, onDisconnected() {}, onMetricsDelta() {},
+    onSamplingError: error => errors.push(error), onPeriodicBatch: handlePeriodicProbeBatch,
+  });
+  client.attach();
+  return { client, sent, errors };
+}
+
+// PERIODIC_REGION_DUMP numbers samples across frames. The header contains
+// the first index in the frame and the probe timer runs at 480 MHz.
+function samples(request: ProbeXFrame, seq: number, first: number, count: number, late = false): ProbeXFrame {
+  const period = new DataView(request.payload.buffer, request.payload.byteOffset).getUint32(3, true);
+  const payload = Buffer.alloc(20 + count * 12);
+  payload.writeUInt16LE(seq);
+  payload.writeUInt32LE(first, 2);
+  payload.writeUInt32LE(480_000_000, 6);
+  payload.writeUInt16LE(1, 10);
+  payload.writeUInt16LE(count, 12);
+  payload.writeUInt16LE(Number(late), 14);
+  payload.writeUInt32LE(4, 16);
+  for (let i = 0; i < count; i++) {
+    payload.writeBigUInt64LE(BigInt(480_000_000 + (first + i) * period * 480), 20 + 12 * i);
+    payload.writeUInt32LE(first + i, 28 + 12 * i);
+  }
+  return { ...request, flags: ProbeXFlags.STREAM_MORE, payload };
+}
+
+test('Ethernet 0.5.0 fixed JTAG uses exact clocks, DMI idle and the selected transport', () => {
+  const rates = (clock: number, profile = 7, kind = Link.RiscvJtag) =>
+    scopeRatesFor(scopeProbe(profile, clock, kind).client.getSession(), [tickWord]).periods;
+  assert.deepEqual(rates(10_000_000), scopePeriodsUs.filter(us => us <= 819));
+  assert.ok(rates(4_000_000).includes(1000));
+  assert.ok(rates(8_192_000).includes(1000));
+  assert.ok(!rates(8_193_000).includes(1000));
+  assert.ok(!rates(1_000_000).includes(10_000));
+  assert.ok(!rates(50_000_000).includes(200));
+  assert.ok(rates(50_000_000).includes(100));
+  assert.ok(!rates(12_500_000).includes(25)); // fractional TCK
+  assert.ok(rates(10_000_000, 4).includes(10_000));
+  assert.ok(rates(10_000_000, 7, Link.RiscvCjtag).includes(10_000));
+  assert.ok(!rates(10_000_000, 7, Link.RiscvCjtag).includes(10));
+
+  const session = scopeProbe().client.getSession()!;
+  const info = new Uint8Array(41);
+  info.set([7, 5, 0, 1], 20);
+  session.activeTransport!.rv = rvCapabilities(parseRiscvInterfaceInfoResponse(info));
+  assert.deepEqual(session.activeTransport!.rv!.dmi, { addressBits: 7, idle: 5, extraIdle: 1 });
+  assert.ok(!scopeRatesFor(session, [tickWord]).periods.includes(5));
+  assert.ok(scopeRatesFor(session, [tickWord]).periods.includes(8));
+  assert.deepEqual(scopeRatesFor(null, [tickWord]).periods, scopePeriodsUs);
+  assert.deepEqual(scopeRatesFor(session, []).periods, scopePeriodsUs);
+});
+
+test('Ethernet without the dual sampler bit keeps legacy and region-only builds separate', () => {
+  const session = scopeProbe().client.getSession()!;
+  const periods = (version: string) => {
+    session.firmware.version = version;
+    return scopeRatesFor(session, [tickWord]).periods;
+  };
+  for (const version of ['0.4.9', '0.5.0', '0.5.1-rc1', 'unknown', '']) {
+    assert.ok(!periods(version).includes(1000));
+    assert.ok(periods(version).includes(8));
+  }
+  for (const version of ['0.5.1', '0.5.10', '0.6.0', '1.0.0']) {
+    assert.ok(periods(version).includes(10000));
+    assert.ok(periods(version).includes(1000));
+    assert.ok(!periods(version).includes(8), 'the generic sampler needs time for setup and teardown');
+  }
+  session.activeTransport!.clockHz = 100_000;
+  assert.ok(!periods('0.5.1').includes(1000), 'the wire budget still applies at low TCK');
+  assert.ok(periods('0.5.1').includes(10000));
+});
+
+function enableDualSampler(session: ProbeXDiscoveredSession) {
+  session.firmware.version = '0.5.1';
+  const info = new Uint8Array(41);
+  info[10] = 0x40; // SBA_ONLY
+  info.set([7, 7, 0, 0], 20);
+  info[25] = 8; // PERIODIC_REGION_DUMP
+  info[29] = 1; // word 2, bit 0
+  session.activeTransport!.rv = rvCapabilities(parseRiscvInterfaceInfoResponse(info));
+}
+
+test('Dual sampler routes by TCK and period, including the fixed counter boundary', () => {
+  const session = scopeProbe().client.getSession()!;
+  enableDualSampler(session);
+  const rates = (hz: number, bytes = 4) => {
+    session.activeTransport!.clockHz = hz;
+    return scopeRatesFor(session, [{ bytes }]);
+  };
+  const at10 = rates(10e6);
+  assert.deepEqual(at10.periods, scopePeriodsUs.filter(us => us !== 5));
+  assert.deepEqual(at10.fixedPeriods, scopePeriodsUs.filter(us => us <= 819 && us !== 5));
+  assert.match(scopeRateWarning(at10, 5, 'en-US')!, /125 KHz/);
+  assert.ok(rates(5e6).fixedPeriods?.includes(1000));
+  assert.ok(rates(8192000).fixedPeriods?.includes(1000));
+  assert.ok(!rates(8193000).fixedPeriods?.includes(1000));
+  assert.ok(rates(8193000).periods.includes(1000));
+  assert.ok(!rates(12.5e6).periods.includes(25), 'fractional TCK inside the window is invalid');
+  const at50 = rates(50e6);
+  assert.ok(at50.fixedPeriods?.includes(5) && at50.fixedPeriods.includes(100));
+  assert.equal(scopeRateWarning(at50, 5, 'en-US'), null);
+  assert.ok(at50.periods.includes(200) && !at50.fixedPeriods?.includes(200));
+  assert.ok(scopeRateWarning(at50, 200, 'en-US'));
+  const pair = rates(10e6, 8);
+  assert.deepEqual(pair.fixedPeriods, []);
+  assert.ok(!pair.periods.includes(8) && pair.periods.includes(1000) && pair.periods.includes(10000));
+  assert.match(scopeRateWarning(pair, 8, 'zh-CN')!, /降低采样频率/);
+  assert.equal(rvCapabilities(parseRiscvInterfaceInfoResponse(new Uint8Array(25))).fixedWordWithRegionFallback, false);
+});
+
+test('OB budgets contiguous, scattered and burst reads using the merged regions', () => {
+  const fastest = (clock: number, ...sizes: number[]) => scopeRatesFor(
+    scopeProbe(4, clock).client.getSession(), sizes.map(bytes => ({ bytes })),
+  ).periods.at(-1);
+  assert.equal(fastest(10_000_000, 8), 25);
+  assert.equal(fastest(10_000_000, 4, 4), 40);
+  // A burst starts at five words. A four-word read takes the same
+  // number of scans as a five-word burst.
+  assert.equal(fastest(15_000_000, 16, 4), 100);
+  assert.equal(fastest(15_000_000, 20, 4), 100);
+});
+
+test('Ethernet streams retain every raw record, timestamp, late flag and final readout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const saved = { ...telemetryBus }, session = useSessionStore.getState(), debug = useDebugStore.getState();
+  t.after(() => {
+    Object.assign(telemetryBus, saved);
+    useSessionStore.setState(session);
+    useDebugStore.setState(debug);
+  });
+  const { client, sent, errors } = scopeProbe();
+  const ring = telemetryBus.waveformRing = new WaveformRingBuffer(64);
+  telemetryBus.streamWatches = [{ name: 'tick', id: 't', address: tickWord.addr, type: 'u32',
+    value: 0, prevValue: 0, color: '', plotEnabled: true }];
+  telemetryBus.streamLayout = scopeLayout(telemetryBus.streamWatches);
+  await client.startPeriodicSampling([tickWord], 500, 16, true);
+  const request = sent[0]!;
+  const body = Buffer.from(request.payload);
+  assert.equal(body.readUInt32LE(3), 500);
+  assert.equal(body.readBigUInt64LE(15), BigInt(tickWord.addr));
+  telemetryBus.sampleMetrics = { seq: undefined, gaps: 0, late: 0 };
+  telemetryBus.lastStreamStatsSyncMs = -Infinity;
+  client.receive(samples(request, 65535, 0, 2));
+  client.receive(samples(request, 0, 2, 2, true));
+  t.mock.timers.tick(240);
+  assert.deepEqual(useSessionStore.getState().sampleHealth, { rate: 2000, gaps: 0, late: 1 });
+  assert.equal(ring.getCaptureCount(), 4);
+  assert.equal(ring.getTimestampAt(3), 1001.5);
+  assert.equal(useDebugStore.getState().samples.at(-1)?.values.t, 3);
+  client.receive(samples(request, 2, 6, 1));
+  t.mock.timers.tick(240);
+  assert.equal(useSessionStore.getState().sampleHealth.gaps, 1);
+  assert.equal(client.getSession()!.streamSamplesRx, 5);
+  const stopping = client.stopPeriodicSampling();
+  await tick();
+  const cancel = sent.at(-1)!;
+  assert.equal(cancel.opcode, ProbeXRiscvOp.CANCEL_MEMORY_STREAM);
+  client.receive({ ...cancel, flags: ProbeXFlags.RESP });
+  await stopping;
+  assert.equal(client.getActiveStreamTag(), null);
+  client.receive(samples(request, 3, 7, 1));
+  assert.equal(ring.getCaptureCount(), 5);
+  assert.deepEqual(errors, []);
+});
+
+test('A direct period request is never accelerated or retried after a probe error', async () => {
+  for (const period of [10_000, 1000]) {
+    const { client, sent, errors } = scopeProbe();
+    await client.startPeriodicSampling([tickWord], period);
+    assert.equal(Buffer.from(sent[0]!.payload).readUInt32LE(3), period);
+    client.receive({ ...sent[0]!, flags: ProbeXFlags.RESP_ERROR, aux: ProbeXStatus.INVALID_ARGUMENT, payload: new Uint8Array() });
+    assert.deepEqual(errors, ['INVALID_ARGUMENT']);
+    assert.equal(sent.length, 1);
+    assert.equal(client.getActiveStreamTag(), null);
+    assert.equal(client.getSession()!.streaming, false);
+  }
+});
+
+function liveScope(t: TestContext, clock = 10_000_000) {
+  const saved = { ...telemetryBus }, sess = useSessionStore.getState(), dbg = useDebugStore.getState();
+  const ui = useUiStore.getState(), fw = useFirmwareStore.getState(), locale = useI18nStore.getState().locale;
+  t.after(() => {
+    Object.assign(telemetryBus, saved);
+    useSessionStore.setState(sess);
+    useDebugStore.setState(dbg);
+    useFirmwareStore.setState(fw);
+    useUiStore.setState(ui);
+    useI18nStore.setState({ locale });
+  });
+  const probe = scopeProbe(7, clock);
+  telemetryBus.probexClient = probe.client;
+  telemetryBus.waveformRing = new WaveformRingBuffer(64);
+  const elf = { ...emptyElf, header: { ...emptyElf.header, architecture: 'RISCV_RV32' as const } };
+  useFirmwareStore.setState({ elf });
+  useSessionStore.setState({ selectedChipId: 'hpm5100evk', activeCoreIndex: 0, probexSession: probe.client.getSession() });
+  useDebugStore.setState({ snapshot: telemetryBus.resetSnapshotCache(elf).getSnapshot(), status: 'running', liveRunningWatch: false });
+  useUiStore.setState({ samplePeriod: 1000, errorBanner: null });
+  useI18nStore.setState({ locale: 'zh-CN' });
+  return probe;
+}
+
+test('Adding a word warns immediately, retains the rate and watches, and blocks an over-budget start', t => {
+  const { sent, client } = liveScope(t);
+  selectScopePeriod(8);
+  assert.equal(addScopeChannel('0x204d14', 'u32'), null);
+  assert.equal(addScopeChannel('0x204d16', 'u16'), null);
+  assert.equal(useUiStore.getState().errorBanner, null, 'two aliases still use one word');
+  assert.equal(addScopeChannel('0x204d18', 'u32'), null);
+  assert.equal(useUiStore.getState().samplePeriod, 8);
+  assert.match(scopeRateWarning(currentScopePlan().rates, 8, 'zh-CN')!, /降低采样频率至 2 KHz/);
+  assert.equal(useUiStore.getState().errorBanner, null, 'scope panel already shows the warning inline');
+  assert.equal(useDebugStore.getState().snapshot.watchVariables.length, 3);
+  assert.deepEqual(currentScopePlan().regions, [{ addr: tickWord.addr, bytes: 8 }]);
+  telemetryBus.waveformRing.push(0, 1, { old: 7 });
+  togglePeriodicStream(true, 8, false);
+  assert.equal(sent.length, 0);
+  assert.match(useUiStore.getState().errorBanner!, /降低采样频率/);
+  assert.equal(client.getActiveStreamTag(), null);
+  assert.equal(telemetryBus.waveformRing.getCaptureCount(), 1);
+  const id = useDebugStore.getState().snapshot.watchVariables[2]!.id;
+  toggleWatchPlot(id);
+  assert.equal(useUiStore.getState().errorBanner, null);
+  toggleLiveRunningWatch();
+  assert.match(useUiStore.getState().errorBanner!, /降低采样频率/, 'live watch shares the stream');
+  removeWatch(id);
+  assert.equal(useUiStore.getState().errorBanner, null);
+  changeWatchType(useDebugStore.getState().snapshot.watchVariables[0]!.id, 'f64');
+  assert.match(useUiStore.getState().errorBanner!, /降低采样频率/);
+  selectScopePeriod(1000);
+  assert.equal(useUiStore.getState().errorBanner, null);
+  togglePeriodicStream(true, 1000, false);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.opcode, ProbeXRiscvOp.PERIODIC_REGION_DUMP);
+  assert.equal(Buffer.from(sent[0]!.payload).readUInt32LE(3), 1000);
+  assert.equal(Buffer.from(sent[0]!.payload).readUInt32LE(23), 8);
+});
+
+test('Ethernet 0.5.0 requires a faster single-word preset, while a second word permits native 100 Hz', t => {
+  const { sent } = liveScope(t);
+  useI18nStore.setState({ locale: 'en-US' });
+  assert.equal(addScopeChannel('0x204d14', 'u32'), null);
+  for (const period of [1000, 10_000]) {
+    togglePeriodicStream(true, period, false);
+    assert.match(useUiStore.getState().errorBanner!, /Select 2 KHz/);
+    assert.equal(sent.length, 0);
+  }
+  assert.equal(useUiStore.getState().samplePeriod, 1000);
+  assert.equal(addScopeChannel('0x204d2c', 'u32'), null);
+  assert.equal(useUiStore.getState().errorBanner, null);
+  assert.match(scopeRateWarning(currentScopePlan().rates, 8, 'en-US')!, /Lower the sample rate/);
+  selectScopePeriod(10_000);
+  togglePeriodicStream(true, 10_000, false);
+  assert.equal(sent[0]!.payload[0], 2);
+  assert.equal(Buffer.from(sent[0]!.payload).readUInt32LE(3), 10_000);
+});
+
+for (const period of [10000, 2000, 1000, 500, 8]) {
+  test(`Ethernet 0.5.1 sends ${1e6 / period} Hz directly for a single word at 10 MHz`, t => {
+    const { client, sent } = liveScope(t);
+    enableDualSampler(client.getSession()!);
+    selectScopePeriod(period);
+    for (const [offset, type] of [[0, 'u8'], [3, 'i8'], [2, 'u8'], [1, 'i8']] as const) {
+      assert.equal(addScopeChannel('0x' + (tickWord.addr + offset).toString(16), type), null);
+      const plan = currentScopePlan();
+      assert.equal(plan.rates.fixedPeriods?.includes(period), period <= 500);
+      assert.equal(scopeRateWarning(plan.rates, period, 'zh-CN'), null);
+      assert.deepEqual(plan.regions, [tickWord]);
+    }
+    togglePeriodicStream(true, useUiStore.getState().samplePeriod, false);
+    assert.equal(sent.length, 1);
+    const payload = Buffer.from(sent[0]!.payload);
+    assert.equal(sent[0]!.opcode, ProbeXRiscvOp.PERIODIC_REGION_DUMP);
+    assert.equal(payload[0], 1);
+    assert.equal(payload.readUInt32LE(3), period);
+    assert.equal(payload.readUInt32LE(7), 0);
+    assert.equal(payload.readBigUInt64LE(15), BigInt(tickWord.addr));
+    assert.equal(payload.readUInt32LE(23), 4);
+    assert.equal(payload[27], 4);
+  });
+}
+
+test('Single word at a slower JTAG clock keeps the user-selected 1 kHz on the wire', t => {
+  const { sent } = liveScope(t, 4_000_000);
+  assert.equal(addScopeChannel('0x204d14', 'u32'), null);
+  togglePeriodicStream(true, 1000, false);
+  assert.equal(sent.length, 1);
+  assert.equal(Buffer.from(sent[0]!.payload).readUInt32LE(3), 1000);
+});
+
+test('Live Watch and scope decode two bytes from one read, even with only one channel plotted', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, sent } = liveScope(t);
+  selectScopePeriod(8);
+  addEvaluatedWatch('flag', tickWord.addr + 3, 'i8');
+  addEvaluatedWatch('count', tickWord.addr + 1, 'u8');
+  const [flag, count] = useDebugStore.getState().snapshot.watchVariables;
+  toggleWatchPlot(count!.id);
+  toggleLiveRunningWatch();
+  assert.deepEqual(watchedSpans(true), [{ address: tickWord.addr, length: 4 }]);
+  assert.deepEqual(currentScopePlan().layout.offsets, [3, 1]);
+  togglePeriodicStream(true, 8, false);
+  const request = sent[0]!;
+  assert.equal(request.payload[0], 1);
+  assert.equal(Buffer.from(request.payload).readUInt32LE(23), 4);
+  const frame = samples(request, 0, 0, 1);
+  frame.payload.set([11, 255, 33, 128], 28);
+  telemetryBus.lastLivePublish = -Infinity;
+  client.receive(frame);
+  t.mock.timers.tick(240);
+  assert.deepEqual(useDebugStore.getState().snapshot.watchVariables.map(w => w.value), [-128, 255]);
+  assert.equal(telemetryBus.waveformRing.getValueAt(0, flag!.id), -128);
+  assert.equal(telemetryBus.waveformRing.getValueAt(0, count!.id), 255);
+  assert.equal(sent.length, 1);
+
+  useSessionStore.setState({ probexSession: client.getSession() });
+  addEvaluatedWatch('next', tickWord.addr + 4, 'u8');
+  assert.match(useUiStore.getState().errorBanner!, /下次采集.*降低采样频率/);
+  selectScopePeriod(500);
+  assert.equal(useUiStore.getState().samplePeriod, 8);
+  assert.equal(telemetryBus.streamLayout.bytes, 4);
+  assert.equal(sent.length, 1);
+});
+
+test('Four mixed byte channels use one aligned word on the wire and unpack in channel order', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, sent } = liveScope(t);
+  selectScopePeriod(8);
+  for (const [offset, type] of [[3, 'i8'], [0, 'u8'], [2, 'u8'], [1, 'i8']] as const) {
+    assert.equal(addScopeChannel('0x' + (tickWord.addr + offset).toString(16), type), null);
+    const plan = currentScopePlan();
+    assert.deepEqual(plan.regions, [tickWord]);
+    assert.ok(plan.rates.periods.includes(8));
+    assert.equal(useUiStore.getState().errorBanner, null);
+  }
+  togglePeriodicStream(true, 8, false);
+  assert.equal(sent.length, 1);
+  const request = sent[0]!;
+  const body = Buffer.from(request.payload);
+  assert.equal(body[0], 1);
+  assert.equal(body.readUInt32LE(3), 8);
+  assert.equal(body.readBigUInt64LE(15), BigInt(tickWord.addr));
+  assert.equal(body.readUInt32LE(23), 4);
+  assert.equal(body[27], 4);
+  const frame = samples(request, 0, 0, 2);
+  frame.payload.set([255, 128, 254, 255], 28);
+  frame.payload.set([1, 127, 200, 129], 40);
+  client.receive(frame);
+  t.mock.timers.tick(240);
+  const { streamWatches, waveformRing } = telemetryBus;
+  assert.equal(waveformRing.getCaptureCount(), 2);
+  assert.deepEqual(streamWatches.map(w => waveformRing.getValueAt(0, w.id)), [-1, 255, 254, -128]);
+  assert.deepEqual(streamWatches.map(w => waveformRing.getValueAt(1, w.id)), [-127, 1, 200, 127]);
+});
+
+test('A byte across the boundary costs a second word and an advisory never changes the requested rate', t => {
+  const { sent } = liveScope(t);
+  selectScopePeriod(8);
+  assert.equal(addScopeChannel('0x204d17', 'i8'), null);
+  assert.equal(addScopeChannel('0x204d18', 'u8'), null);
+  const { rates, regions } = currentScopePlan();
+  assert.deepEqual(regions, [{ addr: tickWord.addr, bytes: 8 }]);
+  assert.equal(rates.recommendedUs, 500);
+  assert.ok(!rates.periods.includes(8));
+  assert.ok(rates.periods.includes(200));
+  assert.match(scopeRateWarning(rates, 200, 'zh-CN')!, /可能迟到/);
+  assert.match(scopeRateWarning(rates, 250, 'zh-CN')!, /可能迟到/);
+  assert.equal(scopeRateWarning(rates, 500, 'zh-CN'), null);
+  selectScopePeriod(200);
+  togglePeriodicStream(true, 200, false);
+  assert.equal(Buffer.from(sent[0]!.payload).readUInt32LE(3), 200);
+});
+
+function replaceGlobal(t: TestContext, key: string, value: unknown) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, key);
+  Object.defineProperty(globalThis, key, { configurable: true, value });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, key, original);
+    else Reflect.deleteProperty(globalThis, key);
+  });
+}
+
+function mockProbe(t: TestContext, serial = 'PX-A') {
+  const original = useSessionStore.getState();
+  const debug = useDebugStore.getState();
+  const ui = useUiStore.getState();
+  const bus = { ...telemetryBus };
+  const opened: string[] = [];
+  t.after(() => {
+    Object.assign(telemetryBus, bus);
+    useSessionStore.setState(original);
+    useDebugStore.setState(debug);
+    useUiStore.setState(ui);
+  });
+  useSessionStore.setState({
+    selectedChipId: 'stm32f103zet6', selectedProbeSerial: serial, probexSession: null,
+    autoReconnect: false, probe: { ...original.probe, hostEnvironment: 'tauri', status: 'disconnected' },
+  });
+  t.mock.method(ProbeXSessionClient.prototype, 'connectAndDiscover', async function(this: ProbeXSessionClient) {
+    const transport = Reflect.get(this, 'transport');
+    opened.push(transport.preferredSerialNumber);
+    const session = {
+      link: this.getLinkKind(), firmware: { profileName: 'Mock ProbeX' }, tunnels: [],
+      transports: [{ kind: Link.ArmSwd, available: true, supportedFrequenciesHz: [1_000_000] }],
+      activeTransport: null,
+    };
+    Reflect.set(this, 'session', session);
+    Reflect.get(this, 'callbacks').onSessionUpdate(session);
+    return session;
+  });
+  t.mock.method(ProbeXTauriUsbTransport.prototype, 'isOpen', () => true);
+  return opened;
+}
+
+test('reset attach holds the original profile through the nRST release reply even on failure', async t => {
+  mockProbe(t);
+  replaceGlobal(t, 'window', { setTimeout: () => 0 });
+  await connectProbeX('tauri-usb', 'probe');
+  const client = telemetryBus.probexClient!;
+  const pins: number[] = [];
+  const replies: (() => void)[] = [];
+  t.mock.method(ProbeXTauriUsbTransport.prototype, 'sendFrame', async (bytes: Uint8Array) => {
+    const frame = decodeProbeXFrame(bytes)!;
+    assert.equal(frame.opcode, ProbeXArmOp.NRESET);
+    pins.push(frame.payload[0]!);
+    replies.push(() => Reflect.get(client, 'handleIncomingBytes').call(client, encodeProbeXFrame({
+      ...frame, flags: ProbeXFlags.RESP, payload: Uint8Array.of(Number(frame.payload[0] === 1)),
+    })));
+  });
+  t.mock.method(client, 'attachTransport', async () => { throw Error('SWD attach failed'); });
+  connectUnderReset(Link.ArmSwd, 1_000_000);
+  await tick();
+  assert.deepEqual(pins, [1]);
+  for (const expected of [[1], [1, 2]]) {
+    assert.equal(probeEntryBusy.getState(), true);
+    assert.equal(useSessionStore.getState().probe.status, 'connecting');
+    useSessionStore.getState().setSelectedChipId('hpm5100evk');
+    await selectProbeSerial('PX-B');
+    await disconnectProbeX();
+    connectUnderReset(Link.ArmSwd, 1_000_000);
+    assert.equal(client.targetId, 'stm32f103zet6');
+    assert.equal(useSessionStore.getState().selectedProbeSerial, 'PX-A');
+    assert.deepEqual(pins, expected);
+    replies.shift()!();
+    await tick();
+  }
+  assert.deepEqual(pins, [1, 2]);
+  assert.equal(useSessionStore.getState().probe.errorMessage, 'SWD attach failed');
+  assert.equal(telemetryBus.controlPending, 0);
+  assert.equal(probeEntryBusy.getState(), false);
+  useSessionStore.getState().setSelectedChipId('hpm5100evk');
+  assert.equal(client.targetId, 'hpm5100evk');
+});
+
+test('probe switch excludes attach and download until close completes', async t => {
+  const opened = mockProbe(t);
+  await connectProbeX('tauri-usb', 'probe');
+  let finish!: () => void;
+  const closing = new Promise<void>(resolve => { finish = resolve; });
+  t.mock.method(telemetryBus.probexClient!, 'close', () => closing);
+  const change = selectProbeSerial('PX-B');
+  assert.equal(probeEntryBusy.getState(), true);
+  await connectProbeX('tauri-usb', 'download');
+  await connectProbeX('tauri-usb');
+  assert.deepEqual(opened, ['PX-A']);
+  finish();
+  await change;
+  assert.equal(probeEntryBusy.getState(), false);
+  await connectProbeX('tauri-usb', 'probe');
+  assert.deepEqual(opened, ['PX-A', 'PX-B']);
+});
+
+test('WebUSB chooser can replace an idle session', async t => {
+  mockProbe(t);
+  const picked = { vendorId: PROBEX_USB_VID, productId: PROBEX_USB_PID, serialNumber: 'PX-B' };
+  replaceGlobal(t, 'window', {});
+  replaceGlobal(t, 'navigator', { usb: { requestDevice: async () => picked, getDevices: async () => [picked] } });
+  await connectProbeX('webusb', 'probe');
+  const close = t.mock.method(telemetryBus.probexClient!, 'close', async () => {});
+  requestWebUsbProbe();
+  await tick();
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(useSessionStore.getState().selectedProbeSerial, 'PX-B');
+  assert.equal(useSessionStore.getState().probexSession, null);
+});
+
+test('LAN registration requires an idle response and selection never sends background HELLO', async t => {
+  const endpoint = 'tcp://192.0.2.10:7799#manual';
+  mockProbe(t, endpoint);
+  const discover = t.mock.method(ProbeXSessionClient.prototype, 'discoverTransportsOnly', async () => []);
+  let busy = true;
+  replaceGlobal(t, 'window', { __TAURI_INTERNALS__: { invoke: async (command: string, args: { input: string }) => {
+    assert.equal(command, 'probex_tcp_register_endpoint');
+    if (args.input === 'bad') throw Error('not a probe');
+    return { endpoint, busy, address: '192.0.2.10:7799', product: 'ProbeX TCP' };
+  } } });
+  await assert.rejects(registerTcpEndpoint('bad'), /not a probe/);
+  assert.equal(await registerTcpEndpoint('192.0.2.10'), undefined);
+  assert.deepEqual(mergeLanProbes([]), []);
+  busy = false;
+  const cancel = new AbortController();
+  const pending = registerTcpEndpoint('192.0.2.10', cancel.signal);
+  cancel.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.deepEqual(mergeLanProbes([]), []);
+  const probe = await registerTcpEndpoint('192.0.2.10');
+  assert.ok(probe);
+  assert.equal(probe.networkAddress, '192.0.2.10:7799');
+  const list = mergeLanProbes([probe]);
+  assert.equal(list.length, 1);
+  useSessionStore.getState().setDiscoveredProbes(list);
+  ensureProbeTransports(endpoint);
+  await tick();
+  assert.equal(discover.mock.callCount(), 0);
+});
+
+test('LAN reconnect waits for an idle matching endpoint, then only reopens the probe', async t => {
+  const endpoint = 'tcp://192.0.2.10:7799#manual';
+  const opened = mockProbe(t, endpoint);
+  const timers: (() => void)[] = [];
+  const checks = ['offline', 'busy', 'other', 'idle', 'idle'];
+  replaceGlobal(t, 'window', {
+    setTimeout(fn: () => void) { timers.push(fn); return 1; }, clearTimeout() {},
+    __TAURI_INTERNALS__: { invoke: async (command: string, args: { endpoint: string }) => {
+      if (command === 'probex_v2_list_devices') return [];
+      assert.equal(command, 'probex_tcp_check_endpoint');
+      assert.equal(args.endpoint, endpoint);
+      const next = checks.shift();
+      if (next === 'offline') throw Error('offline');
+      return { endpoint: next === 'other' ? 'other' : endpoint, busy: next === 'busy' };
+    } },
+  });
+  useSessionStore.setState({ autoReconnect: true });
+  await connectProbeX('tauri-usb', 'probe');
+  const discover = ProbeXSessionClient.prototype.connectAndDiscover;
+  let refused = false;
+  t.mock.method(ProbeXSessionClient.prototype, 'connectAndDiscover', async function(this: ProbeXSessionClient) {
+    if (!refused) {
+      refused = true;
+      throw Error('listener still closing the previous connection');
+    }
+    return discover.call(this);
+  });
+  t.mock.method(ProbeXSessionClient.prototype, 'close', async () => {});
+  const client = telemetryBus.probexClient!;
+  const callbacks: ProbeXClientCallbacks = Reflect.get(client, 'callbacks');
+  callbacks.onSessionUpdate({ ...client.getSession()!, activeTransport: {
+    kind: Link.ArmSwd, arch: 'ARM_CORTEX_M', clockHz: 1_000_000, name: 'SWD', generation: 1, idcodeOrDpidr: 1,
+  } });
+  callbacks.onSessionUpdate(null);
+  callbacks.onDisconnected('link lost');
+  await tick();
+  for (let i = 0; i < 5; i++) {
+    assert.equal(timers.length, 1);
+    assert.deepEqual(opened, [endpoint]);
+    timers.shift()!();
+    await tick();
+  }
+  assert.deepEqual(opened, [endpoint, endpoint]);
+  assert.deepEqual(checks, []);
+  assert.equal(useSessionStore.getState().probexSession?.activeTransport, null);
+  assert.equal(timers.length, 0);
+});

@@ -137,9 +137,10 @@ async fn swd_link_hil() {
 #[cfg(test)]
 async fn hil_probe() -> (ProbeXUsbState, u32, ActiveUsbHandle, u32, u32) {
     let endpoint = probe_link::endpoint().expect("PROBEX_TCP=ip:port");
-    let (_, bulk, mut stream) = probe_link::open(0x34b7, 0x8003, Some(endpoint))
-        .await
-        .unwrap();
+    let (_, bulk, mut stream) =
+        probe_link::open(0x34b7, 0x8003, Some(endpoint), &Default::default())
+            .await
+            .unwrap();
     let state = ProbeXUsbState::default();
     let session = state.order().unwrap().open().unwrap();
     let (rx_broadcast, _) = tokio::sync::broadcast::channel(128);

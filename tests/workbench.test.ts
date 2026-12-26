@@ -16,8 +16,22 @@ if (typeof globalThis.localStorage === 'undefined') {
   });
 }
 
-import { formatU16, formatWord32 } from '../src/panels/MemoryFormatters';
-import { getThemeById, THEMES } from '../src/theme/themes';
+import {
+  computeVisibleMemoryPages,
+  formatU16,
+  formatWord32,
+  parseMemoryAddressInput,
+  readMemoryByte,
+} from '../src/panels/MemoryFormatters';
+import { flashAtStop, memoryPageRead } from '../src/engine/memoryView';
+import {
+  deleteCustomTheme,
+  getThemeById,
+  parseImportedThemeJson,
+  readCustomThemes,
+  saveCustomTheme,
+  THEMES,
+} from '../src/theme/themes';
 import { translate, MessageKey } from '../src/i18n';
 import { telemetryBus } from '../src/services/telemetryBus';
 import { computeActiveSourceFiles, computeDownloadPlan, useFirmwareStore } from '../src/stores/useFirmwareStore';
@@ -37,8 +51,446 @@ test('MemoryFormatters decodes U16, U32, and IEEE-754 F32 in both LE and BE', ()
   assert.equal(formatWord32([0x3f, 0xc0, 0x00, 0x00], 'f32', false), '1.500');
 });
 
-test('All 5 themes provide complete semantic CanvasThemePalette tokens with 8 channel colors', () => {
-  assert.equal(THEMES.length, 5);
+test('MemoryViewer address parser and visible scroll page window support hex, symbols, and forward prefetch', () => {
+  const syms = [
+    { name: 'main', value: 0x800062b8 },
+    { name: 'hpm_core_clock', value: 0x00204cf8 },
+    { name: 'adc', value: 0x00201000 },
+  ];
+  assert.equal(parseMemoryAddressInput('0x80003000', syms), 0x80003000);
+  assert.equal(parseMemoryAddressInput('8000_0400', syms), 0x80000400);
+  assert.equal(parseMemoryAddressInput('00200000', syms), 0x00200000);
+  assert.equal(parseMemoryAddressInput('main', syms), 0x800062b8);
+  assert.equal(parseMemoryAddressInput('hpm_core_clock', syms), 0x00204cf8);
+  assert.equal(parseMemoryAddressInput('adc', syms), 0x00201000);
+  assert.equal(parseMemoryAddressInput('0xadc', syms), 0xadc);
+  assert.equal(parseMemoryAddressInput('_adc', syms), null);
+  assert.equal(parseMemoryAddressInput('', syms), null);
+  assert.equal(parseMemoryAddressInput('not_a_symbol', syms), null);
+  assert.equal(parseMemoryAddressInput('0x100000000', syms), null);
+
+  // Initial viewport at 0x80003000 (24px row, 480px viewport = 20 rows = 320B -> 2 pages + 1 prefetch = 3 pages)
+  assert.deepEqual(
+    computeVisibleMemoryPages(0x80003000, 0, 480, 24, 256, 1),
+    [0x80003000, 0x80003100, 0x80003200],
+  );
+  // Scrolled down 32 rows (768px) -> prefetches 1 page above (overscan) and 1 page below
+  assert.deepEqual(
+    computeVisibleMemoryPages(0x80003000, 32 * 24, 480, 24, 256, 1),
+    [0x80003100, 0x80003200, 0x80003300, 0x80003400],
+  );
+  // Clamps cleanly at 32-bit address space end without wrapping
+  assert.deepEqual(
+    computeVisibleMemoryPages(0xffffff00, 0, 480, 24, 256, 1),
+    [0xffffff00],
+  );
+});
+
+test('MemoryViewer limits prefetched pages to the bank and prefers the latest hardware slice', () => {
+  const plan = (base: number) => computeVisibleMemoryPages(base, 0, 480, 24)
+    .flatMap(page => memoryPageRead('hpm5100evk', 0, base, page) ?? []);
+  assert.deepEqual(plan(0x40000020), []);
+  assert.deepEqual(plan(0x80000000), []);
+  assert.deepEqual(plan(0x21fff0), [{ address: 0x21fff0, length: 16, writable: true }]);
+  assert.deepEqual(plan(0x200020), [
+    { address: 0x200020, length: 224, writable: true },
+    { address: 0x200100, length: 256, writable: true },
+    { address: 0x200200, length: 256, writable: true },
+  ]);
+  const cached = { baseAddr: 0x200000, name: 'RAM', data: new Uint8Array(256).fill(1), writable: true };
+  const cache = new Map([[cached.baseAddr, cached]]);
+  const fresh = { ...cached, baseAddr: 0x200020, data: Uint8Array.of(0, 42) };
+  assert.equal(readMemoryByte(0x200020, cache, fresh, []).val, 0);
+  assert.equal(readMemoryByte(0x200021, cache, fresh, []).val, 42);
+  assert.equal(readMemoryByte(0x200022, cache, fresh, []).val, 1);
+  cache.clear();
+  assert.equal(readMemoryByte(0x200021, cache, null, []).valid, false);
+});
+
+const xipStop = {
+  pc: 0x80005aec, cycle: 1,
+  registers: [{ name: 'pc', group: 'core' as const, value: 0x80005aec, prevValue: 0, changed: false }],
+};
+const memorySession = (arch: 'RISCV_RV32' | 'ARM_CORTEX_M' = 'RISCV_RV32') =>
+  ({ activeTransport: { arch }, streaming: false } as import('../src/engine/probeTypes').ProbeXDiscoveredSession);
+
+test('XIP scrolling requires a real stop and stays within the enabled board NOR', () => {
+  const chip = 'hpm5100evk';
+  const target = { selectedChipId: chip, activeCoreIndex: 0, probexSession: memorySession(), xpiFlashOverrides: {} };
+  const flash = flashAtStop(target, xipStop);
+  assert.deepEqual(flash, { start: 0x80000000, end: 0x80100000 });
+  const plan = (base: number, rows = 0) => computeVisibleMemoryPages(base, rows * 24, 480, 24)
+    .flatMap(page => memoryPageRead(chip, 0, base, page, flash) ?? []);
+  assert.deepEqual(plan(0x80003000).map(p => p.address), [0x80003000, 0x80003100, 0x80003200]);
+  assert.deepEqual(plan(0x80003000, 32).map(p => p.address), [0x80003100, 0x80003200, 0x80003300, 0x80003400]);
+  for (const base of [0x80000000, 0x80001000, 0x80003000, 0x80003390, 0x80005ae0]) {
+    const pages = plan(base);
+    assert.equal(pages[0]?.address, base);
+    assert.ok(pages.every(p => !p.writable));
+  }
+  assert.deepEqual(plan(0x800ffff0), [{ address: 0x800ffff0, length: 16, writable: false }]);
+  assert.deepEqual(plan(0x80100000), []);
+  assert.deepEqual(plan(0x7ffffff0), []); // prefetch cannot enter a different bank
+  assert.deepEqual(plan(0x40000000), []);
+  assert.equal(flashAtStop(target, { ...xipStop, cycle: 0 }), undefined);
+  assert.equal(flashAtStop(target, { ...xipStop, registers: [] }), undefined);
+  assert.equal(flashAtStop(target, { ...xipStop, pc: 0x2c44 }), undefined);
+  assert.equal(flashAtStop({ ...target, selectedChipId: 'hpm5151xpex' }, xipStop), undefined);
+  assert.equal(flashAtStop({ ...target, xpiFlashOverrides: { [chip]: { enabled: 'none' } } }, xipStop), undefined);
+  assert.equal(flashAtStop({ ...target, selectedChipId: 'hpm6750evk',
+    xpiFlashOverrides: { hpm6750evk: { enabled: 'both' } } }, { ...xipStop, pc: 0x90003000 }), undefined);
+});
+
+test('Cortex-M memory viewing uses only the current AP and qualified code bank', async () => {
+  const stop = { ...xipStop, pc: 0x08001000 };
+  const target = { selectedChipId: 'stm32f103zet6', activeCoreIndex: 0,
+    probexSession: memorySession('ARM_CORTEX_M'), xpiFlashOverrides: {} };
+  const flash = flashAtStop(target, stop);
+  assert.deepEqual(flash, { start: 0x08000000, end: 0x08080000 });
+  assert.deepEqual(memoryPageRead(target.selectedChipId, 0, 0x0807fff0, 0x0807ff00, flash),
+    { address: 0x0807fff0, length: 16, writable: false });
+  assert.equal(flashAtStop({ ...target, activeCoreIndex: 1 }, stop), undefined);
+  assert.equal(flashAtStop({ ...target, selectedChipId: 'rp2040' }, { ...stop, pc: 0x10000100 }), undefined);
+  const { BUILTIN_CORTEX, registerImportedCortexTarget } = await import('../src/engine/cortexPackRegistry');
+  const bank = { name: 'Main', start: 0x08000000, size: 0x80000, default: true,
+    securityStates: ['disabled'], debugPatch: { part: 0x414, regions: [[0, 2048] as [number, number]] } };
+  const { id } = registerImportedCortexTarget(BUILTIN_CORTEX, {
+    vendor: 'Example', family: 'Demo', name: 'Viewer-M3', core: 'Cortex-M3', processor: null, ap: 0,
+    jtagDebug: false, hasScript: false, hasDfpFlash: false,
+    coreProfile: { name: 'Cortex-M3', architecture: 'armv7-m', trustZone: 'no', fpu: 'no',
+      dsp: 'no', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc23 },
+    banks: [bank], flashRegions: [{ start: 0x60000000, size: 0x800000 }],
+  }, 'disabled');
+  assert.deepEqual(flashAtStop({ ...target, selectedChipId: id }, stop), flash);
+  assert.equal(flashAtStop({ ...target, selectedChipId: id, activeCoreIndex: 1 }, stop), undefined);
+  assert.equal(flashAtStop({ ...target, selectedChipId: id }, { ...stop, pc: 0x60000100 }), undefined);
+});
+
+test('readMemoryWindow allows explicit Flash/non-RAM reads and routes RISC-V progbufMethod / multi-core SBA safely', async () => {
+  const { readMemoryWindow } = await import('../src/controllers/debugExecutionController');
+  const { ProbeXSessionClient } = await import('../src/engine/probexClient');
+  const { useDebugStore } = await import('../src/stores');
+  const oldClient = telemetryBus.probexClient;
+  const dbg = useDebugStore.getState();
+  const sess = useSessionStore.getState();
+  const fw = useFirmwareStore.getState();
+  const reads: Array<{ mode: string; addr: number; len: number }> = [];
+  const fakeClient = {
+    targetId: 'hpm5100evk',
+    activeCoreIndex: 0,
+    getActiveCoreIndex() { return this.activeCoreIndex; },
+    isConnected: () => true,
+    features: { progbuf: true },
+    session: { activeTransport: { arch: 'RISCV_RV32', rv: { progbuf: true, progbufMethod: true, sba: true } }, streaming: false },
+    getSession() { return this.session; },
+    async readProgbuf(addr: number, len: number) {
+      reads.push({ mode: 'progbuf', addr, len });
+      return new Uint8Array(len).fill(0x5a);
+    },
+    readSba: ProbeXSessionClient.prototype.readSba,
+    sbaAddress: Reflect.get(ProbeXSessionClient.prototype, 'sbaAddress'),
+    async readRvMemory(addr: number, len: number) {
+      reads.push({ mode: 'sba', addr, len });
+      return new Uint8Array(len).fill(0x3c);
+    },
+    async readMemory(addr: number, len: number) {
+      reads.push({ mode: 'generic', addr, len });
+      return new Uint8Array(len).fill(0xa5);
+    },
+    readMemoryPage: ProbeXSessionClient.prototype.readMemoryPage,
+  };
+  try {
+    telemetryBus.probexClient = fakeClient as unknown as typeof telemetryBus.probexClient;
+    useSessionStore.setState({ selectedChipId: 'hpm5100evk', isFlashing: false });
+    useDebugStore.setState({ status: 'halted' });
+    // Automatic non-RAM read is blocked, explicit Flash read succeeds via progbufMethod
+    assert.equal(await readMemoryWindow(0x80003000, 256, false), undefined);
+    assert.equal(await readMemoryWindow(0x40000020, 256), undefined);
+    assert.equal(await readMemoryWindow(0x0021fff0, 256), undefined);
+    assert.equal(await readMemoryWindow(0x00200000, 257), undefined);
+    assert.equal(await readMemoryWindow(0x100000000, 16, true), undefined);
+    assert.equal(await readMemoryWindow(-1, 1, true), undefined);
+    const flash = await readMemoryWindow(0x80003000, 256, true);
+    assert.equal(flash?.length, 256);
+    assert.equal(flash?.[0], 0x5a);
+    assert.deepEqual(reads, [{ mode: 'progbuf', addr: 0x80003000, len: 256 }]);
+
+    // Without progbufMethod, RAM falls back to SBA (per-hart slave alias aware) and Flash falls back to generic readMemory
+    reads.length = 0;
+    fakeClient.targetId = 'hpm6750';
+    fakeClient.activeCoreIndex = 1;
+    fakeClient.session.activeTransport.rv.progbufMethod = false;
+    useSessionStore.setState({ selectedChipId: 'hpm6750', activeCoreIndex: 1 });
+    const ram = await readMemoryWindow(0x00080000, 256, true);
+    assert.equal(ram?.[0], 0x3c);
+    const flashFallback = await readMemoryWindow(0x80003000, 256, true);
+    assert.equal(flashFallback?.[0], 0xa5);
+    assert.deepEqual(reads, [
+      { mode: 'sba', addr: 0x011c0000, len: 256 },
+      { mode: 'generic', addr: 0x80003000, len: 256 },
+    ]);
+    reads.length = 0;
+    const axi = 0x01080000;
+    await assert.rejects(readMemoryWindow(axi, 256), /Program Buffer/);
+    useFirmwareStore.setState({ elf: { ...fw.elf, noncacheable: [[axi, axi + 255]] } });
+    await assert.rejects(readMemoryWindow(axi, 256, true), /Program Buffer/);
+    assert.deepEqual(reads, []);
+    useFirmwareStore.setState({ elf: { ...fw.elf, noncacheable: [[axi, axi + 256]] } });
+    await readMemoryWindow(axi, 256);
+    assert.deepEqual(reads, [{ mode: 'sba', addr: axi, len: 256 }]);
+  } finally {
+    telemetryBus.probexClient = oldClient;
+    useSessionStore.setState(sess, true);
+    useDebugStore.setState(dbg, true);
+    useFirmwareStore.setState(fw, true);
+  }
+});
+
+test('Flash pages are read-only, never authorize pointer reads, and expire when the stop changes', async t => {
+  const { inspectRam, readMemoryWindow, requestHardwareMemoryPage } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const session = useSessionStore.getState();
+  const debug = useDebugStore.getState();
+  const ui = useUiStore.getState();
+  const original = telemetryBus.probexClient;
+  t.after(() => {
+    telemetryBus.probexClient = original;
+    useSessionStore.setState(session, true);
+    useDebugStore.setState(debug, true);
+    useUiStore.setState(ui, true);
+  });
+  const attached = memorySession();
+  const reads: [number, number][] = [];
+  const chip = 'hpm5100evk';
+  let fail = false;
+  telemetryBus.probexClient = {
+    targetId: chip, getActiveCoreIndex: () => 0, isConnected: () => true, getSession: () => attached,
+    async readMemoryPage(address: number, length: number) {
+      reads.push([address, length]);
+      if (fail) throw Error('XIP bus fault');
+      return new Uint8Array(length).fill(0x5a);
+    },
+  } as unknown as NonNullable<typeof original>;
+  useSessionStore.setState({ selectedChipId: chip, activeCoreIndex: 0, probexSession: attached, xpiFlashOverrides: {} });
+  useDebugStore.setState({ snapshot: { ...debug.snapshot, ...xipStop }, status: 'halted' });
+  useUiStore.setState({ errorBanner: 'unrelated connection warning' });
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  requestHardwareMemoryPage(xipStop.pc);
+  await settle();
+  assert.deepEqual(reads, [[0x80005ae0, 32]]);
+  const result = useDebugStore.getState().hardwareMemorySlice;
+  assert.equal(result?.writable, false);
+  assert.equal(result?.data[12], 0x5a);
+  assert.equal(await inspectRam(0x80003000, 4), undefined);
+  assert.equal(await inspectRam(0x80003000, 4, true), undefined);
+  assert.equal(await readMemoryWindow(0x800ffff0, 32), undefined);
+  assert.equal(await readMemoryWindow(0x40000020, 256), undefined);
+  assert.equal(reads.length, 1);
+
+  fail = true;
+  requestHardwareMemoryPage(0x80003000);
+  await settle();
+  assert.deepEqual(useDebugStore.getState().memoryRequest, { address: 0x80003000, error: 'Error: XIP bus fault' });
+  assert.equal(useDebugStore.getState().hardwareMemorySlice, null);
+  assert.equal(useUiStore.getState().errorBanner, 'unrelated connection warning');
+  fail = false;
+  requestHardwareMemoryPage(0x80003000);
+  await settle();
+  assert.equal(useDebugStore.getState().memoryRequest, null);
+  assert.equal(useDebugStore.getState().hardwareMemorySlice?.writable, false);
+
+  const stale = readMemoryWindow(0x80003100, 256);
+  useSessionStore.setState({ xpiFlashOverrides: { [chip]: { enabled: 'none' } } });
+  assert.equal(await stale, undefined);
+  assert.equal(await readMemoryWindow(0x80003100, 256), undefined);
+  useSessionStore.setState({ xpiFlashOverrides: {}, isFlashing: true });
+  assert.equal(await readMemoryWindow(0x80003100, 256), undefined);
+  useSessionStore.setState({ isFlashing: false });
+  useDebugStore.setState({ snapshot: { ...debug.snapshot, ...xipStop, pc: 0x2c44, cycle: 2 } });
+  assert.equal(await readMemoryWindow(0x80003100, 256), undefined);
+  assert.deepEqual(reads.slice(1), [[0x80003000, 256], [0x80003000, 256], [0x80003100, 256]]);
+});
+
+test('Memory page jumps discard stale replies, reject popup MMIO and clear a failed explicit refresh', async () => {
+  const { requestHardwareMemoryPage } = await import('../src/controllers/debugExecutionController');
+  const { executePopoutRpcCommand } = await import('../src/controllers/popoutController');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const debug = useDebugStore.getState();
+  const session = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const oldClient = telemetryBus.probexClient;
+  const reads: [number, number][] = [];
+  const attached = { activeTransport: { arch: 'RISCV_RV32' } };
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  let finish: (data: Uint8Array) => void = () => assert.fail('no pending read');
+  let fail = false;
+  try {
+    telemetryBus.probexClient = {
+      targetId: 'hpm5100evk', isConnected: () => true, getActiveCoreIndex: () => 0,
+      getSession: () => attached,
+      readMemoryPage(address: number, length: number) {
+        reads.push([address, length]);
+        if (fail) return Promise.reject(Error('bus fault'));
+        return new Promise<Uint8Array>(resolve => { finish = resolve; });
+      },
+    } as unknown as NonNullable<typeof oldClient>;
+    useSessionStore.setState({ selectedChipId: 'hpm5100evk', isFlashing: false });
+    useDebugStore.setState({ status: 'halted', hardwareMemorySlice: null });
+    requestHardwareMemoryPage(0x40000023);
+    const popup = { op: 'requestHardwareMemoryPage', baseAddr: 0x40000023, explicit: true } as const;
+    executePopoutRpcCommand(popup);
+    assert.deepEqual(reads, []);
+    requestHardwareMemoryPage(0x40000023, true);
+    const first = finish;
+    requestHardwareMemoryPage(0x21fff3);
+    assert.deepEqual(reads, [[0x40000020, 256], [0x21fff0, 16]]);
+    finish(new Uint8Array(16));
+    await settle();
+    first(new Uint8Array(256));
+    await settle();
+    assert.equal(useDebugStore.getState().memoryFocusAddr, 0x21fff3);
+    assert.equal(useDebugStore.getState().hardwareMemorySlice?.baseAddr, 0x21fff0);
+    fail = true;
+    requestHardwareMemoryPage(0x21fff3, true);
+    await settle();
+    assert.equal(useDebugStore.getState().hardwareMemorySlice, null);
+    assert.deepEqual(useDebugStore.getState().memoryRequest, { address: 0x21fff0, error: 'Error: bus fault' });
+    assert.equal(useUiStore.getState().errorBanner, ui.errorBanner);
+    fail = false;
+    requestHardwareMemoryPage(0x40000023, true);
+    assert.deepEqual(useDebugStore.getState().memoryRequest, { address: 0x40000020 });
+    const fresh = { name: 'HW_MEM', baseAddr: 0x40000020, data: Uint8Array.of(0xef), writable: false };
+    useDebugStore.getState().setHardwareMemorySlice(fresh);
+    finish(new Uint8Array(256).fill(0xcd));
+    await settle();
+    assert.equal(useDebugStore.getState().hardwareMemorySlice, fresh);
+    fail = true;
+    requestHardwareMemoryPage(0x40000023, true);
+    await settle();
+    assert.deepEqual(useDebugStore.getState().memoryRequest, { address: 0x40000020, error: 'Error: bus fault' });
+    useUiStore.getState().setErrorBanner('different operation');
+    fail = false;
+    requestHardwareMemoryPage(0x40000023, true);
+    finish(new Uint8Array(256));
+    await settle();
+    assert.equal(useUiStore.getState().errorBanner, 'different operation');
+    assert.equal(useDebugStore.getState().memoryRequest, null);
+  } finally {
+    telemetryBus.probexClient = oldClient;
+    useSessionStore.setState(session, true);
+    useDebugStore.setState(debug, true);
+    useUiStore.setState(ui, true);
+  }
+});
+
+test('Memory popout host checks the live stop, Flash capacity and RAM limits for every page', async () => {
+  const { startMainWindowSyncHost, windowSyncOwnerId } = await import('../src/services/windowSync');
+  const { useDebugStore } = await import('../src/stores');
+  const debug = useDebugStore.getState();
+  const oldChannel = globalThis.BroadcastChannel;
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const session = useSessionStore.getState();
+  const forwarded: [number, number][] = [];
+  let dispatch: (data: object) => void = () => assert.fail('no channel');
+  class Channel {
+    onmessage?: (event: { data: object }) => void;
+    constructor() {
+      dispatch = data => this.onmessage?.({ data: { owner: windowSyncOwnerId, client: 'memory', ...data } });
+    }
+    postMessage() {}
+    close() {}
+  }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { setTimeout, clearTimeout } });
+  globalThis.BroadcastChannel = Channel as unknown as typeof BroadcastChannel;
+  useSessionStore.setState({ selectedChipId: 'hpm5100evk', activeCoreIndex: 0, probexSession: memorySession() });
+  const stop = startMainWindowSyncHost(undefined, async (address, length) => {
+    forwarded.push([address, length]);
+    return new Uint8Array(length);
+  });
+  try {
+    dispatch({ kind: 'POPOUT_HELLO', panel: 'memory-hex' });
+    const read = (address: number, length: number) => dispatch({ kind: 'MEMORY_REQUEST', address, length });
+    read(0x40000020, 16);
+    read(0x80000000, 256);
+    read(0x0021fff0, 256);
+    read(0x00200000, 257);
+    read(0x00200001, 16);
+    read(0x0021fff0, 16);
+    read(0x00200000, 256);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(forwarded, [[0x21fff0, 16], [0x200000, 256]]);
+    forwarded.length = 0;
+    useDebugStore.setState({ snapshot: { ...debug.snapshot, ...xipStop } });
+    read(0x80003000, 256);
+    read(0x80003100, 256);
+    read(0x800ffff0, 16);
+    read(0x800ffff0, 32);
+    read(0x80100000, 16);
+    read(0x40000000, 16);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    useSessionStore.setState({ isFlashing: true });
+    read(0x80003000, 256);
+    useSessionStore.setState({ isFlashing: false });
+    useDebugStore.setState({ status: 'running' });
+    read(0x80003000, 256);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(forwarded, [[0x80003000, 256], [0x80003100, 256], [0x800ffff0, 16]]);
+  } finally {
+    stop();
+    useDebugStore.setState(debug, true);
+    useSessionStore.setState(session, true);
+    globalThis.BroadcastChannel = oldChannel;
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('Bridge RAM sample confirms halt and never uses the MMIO focus address', async () => {
+  const { runProbeQuickAction } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore, useUiStore } = await import('../src/stores');
+  const debug = useDebugStore.getState();
+  const session = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const oldClient = telemetryBus.probexClient;
+  const oldSeq = telemetryBus.rttSeq;
+  const attached = { activeTransport: { arch: 'RISCV_RV32' } } as NonNullable<typeof session.probexSession>;
+  const reads: [number, number][] = [];
+  let polls = 0, halted = false;
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    telemetryBus.probexClient = {
+      targetId: 'hpm5100evk', isConnected: () => true, getActiveCoreIndex: () => 0,
+      getSession: () => attached,
+      async pollTargetHalted() { polls++; return { halted }; },
+      async readMemoryPage(address: number, length: number) {
+        reads.push([address, length]);
+        return new Uint8Array(length);
+      },
+    } as unknown as NonNullable<typeof oldClient>;
+    useSessionStore.setState({ selectedChipId: 'hpm5100evk', probexSession: attached, isFlashing: false });
+    useDebugStore.setState({ status: 'running', memoryFocusAddr: 0x40000020 });
+    runProbeQuickAction('read-mem');
+    assert.equal(polls, 0);
+    useDebugStore.setState({ status: 'halted' });
+    runProbeQuickAction('read-mem');
+    await settle();
+    assert.equal(polls, 1);
+    assert.deepEqual(reads, []);
+    halted = true;
+    runProbeQuickAction('read-mem');
+    await settle();
+    assert.deepEqual(reads, [[0, 64]]);
+  } finally {
+    telemetryBus.probexClient = oldClient;
+    telemetryBus.rttSeq = oldSeq;
+    useSessionStore.setState(session, true);
+    useDebugStore.setState(debug, true);
+    useUiStore.setState(ui, true);
+  }
+});
+
+test('All 10 curated themes provide complete semantic CanvasThemePalette tokens with 8 channel colors', () => {
+  assert.equal(THEMES.length, 10);
   for (const theme of THEMES) {
     assert.ok(theme.canvas.bg);
     assert.ok(theme.canvas.rulerBg);
@@ -51,6 +503,23 @@ test('All 5 themes provide complete semantic CanvasThemePalette tokens with 8 ch
     assert.equal(new Set(theme.canvas.channelColors).size, 8);
   }
   assert.equal(getThemeById('non-existent').id, 'obsidian');
+
+  // Custom theme save, lookup, JSON import, and delete round-trip
+  const custom = saveCustomTheme('Bench Night', {
+    ...THEMES[0]!.palette,
+    accent: '#55AA99',
+  });
+  assert.ok(custom.id.startsWith('custom-'));
+  assert.equal(getThemeById(custom.id).name, 'Bench Night');
+  assert.equal(getThemeById(custom.id).palette.accent, '#55AA99');
+  assert.equal(readCustomThemes().some((t) => t.id === custom.id), true);
+
+  const imported = parseImportedThemeJson(JSON.stringify({ name: 'Imported', palette: custom.palette }));
+  assert.ok(imported);
+  assert.equal(imported.palette.accent, '#55AA99');
+
+  deleteCustomTheme(custom.id);
+  assert.equal(getThemeById(custom.id).id, 'obsidian');
 });
 
 test('i18n dictionary covers all core workbench keys in both zh-CN and en-US', () => {
@@ -3725,5 +4194,92 @@ test('live writes honor RAM, ELF width, local lifetime and exact SBA limits', as
   for (const flags of [2, 7]) {
     const section = { flags, addr: address, size: 4 } as typeof emptyElf.sections[number];
     assert.equal(canWrite({ ...emptyElf, sections: [section] }), false);
+  }
+});
+
+test('failed attach leaves target and probe selectable and retries with the newly chosen chip', async t => {
+  const { ProbeXSessionClient } = await import('../src/engine/probexClient');
+  const { useUiStore, useDebugStore } = await import('../src/stores');
+  const { connectProbeX, releaseTransport, selectProbeSerial } = await import('../src/controllers/probeSessionController');
+  const original = useSessionStore.getState();
+  const ui = useUiStore.getState();
+  const debug = useDebugStore.getState();
+  const bus = { ...telemetryBus };
+  const proto = ProbeXSessionClient.prototype;
+  type Client = InstanceType<typeof ProbeXSessionClient>;
+  const attemptedTargets: string[] = [];
+  let closed = 0;
+
+  function publish(client: Client, activeTransport: unknown) {
+    const session = { ...client.getSession(), activeTransport, targetLost: false };
+    Reflect.set(client, 'session', session);
+    Reflect.get(client, 'callbacks').onSessionUpdate(session);
+  }
+
+  t.mock.method(proto, 'connectAndDiscover', async function(this: Client) {
+    Reflect.set(this, 'session', {
+      link: this.getLinkKind(),
+      firmware: { profileName: 'test' },
+      tunnels: [],
+      transports: [{ kind: 1, available: true, supportedFrequenciesHz: [10_000_000] }],
+    });
+    publish(this, null);
+    return this.getSession();
+  });
+  t.mock.method(proto, 'attachTransport', async function(this: Client) {
+    attemptedTargets.push(this.targetId);
+    if (this.targetId === 'hpm5100evk') throw Error('JTAG IDCODE 与目标配置不符');
+    publish(this, { kind: 1, arch: 'RISCV_RV32', clockHz: 10_000_000 });
+  });
+  t.mock.method(proto, 'releaseTransport', async function(this: Client) {
+    publish(this, null);
+  });
+  t.mock.method(proto, 'close', async function(this: Client) {
+    closed++;
+    Reflect.set(this, 'session', null);
+  });
+  t.mock.method(proto, 'isConnected', () => true);
+  t.mock.method(proto, 'pollTargetHalted', async () => ({ halted: false }));
+
+  try {
+    telemetryBus.probexClient = null;
+    useSessionStore.setState({
+      selectedChipId: 'hpm5100evk',
+      selectedProbeSerial: 'PX-A',
+      autoReconnect: false,
+      probexSession: null,
+      probe: { ...original.probe, hostEnvironment: 'tauri', status: 'disconnected' },
+    });
+
+    // 1. Wrong target fails attach; USB probe remains open with targetLost=true and activeTransport=null.
+    await connectProbeX('tauri-usb');
+    assert.deepEqual(attemptedTargets, ['hpm5100evk']);
+    assert.equal(useSessionStore.getState().probexSession?.activeTransport, null);
+    assert.equal(useSessionStore.getState().probexSession?.targetLost, true);
+
+    // 2. Target device MUST remain re-selectable after attach failure, and retry uses the new chip.
+    useSessionStore.getState().setSelectedChipId('hpm6750');
+    assert.equal(useSessionStore.getState().selectedChipId, 'hpm6750');
+    await connectProbeX('tauri-usb');
+    assert.deepEqual(attemptedTargets, ['hpm5100evk', 'hpm6750']);
+    assert.ok(useSessionStore.getState().probexSession?.activeTransport);
+
+    // 3. While actively attached, target chip selection remains locked.
+    useSessionStore.getState().setSelectedChipId('hpm5100evk');
+    assert.equal(useSessionStore.getState().selectedChipId, 'hpm6750');
+
+    // 4. After release, switching probe cleanly disconnects the unattached probe and selects the new serial.
+    releaseTransport();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(useSessionStore.getState().probexSession?.activeTransport, null);
+    await selectProbeSerial('PX-B');
+    assert.equal(closed, 1);
+    assert.equal(useSessionStore.getState().probexSession, null);
+    assert.equal(useSessionStore.getState().selectedProbeSerial, 'PX-B');
+  } finally {
+    Object.assign(telemetryBus, bus);
+    useSessionStore.setState(original);
+    useUiStore.setState(ui);
+    useDebugStore.setState(debug);
   }
 });

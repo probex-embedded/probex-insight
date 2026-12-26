@@ -38,6 +38,7 @@ interface DebugState {
   focusAddress: number | null;
   memoryFocusAddr: number | null;
   memoryRevision: number;
+  memoryRequest: { address: number; error?: string } | null;
   liveRunningWatch: boolean;
   hardwareFaultReport: FaultDiagnosticReport | null;
   hardwareCallStack: StackFrame[] | null;
@@ -86,7 +87,7 @@ export const useDebugStore = create<DebugState>((set) => ({
   traceHistory: [],
   inspectedTaskId: null,
   focusAddress: null,
-  memoryFocusAddr: null, memoryRevision: 0,
+  memoryFocusAddr: null, memoryRevision: 0, memoryRequest: null,
   liveRunningWatch: true,
   hardwareFaultReport: null,
   hardwareCallStack: null,
@@ -111,12 +112,12 @@ export const useDebugStore = create<DebugState>((set) => ({
     set((s) => ({ traceHistory: typeof hist === 'function' ? hist(s.traceHistory) : hist })),
   setInspectedTaskId: (inspectedTaskId) => set({ inspectedTaskId }),
   setFocusAddress: (focusAddress) => set({ focusAddress, selectedFrame: null }),
-  setMemoryFocusAddr: (memoryFocusAddr) => set(s => ({ memoryFocusAddr, memoryRevision: s.memoryRevision + 1 })),
+  setMemoryFocusAddr: (memoryFocusAddr) => set(s => ({ memoryFocusAddr, memoryRevision: s.memoryRevision + 1, memoryRequest: null })),
   toggleLiveRunningWatch: () => set((s) => ({ liveRunningWatch: !s.liveRunningWatch })),
   setHardwareFaultReport: (hardwareFaultReport) => set({ hardwareFaultReport }),
   setHardwareCallStack: (hardwareCallStack) => set({ hardwareCallStack, disconnectedSnapshot: null, selectedFrame: null, stopLabel: null, followPc: true }),
   setHardwareRtosSnapshot: (hardwareRtosSnapshot) => set({ hardwareRtosSnapshot, rtosIssue: null }),
-  setHardwareMemorySlice: (hardwareMemorySlice) => set({ hardwareMemorySlice }),
+  setHardwareMemorySlice: (hardwareMemorySlice) => set({ hardwareMemorySlice, memoryRequest: null }),
   bumpTraceVersion: () => set((s) => ({ traceVersion: s.traceVersion + 1 })),
   bumpProfilingVersion: () => set((s) => ({ profilingVersion: s.profilingVersion + 1 })),
   bumpCoverageVersion: () => set((s) => ({ coverageVersion: s.coverageVersion + 1 })),

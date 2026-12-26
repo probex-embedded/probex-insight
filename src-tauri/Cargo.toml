@@ -24,6 +24,8 @@ tauri-plugin-updater = "2.14.1"
 rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ipnet = "2"
+socket2 = { version = "0.6", features = ["all"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util"] }
 nusb = "0.1"
@@ -44,7 +46,10 @@ zip = { version = "=4.6.1", default-features = false }
 exclude = ["vendor/probex-backend"]
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.26.4", default-features = false, features = ["term"] }
+nix = { version = "0.26.4", default-features = false, features = ["term", "net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = {version="1",features=["net"]}
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

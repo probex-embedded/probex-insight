@@ -57,12 +57,12 @@ async function run(ui) {
         assert(await js(`const e=[...document.querySelectorAll('[role=menuitem]')].find(e=>e.textContent.trim().startsWith('Trace Timeline'));
           e?.click();return !!e;`));
       }
-      await wait('start trace', () => click('button','开始采集'));
-      const count = () => js(String.raw`return Number(document.body.innerText.match(/RTT 轮询暂停 · (\d+) 条记录/)?.[1]||0)`);
+      await wait('start trace', () => click('[data-testid=start-trace]'));
+      const count = () => js(`return Number(document.querySelector('[data-trace-count]')?.dataset.traceCount || 0)`);
       const first = await wait('trace data', count);
       await delay(1000);
       const last = await count();
-      assert(await click('button','停止采集'));
+      assert(await click('[data-testid=stop-trace]'));
       assert(last > first);
       console.log('SystemView', first, last);
       await wait('halt', () => click('button[title^="Halt ("]'));
@@ -89,7 +89,7 @@ async function run(ui) {
   } finally {
     try {
       if (started && await js('return !!document.querySelector("[data-testid=release-target]")')) {
-        await click('button','停止采集');
+        await click('[data-testid=stop-trace]');
         await wait('reset', () => click('button[title=Reset]'));
         await wait('reset complete', attached);
         await click('button[title^="Run ("]');

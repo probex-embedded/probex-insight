@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { PanelId } from '../workbench/panelRegistry';
-import { getThemeById, ThemeId } from '../theme/themes';
+import { applyThemeToDocument, ThemeId } from '../theme/themes';
 import type { UiDensity, WatchValueType, StackFrame } from '../types/debugger';
 import { ProbeXQuickAction } from '../components/ProbeBridgeView';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { telemetryBus } from './telemetryBus';
 import { Locale, useI18nStore } from '../i18n';
 import type { TraceArchive } from '../engine/traceArchive';
-import { ramPageSize } from '../engine/inspection';
+import { flashAtStop, memoryPageRead } from '../engine/memoryView';
 
 export const SYNC_CHANNEL_NAME = 'probex-insight-window-sync-v4';
 // getRandomValues is available on ordinary HTTP where randomUUID isn't.
@@ -30,7 +30,7 @@ export type PopoutRpcCommand =
   | { op: 'removeWatch'; id: string }
   | { op: 'writeRegister'; name: string; value: number }
   | { op: 'writeBytes'; addr: number; bytes: number[] }
-  | { op: 'requestHardwareMemoryPage'; baseAddr: number; explicit?: boolean }
+  | { op: 'requestHardwareMemoryPage'; baseAddr: number }
   | { op: 'clearTerminalLogs'; source: 'RTT' | 'SWO' }
   | { op: 'sendTerminal'; cmd: string; channel: 0 | 1; raw?: boolean }
   | { op: 'setRttPolling'; enabled?: boolean; channel?: 0 | 1; period?: number }
@@ -43,6 +43,7 @@ export type PopoutRpcCommand =
   | { op: 'openWatchWaveform'; id: string }
   | { op: 'openSignalDockPanel'; id: string }
   | { op: 'togglePeriodicStream'; enable: boolean; periodUs: number; trace?: boolean }
+  | { op: 'selectScopePeriod'; periodUs: number }
   | { op: 'clearTrace' }
   | { op: 'clearSamples' }
   | { op: 'clearFault' }
@@ -71,6 +72,7 @@ export interface WindowSyncSnapshot {
   customSvd: ReturnType<typeof useFirmwareStore.getState>['customSvd'];
   probexSession: ReturnType<typeof useSessionStore.getState>['probexSession'];
   sampleHealth: ReturnType<typeof useSessionStore.getState>['sampleHealth'];
+  samplePeriod: number;
   gdbServerStatus: ReturnType<typeof useSessionStore.getState>['gdbServerStatus'];
   debug: DebugData;
   profiles?: typeof telemetryBus.pcSampleCounts;
@@ -78,6 +80,8 @@ export interface WindowSyncSnapshot {
   diskNotice: string | null;
   selectedChipId: string;
   activeCoreIndex: number;
+  isFlashing: boolean;
+  xpiFlashOverrides: ReturnType<typeof useSessionStore.getState>['xpiFlashOverrides'];
   rttAutoPoll: boolean;
   terminalChannel: number;
   terminalPeriod: number;
@@ -110,7 +114,7 @@ let popoutTrace: (TraceArchiveView & { id: number }) | null = null;
 let popoutTraceActive = false;
 export const getPopoutTraceArchive = () => popoutTrace;
 export const isPopoutTraceRunning = () => popoutTraceActive;
-export async function readPopoutRam(address: number, length: number) {
+export async function readPopoutMemory(address: number, length: number) {
   const result = await popoutClient?.request?.({ kind: 'MEMORY_REQUEST', address, length });
   return result instanceof Uint8Array && result.length === length ? result : undefined;
 }
@@ -342,10 +346,13 @@ function buildSnapshotPayload(): WindowSyncSnapshot {
     customSvd: fw.customSvd,
     probexSession: sess.probexSession,
     sampleHealth: sess.sampleHealth,
+    samplePeriod: ui.samplePeriod,
     gdbServerStatus: sess.gdbServerStatus,
     diskNotice: ui.diskNotice,
     selectedChipId: sess.selectedChipId,
     activeCoreIndex: sess.activeCoreIndex,
+    isFlashing: sess.isFlashing,
+    xpiFlashOverrides: sess.xpiFlashOverrides,
     rttAutoPoll: sess.rttAutoPoll,
     terminalChannel: ui.terminalChannel,
     terminalPeriod: ui.terminalPeriod,
@@ -360,7 +367,7 @@ function buildSnapshotPayload(): WindowSyncSnapshot {
  */
 export function startMainWindowSyncHost(
   onRemoteRpc?: (cmd: PopoutRpcCommand) => void,
-  readRam?: (address: number, length: number) => Promise<Uint8Array | undefined>,
+  readPage?: (address: number, length: number) => Promise<Uint8Array | undefined>,
   addScopeChannel?: (input: string, type: WatchValueType) => string | null,
 ): () => void {
   if (typeof BroadcastChannel === 'undefined') return () => undefined;
@@ -570,6 +577,7 @@ export function startMainWindowSyncHost(
       const subscriber = activeSubscriber(msg.client);
       if (!subscriber) return;
       const op = msg.command?.op;
+      if (op === 'selectScopePeriod' && subscriber.panel !== 'live-scope' && subscriber.panel !== 'probe-bridge') return;
       if ((op === 'setRttPolling' || op === 'sendTerminal' || op === 'clearTerminalLogs') && subscriber.panel !== 'rtt-terminal') return;
       if (op) onRemoteRpc?.(msg.command);
       return;
@@ -595,13 +603,24 @@ export function startMainWindowSyncHost(
       }
       if (msg.kind === 'MEMORY_REQUEST') {
         const { address, length } = msg;
-        if (!Number.isInteger(address) || address < 0 || address > 0xffff_ffff || address % 16 !== 0 ||
-            !Number.isInteger(length) || length <= 0 || length > ramPageSize(useSessionStore.getState().selectedChipId, address)) {
-          reply(undefined, 'Invalid RAM page');
+        const target = useSessionStore.getState();
+        const debug = useDebugStore.getState();
+        const page = memoryPageRead(target.selectedChipId, target.activeCoreIndex, address, address,
+          flashAtStop(target, debug.snapshot));
+        if (
+          !Number.isInteger(address) ||
+          address < 0 ||
+          address > 0xffff_ffff ||
+          address % 16 !== 0 ||
+          !Number.isInteger(length) ||
+          length <= 0 ||
+          !page || length > page.length || target.isFlashing || debug.status !== 'halted'
+        ) {
+          reply(undefined, 'Memory page unavailable');
           return;
         }
         void Promise.resolve()
-          .then(() => readRam?.(address, length))
+          .then(() => readPage?.(address, length))
           .then(result => reply(result ?? new Uint8Array()), error => reply(undefined, String(error)));
         return;
       }
@@ -685,11 +704,7 @@ export function startPopoutWindowSyncClient(): () => void {
   };
 
   const applyThemeDom = (themeId: ThemeId) => {
-    const activeTheme = getThemeById(themeId);
-    document.documentElement.dataset.theme = activeTheme.id;
-    document.documentElement.style.colorScheme = activeTheme.isDark ? 'dark' : 'light';
-    if (activeTheme.isDark) document.documentElement.classList.add('dark');
-    else document.documentElement.classList.remove('dark');
+    applyThemeToDocument(themeId);
   };
 
   ch.onmessage = (ev: MessageEvent<SyncMessage>) => {
@@ -746,6 +761,7 @@ export function startPopoutWindowSyncClient(): () => void {
     useUiStore.setState({
       themeId: msg.themeId, density: msg.density, diskNotice: msg.diskNotice,
       terminalChannel: msg.terminalChannel, terminalPeriod: msg.terminalPeriod,
+      samplePeriod: msg.samplePeriod,
     });
     useI18nStore.setState({ locale: msg.locale });
     applyThemeDom(msg.themeId);
@@ -763,6 +779,8 @@ export function startPopoutWindowSyncClient(): () => void {
       gdbServerStatus: msg.gdbServerStatus,
       selectedChipId: msg.selectedChipId,
       activeCoreIndex: msg.activeCoreIndex,
+      isFlashing: msg.isFlashing,
+      xpiFlashOverrides: msg.xpiFlashOverrides,
       rttAutoPoll: msg.rttAutoPoll,
     });
     if (msg.profiles) telemetryBus.pcSampleCounts = msg.profiles;

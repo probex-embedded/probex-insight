@@ -25,6 +25,7 @@ import {
 import { PeripheralDef, RadixFormat, RegisterInfo, UiDensity } from '../types/debugger';
 import { canReadSvdRegister, canWriteSvdRegister, formatFieldAccessBadge } from '../engine/svdParser';
 import { SvdRegisterDetail } from './SvdRegisterDetail';
+import { StableLabel } from '../ui';
 
 interface RightInspectorProps {
   tab: InspectorTab;
@@ -366,6 +367,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     setEditingKey(null);
   };
 
+  const editHint = isHardwareAttached && editingKey?.startsWith('reg:')
+    ? parseRegisterValue(editDraft, radix) === undefined
+      ? tr("请输入有效的 32 位无符号值")
+      : tr("Enter 写入并回读 · Esc 或移开焦点取消")
+    : undefined;
+  const registerStatus = contextLabel ?? editHint ??
+    (!isHardwareAttached ? tr('尚未连接目标') : isHalted ? tr('目标已暂停') : tr('只读'));
+
   return (
     <aside
       style={!fillContainer && widthPx ? { width: `${widthPx}px` } : undefined}
@@ -406,7 +415,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           isCompact ? 'min-h-8 px-1.5 py-1' : 'min-h-9 px-2 py-1.5'
         } border-b border-oz-border flex flex-wrap items-center justify-between gap-1.5 shrink-0`}
       >
-        <div className="flex items-center gap-0.5">
+        <div className="flex h-[25px] items-center gap-0.5">
           <button
             type="button"
             onClick={() => setTab('registers')}
@@ -418,7 +427,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 : 'text-oz-muted hover:text-oz-text'
             }`}
           >
-            Registers ({registers.length})
+            Registers <span className="inline-block min-w-[4ch] tabular-nums">({registers.length})</span>
           </button>
           <button
             type="button"
@@ -431,7 +440,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 : 'text-oz-muted hover:text-oz-text'
             }`}
           >
-            Peripherals ({peripherals.length})
+            Peripherals <span className="inline-block min-w-[5ch] tabular-nums">({peripherals.length})</span>
           </button>
         </div>
 
@@ -450,7 +459,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             >
               {useTwoCol ? <Columns2 className="w-3 h-3" /> : <Rows3 className="w-3 h-3" />}
             </button>
-            <div className="flex items-center gap-0.5 bg-oz-canvas p-0.5 rounded border border-oz-border">
+            <div className="flex w-[5.5rem] items-center justify-evenly gap-0.5 bg-oz-canvas p-0.5 rounded border border-oz-border">
               {regGroup === 'fp' ? (
                 (['float', 'hex'] as FpDisplayFormat[]).map((fmt) => (
                   <button
@@ -491,12 +500,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       {/* Registers Tab */}
       {tab === 'registers' && (
         <div className="flex flex-col flex-1 min-h-0">
-          {contextLabel && <div data-testid="register-context" className="px-2 py-1 text-[11px] truncate text-oz-warning-text bg-oz-warning-soft">{contextLabel}</div>}
+          <div data-testid="register-context" title={registerStatus}
+            className={`shrink-0 px-2 py-1 text-[11px] truncate ${contextLabel
+              ? 'text-oz-warning-text bg-oz-warning-soft' : editHint ? 'text-oz-accent-text' : 'text-oz-muted'}`}>
+            {registerStatus}
+          </div>
           {/* Sub-group Filter Bar */}
           <div
             className={`${
               isCompact ? 'px-1.5 py-1' : 'px-2.5 py-1.5'
-            } border-b border-oz-border flex flex-wrap items-center justify-between gap-1 shrink-0`}
+            } border-b border-oz-border flex items-center justify-between gap-1 shrink-0 overflow-x-auto`}
           >
             <div className="flex items-center gap-0.5">
               {(
@@ -521,13 +534,22 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </button>
               ))}
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {regGroup === 'fp' ? (
+                <span className="text-[10px] font-mono text-oz-faint truncate">
+                  {fpFormat === 'float' ? 'IEEE-754 F32' : 'IEEE-754 Hex'}
+                </span>
+              ) : (
+                useTwoCol && radix === 'hex' && (
+                  <span className="text-[10px] font-mono text-oz-faint truncate">32b Hex</span>
+                )
+              )}
               <button
                 type="button"
                 aria-pressed={changedOnly}
                 onClick={() => setChangedOnly((v) => !v)}
                 title={tr("仅显示与上次停机相比发生变化的寄存器")}
-                className={`px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                className={`shrink-0 min-w-10 px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors cursor-pointer whitespace-nowrap ${
                   changedOnly
                     ? 'bg-oz-warning-soft text-oz-warning-text border-oz-warning-border font-medium'
                     : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text'
@@ -535,26 +557,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               >
                 Δ {registers.filter((r) => r.changed).length}
               </button>
-              {regGroup === 'fp' ? (
-                <span className="text-[10px] font-mono text-oz-faint pr-1">
-                  {fpFormat === 'float' ? 'IEEE-754 F32' : 'IEEE-754 Hex'}
-                </span>
-              ) : (
-                useTwoCol &&
-                radix === 'hex' && (
-                  <span className="text-[10px] font-mono text-oz-faint pr-1">32b Hex</span>
-                )
-              )}
             </div>
           </div>
 
-          {isHardwareAttached && editingKey && (
-            <div className="px-2 py-1 text-[11px] text-oz-accent-text">
-              {parseRegisterValue(editDraft, radix) === undefined
-                ? tr("请输入有效的 32 位无符号值")
-                : tr("Enter 写入并回读 · Esc 或移开焦点取消")}
-            </div>
-          )}
           {changedOnly && !visibleRegs.length && (
             <div className="p-2 text-oz-muted text-[11px]">
               {tr("当前分组没有发生变化的寄存器")}
@@ -694,7 +699,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       {tab === 'peripherals' && (
         <div className="flex-1 flex flex-col min-h-0">
           {/* SVD Import & Filter Strip */}
-          <div className="p-1.5 border-b border-oz-border bg-oz-surface space-y-1.5 shrink-0">
+          <div className="@container/snapshot p-1.5 border-b border-oz-border bg-oz-surface space-y-1.5 shrink-0">
             <div className="flex items-center gap-1.5">
               <div className="relative flex-1 min-w-0">
                 <Search className="w-3 h-3 text-oz-faint absolute left-2 top-1/2 -translate-y-1/2" />
@@ -736,25 +741,29 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             )}
 
             {/* Peripheral Snapshot Diff Toolbar */}
-            <div className="flex items-center justify-between gap-1 pt-0.5 border-t border-oz-divider">
-              <div className="flex items-center gap-1 min-w-0">
+            <div className="flex items-center justify-between gap-1 pt-0.5 border-t border-oz-divider overflow-x-auto">
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   onClick={capturePeripheralSnapshot}
+                  aria-label={baselineSnapshot ? tr("重拍基线") : tr("快照对比")}
                   title={tr("捕获当前外设寄存器快照作为对比基线")}
                   className="h-5 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono text-oz-secondary hover:text-oz-text bg-oz-canvas border border-oz-border rounded cursor-pointer whitespace-nowrap"
                 >
                   <Camera className="w-2.5 h-2.5 text-oz-accent-text" />
-                  {baselineSnapshot ? tr("重拍基线") : tr("快照对比")}
+                  <span className="hidden @min-[300px]/snapshot:inline">
+                    <StableLabel labels={[tr("快照对比"), tr("重拍基线")]} index={baselineSnapshot ? 1 : 0} />
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => snapshotInputRef.current?.click()}
+                  aria-label={tr("导入基线")}
                   title={tr("导入正常板卡导出的外设快照 (.json) 与当前寄存器对比")}
                   className="h-5 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono text-oz-muted hover:text-oz-text bg-oz-canvas border border-oz-border rounded cursor-pointer whitespace-nowrap"
                 >
                   <Upload className="w-2.5 h-2.5" />
-                  {tr("导入基线")}
+                  <span className="hidden @min-[420px]/snapshot:inline">{tr("导入基线")}</span>
                 </button>
                 <button
                   type="button"
@@ -767,6 +776,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowSvdComments((v) => !v)}
+                  aria-label={tr("注释")}
+                  aria-pressed={showSvdComments}
                   title={tr("显示或隐藏位域多行注释")}
                   className={`h-5 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono rounded border cursor-pointer whitespace-nowrap ${
                     showSvdComments
@@ -775,7 +786,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   }`}
                 >
                   <FileText className="w-2.5 h-2.5" />
-                  {tr("注释")}
+                  <span className="hidden @min-[420px]/snapshot:inline">{tr("注释")}</span>
                 </button>
               </div>
 
@@ -784,6 +795,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <button
                     type="button"
                     onClick={() => setOnlyShowDiffs((prev) => !prev)}
+                    aria-pressed={onlyShowDiffs}
+                    aria-label={`${tr("差异")} ${periphDiffCount}`}
                     title={`基线: ${baselineLabel} · 点击仅显示有差异的外设寄存器`}
                     className={`h-5 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono rounded border cursor-pointer whitespace-nowrap tabular-nums ${
                       onlyShowDiffs
@@ -792,7 +805,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     }`}
                   >
                     <GitCompareArrows className="w-2.5 h-2.5" />
-                    {tr("差异")} {periphDiffCount}
+                    <span className="hidden @min-[500px]/snapshot:inline">{tr("差异")}</span> {periphDiffCount}
                   </button>
                   <button
                     type="button"

@@ -3,7 +3,11 @@ import { version } from '../../src-tauri/tauri.conf.json';
 import { useDesktopUpdates } from './DesktopUpdates';
 import { McpSettings } from './Mcp';
 import {
+    Activity,
+    AlertCircle,
+    Bug,
     ChevronDown,
+    Cpu,
     ExternalLink,
     LayoutPanelLeft,
     Plus,
@@ -32,6 +36,13 @@ const CATEGORY_ORDER: Array<'Core' | 'Inspect' | 'Trace' | 'Hardware'> = [
   'Trace',
   'Hardware',
 ];
+
+const PERSPECTIVE_ICONS: Record<PerspectiveId, React.ComponentType<{ className?: string }>> = {
+  debug: Bug,
+  'scope-trace': Activity,
+  'post-mortem': AlertCircle,
+  hardware: Cpu,
+};
 
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -93,7 +104,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={() => setAboutOpen(true)}
           title={tr("关于 ProbeX Insight")}
-          className="inline-flex items-center justify-center rounded-md focus:outline-none focus:ring-1 focus:ring-oz-accent transition-transform hover:scale-105 cursor-pointer shrink-0"
+          className="inline-flex items-center justify-center rounded-md focus:outline-none focus:ring-1 focus:ring-oz-accent hover:ring-1 hover:ring-oz-border-strong cursor-pointer shrink-0"
         >
           <img
             src="/icon.png?v=8"
@@ -147,34 +158,30 @@ export const TopBar: React.FC<TopBarProps> = ({
         </Dialog>
       )}
 
-      {/* Zone 2: Ozone-style Perspective Switcher + Dynamic Panel Launcher */}
-      <nav className="flex items-center gap-5 h-full overflow-x-auto">
+      {/* Zone 2: Prominent Segmented Perspective Switcher */}
+      <nav className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-oz-canvas border border-oz-border-strong overflow-x-auto">
         {PERSPECTIVES.map((persp) => {
           const isActive = activePerspective === persp.id;
           const isFaultAlert = persp.id === 'post-mortem' && hasActiveFault;
+          const Icon = PERSPECTIVE_ICONS[persp.id];
           return (
             <TextButton
               key={persp.id}
               type="button"
               title={persp.description}
+              aria-pressed={isActive}
               onClick={() => dockController.switchPerspective(persp.id as PerspectiveId)}
-              className={`relative h-full inline-flex items-center gap-1 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`h-6 px-2.5 rounded-md border inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 isFaultAlert
-                  ? 'text-oz-danger-text font-semibold'
+                  ? 'bg-oz-danger-soft border-oz-danger-border text-oz-danger-text'
                   : isActive
-                  ? 'text-oz-text'
-                  : 'text-oz-muted hover:text-oz-text'
+                  ? 'bg-oz-accent-soft border-oz-accent-border text-oz-accent-text shadow-xs'
+                  : 'border-transparent text-oz-secondary hover:text-oz-text hover:bg-oz-surface'
               }`}
             >
+              <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive || isFaultAlert ? 'opacity-100' : 'opacity-75'}`} />
               <span>{persp.label}</span>
-              {isFaultAlert && <span className="font-mono text-[11px]">[!]</span>}
-              {isActive && (
-                <span
-                  className={`absolute bottom-0 left-0 right-0 h-[2px] ${
-                    isFaultAlert ? 'bg-oz-danger' : 'bg-oz-accent'
-                  }`}
-                />
-              )}
+              {isFaultAlert && <span className="sr-only">[!]</span>}
             </TextButton>
           );
         })}

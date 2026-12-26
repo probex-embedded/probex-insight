@@ -21,6 +21,7 @@ import {
 import { getThemeChannelColor, ThemeDefinition } from '../theme/themes';
 import { WaveformRingBuffer } from '../engine/waveformRingBuffer';
 import { CursorMeasurement, OscilloscopeCanvas } from './OscilloscopeCanvas';
+import { StableLabel } from '../ui';
 
 interface LiveGraphViewProps {
   activeTheme: ThemeDefinition;
@@ -215,16 +216,15 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
             </button>
           </div>
 
-          {trigger.mode === 'single' && (
-            <button
-              type="button"
-              onClick={() => setRearmNonce((n) => n + 1)}
-              className="h-6 px-2 inline-flex items-center gap-1 text-[10px] text-oz-accent-text bg-oz-accent-soft border border-oz-accent-border rounded cursor-pointer whitespace-nowrap"
-            >
-              <RotateCcw className="w-3 h-3" />
-              Re-arm
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={trigger.mode !== 'single'}
+            onClick={() => setRearmNonce((n) => n + 1)}
+            className="h-6 px-2 inline-flex items-center gap-1 text-[10px] text-oz-accent-text bg-oz-accent-soft border border-oz-accent-border rounded cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <RotateCcw className="w-3 h-3" />
+            Re-arm
+          </button>
 
           <span
             className={`text-[11px] font-semibold whitespace-nowrap ${
@@ -235,11 +235,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                 : 'text-oz-faint'
             }`}
           >
-            {trigStatus === 'triggered'
-              ? 'Triggered'
-              : trigStatus === 'armed'
-              ? 'Armed'
-              : 'Free-Run'}
+            <StableLabel labels={['Free-Run', 'Armed', 'Triggered']} index={trigStatus === 'triggered' ? 2 : trigStatus === 'armed' ? 1 : 0} />
           </span>
 
           <div className="w-px h-4 bg-oz-border mx-0.5" />
@@ -257,7 +253,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
               }`}
             >
               {splitMode ? <Rows2 className="w-3 h-3" /> : <Layers className="w-3 h-3" />}
-              Tracks: {splitMode ? tr('垂直分轨') : tr('叠加显示')}
+              <StableLabel labels={[`Tracks: ${tr('叠加显示')}`, `Tracks: ${tr('垂直分轨')}`]} index={splitMode ? 1 : 0} />
             </button>
           )}
 
@@ -273,7 +269,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                 : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text cursor-pointer'
             }`}
           >
-            Y-Axis: {sharedScale ? 'Shared' : 'Auto'}
+            <StableLabel labels={['Y-Axis: Auto', 'Y-Axis: Shared']} index={sharedScale ? 1 : 0} />
           </button>
 
           {!singleChannel && plottedCount > 1 && onSplitDockPanels && (
@@ -323,13 +319,13 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
           const yB = cursors.sampleB?.values[w.id];
           const dy = typeof yA === 'number' && typeof yB === 'number' ? yB - yA : null;
           return (
-            <div className="bg-oz-panel border-t border-oz-border px-3 py-1.5 shrink-0 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono tabular-nums">
-              <div className="flex items-center gap-2 min-w-0">
+            <div className="bg-oz-panel border-t border-oz-border px-3 py-1.5 shrink-0 flex items-center justify-between gap-3 text-[11px] font-mono tabular-nums whitespace-nowrap overflow-x-auto">
+              <div className="flex items-center gap-2">
                 <span className="w-2.5 h-0.5 inline-block shrink-0" style={{ backgroundColor: channelColor }} />
                 <span className="text-oz-text font-semibold">{w.name}</span>
                 <span className="text-oz-faint">0x{(w.address >>> 0).toString(16).padStart(8, '0')}</span>
               </div>
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-3">
                 <span className="text-oz-accent-text font-semibold">
                   {Number.isFinite(curVal) ? curVal.toFixed(3) : '—'} {w.unit ?? ''}
                 </span>
@@ -350,7 +346,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
         })()
       ) : (
         <div className="bg-oz-panel border-t border-oz-border px-4 py-2 shrink-0 overflow-x-auto">
-          <table className="w-full text-[11px] font-mono tabular-nums">
+          <table className="w-full text-[11px] font-mono tabular-nums whitespace-nowrap [&_tr>*+*]:pl-2">
             <thead className="text-[10px] text-oz-faint border-b border-oz-border">
               <tr>
                 <th className="py-1 text-left font-medium w-8">{tr('图')}</th>
@@ -399,12 +395,13 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                     <td className="py-1 text-oz-faint">
                       0x{(w.address >>> 0).toString(16).padStart(8, '0')}
                     </td>
-                    <td className="py-1 text-right text-oz-accent-text font-semibold">
+                    {/* Reserve the signed 32-bit readout width before the first sample arrives. */}
+                    <td className="py-1 text-right text-oz-accent-text font-semibold min-w-[17ch]">
                       {Number.isFinite(samples.at(-1)?.values[w.id]??w.value)?(samples.at(-1)?.values[w.id]??w.value).toFixed(3):'—'} {w.unit ?? ''}
                     </td>
-                    <td className="py-1 text-right text-oz-secondary">{st.min.toFixed(2)}</td>
-                    <td className="py-1 text-right text-oz-secondary">{st.max.toFixed(2)}</td>
-                    <td className="py-1 text-right text-oz-muted">{st.avg.toFixed(2)}</td>
+                    <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{st.min.toFixed(2)}</td>
+                    <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{st.max.toFixed(2)}</td>
+                    <td className="py-1 text-right text-oz-muted min-w-[15ch]">{st.avg.toFixed(2)}</td>
                     <td className="py-1 text-right text-oz-secondary">
                       {typeof yA === 'number' ? yA.toFixed(3) : '—'}
                     </td>

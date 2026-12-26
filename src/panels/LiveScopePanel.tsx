@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { formatScopeRate, scopePeriodsUs } from '../engine/scopeRates';
+import { ScopeRateSelect, useScopeRates } from '../components/ScopeRateSelect';
+import { formatScopeRate } from '../engine/scopeRates';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { ExternalLink, LayoutGrid, Play, Plus, Square, X } from 'lucide-react';
@@ -12,7 +13,7 @@ import { addPopoutScopeChannel, isPopoutWindow, openPopoutPanelWindow } from '..
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { getThemeById, getThemeChannelColor } from '../theme/themes';
 import { WatchValueType } from '../types/debugger';
-import { Badge, Button, Input, Select } from '../ui';
+import { Badge, Button, Input, Select, StableLabel } from '../ui';
 import { dockController } from '../workbench/dockController';
 
 import { LazyLiveGraphView, PanelLoadingFallback } from './panelViews';
@@ -23,10 +24,9 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
   const themeId = useUiStore((s) => s.themeId);
   const channelAddress = useUiStore((s) => s.channelAddress);
   const channelType = useUiStore((s) => s.channelType);
-  const samplePeriod = useUiStore((s) => s.samplePeriod);
+  const rates = useScopeRates();
   const setChannelAddress = useUiStore((s) => s.setChannelAddress);
   const setChannelType = useUiStore((s) => s.setChannelType);
-  const setSamplePeriod = useUiStore((s) => s.setSamplePeriod);
   const setErrorBanner = useUiStore((s) => s.setErrorBanner);
   const setActiveView = useUiStore((s) => s.setActiveView);
 
@@ -92,51 +92,55 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
     ? getThemeChannelColor(activeTheme, colorIndices[focusedWatch.id] ?? 0)
     : activeTheme.canvas.crosshair;
 
+  const captureButton = (
+    <Button
+      size="xs"
+      variant={probexSession?.streaming ? 'warning' : 'accent'}
+      disabled={!hardwareAttachedNow || (!probexSession?.streaming && (!canStart || status !== 'running' || rates.blocked))}
+      onClick={() => {
+        setActiveView('live-graph');
+        togglePeriodicStream(!probexSession?.streaming, rates.period, false);
+      }}
+    >
+      {probexSession?.streaming ? <Square className="w-3 h-3 fill-current" /> : <Play className="w-3 h-3 fill-current" />}
+      <StableLabel labels={[tr('开始采集'), tr('停止采集')]} index={probexSession?.streaming ? 1 : 0} />
+    </Button>
+  );
+  const source = probexSession?.sampleSource === 'host' ? 'Host'
+    : probexSession?.sampleSource === 'burst' ? 'Probe bursts'
+    : 'Probe';
+  const health = probexSession?.streaming && !telemetryBus.traceCapture
+    ? `${source} · ${telemetryBus.waveformRing.getCaptureCount()} ${tr('组')} · ${formatScopeRate(sampleHealth.rate)} · ${tr('断序')} ${sampleHealth.gaps} · ${tr('迟到')} ${sampleHealth.late}`
+    : '';
+  const captureHealth = rates.warning ? (
+    <span role="alert" className="block truncate text-oz-warning-text" title={rates.warning}>{rates.warning}</span>
+  ) : health && (
+    <Badge tone="accent" className="max-w-full" title={health}>
+      <span className="truncate">{health}</span>
+    </Badge>
+  );
   return (
     <div className="h-full w-full flex flex-col min-h-0">
       {isChannelView ? (
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-oz-panel border-b border-oz-border text-xs text-oz-secondary shrink-0">
-          <div className="flex items-center gap-2 min-w-0 font-mono">
-            <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: focusedColor }} />
-            <span className="font-semibold text-oz-text truncate">{focusedLabel}</span>
-            {focusedWatch && (
-              <>
-                <span className="text-[11px] text-oz-faint">{focusedWatch.type}</span>
-                <span className="text-[11px] text-oz-faint">
-                  0x{(focusedWatch.address >>> 0).toString(16).padStart(8, '0')}
-                </span>
-              </>
-            )}
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <Button
-              size="xs"
-              variant={probexSession?.streaming ? 'warning' : 'accent'}
-              disabled={!hardwareAttachedNow || (!probexSession?.streaming && (!canStart || status !== 'running'))}
-              onClick={() => {
-                setActiveView('live-graph');
-                togglePeriodicStream(!probexSession?.streaming, samplePeriod, false);
-              }}
-            >
-              {probexSession?.streaming ? (
+          <div className="flex items-center gap-2 flex-1 basis-56 min-w-0 min-h-5">
+            <div className="flex items-center gap-2 min-w-0 font-mono">
+              <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: focusedColor }} />
+              <span className="font-semibold text-oz-text truncate">{focusedLabel}</span>
+              {focusedWatch && (
                 <>
-                  <Square className="w-3 h-3 fill-current" />
-                  停止采集
-                </>
-              ) : (
-                <>
-                  <Play className="w-3 h-3 fill-current" />
-                  开始采集
+                  <span className="text-[11px] text-oz-faint">{focusedWatch.type}</span>
+                  <span className="text-[11px] text-oz-faint">
+                    0x{(focusedWatch.address >>> 0).toString(16).padStart(8, '0')}
+                  </span>
                 </>
               )}
-            </Button>
-            {probexSession?.streaming && !telemetryBus.traceCapture && (
-              <Badge tone="accent">
-                {probexSession.sampleSource === 'host' ? 'Host · ' : probexSession.sampleSource === 'burst' ? 'Probe bursts · ' : 'Probe · '}
-              {telemetryBus.waveformRing.getCaptureCount()} 组 · {formatScopeRate(sampleHealth.rate)} · 断序{' '}
-                {sampleHealth.gaps} · 迟到 {sampleHealth.late}
-              </Badge>
-            )}
+            </div>
+            <div className="min-w-0 flex-1">{captureHealth}</div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <ScopeRateSelect rates={rates} />
+            {captureButton}
             {!popout && (
               <>
                 <Button
@@ -170,9 +174,9 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
         <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 bg-oz-panel border-b border-oz-border text-xs text-oz-secondary shrink-0">
           <Input
             size="xs"
-            aria-label="采样地址"
+            aria-label={tr('采样地址')}
             list="watch-symbols-panel"
-            placeholder="ELF 变量名或对齐地址"
+            placeholder={tr('ELF 变量名或对齐地址')}
             value={channelAddress}
             disabled={addingChannel}
             onChange={(e) => setChannelAddress(e.target.value)}
@@ -188,7 +192,7 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
           </datalist>
           <Select
             size="xs"
-            aria-label="采样类型"
+            aria-label={tr('采样类型')}
             value={channelType}
             disabled={addingChannel}
             onChange={(e) => setChannelType(e.target.value as WatchValueType)}
@@ -206,49 +210,13 @@ export const LiveScopePanel: React.FC<IDockviewPanelProps<Record<string, unknown
             onClick={() => { void submitChannel(); }}
           >
             <Plus className="w-3 h-3" />
-            添加通道
+            {tr('添加通道')}
           </Button>
-          <Select
-            size="xs"
-            aria-label="采样频率"
-            disabled={!!probexSession?.streaming}
-            value={samplePeriod}
-            onChange={(e) => setSamplePeriod(+e.target.value)}
-          >
-            {scopePeriodsUs.map((n) => (
-              <option key={n} value={n}>
-                {formatScopeRate(1_000_000 / n)}
-              </option>
-            ))}
-          </Select>
-          <Button
-            size="xs"
-            variant={probexSession?.streaming ? 'warning' : 'accent'}
-            disabled={!hardwareAttachedNow || (!probexSession?.streaming && (!canStart || status !== 'running'))}
-            onClick={() => {
-              setActiveView('live-graph');
-              togglePeriodicStream(!probexSession?.streaming, samplePeriod, false);
-            }}
-          >
-            {probexSession?.streaming ? (
-              <>
-                <Square className="w-3 h-3 fill-current" />
-                停止采集
-              </>
-            ) : (
-              <>
-                <Play className="w-3 h-3 fill-current" />
-                开始采集
-              </>
-            )}
-          </Button>
-          {probexSession?.streaming && !telemetryBus.traceCapture && (
-            <Badge tone="accent">
-              {probexSession.sampleSource === 'host' ? 'Host · ' : probexSession.sampleSource === 'burst' ? 'Probe bursts · ' : 'Probe · '}
-              {telemetryBus.waveformRing.getCaptureCount()} 组 · {formatScopeRate(sampleHealth.rate)} · 断序{' '}
-              {sampleHealth.gaps} · 迟到 {sampleHealth.late}
-            </Badge>
-          )}
+          <ScopeRateSelect rates={rates} />
+          <div className="flex items-center gap-2 flex-1 basis-56 min-w-0">
+            {captureButton}
+            <div className="min-w-0 flex-1">{captureHealth}</div>
+          </div>
         </div>
       )}
       {isChannelView && !focusedWatch ? (

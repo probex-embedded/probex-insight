@@ -2,6 +2,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, Download, Trash2 } from 'lucide-react';
 import { useWorkspaceText } from '../i18n';
+import { StableLabel } from '../ui';
 import { SystemViewEvent, SystemViewLane, SystemViewSegment } from '../types/debugger';
 import { getThemeChannelColor, ThemeDefinition } from '../theme/themes';
 
@@ -355,7 +356,7 @@ export const SystemViewTimeline: React.FC<SystemViewTimelineProps> = ({
     <div className="flex flex-col flex-1 min-h-0 bg-oz-code-bg">
       {/* Timeline Control Header */}
       <div className="h-8 px-3 bg-oz-panel border-b border-oz-border flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
-        <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums min-w-0">
+        <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums min-w-0 overflow-x-auto">
           <span className="font-semibold text-oz-text whitespace-nowrap">{tr('SystemView 多轨调度时间轴')}</span>
           {hoveredSeg ? (
             <span className="text-oz-accent-text whitespace-nowrap">
@@ -399,7 +400,7 @@ export const SystemViewTimeline: React.FC<SystemViewTimelineProps> = ({
             }`}
           >
             {paused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
-            {paused ? 'Frozen' : 'Live'}
+            <StableLabel labels={['Live', 'Frozen']} index={paused ? 1 : 0} />
           </button>
           <button
             type="button"

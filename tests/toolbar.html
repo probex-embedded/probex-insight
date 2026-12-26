@@ -1,0 +1,122 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>ProbeX toolbar geometry regression</title>
+<output>Pending</output>
+<div id="root"></div>
+<script type="module">
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '../src/index.css';
+import { createElement } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import App from '../src/App';
+import { mockToolbar } from '../src/controllers';
+import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../src/stores';
+import { useI18nStore } from '../src/i18n';
+import { telemetryBus } from '../src/services/telemetryBus';
+
+const sleep = () => new Promise(resolve => setTimeout(resolve, 60));
+const output = document.querySelector('output');
+const target = () => document.querySelector('[data-testid="attach-target"], [data-testid="release-target"]');
+const transport = { name: 'RISC-V JTAG', kind: 1, supportedFrequenciesHz: [4000000], available: true };
+const idle = { transports: [transport], activeTransport: null };
+const attached = { ...idle, activeTransport: { ...transport, arch: 'RISCV_RV32', clockHz: 4000000, rv: { step: true } } };
+const session = (status, probexSession) => useSessionStore.setState(s => ({
+  probe: { ...s.probe, status, metrics: { ...s.probe.metrics, lastLatencyMs: probexSession ? 3.2 : null } }, probexSession,
+}));
+window.mockAttach = () => session('connecting', null);
+window.mockRelease = () => session('connected', idle);
+telemetryBus.probexClient = { isConnected: () => true };
+useSessionStore.setState({
+  selectedChipId: 'hpm5100evk', selectedProbeSerial: 'PX-1',
+  discoveredProbes: [{ id: 'test', productName: 'ProbeX', serialNumber: 'PX-1' }],
+});
+useFirmwareStore.setState(s => ({ elf: { ...s.elf, fileSize: 1024, fileName: 'fixture.elf' } }));
+
+function geometry() {
+  const bar = document.querySelector('header').nextElementSibling;
+  const controls = [...document.querySelectorAll('header button'), bar,
+    ...bar.querySelectorAll('button:not([data-testid="disconnect-probe"]), select, [data-testid="destination"]'),
+    ...document.querySelectorAll('footer button, footer span[title="fixture.elf"], footer > div:first-child > span')];
+  return controls.filter(el => !el.closest('dialog')).map(el => {
+    const { x, y, width, height } = el.getBoundingClientRect();
+    return [x, y, width, height].join(',');
+  });
+}
+
+async function check(locale) {
+  useI18nStore.getState().setLocale(locale);
+  session('disconnected', null);
+  await sleep();
+  await document.fonts.ready;
+  const before = geometry();
+  const stable = async label => {
+    await sleep();
+    const after = geometry();
+    const moved = before.findIndex((r, i) => r !== after[i]);
+    if (moved !== -1 || before.length !== after.length)
+      throw Error(locale + ' ' + label + ' control ' + moved + ' moved from ' + before[moved] + ' to ' + after[moved]);
+  };
+  const views = document.querySelectorAll('header nav button');
+  for (const view of [...views].reverse()) {
+    view.click();
+    await stable(view.textContent);
+    if (view.getAttribute('aria-pressed') !== 'true') throw Error('Perspective switch failed');
+  }
+  const theme = document.querySelector('button[title*="护眼主题"],button[title^="Switch curated themes"]');
+  theme.click();
+  await sleep();
+  const presets = document.querySelectorAll('dialog[open] button[aria-pressed]');
+  if (presets.length < 2) throw Error('Missing theme presets');
+  for (const preset of presets) {
+    preset.click();
+    await stable('theme ' + preset.textContent);
+    if (preset.getAttribute('aria-pressed') !== 'true') throw Error('Theme switch failed');
+  }
+  document.querySelector('dialog[open] button[aria-label]').click();
+  await stable('theme change');
+  target().click();
+  await stable('connecting');
+  if (!target().disabled) throw Error('Attach did not start');
+  session('connecting', idle);
+  await stable('probe ready');
+  session('connected', { ...idle, targetLost: true });
+  await stable('failed');
+  target().click();
+  await stable('retry');
+  session('connected', attached);
+  await stable('attached');
+  if (target().dataset.testid !== 'release-target') throw Error('Expected Release');
+  const dock = document.querySelector('main');
+  const beforeError = dock.getBoundingClientRect();
+  useUiStore.getState().setErrorBanner('INVALID_ARGUMENT');
+  await sleep();
+  const error = document.querySelector('[role=alert]');
+  if (!error?.textContent.includes('INVALID_ARGUMENT')) throw Error('Missing capture error');
+  const duringError = dock.getBoundingClientRect();
+  if (duringError.y !== beforeError.y || duringError.height !== beforeError.height)
+    throw Error(locale + ' error moved the workbench');
+  error.querySelector('button').click();
+  await stable('dismiss error');
+  if (document.body.contains(error)) throw Error('Error did not close');
+  telemetryBus.controlPending = 1;
+  await stable('pending');
+  telemetryBus.controlPending = 0;
+  useDebugStore.setState({ status: 'running' });
+  await stable('running');
+  useDebugStore.setState({ status: 'halted', stopLabel: 'Breakpoint at main (0x80005aec) in hello_world.c' });
+  await stable('halted');
+  target().click();
+  await stable('released');
+  if (!document.querySelector('[data-testid="disconnect-probe"]:enabled')) throw Error('Release did not complete');
+}
+async function run() {
+  if (!mockToolbar) throw Error('Missing toolbar test mocks');
+  const root = createRoot(document.querySelector('#root'));
+  flushSync(() => root.render(createElement(App)));
+  for (const locale of ['en-US', 'zh-CN']) await check(locale);
+}
+run().then(() => { output.textContent = 'PASS'; }, err => { output.textContent = String(err); });
+</script>

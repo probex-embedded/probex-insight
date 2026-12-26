@@ -107,17 +107,22 @@ test('detached Scope and RTT share the owning workbench state and fence other pa
       input({ kind: 'POPOUT_HELLO', ...rttFull.meta });
       const update = sent.slice(start).find(msg => msg.kind === 'STATE_SNAPSHOT');
       assert.ok(update?.kind === 'STATE_SNAPSHOT');
-      return update.debug;
+      return update;
     };
     rpc(scopeFull, { op: 'clearTerminalLogs', source: 'RTT' });
     assert.deepEqual(useDebugStore.getState().rttLogs, logs);
     rpc(rttFull, { op: 'clearTerminalLogs', source: 'RTT' });
-    const cleared = snapshot();
+    const cleared = snapshot().debug;
     assert.deepEqual(cleared.rttLogs, []);
     assert.deepEqual(cleared.swoPackets, packets);
+    rpc(scopeFull, { op: 'selectScopePeriod', periodUs: 250 });
+    assert.equal(snapshot().samplePeriod, 250);
+    rpc(rttFull, { op: 'selectScopePeriod', periodUs: 500 });
+    rpc(scopeFull, { op: 'selectScopePeriod', periodUs: -1 });
+    assert.equal(useUiStore.getState().samplePeriod, 250);
     useDebugStore.getState().setRttLogs([...logs]);
     rpc(rttFull, { op: 'clearTerminalLogs', source: 'SWO' });
-    const next = snapshot();
+    const next = snapshot().debug;
     assert.deepEqual(next.rttLogs, logs);
     assert.deepEqual(next.swoPackets, []);
 

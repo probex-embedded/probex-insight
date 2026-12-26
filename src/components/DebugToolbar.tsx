@@ -7,7 +7,6 @@ import {
     AlertTriangle,
     ArrowRight,
     Bug,
-    Check,
     CheckCircle2,
     ChevronDown,
     CircleStop,
@@ -31,13 +30,14 @@ import { setWorkspaceCacheEnabled, workspaceCacheEnabled } from '../controllers/
 import { stepSummary } from '../engine/stepTiming';
 import { useI18n, useWorkspaceText, workspaceNotice } from '../i18n';
 import { useDebugStore, useFirmwareStore, useSessionStore } from '../stores';
-import { ThemeDefinition, ThemeId, THEMES } from '../theme/themes';
+import { ThemeDefinition, ThemeId } from '../theme/themes';
+import { ThemeStudioDrawer } from './ThemeStudioDrawer';
 import {
     ExecutionStatus,
     ParsedElfImage,
     UiDensity,
 } from '../types/debugger';
-import { Button, Checkbox, Dialog, Input, TextButton } from '../ui';
+import { Button, Checkbox, Dialog, Input, StableLabel, TextButton } from '../ui';
 
 function ToolbarPc({ hidden }: { hidden: boolean }) {
   const offlinePc = useFirmwareStore(s => s.offlineCrashDump?.bundle.pc);
@@ -138,25 +138,20 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
   const desktopCacheAvailable = useSessionStore(s => s.probe.hostEnvironment === 'tauri');
   const [remember, setRemember] = useState(workspaceCacheEnabled);
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
-  const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
   const profileInputRef = useRef<HTMLInputElement | null>(null);
   const dumpInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!themeMenuOpen && !workspaceMenuOpen) return;
+    if (!workspaceMenuOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (themeMenuRef.current && !themeMenuRef.current.contains(target)) {
-        setThemeMenuOpen(false);
-      }
       if (workspaceMenuRef.current && !workspaceMenuRef.current.contains(target)) {
         setWorkspaceMenuOpen(false);
       }
     };
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setThemeMenuOpen(false);
         setWorkspaceMenuOpen(false);
       }
     };
@@ -166,9 +161,10 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
       document.removeEventListener('mousedown', handleClickOutside);
       window.removeEventListener('keydown', handleKey);
     };
-  }, [themeMenuOpen, workspaceMenuOpen]);
+  }, [workspaceMenuOpen]);
 
   const isCompact = density === 'compact';
+  const stepping = locale === 'zh-CN' ? '单步执行中 · F6 暂停' : 'Stepping · F6 to halt';
 
   return (
     <div
@@ -182,98 +178,113 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
 
       </div>
 
-      {/* Center: Debugger Execution Transport Controls */}
-      <div className="flex items-center gap-1 shrink-0">
+      {/* Center: Prominent Matte Debug Transport Controls */}
+      <div className="inline-flex items-center gap-1 p-[3px] rounded-lg bg-oz-canvas border border-oz-border-strong shrink-0">
         {!needsHalt ? (
           <Button
-            variant="success"
+            size="xs"
+            variant="ghost"
             disabled={pending || !connected || !caps.runControl || offlineDumpActive}
             onClick={onRun}
             title={`${t('toolbar.run')} (F5)`}
+            className="h-[26px] w-18 px-3 rounded-md font-semibold bg-[#2e8564] hover:bg-[#359671] text-[#eef8f4] border border-white/10 shadow-xs"
           >
             <Play className="w-3.5 h-3.5 fill-current" />
             {t('toolbar.run')}
           </Button>
         ) : (
-          <Button variant="warning" disabled={!connected || !caps.runControl || offlineDumpActive} onClick={onHalt} title={`${t('toolbar.halt')} (F6)`}>
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={!connected || !caps.runControl || offlineDumpActive}
+            onClick={onHalt}
+            title={`${t('toolbar.halt')} (F6)`}
+            className="h-[26px] w-18 px-3 rounded-md font-semibold bg-[#b58432] hover:bg-[#c5913a] text-[#fdf8ee] border border-white/12 shadow-xs"
+          >
             <Pause className="w-3.5 h-3.5 fill-current" />
             {t('toolbar.halt')}
           </Button>
         )}
 
-        <div className="w-px h-4 bg-oz-border mx-1" />
+        <div className="w-px h-3.5 bg-oz-border-strong mx-0.5" />
 
         <Button
+          size="xs"
           variant="ghost"
           disabled={pending || needsHalt || !connected || !caps.runControl || offlineDumpActive}
           onClick={onStepOver}
           title={`${t('toolbar.stepOver')} (F10)`}
-          className="px-2 text-oz-text"
+          className="h-[26px] px-2.5 rounded-md bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong hover:border-oz-accent-border text-oz-text shadow-xs"
         >
           <StepForward className="w-3.5 h-3.5 text-oz-accent-text" />
           <span className="hidden lg:inline">{t('toolbar.stepOver')}</span>
         </Button>
 
         <Button
+          size="xs"
           variant="ghost"
           disabled={pending || needsHalt || !connected || !caps.runControl || offlineDumpActive}
           onClick={onStepInto}
           title={`${t('toolbar.stepInto')} (F11)`}
-          className="px-2 text-oz-text"
+          className="h-[26px] px-2.5 rounded-md bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong hover:border-oz-accent-border text-oz-text shadow-xs"
         >
           <CornerDownRight className="w-3.5 h-3.5 text-oz-accent-text" />
           <span className="hidden lg:inline">{t('toolbar.stepInto')}</span>
         </Button>
 
         <Button
+          size="xs"
           variant="ghost"
           disabled={pending || needsHalt || !connected || !caps.runControl || offlineDumpActive}
           onClick={onStepOut}
           title={`${t('toolbar.stepOut')} (Shift+F11)`}
-          className="px-2 text-oz-text"
+          className="h-[26px] px-2.5 rounded-md bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong hover:border-oz-accent-border text-oz-text shadow-xs"
         >
           <CornerUpLeft className="w-3.5 h-3.5 text-oz-accent-text" />
           <span className="hidden lg:inline">{t('toolbar.stepOut')}</span>
         </Button>
 
         <Button
+          size="xs"
           variant="ghost"
           disabled={pending || needsHalt || !connected || !caps.runControl || offlineDumpActive}
           onClick={onInstStep}
           title={t('toolbar.inst')}
-          className="px-2"
+          className="h-[26px] px-2.5 rounded-md bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong hover:border-oz-accent-border text-oz-text shadow-xs"
         >
-          <ArrowRight className="w-3.5 h-3.5 text-oz-muted" />
+          <ArrowRight className="w-3.5 h-3.5 text-oz-code-kw" />
           <span>{t('toolbar.inst')}</span>
         </Button>
 
-        <div className="w-px h-4 bg-oz-border mx-1" />
+        <div className="w-px h-3.5 bg-oz-border-strong mx-0.5" />
 
         <Button
+          size="xs"
           variant="ghost"
           disabled={pending || !connected || !caps.reset || offlineDumpActive}
           onClick={onReset}
           title={t('toolbar.reset')}
-          className="px-2 text-oz-muted hover:text-oz-text"
+          className="h-[26px] px-2.5 rounded-md bg-oz-elevated hover:bg-oz-warning-soft border border-oz-border-strong hover:border-oz-warning-border text-oz-text hover:text-oz-warning-text shadow-xs"
         >
-          <RotateCcw className="w-3.5 h-3.5" />
+          <RotateCcw className="w-3.5 h-3.5 text-oz-warning-text" />
           <span className="hidden xl:inline">{t('toolbar.reset')}</span>
         </Button>
       </div>
 
       {/* Right: State Readout + Workspace/Snapshot Menu + Density + Theme Picker */}
       <div className="flex items-center gap-2.5 shrink-0">
-        <div className="hidden xl:flex items-center gap-2 text-xs font-mono tabular-nums text-oz-muted whitespace-nowrap">
+        {/* Keep state changes from moving the transport buttons or wrapping the toolbar. */}
+        <div className="hidden xl:grid w-60 2xl:w-88 grid-cols-[minmax(0,1fr)_auto_10ch_6ch] items-center gap-1 2xl:gap-2 text-xs font-mono tabular-nums text-oz-muted whitespace-nowrap">
           {flashing ? (
             <span className="max-w-48 truncate" title={progress?.message}>{progress ? progress.percent + '% · ' + progress.message : tr("下载准备中")}</span>
           ) : offlineDumpActive ? <span>{tr("离线快照")}</span> : !connected ? (
-            <span>{lost ? tr("连接丢失 · 只读") : t('toolbar.disconnected')}</span>
+            <span className="truncate">{lost ? tr("连接丢失 · 只读") : t('toolbar.disconnected')}</span>
           ) : waiting ? (
-            <span className="text-oz-warning-text">{locale === 'zh-CN' ? '单步执行中 · F6 暂停' : 'Stepping · F6 to halt'}</span>
+            <span className="truncate text-oz-warning-text" title={stepping}>{stepping}</span>
           ) : status === 'running' ? (
             <span className="inline-flex items-center gap-1 text-oz-success-text font-medium">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              {tr("Running · 上次快照")}
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate" title={tr("Running · 上次快照")}>{tr("Running · 上次快照")}</span>
             </span>
           ) : status === 'uncertain' ? (
             <span className="text-oz-warning-text">{locale === 'zh-CN' ? '状态未知' : 'Unknown'}</span>
@@ -289,7 +300,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
             </TextButton>
           ) : (
             <span className="inline-flex items-center gap-1 text-oz-warning-text font-medium">
-              <CircleStop className="w-3.5 h-3.5" />
+              <CircleStop className="w-3.5 h-3.5 shrink-0" />
               <span data-testid="stop-reason" className="max-w-56 truncate" title={reason ? workspaceNotice(locale, reason) : undefined}>{reason ? workspaceNotice(locale, reason) : 'Halted'}</span>
             </span>
           )}
@@ -331,7 +342,6 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
               aria-expanded={workspaceMenuOpen}
               onClick={() => {
                 setWorkspaceMenuOpen((v) => !v);
-                setThemeMenuOpen(false);
               }}
               title={tr("工程配置与离线故障快照 (.probex-proj / .probex-dump)")}
             >
@@ -422,7 +432,7 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
             mono
             onClick={toggleLocale}
             title={tr("Switch UI Language / 切换中英文界面")}
-            className="px-2"
+            className="w-14 px-2"
           >
             <Languages className="w-3.5 h-3.5 text-oz-muted" />
             <span>{locale === 'zh-CN' ? '中' : 'EN'}</span>
@@ -440,81 +450,44 @@ export const DebugToolbar: React.FC<DebugToolbarProps> = ({
               <Rows3 className="w-3.5 h-3.5 shrink-0" />
             )}
             <span className="hidden sm:inline">
-              {isCompact ? t('toolbar.densityCompact') : t('toolbar.densityStandard')}
+              <StableLabel labels={[t('toolbar.densityCompact'), t('toolbar.densityStandard')]} index={isCompact ? 0 : 1} />
             </span>
           </Button>
 
-          <div ref={themeMenuRef} className="relative">
-            <Button
-              variant="secondary"
-              aria-haspopup="listbox"
-              aria-expanded={themeMenuOpen}
-              onClick={() => {
-                setThemeMenuOpen((v) => !v);
-                setWorkspaceMenuOpen(false);
-              }}
-            >
-              <Palette className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
-              <span className="inline-flex items-center gap-0.5 shrink-0">
-                {activeTheme.swatches.map((hex, i) => (
-                  <span
-                    key={i}
-                    className="w-2 h-2 rounded-xs border border-oz-border-strong"
-                    style={{ backgroundColor: hex }}
-                  />
-                ))}
-              </span>
-              <span className="hidden sm:inline">{workspaceNotice(locale, activeTheme.shortName)}</span>
-              <ChevronDown className="w-3 h-3 text-oz-muted" />
-            </Button>
+          <Button
+            variant="secondary"
+            aria-haspopup="dialog"
+            aria-expanded={themeMenuOpen}
+            onClick={(e) => {
+              e.currentTarget.focus();
+              setThemeMenuOpen(true);
+              setWorkspaceMenuOpen(false);
+            }}
+            title={locale === 'zh-CN' ? '切换内置护眼主题或自定义配色' : 'Switch curated themes or customize palette'}
+          >
+            <Palette className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
+            <span className="inline-flex items-center gap-0.5 shrink-0">
+              {activeTheme.swatches.map((hex, i) => (
+                <span
+                  key={i}
+                  className="w-2 h-2 rounded-xs border border-oz-border-strong"
+                  style={{ backgroundColor: hex }}
+                />
+              ))}
+            </span>
+            <span className="hidden sm:inline-block w-[6em] truncate" title={locale === 'zh-CN' ? activeTheme.name : activeTheme.nameEn}>
+              {locale === 'zh-CN' ? activeTheme.shortName : activeTheme.shortNameEn}
+            </span>
+            <ChevronDown className="w-3 h-3 text-oz-muted" />
+          </Button>
 
-            {themeMenuOpen && (
-              <div
-                role="listbox"
-                aria-label={tr("选择工作台视觉主题")}
-                className="absolute right-0 mt-1.5 w-64 bg-oz-panel border border-oz-border-strong rounded-lg shadow-xl py-1.5 z-50"
-              >
-                <div className="px-3 py-1 text-[11px] font-medium text-oz-muted border-b border-oz-divider mb-1">
-                  {t('toolbar.themeHeader')}
-                </div>
-                {THEMES.map((t) => {
-                  const isSelected = t.id === activeTheme.id;
-                  return (
-                    <TextButton
-                      key={t.id}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      onClick={() => {
-                        onSelectTheme(t.id);
-                        setThemeMenuOpen(false);
-                      }}
-                      className={`w-full px-3 py-2 flex items-center justify-between gap-2.5 text-left transition-colors cursor-pointer ${
-                        isSelected ? 'bg-oz-accent-soft' : 'hover:bg-oz-surface'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="inline-flex items-center gap-0.5 p-0.5 rounded bg-oz-canvas border border-oz-border shrink-0">
-                          {t.swatches.map((hex, idx) => (
-                            <span
-                              key={idx}
-                              className="w-2.5 h-4 rounded-[2px]"
-                              style={{ backgroundColor: hex }}
-                            />
-                          ))}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="text-xs font-medium text-oz-text truncate">{workspaceNotice(locale, t.name)}</div>
-                          <div className="text-[11px] text-oz-muted truncate">{workspaceNotice(locale, t.subtitle)}</div>
-                        </div>
-                      </div>
-                      {isSelected && <Check className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />}
-                    </TextButton>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          {themeMenuOpen && (
+            <ThemeStudioDrawer
+              activeTheme={activeTheme}
+              onSelectTheme={onSelectTheme}
+              onClose={() => setThemeMenuOpen(false)}
+            />
+          )}
         </div>
       </div>
     </div>

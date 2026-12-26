@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { useWorkspaceText } from '../i18n';
+import { StableLabel } from '../ui';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, Download, Trash2, Layers, Rows2 } from 'lucide-react';
 import {
@@ -491,6 +492,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
     let rafId = 0;
     let lastFingerprint = '';
     let lastReadoutSyncMs = 0;
+    let readoutPending = false;
 
     const resolveWindow = (): ResolvedWindow => {
       const inp = renderInputsRef.current;
@@ -625,10 +627,14 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
           : 'off',
       ].join('|');
 
-      if (fp === lastFingerprint) return;
+      const changed = fp !== lastFingerprint;
+      const syncReadout = nowMs - lastReadoutSyncMs >= 100 || inp.hoverIdx !== null;
+      // A burst may finish inside the throttle window. Update its readout
+      // on the next eligible frame even if the canvas is already current.
+      if (!changed && !(readoutPending && syncReadout)) return;
       lastFingerprint = fp;
 
-      const win = resolveWindow();
+      const win = changed ? resolveWindow() : lastResolvedWindowRef.current;
       lastResolvedWindowRef.current = win;
 
       // Notify trigger status changes without redundant React state updates
@@ -659,7 +665,8 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       }
 
       // Throttled header readout sync (~10 Hz) so high-rate streams don't churn React DOM
-      if (nowMs - lastReadoutSyncMs >= 100 || inp.hoverIdx !== null) {
+      readoutPending = !syncReadout;
+      if (syncReadout) {
         lastReadoutSyncMs = nowMs;
         const depth = inp.ringBuffer ? inp.ringBuffer.getLength() : inp.samples.length;
         setBufferDepth(depth);
@@ -683,9 +690,10 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
             }
           }
           setReadoutValues(nextVals);
-        }
+        } else setReadoutValues({});
       }
 
+      if (!changed) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
@@ -1128,7 +1136,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
     <div className="flex flex-col flex-1 min-w-0 min-h-0 bg-oz-code-bg">
       {/* Oscilloscope Control Header */}
       <div className="@container min-h-8 px-1.5 py-1 bg-oz-panel border-b border-oz-border flex flex-wrap items-center justify-between gap-1 shrink-0">
-        <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums min-w-0 overflow-x-auto empty:hidden">
+        <div className="flex grow basis-40 items-center gap-3 text-[11px] font-mono tabular-nums min-w-0 overflow-x-auto empty:hidden">
           {plottedVars.map((w) => {
             const val = readoutValues[w.id] ?? w.value;
             return (
@@ -1167,14 +1175,12 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
               }`}
             >
               {splitChannels ? <Rows2 className="w-3 h-3" /> : <Layers className="w-3 h-3" />}
-              {splitChannels ? tr('垂直分轨') : tr('叠加显示')}
+              <StableLabel labels={[tr('叠加显示'), tr('垂直分轨')]} index={splitChannels ? 1 : 0} />
             </button>
           )}
-          {bufferDepth > 0 && (
-            <span className="hidden lg:inline text-[10px] font-mono text-oz-faint tabular-nums mr-1 whitespace-nowrap">
-              {bufferDepth.toLocaleString()}/65k
-            </span>
-          )}
+          <span className="hidden lg:inline w-[10ch] text-right text-[10px] font-mono text-oz-faint tabular-nums mr-1 whitespace-nowrap">
+            {bufferDepth.toLocaleString()}/65k
+          </span>
           {WINDOW_PRESETS.map((p) => (
             <button
               key={p.size}

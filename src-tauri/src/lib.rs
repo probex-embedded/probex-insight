@@ -16,6 +16,7 @@ mod debug_eval;
 mod debug_image;
 mod gdb_server;
 pub(crate) use probex_step::hpm_step;
+mod lan_discovery;
 mod mcp;
 mod probe_link;
 mod probex_usb;
@@ -437,6 +438,7 @@ pub fn run() {
             }
         })
         .manage(SerialState::default())
+        .manage(lan_discovery::LanDiscoveryState::default())
         .invoke_handler(tauri::generate_handler![
             updates::check_update,
             updates::download_update,
@@ -493,6 +495,12 @@ pub fn run() {
             probex_v2_open,
             probex_v2_send,
             probex_v2_close,
+            lan_discovery::probex_lan_interfaces,
+            lan_discovery::probex_lan_scan_start,
+            lan_discovery::probex_lan_scan_status,
+            lan_discovery::probex_lan_scan_stop,
+            lan_discovery::probex_tcp_register_endpoint,
+            lan_discovery::probex_tcp_check_endpoint,
             probex_gdb_flash_journal,
             probex_gdb_server_start,
             probex_gdb_server_stop,

@@ -39,6 +39,12 @@ export const StatusBar: React.FC = () => {
     : hardwareFaultReport ?? fault;
   const activeTransport = probexSession?.activeTransport;
   const isConnected = Boolean(probexSession && telemetryBus.probexClient?.isConnected());
+  const linkLabel = isConnected && activeTransport
+    ? `${activeTransport.name} · ${(activeTransport.clockHz / 1e6).toFixed(1)}MHz`
+    : probe.probeName === 'ProbeX · 未连接' ? 'ProbeX · ' + tr('未连接') : probe.probeName;
+  const streamLabel = telemetryBus.traceCapture
+    ? `Trace ${telemetryBus.traceCapture.total} evts`
+    : `Scope ${formatScopeRate(sampleHealth.rate)} · gaps ${sampleHealth.gaps}`;
 
   return (
     <footer className="h-6 px-3 bg-oz-panel border-t border-oz-border flex items-center justify-between gap-4 text-[11px] font-mono tabular-nums text-oz-muted shrink-0 select-none">
@@ -48,7 +54,7 @@ export const StatusBar: React.FC = () => {
           type="button"
           onClick={() => dockController.openOrFocusPanel('probe-bridge')}
           title={tr("打开 Probe & Flash 面板")}
-          className="inline-flex items-center gap-1.5 hover:text-oz-text cursor-pointer whitespace-nowrap"
+          className="inline-flex items-center gap-1.5 hover:text-oz-text cursor-pointer whitespace-nowrap min-w-0 sm:w-[29ch] sm:shrink-0"
         >
           <span
             className={`w-2 h-2 rounded-full ${
@@ -60,30 +66,25 @@ export const StatusBar: React.FC = () => {
             }`}
           />
           <Usb className="w-3 h-3 text-oz-accent-text" />
-          <span className={isConnected ? 'text-oz-text' : 'text-oz-muted'}>
-            {isConnected && activeTransport
-              ? `${activeTransport.name} · ${(activeTransport.clockHz / 1e6).toFixed(1)}MHz`
-              : probe.probeName === 'ProbeX · 未连接' ? 'ProbeX · ' + tr('未连接') : probe.probeName}
+          <span title={linkLabel} className={`truncate ${isConnected ? 'text-oz-text' : 'text-oz-muted'}`}>
+            {linkLabel}
           </span>
         </button>
-
-        {probe.metrics.lastLatencyMs !== null && isConnected && (
-          <span className="hidden md:inline text-oz-faint">
-            RTT {probe.metrics.lastLatencyMs.toFixed(1)}ms
-          </span>
-        )}
 
         <span className="text-oz-border hidden sm:inline">|</span>
 
         <span className="hidden sm:inline-flex items-center gap-1 text-oz-secondary truncate">
           <Cpu className="w-3 h-3 text-oz-faint shrink-0" />
-          <span>{chip?.name ?? selectedChipId}</span>
+          <span className="truncate" title={chip?.name ?? selectedChipId}>{chip?.name ?? selectedChipId}</span>
           <span className="text-oz-faint">#{activeCoreIndex}</span>
+        </span>
+        <span className="hidden md:inline w-[12ch] h-[1lh] shrink-0 whitespace-nowrap text-oz-faint">
+          {probe.metrics.lastLatencyMs !== null && isConnected && `RTT ${probe.metrics.lastLatencyMs.toFixed(1)}ms`}
         </span>
       </div>
 
       {/* Center: Live Telemetry / Stream Health / Fault Indicator */}
-      <div className="hidden lg:flex transform-gpu items-center gap-3">
+      <div className="hidden lg:flex flex-1 min-w-0 justify-end transform-gpu items-center gap-3 whitespace-nowrap">
         {activeFault.hasFault && (
           <button
             type="button"
@@ -96,11 +97,9 @@ export const StatusBar: React.FC = () => {
         )}
 
         {probexSession?.streaming && (
-          <span className="inline-flex items-center gap-1 text-oz-accent-text">
-            <Radio className="w-3 h-3 animate-pulse" />
-            {telemetryBus.traceCapture
-              ? `Trace ${telemetryBus.traceCapture.total} evts`
-              : `Scope ${formatScopeRate(sampleHealth.rate)} · gaps ${sampleHealth.gaps}`}
+          <span className="inline-flex min-w-0 items-center gap-1 text-oz-accent-text" title={streamLabel}>
+            <Radio className="w-3 h-3 shrink-0 animate-pulse" />
+            <span className="truncate">{streamLabel}</span>
           </span>
         )}
 
@@ -115,7 +114,7 @@ export const StatusBar: React.FC = () => {
             {elf.fileName} · {elf.header.machineName}
           </span>
         )}
-        <span className="px-1.5 py-0.5 text-[10px] rounded bg-oz-surface border border-oz-border text-oz-accent-text">
+        <span className="px-1.5 py-0.5 text-[10px] sm:min-w-[19ch] text-center rounded bg-oz-surface border border-oz-border text-oz-accent-text">
           {perspectiveLabel}
         </span>
       </div>
@@ -134,7 +133,7 @@ function ExecutionReadout() {
 
   return (
     <>
-      <span className="inline-flex items-center gap-1 text-oz-faint">
+      <span className="inline-flex shrink-0 items-center gap-1 text-oz-faint">
         <Activity className="w-3 h-3 text-oz-success-text" />
         Cov {coveragePct.toFixed(1)}%
       </span>

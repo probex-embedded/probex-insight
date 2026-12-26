@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { selectCore, togglePeriodicStream } from './probeSessionController';
+import { selectScopePeriod } from './scopeSampling';
 import { openSignalDockPanel, openWatchWaveform } from './watchWaveform';
 import { dispatchPopoutRpc, type PopoutRpcCommand } from '../services/windowSync';
 import { rttPollPeriods } from '../engine/rttPoll';
@@ -78,7 +79,7 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
       void writeBytes(cmd.addr, new Uint8Array(cmd.bytes));
       break;
     case 'requestHardwareMemoryPage':
-      requestHardwareMemoryPage(cmd.baseAddr, cmd.explicit);
+      requestHardwareMemoryPage(cmd.baseAddr);
       break;
     case 'sendTerminal':
       sendTerminal(cmd.cmd, cmd.channel, cmd.raw === true);
@@ -125,6 +126,8 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
       return openSignalDockPanel(cmd.id);
     case 'togglePeriodicStream':
       return togglePeriodicStream(cmd.enable, cmd.periodUs, cmd.trace);
+    case 'selectScopePeriod':
+      return selectScopePeriod(cmd.periodUs);
     case 'clearTrace':
       if (telemetryBus.traceCapture) {
         useUiStore.getState().setErrorBanner('请先停止采集再清空时间轴');

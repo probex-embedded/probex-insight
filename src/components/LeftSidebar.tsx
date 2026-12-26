@@ -29,6 +29,7 @@ import {
   FileCode2,
   FileText,
   FolderUp,
+  RotateCcw,
   ChevronsDownUp,
   ChevronsUpDown,
   X,
@@ -523,8 +524,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           ? 'w-full h-full flex-1'
           : widthPx
           ? 'border-r border-oz-border shrink-0'
-          : `${isCompact ? 'w-[252px]' : 'w-[284px]'} border-r border-oz-border shrink-0`
-      } bg-oz-panel flex flex-col min-h-0`}
+          : `${isCompact ? 'w-[204px]' : 'w-[220px]'} border-r border-oz-border shrink-0`
+      } bg-oz-panel flex flex-col min-h-0 min-w-0`}
     >
       {/* Hidden local source directory picker */}
       <input
@@ -569,7 +570,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           >
             <span>{t.label}</span>
             {t.count !== null && (
-              <span className="font-mono text-[10px] text-oz-faint tabular-nums">
+              <span className="min-w-[4ch] text-right font-mono text-[10px] text-oz-faint tabular-nums">
                 {t.count}
               </span>
             )}
@@ -608,29 +609,30 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-1">
               <button
                 type="button"
+                title={tr("打开本地源码目录")}
                 onClick={() => onOpenFolder(folderInputRef.current)}
-                className={`flex-1 ${
+                className={`flex-1 min-w-0 ${
                   isCompact ? 'h-6 text-[11px]' : 'h-7 text-xs'
-                } px-2 inline-flex items-center justify-center gap-1.5 font-medium text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border rounded transition-colors whitespace-nowrap cursor-pointer`}
+                } px-1 inline-flex items-center justify-center gap-1 font-medium text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border rounded transition-colors whitespace-nowrap cursor-pointer`}
               >
                 <FolderUp className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
-                <span>{tr("打开本地源码目录")}</span>
+                <span className="truncate">{tr("打开本地源码目录")}</span>
               </button>
-              {hasLocalMountedFiles && (
-                <button
-                  type="button"
-                  title={tr("卸载已挂载的本地目录")}
-                  onClick={onClearLocalFolder}
-                  className={`${
-                    isCompact ? 'h-6 px-1.5 text-[10px]' : 'h-7 px-2 text-[11px]'
-                  } text-oz-muted hover:text-oz-danger-text bg-oz-canvas border border-oz-border rounded cursor-pointer whitespace-nowrap shrink-0`}
-                >
-                  {tr("重置")}
-                </button>
-              )}
+              <button
+                type="button"
+                title={tr("卸载已挂载的本地目录")}
+                aria-label={tr("卸载已挂载的本地目录")}
+                disabled={!hasLocalMountedFiles}
+                onClick={onClearLocalFolder}
+                className={`${
+                  isCompact ? 'h-6 w-6' : 'h-7 w-7'
+                } inline-flex items-center justify-center text-oz-muted enabled:hover:text-oz-danger-text bg-oz-canvas border border-oz-border rounded enabled:cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0`}
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
               <button
                 type="button"
                 title={allCollapsed ? tr("展开全部目录") : tr("折叠全部目录")}

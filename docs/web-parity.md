@@ -50,6 +50,10 @@ node scripts/snapshot-bridge.mjs --gdb
 
 ## Dockview 双端窗口回归
 
+`npm run test:layout` 在临时无头 Chrome 中测试中英文界面。它点击工具栏、侧栏、编辑器、寄存器、连接和采集面板的控件，对比切换前后的坐标和尺寸，并检查窄面板的布局。连接和采集状态由测试模拟，无需探针。默认使用 `google-chrome`，可以用 `CHROME` 指定 Chromium 可执行文件。
+
+其中的内存面板测试也可以单独运行 `npm run test:memory`，验证 Flash 只读分页、失败重试、面板内错误提示和 MMIO 单次读取。
+
 `npm run test:dockview` 不需要接板或加载 ELF。按上方步骤 1 至 3 启动 WebKitWebDriver、静态服务器和 Chrome，跳过 USB 授权。使用独立空白测试配置，保留一个工作台页面，设置 `DESKTOP` 指向当前构建的二进制文件。测试会切换为英文并修改布局。可用 `DRIVER`、`CDP` 和 `WEB_URL` 指定测试端口及回环地址。
 
 在没有窗口管理器的 Xvfb 中，建议用 `--headless=new --disable-popup-blocking` 启动独立的 Chrome 测试实例。否则打开第一个子窗口后，即使主窗口已获得焦点，Chrome 仍可能暂停主窗口的动画帧，使 Dockview 无法激活下一个标签。Desktop 仍用 Xvfb 中的 WebKitWebDriver。

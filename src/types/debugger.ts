@@ -427,6 +427,7 @@ export interface ProbeXUsbDeviceInfo {
   pid: number;
   serialNumber: string;
   productName: string;
+  networkAddress?: string;
   manufacturerName?: string;
 }
 

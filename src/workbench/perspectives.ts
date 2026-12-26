@@ -52,7 +52,8 @@ export function buildDefaultPerspectiveLayout(api: DockviewApi, id: PerspectiveI
       component: 'explorer',
       title: getPanelDefinition('explorer').title,
       position: { referencePanel: code, direction: 'left' },
-      initialWidth: 256,
+      initialWidth: 204,
+      minimumWidth: 160,
     });
 
     api.addPanel({
@@ -152,7 +153,8 @@ export function buildDefaultPerspectiveLayout(api: DockviewApi, id: PerspectiveI
       component: 'explorer',
       title: getPanelDefinition('explorer').title,
       position: { referencePanel: fault, direction: 'left' },
-      initialWidth: 252,
+      initialWidth: 204,
+      minimumWidth: 160,
     });
 
     api.addPanel({
