@@ -115,6 +115,23 @@ export function scopeRatesFor(
   }
 
   if (profile === PROBEX_ETHERNET_PROFILE_ID && !cjtag) {
+    const minimum = 46 + Math.max(idle, hz === 50_000_000 ? 20 : hz === 20_000_000 ? 10 : 0);
+    if (link.rv?.pacedRegions) {
+      // Continuous DR41. Every set must fit exactly, including its final
+      // SBCS read. A single-word scanner needs only one DMI transfer.
+      if (dmi?.addressBits !== 7 || hz > 50e6 || hz % 1000 || words > 16 ||
+          regions.some(r => r.bytes <= 0 || r.bytes % 4)) return { periods: [], fixedPeriods: [] };
+      const scans = regions.length === 1 ? words + 1 : words * 2;
+      const scanTicks = Math.max(56, Math.ceil(minimum / 2) * 2);
+      const setTicks = scans * scanTicks + 46 + idle;
+      const periods = scopePeriodsUs.filter(us => {
+        const ticks = us * hz / 1e6;
+        if (!Number.isInteger(ticks)) return false;
+        if (words === 1 && us <= 3000 && ticks <= 8192) return idle <= 54 && ticks >= minimum;
+        return scanTicks <= 66 && ticks >= setTicks;
+      });
+      return { periods, fixedPeriods: periods, frameCapacity: words === 1 ? frameCapacity : Math.min(frameCapacity, 64) };
+    }
     // riscv_debug_sample_regions_sba: two DMI scans per word. Across a
     // frame boundary also allow 6 scans each for configuring and restoring
     // SBCS (ready, write, read back) and 2 to drain and check the pipeline.
@@ -128,7 +145,6 @@ export function scopeRatesFor(
     const regionTicks = (regions.length === 1 ? words + 1 : 2 * words) * 56 + 46 + idle;
     const periods: number[] = [];
     const fixedPeriods: number[] = [];
-    const minimum = 46 + Math.max(idle, hz === 50_000_000 ? 20 : hz === 20_000_000 ? 10 : 0);
     for (const us of scopePeriodsUs) {
       const ticks = us * hz / 1e6;
       // Match plb6e_capture_period_too_long. Only long intervals can use

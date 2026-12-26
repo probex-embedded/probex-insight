@@ -204,6 +204,46 @@ test('Ethernet timer notifications cover slow presets without changing single-wo
   assert.deepEqual(rates(16).fixedPeriods, []);
 });
 
+test('Paced Ethernet uses exact wire budgets across all TCKs, periods and merged layouts', () => {
+  const session = scopeProbe().client.getSession()!;
+  const link = session.activeTransport!;
+  const info = new Uint8Array(41);
+  info.set([7, 7, 0, 0], 20);
+  info[29] = 9; // fixed word + paced regions, independent of version and old 20 MHz flags
+  link.rv = rvCapabilities(parseRiscvInterfaceInfoResponse(info));
+  const rates = (...sizes: number[]) => scopeRatesFor(session, sizes.map(bytes => ({ bytes })));
+  // TCK in kHz, minimum single-word scan, SBA scan, SBCS scan.
+  const clocks = [
+    ...[100, 200, 300, 400, 500, 1000, 2000, 3000, 4000, 5000, 6000].map(k => [k, 52, 56, 52] as const),
+    [8000, 54, 56, 54], [10000, 54, 56, 54], [15000, 54, 56, 54], [20000, 56, 56, 54],
+    [25000, 58, 58, 58], [30000, 58, 58, 58], [40000, 62, 62, 62], [50000, 66, 66, 66],
+  ] as const;
+  for (const [khz, word, scan, status] of clocks) {
+    link.clockHz = khz * 1000;
+    for (let n = 1; n <= 16; n++) {
+      for (const sizes of [[4 * n], Array(n).fill(4)]) {
+        const plan = rates(...sizes);
+        const minimum = n === 1 ? word : (sizes.length === 1 ? n + 1 : 2 * n) * scan + status;
+        const expected = scopePeriodsUs.filter(us => khz * us % 1000 === 0 && khz * us >= minimum * 1000);
+        assert.deepEqual(plan.periods, expected, `${khz} kHz / ${sizes}`);
+        assert.deepEqual(plan.fixedPeriods, expected);
+        for (const period of expected) assert.equal(scopeRateWarning(plan, period, 'zh-CN'), null);
+      }
+    }
+  }
+  assert.equal(rates(4).periods.at(-1), 5);
+  assert.equal(rates(16).periods.at(-1), 8);
+  assert.equal(scopeFrameSamples(rates(4), 5), 0);
+  assert.deepEqual(rates(68).periods, []);
+  assert.deepEqual(rates(6).periods, []);
+  link.rv.dmi!.extraIdle = 1;
+  assert.deepEqual(rates(16).periods, []);
+  assert.ok(rates(4).periods.includes(5));
+  assert.ok(!rates(4).periods.includes(10000));
+  link.rv.dmi!.addressBits = 6;
+  assert.deepEqual(rates(4).periods, []);
+});
+
 test('OB budgets contiguous, scattered and burst reads using the merged regions', () => {
   const fastest = (clock: number, ...sizes: number[]) => scopeRatesFor(
     scopeProbe(4, clock).client.getSession(), sizes.map(bytes => ({ bytes })),
