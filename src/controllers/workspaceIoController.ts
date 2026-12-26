@@ -108,6 +108,8 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
       localSourceFiles: !fw.elf.fileSize && fw.localSourceFiles.length ? fw.localSourceFiles : opts?.files ?? [],
       pathRules: [], selectedSourcePath: null, openSourcePaths: [],
       codeViewMode: 'disassembly',
+      // A saved Source view predating responsive layouts is a user choice.
+      autoSplitSource: saved?.autoSplitSource ?? (saved?.mode !== 'source'),
     });
   }
 
@@ -572,7 +574,7 @@ export async function saveWorkspace() {
   const session = useSessionStore.getState();
   const profile: WorkspaceView = {
     ...buildCurrentWorkspaceProfile(), tabs: fw.openSourcePaths, selected: fw.selectedSourcePath,
-    mode: fw.codeViewMode, memory: useDebugStore.getState().memoryFocusAddr,
+    mode: fw.codeViewMode, autoSplitSource: fw.autoSplitSource, memory: useDebugStore.getState().memoryFocusAddr,
     probe: session.selectedProbeSerial, attach: session.savedAttach,
   };
   localStorage.setItem(profileKey(key), JSON.stringify(profile));

@@ -19,7 +19,7 @@ const plugins = [{
   },
 }];
 
-for (const width of [1080, 1280, 1366, 1440, 1480, 1920]) {
+for (const width of [1080, 1280, 1366, 1439, 1440, 1480, 1504, 1536, 1719, 1720, 1920, 2560, 3072, 3840]) {
   test(`Probe identity and debug controls stay visible and stable at ${width}px`, t =>
     checkInChromium(t, 'toolbar.html', { width, plugins }));
 }

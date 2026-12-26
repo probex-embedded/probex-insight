@@ -37,11 +37,13 @@ const elf = {
   sections: ['.nor_cfg_option', '.boot_header', '.start', '.vectors', '.text'].map(name =>
     ({ name, addr: pc, size: 16, region: 'RAM' })),
 };
-function Code() {
-  const [viewMode, setMode] = useState('mixed');
+function Code({initial = 'mixed', address = pc}) {
+  const [viewMode, setMode] = useState(initial);
+  const [autoSplitSource, setAutoSplit] = useState(true);
   const [followPc, onFollowPc] = useState(true);
   return h(CodeDisasmView, {
-    elf, sourceFiles, viewMode, followPc, onFollowPc, pc, cycle: 0, frame: null, breakpoints: [], focusAddress: null,
+    elf, sourceFiles, viewMode, autoSplitSource, onChooseSourceLayout: setAutoSplit,
+    followPc, onFollowPc, pc: address, cycle: 0, frame: null, breakpoints: [], focusAddress: null,
     density: 'compact', riscvSubset: useFirmwareStore.getState().riscvSubset, onChangeViewMode: setMode,
     selectedSourcePath: sourceFiles[0].path, openSourcePaths: sourceFiles.map(f => f.path),
     onSelectSourceFile: (_, mode) => setMode(mode), onJumpToAddress: () => {},
@@ -103,13 +105,53 @@ function testCode(width) {
   editor.style.width = width + 'px';
   const bar = editor.querySelector('[data-code-toolbar]');
   const items = controls(bar);
-  const follow = bar.querySelector('[aria-pressed]');
+  const follow = bar.querySelector('button[title="Follow PC"], button[title="跟随 PC"]');
   for (const action of ['pin', 'follow']) click(follow, items, width + ' ' + action);
   for (const mode of ['Split', 'Source', 'Disassembly', 'Mixed']) click(byText(bar, mode), items, width + ' ' + mode);
   for (const token of ['Cov', 'Trace']) {
     const button = items.find(b => b.textContent.includes(token));
     for (let i = 0; i < 2; i++) click(button, items, width + ' ' + token);
   }
+}
+function testWideSource(root, locale) {
+  const split = () => editor.querySelector('[data-code-split]');
+  // Virtual time does not guarantee a frame between successive width changes.
+  // Deliver the resize to the actual observer after changing the real panel.
+  const NativeObserver = window.ResizeObserver;
+  let notify;
+  window.ResizeObserver = class extends NativeObserver {
+    constructor(callback) { super(callback); this.callback = callback; }
+    observe(node, options) {
+      if (node === editor.firstElementChild) notify = this.callback;
+      else super.observe(node, options);
+    }
+  };
+  const size = width => {
+    editor.style.width = width + 'px';
+    flushSync(() => notify());
+  };
+  editor.style.width = '1900px';
+  try {
+    flushSync(() => root.render(h(Code, {key: locale, initial: 'source'})));
+  } finally {
+    window.ResizeObserver = NativeObserver;
+  }
+  if (!split() || !split().firstElementChild.textContent.includes('return 0;') ||
+      !split().lastElementChild.textContent.includes('nop')) throw Error('Missing mapped source or disassembly');
+  size(980);
+  if (split()) throw Error('Narrow editor still split');
+  size(1900);
+  if (!split()) throw Error('Widening editor did not restore split');
+  flushSync(() => byText(editor, 'Source').click());
+  size(980);
+  size(1900);
+  if (split()) throw Error('Overrode explicit Source choice');
+  flushSync(() => byText(editor, 'Split').click());
+  size(980);
+  if (!split()) throw Error('Overrode explicit Split choice');
+  size(1900);
+  flushSync(() => root.render(h(Code, {key: 'missing'+locale, initial:'source', address:pc+16})));
+  if (split()) throw Error('Split without an address mapping');
 }
 function testSidebar(width) {
   sidebar.style.width = width + 'px';
@@ -129,6 +171,7 @@ function testSidebar(width) {
   }
 }
 async function run() {
+  const codeRoot = createRoot(editor);
   // A running mock makes the Read button visible without starting any hardware requests.
   telemetryBus.probexClient = { isConnected: () => true };
   useSessionStore.setState({ selectedChipId: 'hpm5100evk', probexSession: { activeTransport: { arch: 'RISCV_RV32' } } });
@@ -137,7 +180,7 @@ async function run() {
     memoryRegions: [{ name: 'SRAM', baseAddr: pc, data: new Uint8Array(256).fill(0x5a) }] } }));
   flushSync(() => {
     createRoot(memory).render(h(MemoryViewerPanel, { initialBaseAddr: pc, followGlobalFocus: false }));
-    createRoot(editor).render(h(Code));
+    codeRoot.render(h(Code));
     createRoot(sidebar).render(h(Sidebar));
   });
   for (const locale of ['en-US', 'zh-CN']) {
@@ -146,6 +189,10 @@ async function run() {
     for (const width of [680, 1100, 1160, 1320]) testMemory(width);
     for (const width of [680, 980, 1320]) testCode(width);
     for (const width of [204, 226, 280]) testSidebar(width);
+  }
+  for (const locale of ['en-US', 'zh-CN']) {
+    flushSync(() => useI18nStore.getState().setLocale(locale));
+    testWideSource(codeRoot, locale);
   }
 }
 run().then(() => { output.textContent = 'PASS'; }, err => { output.textContent = String(err); });

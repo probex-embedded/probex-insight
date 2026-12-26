@@ -48,9 +48,9 @@ function Profile() {
   const [count, setCount] = useState(1234567);
   return h(ProfilingView, { density: 'compact', profilingTotalSamples: count, onResetProfiling: () => setCount(0) });
 }
-function InlineScope() {
+function InlineScope({ channels = watchVariables }) {
   const [split, setSplit] = useState(false);
-  return h(OscilloscopeCanvas, { activeTheme, samples: [], watchVariables, showSplitToggle: true,
+  return h(OscilloscopeCanvas, { activeTheme, samples: [], watchVariables: channels, showSplitToggle: true,
     splitChannels: split, onToggleSplitChannels: () => setSplit(!split) });
 }
 
@@ -100,6 +100,17 @@ async function check(locale) {
   await click(button(/^Frozen$/), button(/^200 µs$/));
   render(InlineScope);
   await click(panel.querySelector('[data-testid=inline-scope-track-mode]'), button(/^CSV$/));
+  panel.style.width = '618px';
+  const legend = panel.querySelector('[data-scope-legend]');
+  const channels = Array.from({ length: 5 }, (_, i) => ({
+    ...watchVariables[0], id: 'w'+i, name: 'adc_filtered_'+i, value: 4294967295,
+  }));
+  await stable(locale + ' scrolling legend', () => render(InlineScope, { channels }),
+    legend, button(/^CSV$/), panel.querySelector('canvas'));
+  if (legend.scrollWidth <= legend.clientWidth ||
+      legend.getBoundingClientRect().bottom - legend.firstElementChild.getBoundingClientRect().bottom < 8)
+    throw Error('Scope legend covered by the overlay scrollbar');
+  panel.style.width = '1200px';
   useUiStore.setState({ scopeTrackMode: 'overlay' });
   render(LiveGraphView, { activeTheme, samples: [], watchVariables, onSplitDockPanels: empty });
   await click(button(/^single$/), button(/^Tracks:/));

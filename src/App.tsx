@@ -240,7 +240,7 @@ export default function App() {
               data-debug-engine={fw.elf.fileSize ? (fw.elf.nativeImageId ? 'native' : fw.elf.wasmImageId ? 'wasm' : 'typescript') : undefined}
               title={fw.elf.restoredFromCache ? tr("本机缓存副本，未检查磁盘更新。点击重新选择 ELF。") :
                 fw.elf.fileSize ? tr("切换 ELF 固件") + ' · ' + fw.elf.fileName + (fw.elf.wasmImageId ? ' · Rust/WASM' : '') : t('nav.openElf')}
-              className="max-w-[168px]"
+              className="w-[168px] max-[1152px]:w-28 min-[1440px]:max-[1504px]:w-28"
             >
               <FileCode2 className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
               {fw.elf.restoredFromCache && <span className="text-[10px] text-oz-warning-text shrink-0">{tr("缓存")}</span>}
@@ -288,7 +288,7 @@ export default function App() {
             <ConnectionSettings />
             <Button
               variant={hardwareAttachedNow ? 'secondary' : 'accent'}
-              className={locale === 'zh-CN' ? 'w-28' : 'w-38'}
+              className="w-38"
               data-testid={hardwareAttachedNow ? 'release-target' : 'attach-target'}
               disabled={entryDisabled || (hardwareAttachedNow && (controlPending || gdbRunning))}
               onClick={asyncCallback(async () => {
@@ -300,9 +300,12 @@ export default function App() {
               {hardwareAttachedNow ? t('toolbar.release') : wch ? (locale === 'en-US' ? 'Connect and Halt' : '连接并暂停') : sess.probexSession?.targetLost
                 ? t('toolbar.reattach') : t('toolbar.attach')}
             </Button>
-            <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
+            {/* Start a new row by window width, never by the current translation
+                or the transient connection / verification state. */}
+            <div className="flex w-full min-[1440px]:w-0 min-[1440px]:grow min-w-0 items-center gap-1.5">
               <Button
                 variant="secondary"
+                className="w-40"
                 title={`${t('toolbar.downloadDebug')} (Ctrl+F5)`}
                 disabled={entryDisabled || !canDownload}
                 onClick={() => void flashCurrentElf(true, true)}
@@ -311,22 +314,28 @@ export default function App() {
                 {t('toolbar.downloadDebug')}
               </Button>
               {destination && (
-                <Badge tone="neutral" data-testid="destination" title={destinationHint}>
-                  {t('toolbar.destination')} · {destination}
+                <Badge tone="neutral" data-testid="destination" className="min-w-0 shrink!"
+                  title={[destination, destinationHint].filter(Boolean).join(' · ')}>
+                  <span className="truncate"><span className="min-[1440px]:max-[1720px]:hidden">{t('toolbar.destination')} · </span>{destination}</span>
                 </Badge>
               )}
               {/* A probe can report a session before attaching to the target.
                   Keep these transient controls out of the connection button row's sizing. */}
-              <div className={`flex items-center gap-1.5 shrink-0 h-7 ${locale === 'zh-CN' ? 'w-28' : 'w-44'}`}>
+              <div className="flex items-center gap-1.5 shrink-0 h-7 w-44 min-[1440px]:max-[1720px]:w-24">
                 {sess.probexSession && !hardwareAttachedNow && (
                   <IconButton data-testid="disconnect-probe" variant="secondary" title={t('toolbar.disconnect')} onClick={asyncCallback(disconnectProbeX)}
                     disabled={entryBusy || sess.isFlashing || sess.connectionStatus === 'connecting'}>
                     <Unplug className="w-3.5 h-3.5" />
                   </IconButton>
                 )}
-                {sess.probexSession?.targetLost && <Badge tone="neutral">{t('toolbar.unavailable')}</Badge>}
-                {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone={verified ? 'success' : 'neutral'}>
-                  {verified ? t('toolbar.verified') : t('toolbar.unverified')}
+                {sess.probexSession?.targetLost && <Badge tone="neutral" title={t('toolbar.unavailable')}>
+                  <span className="hidden min-[1440px]:max-[1720px]:inline">{locale === 'zh-CN' ? '失联' : 'Lost'}</span>
+                  <span className="min-[1440px]:max-[1720px]:hidden">{t('toolbar.unavailable')}</span>
+                </Badge>}
+                {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone={verified ? 'success' : 'neutral'}
+                  title={verified ? t('toolbar.verified') : t('toolbar.unverified')}>
+                  <span className="hidden min-[1440px]:max-[1720px]:inline">{verified ? tr('已校验') : tr('未校验')}</span>
+                  <span className="min-[1440px]:max-[1720px]:hidden">{verified ? t('toolbar.verified') : t('toolbar.unverified')}</span>
                 </Badge>}
               </div>
             </div>

@@ -1135,8 +1135,10 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
   return (
     <div className="flex flex-col flex-auto shrink-0 min-w-0 bg-oz-code-bg">
       {/* Oscilloscope Control Header */}
-      <div className="@container min-h-8 px-1.5 py-1 bg-oz-panel border-b border-oz-border flex flex-wrap items-center justify-between gap-1 shrink-0">
-        <div className="flex grow basis-40 items-center gap-3 text-[11px] font-mono tabular-nums min-w-0 overflow-x-auto empty:hidden">
+      <div className="@container min-h-8 px-1.5 py-0.5 bg-oz-panel border-b border-oz-border flex flex-wrap items-center justify-between gap-x-1 shrink-0">
+        {/* Keep the readouts above WebKitGTK's overlay scrollbar, including
+            when larger sample values cause horizontal overflow mid-capture. */}
+        <div data-scope-legend className="flex grow basis-40 h-7 pt-0.5 items-start gap-3 text-[11px] leading-4 font-mono tabular-nums min-w-0 overflow-x-auto empty:hidden">
           {plottedVars.map((w) => {
             const val = readoutValues[w.id] ?? w.value;
             return (

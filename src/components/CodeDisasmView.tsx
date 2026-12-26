@@ -28,6 +28,8 @@ interface CodeDisasmViewProps {
   elf: ParsedElfImage;
   sourceFiles: SourceFile[];
   viewMode: CodeViewMode;
+  autoSplitSource?: boolean;
+  onChooseSourceLayout?: (split: boolean) => void;
   selectedSourcePath: string | null;
   openSourcePaths: string[];
   pc: number;
@@ -187,7 +189,9 @@ const HighlightedLine = React.memo(function HighlightedLine({ text, lang }: {
 export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
   elf,
   sourceFiles,
-  viewMode,
+  viewMode: requestedMode,
+  autoSplitSource = false,
+  onChooseSourceLayout,
   selectedSourcePath,
   openSourcePaths,
   pc, cycle, followPc, onFollowPc, frame,
@@ -289,6 +293,36 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
     cancelHoverInspect();
     hoverTimerRef.current = window.setTimeout(() => setHoverCard(null), 200);
   }, [cancelHoverInspect]);
+  const sourceByAddress = useMemo(() => {
+    const index = new Map<number, { path: string; line: number; text: string }>();
+    for (const file of sourceFiles) {
+      for (const line of file.lines) {
+        if (!line.addresses.length) continue;
+        const location = { path: file.path || file.name, line: line.line, text: line.text };
+        for (const address of line.addresses) index.set(address >>> 0, location);
+      }
+    }
+    return index;
+  }, [sourceFiles]);
+
+  const addr = (focusAddress ?? pc) >>> 0;
+  const mappedHere = sourceByAddress.get(addr);
+  // Only adapt an opened, mapped source. Keep the requested mode for DWARF
+  // loading and navigation so a resize never changes stepping or saved state.
+  const panel = useRef<HTMLElement>(null);
+  const [wide, setWide] = useState(false);
+  const responsiveSource = autoSplitSource && requestedMode === 'source' && elf.instructions.length > 0;
+  React.useLayoutEffect(() => {
+    const host = panel.current;
+    if (!host || !responsiveSource) return;
+    const measure = () => setWide(host.clientWidth >= 1400);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [responsiveSource]);
+  const viewMode = responsiveSource && wide && mappedHere ? 'split' : requestedMode;
+
   const inspectionEpoch = useRef(0);
   React.useLayoutEffect(() => {
     if (hoverCard) setHoverCard(null);
@@ -344,27 +378,13 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
     return m;
   }, [breakpoints, remotePoints]);
 
-  const sourceByAddress = useMemo(() => {
-    const index = new Map<number, { path: string; line: number; text: string }>();
-    for (const file of sourceFiles) {
-      for (const line of file.lines) {
-        if (!line.addresses.length) continue;
-        const location = { path: file.path || file.name, line: line.line, text: line.text };
-        for (const address of line.addresses) index.set(address >>> 0, location);
-      }
-    }
-    return index;
-  }, [sourceFiles]);
-
-  const addr = (focusAddress ?? pc) >>> 0;
-  const mappedHere = sourceByAddress.get(addr);
   const selectedFile = selectedSourcePath ? fileByPath.get(selectedSourcePath) : undefined;
   const activeSourceFile = mappedHere ? fileByPath.get(mappedHere.path)
     : selectedFile && !selectedFile.fromDwarf && !elf.dwarfAddressLines?.length ? selectedFile : undefined;
 
   type Destination = { address: number; mode: CodeViewMode; path?: string | null };
   const [trail, setTrail] = useState<{ back: Destination[]; forward: Destination[] }>({ back: [], forward: [] });
-  const here = (): Destination => ({ address: focusAddress ?? pc, mode: viewMode, path: selectedSourcePath });
+  const here = (): Destination => ({ address: focusAddress ?? pc, mode: requestedMode, path: selectedSourcePath });
   function visit(dest: Destination) {
     const file = dest.path ?? sourceByAddress.get(dest.address)?.path;
     setAddress(dest.address);
@@ -409,7 +429,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
       if (!name) return;
       e.stopPropagation();
       const functions = elf.symbols.filter(s => s.type === 'FUNC' && s.name === name && s.sectionIndex);
-      if (functions.length === 1) navigate({ address: (functions[0]!.value & ~1) >>> 0, mode: viewMode });
+      if (functions.length === 1) navigate({ address: (functions[0]!.value & ~1) >>> 0, mode: requestedMode });
     },
     onDoubleClick: async (e: React.MouseEvent) => {
       const name = (e.target as HTMLElement).dataset.identifier;
@@ -425,6 +445,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
     },
   };
   function changeMode(mode: CodeViewMode) {
+    if (mode === 'source' || mode === 'split') onChooseSourceLayout?.(mode === 'split');
     const address = (focusAddress ?? pc) >>> 0;
     const location = sourceByAddress.get(address);
     if ((mode === 'source' || mode === 'split') && location) {
@@ -548,14 +569,14 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
 
   function returnToPc() {
     onFollowPc(true);
-    visit({ address: pc, mode: viewMode });
+    visit({ address: pc, mode: requestedMode });
   }
   const handleJumpSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = jumpInput.trim().replace(/^0x/i, '');
     const parsed = parseInt(cleaned, 16);
     if (!Number.isNaN(parsed)) {
-      navigate({ address: parsed >>> 0, mode: viewMode });
+      navigate({ address: parsed >>> 0, mode: requestedMode });
       setJumpInput('');
     }
   };
@@ -594,7 +615,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
   const visibleCount = Math.ceil(viewportH / rowHeight) + OVERSCAN_ROWS * 2;
   const endIdx = Math.min(totalCount, startIdx + visibleCount);
 
-  const { missing: missingSource, reason, original, retry, locate } = useDwarfSource(elf, viewMode, addr, sourceFiles, sourceByAddress,
+  const { missing: missingSource, reason, original, retry, locate } = useDwarfSource(elf, requestedMode, addr, sourceFiles, sourceByAddress,
     flatDisasmRows, startIdx, endIdx);
 
   const spacer = <CodeSpacer origin={position.origin} height={startIdx * rowHeight}
@@ -622,7 +643,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
   }, [startIdx, viewMode, cancelHoverInspect]);
 
   return (
-    <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-oz-canvas">
+    <section ref={panel} className="flex-1 flex flex-col min-w-0 min-h-0 bg-oz-canvas">
       {/* Code Pane Header Bar */}
       <div data-code-toolbar
         className={`${
@@ -651,6 +672,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
                 key={m.id}
                 type="button"
                 title={m.label}
+                aria-pressed={viewMode === m.id}
                 onClick={() => changeMode(m.id)}
                 className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
                   viewMode === m.id
@@ -664,7 +686,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
           </div>
 
           <TextButton type="button" className="shrink-0 text-xs text-oz-accent-text cursor-pointer"
-            title={tr("选择一个或多个本地源码文件")} onClick={() => pick(viewMode === 'disassembly' ? 'source' : viewMode)}>
+            title={tr("选择一个或多个本地源码文件")} onClick={() => pick(requestedMode === 'disassembly' ? 'source' : requestedMode)}>
             {tr("+ 源码")}
           </TextButton>
         </div>
@@ -692,8 +714,8 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
                   >
                     <TextButton
                       type="button"
-                      onClick={() => preview ? onSelectSourceFile(key, viewMode) : navigate({ address: sourceRow(sf, pc) >= 0 ? pc :
-                        sf.lines.find(l => l.addresses.length)?.addresses[0] ?? addr, path: key, mode: viewMode })}
+                      onClick={() => preview ? onSelectSourceFile(key, requestedMode) : navigate({ address: sourceRow(sf, pc) >= 0 ? pc :
+                        sf.lines.find(l => l.addresses.length)?.addresses[0] ?? addr, path: key, mode: requestedMode })}
                       title={preview ? key + ' · 点击固定预览' : key}
                       className="inline-flex items-center gap-1 cursor-pointer"
                     >
@@ -870,7 +892,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
 
       {/* Virtualized Code / Disassembly Viewport */}
       {viewMode === 'split' && activeSourceFile ? (
-        <div className="flex-1 flex min-h-0 overflow-hidden bg-oz-canvas">
+        <div data-code-split className="flex-1 flex min-h-0 overflow-hidden bg-oz-canvas">
           {/* Left Pane: Synchronized Source Code */}
           <div className="w-[48%] min-w-[240px] border-r border-oz-border flex flex-col min-h-0">
             <div className="h-6 px-2.5 bg-oz-surface border-b border-oz-divider flex items-center justify-between text-[10px] font-mono text-oz-muted shrink-0">
@@ -1028,7 +1050,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
                         onClick={() => {
                           onJumpToAddress(addrU);
                           const location = sourceByAddress.get(addrU);
-                          if (location) onSelectSourceFile(location.path, 'split');
+                          if (location) onSelectSourceFile(location.path, requestedMode);
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();

@@ -203,6 +203,7 @@ export const CodeDisasmPanel: React.FC<IDockviewPanelProps> = () => {
   const localSourceFiles = useFirmwareStore((s) => s.localSourceFiles);
   const pathRules = useFirmwareStore((s) => s.pathRules);
   const codeViewMode = useFirmwareStore((s) => s.codeViewMode);
+  const autoSplitSource = useFirmwareStore((s) => s.autoSplitSource);
   const selectedSourcePath = useFirmwareStore((s) => s.selectedSourcePath);
   const openSourcePaths = useFirmwareStore((s) => s.openSourcePaths);
   const riscvSubset = useFirmwareStore((s) => s.riscvSubset);
@@ -236,6 +237,8 @@ export const CodeDisasmPanel: React.FC<IDockviewPanelProps> = () => {
         elf={elf}
         sourceFiles={activeSourceFiles}
         viewMode={codeViewMode}
+        autoSplitSource={autoSplitSource}
+        onChooseSourceLayout={split => useFirmwareStore.setState({ autoSplitSource: split })}
         selectedSourcePath={selectedSourcePath}
         openSourcePaths={openSourcePaths}
         pc={displayedPc}

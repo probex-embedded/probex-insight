@@ -71,6 +71,28 @@ function checkText(el, text) {
     throw Error('Missing or clipped "' + text + '" at ' + innerWidth + 'px: ' + el?.outerHTML);
 }
 
+function checkLanguageSwitch() {
+  const bar = document.querySelector('header').nextElementSibling;
+  const language = [...bar.querySelectorAll('button')].find(el => /^(中|EN)$/.test(el.textContent.trim()));
+  const model = bar.querySelector('[data-target-model]');
+  const download = bar.querySelector('button[title*="Ctrl+F5"]');
+  const measure = () => [bar, field('probe-selector'), model, target(), download,
+    document.querySelector('main')].map(el => {
+      const {x, y, width, height} = el.getBoundingClientRect();
+      return [x, y, width, height].join(',');
+    }).join(' / ');
+  const before = measure();
+  const locale = useI18nStore.getState().locale;
+  for (let i = 0; i < 2; i++) {
+    flushSync(() => language.click());
+    if ((useI18nStore.getState().locale === locale) !== (i === 1)) throw Error('Language did not switch');
+    if (measure() !== before) throw Error('Language switch moved toolbar at ' + innerWidth + ': ' + before + ' to ' + measure());
+    checkText(model.querySelector('.truncate'), 'HPM5100EVK · HPM5151xPEx');
+    if ((target().getBoundingClientRect().y === download.getBoundingClientRect().y) !== (innerWidth >= 1440))
+      throw Error('Unexpected download row at ' + innerWidth);
+  }
+}
+
 async function check(locale, density) {
   useI18nStore.getState().setLocale(locale);
   useUiStore.setState({density});
@@ -90,6 +112,7 @@ async function check(locale, density) {
     if (bar.scrollWidth > bar.clientWidth) throw Error('Toolbar overflow: ' + label);
   };
   checkProbe(usb, usb.serialNumber, false);
+  checkLanguageSwitch();
   checkText(field('toolbar-pc'), '—');
   useSessionStore.setState({selectedProbeSerial: ethernet.serialNumber});
   await stable('select LAN probe');
@@ -128,6 +151,7 @@ async function check(locale, density) {
   session('connected', attached);
   await stable('attached');
   if (target().dataset.testid !== 'release-target') throw Error('Expected Release');
+  checkLanguageSwitch();
   checkProbe(selected, identity, true);
   useSessionStore.setState({discoveredProbes: probes.filter(device => device !== selected)});
   await stable('scan missed connected device');

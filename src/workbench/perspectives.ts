@@ -45,17 +45,28 @@ interface DockGroup {
   height?: number;
 }
 
+function clamp(value: number, min: number, max: number) {
+  return Math.max(min, Math.min(value, max));
+}
+
 // Use the dock's remaining space after localized toolbars, not the screen size.
 // The first tab is the group's anchor. Keep it stable across breakpoints.
 export function defaultGroups(id: PerspectiveId, width: number, height: number): DockGroup[] {
   const wide = width >= 1440; // 204 explorer + 344 registers + at least 892 for code
-  const explorerWidth = Math.max(160, Math.min(204, width - 890));
+  const explorerWidth = Math.min(Math.max(160, width - 890), clamp(Math.round(width / 8), 204, 320));
+  // Preserve the compact layout on laptops. Give tall docks room for more
+  // watch rows, stack frames and trace lanes without growing the sidebars.
+  const bottomHeight = (compactRatio: number, compactCap: number, tallRatio: number) => {
+    const cap = clamp(Math.round(height * tallRatio), compactCap, 520);
+    return Math.min(Math.round(height * compactRatio), cap);
+  };
   if (id === 'debug') {
     const tools: DockGroup['tabs'] = ['watch-locals', 'memory-hex', 'rtt-terminal', 'profiling', 'rtos-tasks'];
     const groups: DockGroup[] = [
       { tabs: ['code-disasm'] },
       { tabs: ['explorer'], beside: 'code-disasm', direction: 'left', width: explorerWidth },
-      { tabs: tools, beside: 'code-disasm', direction: 'below', height: Math.max(205, Math.min(260, Math.round(height * 0.36))) },
+      { tabs: tools, beside: 'code-disasm', direction: 'below',
+        height: Math.max(205, bottomHeight(0.36, 260, 0.27)) },
     ];
     if (wide) groups.push({ tabs: ['inspector'], beside: 'code-disasm', direction: 'right', width: 344 });
     else tools.splice(1, 0, 'inspector');
@@ -69,10 +80,12 @@ export function defaultGroups(id: PerspectiveId, width: number, height: number):
     const tools: DockGroup['tabs'] = ['trace-timeline'];
     const groups: DockGroup[] = [
       { tabs: ['live-scope'] },
-      { tabs: tools, beside: 'live-scope', direction: 'below', height: Math.min(available, Math.round(height * 0.28), 270) },
+      { tabs: tools, beside: 'live-scope', direction: 'below',
+        height: Math.min(available, bottomHeight(0.28, 270, 0.24)) },
     ];
     // The English RTT toolbar alone needs about 730px plus padding.
-    if (width >= 1720) groups.push({ tabs: ['rtt-terminal', 'inspector'], beside: 'trace-timeline', direction: 'right', width: 780 });
+    if (width >= 1720) groups.push({ tabs: ['rtt-terminal', 'inspector'], beside: 'trace-timeline', direction: 'right',
+      width: clamp(Math.round(width / 3), 780, 1200) });
     else tools.push('rtt-terminal', 'inspector');
     return groups;
   }
@@ -81,7 +94,8 @@ export function defaultGroups(id: PerspectiveId, width: number, height: number):
     const tools: DockGroup['tabs'] = ['code-disasm', 'memory-hex'];
     const groups: DockGroup[] = [
       { tabs: ['fault-inspector'] },
-      { tabs: tools, beside: 'fault-inspector', direction: 'below', height: Math.min(265, Math.round(height * 0.41)) },
+      { tabs: tools, beside: 'fault-inspector', direction: 'below',
+        height: bottomHeight(0.41, 265, 0.27) },
     ];
     if (width < 1200) tools.push('inspector', 'explorer');
     else {

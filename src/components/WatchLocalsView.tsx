@@ -193,7 +193,7 @@ export const WatchLocalsView: React.FC<Props> = ({
   );
   return (
     <section className="w-full h-full flex-1 bg-oz-panel flex flex-col min-h-0 @container/dock">
-      <div className="flex-1 grid grid-cols-[minmax(340px,1fr)_minmax(300px,1fr)] @max-[640px]/dock:grid-cols-1 @max-[640px]/dock:grid-rows-[minmax(240px,1fr)_minmax(160px,1fr)] min-h-0 overflow-auto">
+      <div className="flex-1 grid grid-cols-[minmax(340px,1fr)_minmax(300px,1fr)] @min-[2000px]/dock:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] @max-[640px]/dock:grid-cols-1 @max-[640px]/dock:grid-rows-[minmax(240px,1fr)_minmax(160px,1fr)] min-h-0 overflow-auto">
         {/* Left: Variable Watch / Frame Locals Table */}
         <div className="@container/vars min-w-0 border-r border-oz-border flex flex-col min-h-0">
           <div className="p-1.5 border-b border-oz-border space-y-1 bg-oz-surface-alt shrink-0">

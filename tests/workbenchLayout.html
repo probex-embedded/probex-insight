@@ -14,7 +14,10 @@ import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { useI18nStore } from '../src/i18n';
-import { useDebugStore, useSessionStore } from '../src/stores';
+import { useDebugStore, useFirmwareStore, useSessionStore } from '../src/stores';
+import { loadElfImage, saveWorkspace } from '../src/controllers/workspaceIoController';
+import { emptyElf } from '../src/engine/workbenchSnapshot';
+import { readProfile } from '../src/engine/workspaceCache';
 import { WorkbenchDock } from '../src/workbench/WorkbenchDock';
 import { dockController as dock } from '../src/workbench/dockController';
 
@@ -60,11 +63,18 @@ try {
   await document.fonts.ready;
   // Available dock height excludes the localized toolbar and status bar.
   const sizes = [[1480,743],[1080,503],[1920,937],[1366,591],[1280,623]];
+  const large = [[2560,1297],[3072,1777],[3840,2017]];
   for (const locale of ['en-US','zh-CN']) {
     useI18nStore.getState().setLocale(locale);
     await open('scope-trace');
     await pause(320);
     const scope = panel('live-scope');
+    for (const [w,h] of large) {
+      await resize(w,h);
+      const rtt = group('rtt-terminal').api;
+      assert(rtt.width > 780 && rtt.width <= 1200 && rtt.height > 270, 'RTT did not use large dock '+w);
+      assert(group('live-scope').api.height >= h*0.7, 'scope squeezed by timeline '+w);
+    }
     for (const [w,h] of sizes) {
       const label = locale+' '+w;
       await resize(w,h);
@@ -96,6 +106,18 @@ try {
       'last checkbox in overlay scrollbar hit area '+locale);
     await resize(1480,743);
     await open('debug');
+    await activate('watch-locals');
+    await pause(200);
+    for (const [w,h] of large) {
+      await resize(w,h);
+      assert(group('explorer').api.width === 320, 'file tree width '+w);
+      assert(group('inspector').api.width === 344, 'register width '+w);
+      const tools = group('watch-locals').api;
+      assert(tools.height >= h*0.25 && tools.height <= 520, 'watch height '+w);
+      const plot = find('watch-locals','canvas');
+      assert(plot && plot.getBoundingClientRect().width > tools.width/2,
+        'watch plot too narrow '+w+' '+plot?.clientWidth+'/'+tools.width);
+    }
     for (const [w,h] of sizes) {
       await resize(w,h);
       assert(group('code-disasm').api.width >= 890, 'code compressed '+w);
@@ -109,6 +131,11 @@ try {
     assert(inspectorTab('Registers').textContent.includes('(42)'), 'lost register count on SVD tab');
     flushSync(() => inspectorTab('Registers').click());
     await open('post-mortem');
+    for (const [w,h] of large) {
+      await resize(w,h);
+      assert(group('explorer').api.width === 320 && group('inspector').api.width === 344, 'diagnostic sidebars '+w);
+      assert(group('code-disasm').api.height >= h*0.25, 'diagnostic tool height '+w);
+    }
     await activate('memory-hex');
     for (const [w,h] of sizes) {
       await resize(w,h);
@@ -185,6 +212,9 @@ try {
   assert(!JSON.parse(localStorage.getItem(key)).responsive, 'edited splitter marked automatic');
   await resize(1920,937);
   assert(dock.api.groups.length===2 && group('rtt-terminal').api.height>350, 'splitter overwritten');
+  await resize(3840,2017);
+  assert(dock.api.groups.length===2 && group('rtt-terminal').api.height>600, '4K resize reset the custom split');
+  await resize(1920,937);
   panel('inspector').api.moveTo({group:group('live-scope'), position:'center'});
   panel('trace-timeline').api.close();
   await open('hardware');
@@ -213,6 +243,25 @@ try {
   await resize(1080,503);
   assert(dock.api.groups.length===3 && group('inspector')===group('live-scope'), 'overwrote a tab move');
   root.unmount();
+
+  // Source-only and responsive source use the same debugger mode. Persist
+  // the choice independently and respect profiles saved before this option.
+  const elf = { ...emptyElf, workspaceKey: 'layout', fileName: 'layout.elf', fileSize: 128,
+    sourceFiles: [{ name: 'main.c', path: 'main.c', language: 'c', lines: [] }] };
+  loadElfImage(elf);
+  assert(useFirmwareStore.getState().autoSplitSource, 'new workspace did not enable automatic splitting');
+  for (const autoSplitSource of [false, true]) {
+    useFirmwareStore.setState({ codeViewMode: 'source', autoSplitSource, selectedSourcePath: 'main.c' });
+    await saveWorkspace();
+    const saved = readProfile(elf.workspaceKey, elf);
+    useFirmwareStore.setState({ autoSplitSource: !autoSplitSource });
+    loadElfImage(elf, { saved });
+    assert(useFirmwareStore.getState().codeViewMode === 'source' &&
+      useFirmwareStore.getState().autoSplitSource === autoSplitSource, 'lost source layout on reload');
+    delete saved.autoSplitSource;
+    loadElfImage(elf, { saved });
+    assert(!useFirmwareStore.getState().autoSplitSource, 'overrode legacy source layout');
+  }
   output.textContent = 'PASS';
 } catch (error) {
   console.error(error);

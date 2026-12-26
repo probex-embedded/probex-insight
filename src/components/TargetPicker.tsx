@@ -707,7 +707,7 @@ export function TargetSelect({
             ? `${current.vendor} › ${current.category === 'chip' ? current.family : tr('开发板')} › ${current.name}`
             : tr('选择目标设备')
         }
-        className="max-w-[210px]"
+        className="w-[240px] min-[1720px]:w-[268px] disabled:opacity-100 disabled:text-oz-secondary"
         onClick={() => setOpen(true)}
       >
         <Cpu className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />

@@ -397,9 +397,8 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
     activeTransportRecord?.available && freqChoices.includes(selectedFreqHz);
   const unchanged = active?.kind === selectedKind && active.clockHz === selectedFreqHz;
 
-  return (
-    <div data-hardware-panel className="h-full w-full min-h-0 overflow-auto [scrollbar-gutter:stable] bg-oz-canvas p-4">
-      <div className="max-w-[1000px] mx-auto space-y-3">
+  const targetSettings = (
+      <div className="min-w-0 space-y-3">
         <section className="bg-oz-panel border border-oz-border rounded px-4 py-3 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center gap-2 text-sm font-semibold text-oz-text">
@@ -630,8 +629,14 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
             </div>
           )}
         </div>}
+      </div>
+  );
 
-        <div className="rounded border border-oz-border bg-oz-panel divide-y divide-oz-divider">
+  return (
+    <div data-hardware-panel className="@container h-full w-full min-h-0 overflow-auto [scrollbar-gutter:stable] bg-oz-canvas p-4">
+      <div className="mx-auto grid max-w-[1000px] grid-cols-1 items-start gap-3 @[1640px]:max-w-[2012px] @[1640px]:grid-cols-2">
+        {targetSettings}
+        <div className="min-w-0 rounded border border-oz-border bg-oz-panel divide-y divide-oz-divider">
           <HardwareTools title={tr("高级设置 · 重连与调试器诊断")}>
             {() => (
               <>

@@ -74,6 +74,8 @@ export const workspaceEnglish = {
   循环引用: 'Circular reference',
   '按地址读取 32 位值': 'Read a 32-bit value at',
   不可用: 'Unavailable',
+  已校验: 'Verified',
+  未校验: 'Unverified',
   读取失败: 'Read failed',
   定位指针目标: 'Go to pointer target',
   读取中: 'Reading',

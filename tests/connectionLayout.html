@@ -114,6 +114,15 @@ async function checkLocale(locale) {
   }));
   $('summary').click();
   await wait();
+  const hardware = $('[data-hardware-panel]');
+  for (const width of [2560, 3840, 1536, 920]) {
+    hardware.style.width = width + 'px';
+    const [target,tools] = [...hardware.firstElementChild.children].map(el => el.getBoundingClientRect());
+    const columns = target.top === tools.top && target.right <= tools.left;
+    if (columns !== (width >= 2560) || hardware.scrollWidth > hardware.clientWidth)
+      throw Error('Hardware columns at ' + width);
+  }
+  hardware.style.width = '';
   const link = button(/SWD/);
   const checkLink = await click(link, link.nextElementSibling);
   if (!link.disabled) throw Error('SWD check did not start');

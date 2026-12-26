@@ -47,6 +47,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
 
   const elf = useFirmwareStore((s) => s.elf);
   const codeViewMode = useFirmwareStore((s) => s.codeViewMode);
+  const autoSplitSource = useFirmwareStore((s) => s.autoSplitSource);
   const customSvd = useFirmwareStore((s) => s.customSvd);
   const loadedFlm = useFirmwareStore((s) => s.loadedFlm);
   const pathRules = useFirmwareStore((s) => s.pathRules);
@@ -251,7 +252,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
     window.addEventListener('pagehide', flush);
     return () => { unsubscribe(); window.clearTimeout(timer); window.removeEventListener('pagehide', flush); };
   }, [
-    elf.workspaceKey, loading, offlineCrashDump, sources, tabs, selected, codeViewMode, memory, serial, attach,
+    elf.workspaceKey, loading, offlineCrashDump, sources, tabs, selected, codeViewMode, autoSplitSource, memory, serial, attach,
     breakpoints,
     watchpoints,
     rttCtrlAddr,
