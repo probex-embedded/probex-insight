@@ -861,7 +861,7 @@ test('RISC-V stop includes in-flight frames, checks the 64-bit receipt and prese
   }
 });
 
-function swoProbe(fault = '', kind = Link.ArmSwd) {
+function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud) {
   const commands: number[] = [];
   const controller = new AbortController();
   class Session extends ProbeXSessionClient {
@@ -883,15 +883,16 @@ function swoProbe(fault = '', kind = Link.ArmSwd) {
       const [op] = req.payload;
       commands.push(op!);
       const arg = new DataView(req.payload.buffer, req.payload.byteOffset).getUint32(1, true);
-      assert.equal(arg, op === 0 ? 0 : op === 1 ? 2000000 : 42);
+      assert.equal(arg, op === 0 ? 0 : op === 1 ? baud : 42);
       const status = fault === 'legacy' ? ProbeXStatus.UNSUPPORTED_OPCODE :
-        fault === 'busy' ? ProbeXStatus.BUSY : ProbeXStatus.OK;
+        fault === 'busy' ? ProbeXStatus.BUSY :
+        fault === 'discrete' && op === 1 ? ProbeXStatus.INVALID_ARGUMENT : ProbeXStatus.OK;
       if (op === 4) frozen = true;
       const read = op === 2;
       const payload = new Uint8Array(read ? 25 : 24);
       payload.set([1, op!, read && fault === 'gap' ? 1 : 0, op === 0 || op === 5 ? 0 : frozen ? 2 : 1]);
       const view = new DataView(payload.buffer);
-      [read && fault === 'stale' ? 43 : 42, 2000000, frozen ? 1 : 0, op === 4 ? 1 : 0, 8192]
+      [read && fault === 'stale' ? 43 : 42, op === 0 ? max : baud, frozen ? 1 : 0, op === 4 ? 1 : 0, 8192]
         .forEach((v, i) => view.setUint32(4 + i * 4, v, true));
       if (read) {
         payload[24] = frozen ? 65 : 1;
@@ -903,7 +904,7 @@ function swoProbe(fault = '', kind = Link.ArmSwd) {
     targetChipId: () => 'stm32f103zet6', onPeriodicBatch() {}, onSessionUpdate() {}, onWireLog() {}, onDisconnected() {}, onMetricsDelta() {},
   });
   client.attach();
-  return { client, commands, start: () => client.recordSwo(2000000, 1000, controller.signal) };
+  return { client, commands, start: () => client.recordSwo(baud, 1000, controller.signal) };
 }
 
 test('SWO stop keeps the last ITM byte and releases the probe', async () => {
@@ -957,4 +958,38 @@ test('continuous SWO streams past one MiB and retains a chronological raw tail',
   assert.equal(trace.total, received);
   assert.equal(trace.data.length, 1048576);
   assert.ok(trace.data.every((v, i) => v === (received - trace.data.length + i) % 251));
+});
+
+test('SWO reads the idle limit and checks it again before each START', async () => {
+  for (const baud of [10_000, 8_000_000, 10_000_000, 20_000_000, 50_000_000]) {
+    const { client, commands, start } = swoProbe('', Link.ArmSwd, baud);
+    assert.equal(await client.swoBaudLimit(), baud);
+    assert.equal(client.getSession()?.streaming, false);
+    assert.deepEqual(commands, [0]);
+    assert.equal((await start()).baud, baud);
+    assert.deepEqual(commands, [0, 0, 1, 2, 4, 2, 5]);
+  }
+});
+
+test('SWO rejects malformed rates and limits before START', async () => {
+  for (const baud of [9999, NaN, 12345.5, 0x1_0000_0000]) {
+    const { commands, start } = swoProbe('', Link.ArmSwd, baud);
+    await assert.rejects(start(), /Invalid SWO baud/);
+    assert.deepEqual(commands, []);
+  }
+  for (const max of [0, 9999, 8_000_000, 10_000_000, 20_000_000]) {
+    const { commands, start } = swoProbe('', Link.ArmSwd, Math.max(max + 1, 10_000), max);
+    await assert.rejects(start(), /limit|maximum/);
+    assert.deepEqual(commands, [0]);
+  }
+  const jtag = swoProbe('', Link.ArmJtag);
+  await assert.rejects(jtag.client.swoBaudLimit(), /idle SWD/);
+  assert.deepEqual(jtag.commands, []);
+});
+
+test('SWO does not retry a rejected intermediate rate on a discrete 50 Mbaud probe', async () => {
+  const { client, commands, start } = swoProbe('discrete', Link.ArmSwd, 20_000_000, 50_000_000);
+  await assert.rejects(start(), /INVALID_ARGUMENT/);
+  assert.deepEqual(commands, [0, 1]);
+  assert.equal(client.getSession()?.streaming, false);
 });

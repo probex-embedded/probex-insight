@@ -42,6 +42,7 @@ interface Props {
   swoPackets?: SwoItmPacket[];
   onClearSwo?: () => void;
   recordSwo?: RecordSwo;
+  readSwoLimit?: () => Promise<number>;
   onSwoBytes?: (bytes: Uint8Array) => void;
 }
 
@@ -61,6 +62,7 @@ export const RttTerminalView: React.FC<Props> = ({
   swoPackets = [],
   onClearSwo,
   recordSwo,
+  readSwoLimit,
   onSwoBytes,
 }) => {
   const tr = useWorkspaceText();
@@ -549,8 +551,8 @@ export const RttTerminalView: React.FC<Props> = ({
           </TextButton>
         </div>
       </div>
-      {rttChannel === 'SWO' && recordSwo && (
-        <SwoRecorder record={recordSwo} disabled={!isHardwareAttached || serialConnected} />
+      {rttChannel === 'SWO' && recordSwo && readSwoLimit && (
+        <SwoRecorder readLimit={readSwoLimit} record={recordSwo} disabled={!isHardwareAttached || serialConnected} />
       )}
       {rttChannel === 'SERIAL' && supportsTermios && (
         <fieldset disabled={serialConnected} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1 text-[11px] font-mono border-b border-oz-border">

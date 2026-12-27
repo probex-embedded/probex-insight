@@ -1,0 +1,50 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>SWO baud negotiation</title>
+<output>Pending</output>
+<div id="root"></div>
+<script type="module">
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { SwoRecorder } from '../src/components/SwoRecorder';
+
+const output = document.querySelector('output');
+const root = createRoot(document.querySelector('#root'));
+const input = () => document.querySelector('input[list]');
+const capture = () => [...document.querySelectorAll('button')].at(-1);
+const tick = () => new Promise(resolve => setTimeout(resolve, 30));
+const assert = (ok, message) => { if (!ok) throw Error(message); };
+const render = readLimit => root.render(createElement(SwoRecorder, {
+  disabled: false, readLimit, record: async () => { throw Error('Unexpected capture'); },
+}));
+try {
+  let resolveOld;
+  render(() => new Promise(resolve => { resolveOld = resolve; }));
+  await tick();
+  assert(capture().disabled, 'Capture enabled before CAPS');
+  for (const max of [8000000, 10000000, 20000000, 50000000]) {
+    render(async () => max);
+    await tick();
+    assert(Number(input().max) === max, 'Wrong input ceiling ' + max);
+    const rates = [...input().list.options].map(option => Number(option.value));
+    assert(rates.includes(max) && rates.every(rate => rate <= max), 'Wrong presets ' + max);
+  }
+  resolveOld(8000000);
+  await tick();
+  assert(input().max === '50000000', 'Stale CAPS overwrote current limit');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input(), '50000000');
+  input().dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  assert(!capture().disabled, 'Advertised rate blocked');
+  render(async () => 8000000);
+  await tick();
+  assert(capture().disabled && input().value === '50000000', 'Silently changed or accepted rate');
+  render(async () => { throw Error('Unsupported'); });
+  await tick();
+  assert(capture().disabled && !input().max, 'Failed CAPS reused old limit');
+  output.textContent = 'PASS';
+} catch (e) {
+  output.textContent = String(e);
+}
+</script>

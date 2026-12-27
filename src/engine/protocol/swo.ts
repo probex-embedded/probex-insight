@@ -21,13 +21,29 @@ async function command(exchange: Exchange, op: Op, arg = 0) {
   return { id, baud, state, offset, remaining, capacity, flags, data };
 }
 
+export const MIN_SWO_BAUD = 10_000;
+
+// V1 CAPS reports a ceiling. Only START confirms an individual clock divisor.
+export async function readSwoBaudLimit(exchange: Exchange): Promise<number> {
+  const caps = await command(exchange, Op.Caps);
+  if (caps.state) throw Error('SWO busy');
+  if (caps.baud < MIN_SWO_BAUD) throw Error('Invalid SWO baud limit');
+  return caps.baud;
+}
+
+export function swoBaudPresets(max: number): number[] {
+  const rates = [115_200, 500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000];
+  return [...rates.filter(rate => rate < max), max];
+}
+
 // Stream every verified chunk. The in-memory download retains only the newest MiB.
 export type SwoSink = (data: Uint8Array, total: number) => void | Promise<void>;
 export async function captureSwo(exchange: Exchange, baud: number, ms: number, stop: () => boolean, receive?: SwoSink): Promise<SwoRecording> {
-  if (!Number.isInteger(baud) || baud < 10000 || baud > 8000000 || !Number.isSafeInteger(ms) || ms < 0)
-    throw Error('SWO: 10000–8000000 baud, duration >= 0 ms');
-  const caps = await command(exchange, Op.Caps);
-  if (caps.state || baud > caps.baud) throw Error('SWO busy or baud exceeds probe maximum ' + caps.baud);
+  if (!Number.isInteger(baud) || baud < MIN_SWO_BAUD || baud > 0xffff_ffff ||
+      !Number.isSafeInteger(ms) || ms < 0)
+    throw Error('Invalid SWO baud or duration');
+  const max = await readSwoBaudLimit(exchange);
+  if (baud > max) throw Error('SWO baud exceeds probe maximum ' + max);
   if (stop()) throw Error('SWO cancelled');
   const start = await command(exchange, Op.Start, baud);
   const { id } = start;

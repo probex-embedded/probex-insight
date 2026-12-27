@@ -38,7 +38,7 @@ import type { ProbeXDiscoveredSession, StepResult } from './probeTypes';
 import { ProbeXTauriUsbTransport } from './transport/tauriUsb';
 import { RiscvDebug } from './session/riscvDebug';
 import { ProbeDiscoveryError, ProbeXResponseError } from './session/requestQueue';
-import { captureSwo, type SwoRecording, type SwoSink } from './protocol/swo';
+import { captureSwo, readSwoBaudLimit, type SwoRecording, type SwoSink } from './protocol/swo';
 import { PeriodicCapture } from './session/capture';
 import { RttChannel } from './session/rtt';
 import { stepSourceOver, stepSourceOut } from './session/targetControl';
@@ -653,27 +653,43 @@ export class ProbeXSessionClient extends RiscvDebug {
 
   private swoRun?: { stop: boolean; done: Promise<SwoRecording> };
 
-  public async recordSwo(baud: number, ms: number, signal: AbortSignal, receive?: SwoSink) {
+  private idleSwoSession() {
     const active = this.session?.activeTransport;
     if (!this.session || active?.kind !== ProbeXDebugTransportKind.ArmSwd ||
         active.arch !== 'ARM_CORTEX_M' || this.session.streaming || this.swoRun)
       throw Error('SWO requires an idle SWD link on a supported target');
+    return this.session;
+  }
+
+  private async exchangeSwo(payload: Uint8Array) {
+    try {
+      return (await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.SWO, payload)).payload;
+    } catch (e) {
+      if (payload[0] === 0 && e instanceof ProbeXResponseError &&
+          [ProbeXStatus.UNSUPPORTED_OPCODE, ProbeXStatus.UNAVAILABLE].includes(e.frame.aux))
+        throw Error('当前探针或固件不支持 SWO', { cause: e });
+      throw e;
+    }
+  }
+
+  public async swoBaudLimit() {
+    const active = this.idleSwoSession().activeTransport;
+    const limit = await readSwoBaudLimit(payload => this.exchangeSwo(payload));
+    if (this.session?.activeTransport !== active) throw Error('SWO session changed');
+    return limit;
+  }
+
+  public async recordSwo(baud: number, ms: number, signal: AbortSignal, receive?: SwoSink) {
+    const session = this.idleSwoSession();
+    const active = session.activeTransport;
     this.cancelMonitor();
     const run = {
       stop: false,
-      done: captureSwo(async payload => {
-        try {
-          return (await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.SWO, payload)).payload;
-        } catch (e) {
-          if (payload[0] === 0 && e instanceof ProbeXResponseError &&
-              [ProbeXStatus.UNSUPPORTED_OPCODE, ProbeXStatus.UNAVAILABLE].includes(e.frame.aux))
-            throw Error('当前探针或固件不支持 SWO', { cause: e });
-          throw e;
-        }
-      }, baud, ms, (): boolean => signal.aborted || run.stop || this.session?.activeTransport !== active, receive),
+      done: captureSwo(payload => this.exchangeSwo(payload), baud, ms,
+        (): boolean => signal.aborted || run.stop || this.session?.activeTransport !== active, receive),
     };
     this.swoRun = run;
-    this.session = { ...this.session, streaming: true };
+    this.session = { ...session, streaming: true };
     this.callbacks.onSessionUpdate(this.session);
     try {
       return await run.done;
