@@ -8,6 +8,10 @@
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { SwoRecorder } from '../src/components/SwoRecorder';
+import { getPanelDefinition } from '../src/workbench/panelRegistry';
+import { ProbeXDebugTransportKind } from '../src/engine/probexProtocol';
+import { telemetryBus } from '../src/services/telemetryBus';
+import { useDebugStore, useSessionStore } from '../src/stores';
 import { useI18nStore } from '../src/i18n';
 import '../src/index.css';
 
@@ -271,6 +275,73 @@ try {
   assert(sent.length === 2 && sent[1] === target && !approve() && capture().disabled &&
     text().includes('RELEASE unconfirmed / restore incomplete') && !text().includes('Target registers restored'),
     'Failed capture reused confirmation or hid cleanup failure');
+
+  // Exercise the real panel across the gap between confirming and handing off to the client.
+  const link = { activeTransport: { kind: ProbeXDebugTransportKind.ArmSwd, arch: 'ARM_CORTEX_M' } };
+  const targetId = 'stm32f103zet6';
+  const file = [];
+  let approval, drain, starts = 0, picker;
+  window.showSaveFilePicker = () => picker();
+  telemetryBus.probexClient = {
+    targetId, isConnected: () => true, getSession: () => link, getActiveCoreIndex: () => 0,
+    swoCapabilities: readCapabilities,
+    async previewSwoTarget(baud, hz, signal) {
+      approval = signal;
+      return previewTarget(baud, hz);
+    },
+    async recordSwo(baud, ms, signal, receive, snapshot) {
+      starts++;
+      assert(snapshot === target && signal === approval && !signal.aborted, 'Invalid handoff after file selection');
+      await receive(Uint8Array.of(1), 1);
+      await new Promise(resolve => { drain = resolve; });
+      await receive(Uint8Array.of(65), 2);
+      await receive(Uint8Array.of(1, 66), 4);
+      return { baud, total: 4, data: Uint8Array.of(1, 65, 1, 66), targetRestored: true };
+    },
+  };
+  useSessionStore.setState({ selectedChipId: targetId, probexSession: link });
+  root.render(createElement(getPanelDefinition('rtt-terminal').component));
+  await tick();
+  [...panel.querySelectorAll('button')].find(b => b.textContent === 'SWO').click();
+  await tick();
+  mode().click();
+  [...panel.querySelectorAll('label')].find(label => label.textContent.includes('Stream to file')).querySelector('input').click();
+  await tick();
+  const handle = { createWritable: async () => ({
+    async write(chunk) { file.push(...chunk); },
+    async abort() { file.push(approval.aborted ? 'abort' : 'still authorized'); },
+    async close() { file.push('close'); },
+  }) };
+  for (const failure of ['cancel', 'open', 'owner']) {
+    await authorize();
+    picker = async () => {
+      if (failure === 'cancel') throw new DOMException('Cancelled', 'AbortError');
+      if (failure === 'open') return { createWritable: async () => { throw Error('File open failed'); } };
+      telemetryBus.liveWritePending = true;
+      return handle;
+    };
+    capture().click();
+    await tick();
+    telemetryBus.liveWritePending = false;
+    assert(approval.aborted && !starts && !approve() && capture().disabled, 'Retained approval after ' + failure);
+    if (failure === 'open') assert(text().includes('File open failed'), 'Hidden file error');
+  }
+  assert(file.join() === 'abort', 'Rejected handoff must revoke approval before aborting the file');
+  file.length = 0;
+  picker = async () => handle;
+  await authorize();
+  capture().click();
+  await tick();
+  assert(starts === 1 && drain && !approval.aborted, 'Recorder cancelled its own capture');
+  // A normal disconnect removes the UI owner before the receiver finishes draining.
+  telemetryBus.probexClient = null;
+  useSessionStore.setState({ probexSession: null });
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert(approval.aborted, 'Disconnect did not stop the recorder');
+  drain();
+  await tick();
+  assert(file.join() === '1,65,1,66,close', 'Lost file tail or aborted file on normal disconnect');
+  assert(!useDebugStore.getState().swoPackets.length, 'Published stale packets after disconnect');
   output.textContent = 'PASS';
 } catch (e) {
   output.textContent = String(e);

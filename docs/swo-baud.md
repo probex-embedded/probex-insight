@@ -80,11 +80,11 @@ Lite 固件 `5148a2f` 的描述符为 `01 06 01 00 10 27 00 00 00 12 7a 00 00 12
 3. 若预检时跟踪访问关闭，先置位并读回 `DEMCR.TRCENA`，再读取、保存真实的 ITM/TPIU 原值。若已开放访问，则复核预检快照。发现 ITM 被锁定或占用、TPIU 未报告 NRZ 支持等情况时停止配置，尝试撤销已执行的改动，不强行解锁。
 4. [Rust 寄存器规划器](../src-tauri/vendor/probex-backend/crates/probex-core/src/swo_target.rs)仅列出需要修改的字段。依次开启 `DBGMCU_CR.TRACE_IOEN`、设置 `TPIU_ACPR`、选择 `TPIU_SPPR = 2`、清除 `TPIU_FFCR.EnFCont`、开启 `ITM_TER` 端口 0，最后设置 `ITM_TCR`。每次写入前核对原值，写入后按掩码读回。异步路由见 [ST RM0008 第 1109 页](https://www.st.com/resource/en/reference_manual/rm0008-stm32f103xx-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=1109)，字段定义见 [Arm CMSIS Cortex-M3](https://github.com/ARM-software/CMSIS_5/blob/develop/CMSIS/Core/Include/core_cm3.h)。
 
-录制期间约每秒及正常停止前检查一次 `RCC_CFGR` 和复位状态。发现时钟配置变化时终止本次采集并尝试恢复。发现复位时放弃旧快照，报告恢复未确认。此检查不能测量实际 HCLK，也无法保证发现两次检查之间的短暂换频。
+录制期间约每秒及正常停止前复核目标身份、复位状态和 `RCC_CFGR`。若只有时钟配置变化，终止采集并尝试恢复。若目标身份变化、检测到复位或读取复位状态的应答丢失，当前快照永久失效。复位状态位可能在读取时清零，后续读到零也不能授权回写。此检查不能测量实际 HCLK，也无法保证发现两次检查之间的短暂换频。
 
 #### 恢复与释放
 
-正常停止时，先关闭本次开启的 ITM 端口并等待 ITM 空闲，再按相反顺序恢复其他改动。此时接收器仍在工作。随后对本次采集 ID 执行 `STOP`、排空尾包并确认 `RELEASE`。
+正常停止时先恢复 `ITM_TER`，等待 `ITM_TCR.BUSY` 清零，再恢复 `ITM_TCR`。只有确认输出已停止，才按相反顺序恢复 TPIU 和引脚配置。若端口关闭失败、ITM 持续忙或有其他跟踪源接管，停止后续寄存器写入。此时接收器仍在工作。正常流程随后对本次采集 ID 执行 `STOP`、排空尾包并确认 `RELEASE`。此期间协议台不能发送原始帧。
 
 - 写入前即记录待改字段。即使写应答丢失，也会核对该字段。仅在原会话、目标身份和访问条件仍可确认时尝试恢复。已回到原值的字段跳过，值被外部改动的字段不强行覆盖。断连后不向新连接补写旧快照。
 - 恢复时合并最新读数，保留掩码外的改动。原先已开启的 `TRCENA` 保持开启。如果 DWT 等功能仍依赖本次开启的 `TRCENA`，则保留该位并单独提示。前面的恢复步骤失败时也保留该位，报告恢复未确认。

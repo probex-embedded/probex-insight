@@ -664,6 +664,16 @@ export class ProbeXSessionClient extends RiscvDebug {
   private swoRun?: { stop: boolean; done: Promise<SwoRecording> };
   private swoPreview?: { target: SwoTarget; display?: SwoTargetPreview };
 
+  public async sendRawRequest(
+    tunnelId: number,
+    opcode: number,
+    payload: Uint8Array,
+    aux = 0
+  ): Promise<ProbeXFrame> {
+    if (this.swoRun) throw Error('Stop capture before sending raw frames');
+    return this.request(tunnelId, opcode, payload, aux);
+  }
+
   private idleSwoSession() {
     this.assertScriptIdle();
     if (this.session?.reconnectRequired) throw Error('Disconnect and reconnect before continuing');
@@ -680,11 +690,11 @@ export class ProbeXSessionClient extends RiscvDebug {
     try {
       const frame = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.SWO, payload);
       if (this.session?.activeTransport !== active) throw Error('SWO session changed');
-      if (frame.flags & ProbeXFlags.MORE) throw Error('Unexpected SWO continuation');
+      if (frame.flags !== ProbeXFlags.RESP) throw Error('Invalid SWO response flags');
       return frame.payload;
     } catch (e) {
-      if (e instanceof ProbeXResponseError && (e.frame.flags & ProbeXFlags.MORE))
-        throw Error('Unexpected SWO continuation', { cause: e });
+      if (e instanceof ProbeXResponseError && e.frame.flags !== ProbeXFlags.RESP_ERROR)
+        throw Error('Invalid SWO error response flags', { cause: e });
       if (payload[0] === 0 && e instanceof ProbeXResponseError &&
           [ProbeXStatus.UNSUPPORTED_OPCODE, ProbeXStatus.UNAVAILABLE].includes(e.frame.aux))
         throw Error('当前探针或固件不支持 SWO', { cause: e });
@@ -700,7 +710,8 @@ export class ProbeXSessionClient extends RiscvDebug {
     return caps;
   }
 
-  public async previewSwoTarget(baud: number, traceClockHz: number) {
+  public async previewSwoTarget(baud: number, traceClockHz: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     this.swoPreview = undefined;
     const active = this.idleSwoSession().activeTransport;
     const chip = this.targetId;
@@ -714,6 +725,10 @@ export class ProbeXSessionClient extends RiscvDebug {
       write: (address, value) => this.writeSwoWord(address, value),
     });
     this.swoPreview = { target };
+    signal?.addEventListener('abort', () => {
+      // A delayed file dialog can close after another preview has taken over.
+      if (this.swoPreview?.target === target) this.swoPreview = undefined;
+    }, { once: true });
     const caps = await readSwoCapabilities(payload => this.exchangeSwo(active, payload));
     const display = await target.preview(baud, traceClockHz, caps);
     if (this.swoPreview?.target !== target || !current() || this.session?.streaming)
@@ -726,7 +741,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     baud: number, ms: number, signal: AbortSignal, receive?: SwoSink, preview?: SwoTargetPreview,
   ) {
     const approval = this.swoPreview;
-    this.swoPreview = undefined;
+    if (!preview || approval?.display === preview) this.swoPreview = undefined;
     const session = this.idleSwoSession();
     const active = session.activeTransport;
     const target = preview && approval?.display === preview ? approval.target : undefined;

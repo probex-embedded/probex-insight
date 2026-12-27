@@ -12,7 +12,7 @@ import { Input, Select, TextButton } from '../ui';
 export type RecordSwo = (
   baud: number, ms: number, signal: AbortSignal, receive: SwoSink, target?: SwoTargetPreview,
 ) => Promise<SwoRecording>;
-export type PreviewSwoTarget = (baud: number, traceClockHz: number) => Promise<SwoTargetPreview>;
+export type PreviewSwoTarget = (baud: number, traceClockHz: number, signal: AbortSignal) => Promise<SwoTargetPreview>;
 
 interface Props {
   record: RecordSwo;
@@ -102,7 +102,7 @@ function TargetSetup({ baud, caps, previewTarget, start }: {
   baud: number;
   caps?: SwoCapabilities;
   previewTarget?: PreviewSwoTarget;
-  start: (target: SwoTargetPreview) => Promise<void>;
+  start: (target: SwoTargetPreview, controller: AbortController) => Promise<void>;
 }) {
   const tr = useWorkspaceText();
   const [clock, setClock] = useState('');
@@ -110,13 +110,16 @@ function TargetSetup({ baud, caps, previewTarget, start }: {
   const [confirmed, setConfirmed] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  const revision = useRef(0);
+  const approval = useRef<AbortController | null>(null);
   useEffect(() => {
     setPreview(undefined);
     setConfirmed(false);
     setPending(false);
     setError('');
-    return () => { revision.current++; };
+    return () => {
+      approval.current?.abort();
+      approval.current = null;
+    };
   }, [baud, clock, caps, previewTarget]);
 
   const hz = Number(clock);
@@ -124,20 +127,23 @@ function TargetSetup({ baud, caps, previewTarget, start }: {
   const ready = !!caps && !!previewTarget && validClock;
   const inspect = async () => {
     if (!ready || !previewTarget || pending) return;
-    const id = revision.current;
+    approval.current?.abort();
+    const controller = new AbortController();
+    approval.current = controller;
     setPending(true);
     setPreview(undefined);
     setConfirmed(false);
     setError('');
     try {
-      const next = await previewTarget(baud, hz);
+      const next = await previewTarget(baud, hz, controller.signal);
       if (next.traceClockHz !== hz || next.plan.baud.requested_baud !== baud ||
           !next.plan.baud.divisor || !next.plan.baud.target_baud) throw Error(tr('预检结果与请求不符'));
-      if (revision.current === id) setPreview(next);
+      if (!controller.signal.aborted) setPreview(next);
     } catch (e) {
-      if (revision.current === id) setError(e instanceof Error ? e.message : String(e));
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+      controller.abort();
     } finally {
-      if (revision.current === id) setPending(false);
+      if (approval.current === controller) setPending(false);
     }
   };
 
@@ -163,11 +169,13 @@ function TargetSetup({ baud, caps, previewTarget, start }: {
     <TextButton data-swo-capture type="button" className="text-oz-accent-text"
       disabled={!ready || !preview || !confirmed}
       onClick={() => {
-        if (!ready || !preview || !confirmed) return;
-        // Consume consent before opening the file picker, even if capture never starts.
+        if (!ready || !preview || !confirmed || !approval.current) return;
+        // Transfer ownership before the busy state unmounts this form.
+        const controller = approval.current;
+        approval.current = null;
         setPreview(undefined);
         setConfirmed(false);
-        void start(preview);
+        void start(preview, controller);
       }}>
       {tr('配置目标并采集')}
     </TextButton>
@@ -212,9 +220,11 @@ export function SwoRecorder({ record, readCapabilities, previewTarget, disabled,
     ? tr('探针不支持此波特率，请选择可用速率')
     : `${tr('波特率超出范围')} (${MIN_SWO_BAUD}–${caps.max_baud})`);
 
-  const start = async (target?: SwoTargetPreview) => {
-    if (current.current || disabled || !valid || configure !== !!target || (target && !previewTarget)) return;
-    const controller = new AbortController();
+  const start = async (target?: SwoTargetPreview, controller = new AbortController()) => {
+    if (current.current || disabled || !valid || configure !== !!target || (target && !previewTarget)) {
+      controller.abort();
+      return;
+    }
     current.current = controller;
     setError('');
     setTrace(undefined);
@@ -242,6 +252,8 @@ export function SwoRecorder({ record, readCapabilities, previewTarget, disabled,
       setTrace(recording);
       await file?.close();
     } catch (e) {
+      // Revoke unconsumed consent before waiting for file cleanup.
+      if (target) controller.abort();
       await file?.abort().catch(() => {});
       if (e instanceof DOMException && e.name === "AbortError") return;
       setError(e instanceof Error ? e.message : String(e));

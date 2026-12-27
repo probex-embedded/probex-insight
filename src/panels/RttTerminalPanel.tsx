@@ -52,10 +52,10 @@ export const RttTerminalPanel: React.FC<IDockviewPanelProps> = () => {
   const blocked = useSessionStore(s => s.activeCoreIndex !== 0 || s.gdbServerStatus.running ||
     s.gdbServerStatus.recoveryRequired || s.gdbServerStatus.clientConnected);
   const owner = receiver && !flashing && !pending && !blocked ? targetClient() : null;
-  const previewTarget = React.useCallback(async (baud: number, traceClockHz: number) => {
+  const previewTarget = React.useCallback(async (baud: number, traceClockHz: number, signal: AbortSignal) => {
     if (!owner || targetClient() !== owner || owner.getSession()?.activeTransport !== activeLink)
       throw Error('SWO unavailable');
-    return owner.previewSwoTarget(baud, traceClockHz);
+    return owner.previewSwoTarget(baud, traceClockHz, signal);
   }, [activeLink, owner]);
   const readCapabilities = React.useCallback(async () => {
     const client = telemetryBus.probexClient;
@@ -87,13 +87,12 @@ export const RttTerminalPanel: React.FC<IDockviewPanelProps> = () => {
         let pending: ReturnType<typeof decoder.push> = [];
         let refreshed = performance.now();
         const flush = () => {
-          if (client !== telemetryBus.probexClient || client.getSession()?.activeTransport !== active)
-            throw Error('SWO session changed');
-          if (pending.length) {
-            const batch = pending;
-            pending = [];
+          // Disconnect detaches the UI before close() drains the original receiver.
+          // Keep writing its file, but never publish that tail to a new session.
+          const batch = pending;
+          pending = [];
+          if (batch.length && client === telemetryBus.probexClient && client.getSession()?.activeTransport === active)
             useDebugStore.getState().setSwoPackets(prev => [...prev, ...batch].slice(-500));
-          }
           refreshed = performance.now();
         };
         const trace = await client.recordSwo(baud, ms, signal, (chunk, total) => {

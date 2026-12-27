@@ -274,15 +274,6 @@ export abstract class RequestQueue {
     return promise;
   }
 
-  public async sendRawRequest(
-    tunnelId: number,
-    opcode: number,
-    payload: Uint8Array,
-    aux = 0
-  ): Promise<ProbeXFrame> {
-    return this.request(tunnelId, opcode, payload, aux);
-  }
-
   protected handleIncomingBytes(raw: Uint8Array): void {
     // A Pico worker may send up to five complete 0x10 data frames per USB IN.
     // Validate the entire transfer before delivering any constituent block.

@@ -24,6 +24,11 @@ export interface SwoCapabilities {
 export class SwoOwnershipError extends Error {}
 export class SwoRestoreError extends Error {}
 
+export function swoErrorText(error: unknown) {
+  try { return String(error); }
+  catch { return 'Unprintable SWO error'; }
+}
+
 function refusedStart(error: unknown) {
   if (!(error instanceof ProbeXResponseError)) return false;
   const { tunnelId, opcode, flags, payload, aux } = error.frame;
@@ -114,13 +119,13 @@ export async function captureSwo(
     if (reply.offset !== (offset >>> 0) || reply.state !== state || reply.baud !== start.baud || reply.capacity !== start.capacity)
       throw Error('SWO capture discontinuity');
   };
-  let restoreFailure: unknown;
   let restored = false;
+  let restoreFailure: { error: unknown } | undefined;
   const restore = async () => {
     if (!target || restored) return;
     restored = true;
     try { await target.restore(); }
-    catch (error) { restoreFailure = error; }
+    catch (error) { restoreFailure = { error }; }
   };
   const collect = async () => {
     check(start, 1);
@@ -168,22 +173,32 @@ export async function captureSwo(
     data.set(buffer.subarray(0, pos), data.length - pos);
     return { baud: start.baud, total: offset, data };
   };
-  // Preserve acquisition, rollback and release failures independently.
+  // Release before formatting any thrown value from an external sink. Even
+  // rejection without a reason must count as a failure.
   let recording: SwoRecording | undefined, failure: unknown;
   try { recording = await collect(); }
   catch (error) { failure = error; }
   if (target) await restore();
-  const errors = [failure, restoreFailure].filter(error => error !== undefined);
-  const reason = recording ? '' : String(failure) + '. ';
-  const status = !target ? '' : restoreFailure !== undefined ? 'SWO target restore failed: ' + String(restoreFailure) + '. ' :
-    target.traceRetained ? 'SWO fields restored, shared TRCENA retained. ' :
-      target.touched ? 'SWO target restored. ' : 'SWO target unchanged. ';
+  let releaseFailure: { error: unknown } | undefined;
   try { await send(Op.Release); }
-  catch (error) {
-    const cause = errors.length ? new AggregateError([...errors, error]) : error;
-    throw new SwoOwnershipError(reason + status + 'SWO RELEASE unconfirmed, reconnect before continuing', { cause });
+  catch (error) { releaseFailure = { error }; }
+  const errors = recording ? [] : [failure];
+  if (restoreFailure) errors.push(restoreFailure.error);
+  const reason = recording ? '' : swoErrorText(failure) + '. ';
+  let status = '';
+  if (restoreFailure) {
+    status = 'SWO target restore failed: ' + swoErrorText(restoreFailure.error) + '. ' + target!.gateStatus + ' ';
+  } else if (target) {
+    status = target.traceRetained ? 'SWO fields restored, shared TRCENA retained. ' :
+      target.touched ? 'SWO target restored. ' : 'SWO target unchanged. ';
   }
-  if (restoreFailure !== undefined)
+  if (releaseFailure) {
+    const { error } = releaseFailure;
+    const cause = errors.length ? new AggregateError([...errors, error]) : error;
+    throw new SwoOwnershipError(reason + status + 'SWO RELEASE unconfirmed: ' +
+      swoErrorText(error) + '. Reconnect before continuing.', { cause });
+  }
+  if (restoreFailure)
     throw new SwoRestoreError(reason + status + 'Receiver released. Check target before reconnecting.', { cause: new AggregateError(errors) });
   if (!recording) {
     if (target) throw Error(reason + status + 'Receiver released.', { cause: failure });

@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { ProbeXFlags, ProbeXResponseError, ProbeXStatus } from '../src/engine/protocol/frame';
-import { captureSwo, type SwoSink } from '../src/engine/protocol/swo';
+import { captureSwo, SwoOwnershipError, SwoRestoreError, type SwoSink } from '../src/engine/protocol/swo';
 import { BUILTIN_CORTEX, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { canConfigureSwoTarget, SwoTarget } from '../src/engine/swoTarget';
 
 const DEMCR = 0xe000edfc, TRCENA = 1 << 24, DBG_CR = 0xe0042004;
 const ACPR = 0xe0040010, SPPR = 0xe00400f0, FFCR = 0xe0040304;
 const TER = 0xe0000e00, TCR = 0xe0000e80;
+const DHCSR = 0xe000edf0, UID = 0x1ffff7e8, BUSY = 1 << 23;
 const baud = 2_000_000, clock = 72_000_000, caps = { max_baud: 8_000_000 };
 
 test('only explicitly supported F103ZE profiles on AP0 offer target writes', () => {
@@ -42,6 +43,7 @@ function fixture(demcr = 0) {
     current: true, shared: false, rejectStart: false, loseRelease: false, actual: baud,
     onWrite: (_addr: number, _value: number) => {},
     onRead: (_addr: number) => {},
+    onReply: (_op: number, _reply: Uint8Array) => {},
   };
   const target = new SwoTarget({
     current: () => state.current,
@@ -81,10 +83,11 @@ function fixture(demcr = 0) {
       reply.set([1, 65], 24);
       delivered = true;
     }
+    state.onReply(op, reply);
     return reply;
   }
   return {
-    words, before, writes, ops, state,
+    words, before, writes, ops, state, target,
     preview: () => target.preview(baud, clock, caps),
     capture: (sink?: SwoSink) => captureSwo(exchange, baud, 0, () => delivered, sink, target),
     restored(expected = before) {
@@ -124,6 +127,32 @@ test('SWO target transactions with the shipped Cortex Wasm module', async t => {
       await assert.rejects(f.capture());
       assert.deepEqual(f.ops, rejected ? [0, 1] : [0, 1, 5]);
       assert.deepEqual(f.writes, []);
+    }
+  });
+
+  await t.test('STOP and frozen tail errors release the receiver without replaying the journal', async () => {
+    for (const fault of ['stop', 'count', 'offset', 'flags', 'none']) {
+      const f = fixture();
+      await f.preview();
+      let frozen = false;
+      f.state.onReply = (op, reply) => {
+        if (op === 4) {
+          assert.deepEqual(f.words, f.before, 'producer restored before STOP');
+          frozen = true;
+          reply[16] = fault === 'count' ? 3 : 2;
+          if (fault === 'stop') reply[3] = 1;
+        } else if (op === 2 && frozen) {
+          reply[3] = 2;
+          if (fault === 'offset') reply[12] = 0;
+          if (fault === 'flags') reply[2] = 1;
+        }
+      };
+      const capture = f.capture();
+      if (fault === 'none') assert.deepEqual([...(await capture).data], [1, 65, 1, 65]);
+      else await assert.rejects(capture, /(?:discontinuity|drain count|framing).*target restored.*released/i);
+      assert.deepEqual(f.ops, fault === 'stop' ? [0, 1, 2, 4, 5] : [0, 1, 2, 4, 2, 5]);
+      assert.equal(f.writes.length, 14);
+      f.restored();
     }
   });
 
@@ -186,11 +215,138 @@ test('SWO target transactions with the shipped Cortex Wasm module', async t => {
       throw Error('sink failed');
     }), (error: Error) => {
       assert.match(error.message, /sink failed.*target restore failed.*ACPR.*RELEASE unconfirmed/);
+      assert.match(error.message, /TRCENA retained.*lost release ACK/);
+      assert.ok(error instanceof SwoOwnershipError);
       assert.ok(error.cause instanceof AggregateError);
       assert.equal(error.cause.errors.length, 3);
       return true;
     });
     assert.deepEqual(f.ops, [0, 1, 2, 5]);
+  });
+
+  await t.test('hostile sink error formatting and empty rejections cannot hide failures or skip RELEASE', async () => {
+    const f = fixture();
+    await f.preview();
+    const sinkError = Object.create(null);
+    f.state.loseRelease = true;
+    f.state.onWrite = (address, value) => {
+      if (address === TER && value === 0) throw undefined;
+    };
+    await assert.rejects(f.capture(() => { throw sinkError; }), (error: Error) => {
+      assert.ok(error instanceof SwoOwnershipError);
+      assert.match(error.message, /Unprintable SWO error.*restore failed.*lost release ACK/);
+      assert.ok(error.cause instanceof AggregateError);
+      assert.equal(error.cause.errors.length, 3);
+      assert.equal(error.cause.errors[0], sinkError);
+      assert.equal(error.cause.errors[1], undefined);
+      return true;
+    });
+    assert.deepEqual(f.ops, [0, 1, 2, 5]);
+  });
+
+  await t.test('a lost reset status response permanently invalidates the journal', async () => {
+    for (const duringSetup of [false, true]) {
+      const f = fixture();
+      await f.preview();
+      let count = 0, reads = 0;
+      f.state.onRead = address => {
+        const armed = duringSetup ? f.writes.length > 0 : f.ops.includes(2);
+        if (address === DHCSR && armed && ++reads === 1) {
+          count = f.writes.length;
+          throw Error('lost DHCSR reply');
+        }
+      };
+      await assert.rejects(f.capture(), (error: Error) => {
+        assert.ok(error instanceof SwoRestoreError);
+        assert.match(error.message, /lost DHCSR reply.*restore failed.*TRCENA state unconfirmed/);
+        return true;
+      });
+      await assert.rejects(f.target.restore(), /lost DHCSR reply/);
+      assert.equal(reads, 1);
+      assert.ok(count > 0);
+      assert.equal(f.writes.length, count);
+      assert.equal(f.ops.at(-1), 5);
+    }
+  });
+
+  await t.test('a transient UID mismatch blocks recovery even after the original chip returns', async () => {
+    const f = fixture();
+    await f.preview();
+    let count = 0;
+    f.state.onRead = address => {
+      if (address === UID + 4) f.words.set(UID, 1);
+    };
+    await assert.rejects(f.capture(() => {
+      count = f.writes.length;
+      f.words.set(UID, 42);
+    }), /identity changed.*restore failed/);
+    assert.equal(f.words.get(UID), 1);
+    assert.equal(f.writes.length, count);
+    assert.deepEqual(f.ops, [0, 1, 2, 5]);
+  });
+
+  await t.test('a reset during rollback prevents further writes, including TRCENA', async () => {
+    const f = fixture();
+    await f.preview();
+    f.state.onWrite = (address, value) => {
+      if (address === FFCR && value === 0x102) f.words.set(DHCSR, 1 << 25);
+    };
+    let count = 0;
+    await assert.rejects(f.capture(() => { count = f.writes.length; }), /restore failed.*reset detected/i);
+    assert.deepEqual(f.writes.slice(count), [TER, TCR, FFCR]);
+    assert.equal(f.ops.at(-1), 5);
+  });
+
+  await t.test('ITM drain starts after TER and completes before TCR and routing restore', async () => {
+    const f = fixture();
+    await f.preview();
+    let count = 0, busyReads = 0;
+    f.state.onRead = address => {
+      if (address === TCR && count && !f.words.get(TER) && ++busyReads === 3) f.words.set(TCR, 0x10001);
+    };
+    const trace = await f.capture(() => {
+      count = f.writes.length;
+      f.words.set(TCR, 0x10001 | BUSY);
+    });
+    assert.ok(busyReads >= 3);
+    assert.equal(trace.targetRestored, true);
+    assert.deepEqual(f.writes.slice(count), [TER, TCR, FFCR, SPPR, ACPR, DBG_CR, DEMCR]);
+    f.restored();
+  });
+
+  for (const fault of ['TER', 'BUSY', 'TCR', 'conflict', 'producer']) {
+    await t.test(fault + ' prevents unverified ITM shutdown from changing downstream registers', async () => {
+      const f = fixture();
+      await f.preview();
+      let count = 0;
+      f.state.onWrite = (address, value) => {
+        if (address === TER && value === 0) {
+          if (fault === 'TER') throw Error('lost TER ACK');
+          if (fault === 'producer') f.words.set(TER, 2);
+        }
+        if (address === TCR && value === 0 && fault === 'TCR') f.words.set(TCR, 0x10001);
+      };
+      await assert.rejects(f.capture(() => {
+        count = f.writes.length;
+        if (fault === 'BUSY') f.words.set(TCR, 0x10001 | BUSY);
+        if (fault === 'conflict') f.words.set(TCR, 0x20001);
+      }), /restore failed.*TRCENA retained/);
+      assert.deepEqual(f.writes.slice(count), fault === 'TCR' ? [TER, TCR] : [TER]);
+      assert.equal(f.words.get(DEMCR), TRCENA);
+      assert.deepEqual(f.ops.filter(op => op === 5), [5]);
+    });
+  }
+
+  await t.test('a full-word race at writeback skips only the conflicting field and keeps TRCENA', async () => {
+    const f = fixture();
+    await f.preview();
+    let reads = 0, count = 0;
+    f.state.onRead = address => {
+      if (count && address === FFCR && ++reads === 2) f.words.set(FFCR, 0x104);
+    };
+    await assert.rejects(f.capture(() => { count = f.writes.length; }), /FFCR changed.*TRCENA retained/);
+    assert.deepEqual(f.writes.slice(count), [TER, TCR, SPPR, ACPR, DBG_CR]);
+    f.restored(new Map(f.before).set(FFCR, 0x104).set(DEMCR, TRCENA));
   });
 
   await t.test('a locked ITM behind a closed gate unwinds only the gate', async () => {
@@ -267,6 +423,31 @@ test('SWO target transactions with the shipped Cortex Wasm module', async t => {
     const trace = await f.capture(() => { f.words.set(0xe0001000, 1); });
     assert.equal(trace.traceRetained, true);
     f.restored(new Map(f.before).set(DEMCR, TRCENA).set(0xe0001000, 1));
+  });
+
+  await t.test('a new DWT consumer between rollback planning and writing retains TRCENA', async () => {
+    const f = fixture();
+    await f.preview();
+    let checks = 0;
+    f.state.onRead = address => {
+      if (address === 0xe0001000 && ++checks === 2) f.state.shared = true;
+    };
+    const trace = await f.capture();
+    assert.equal(trace.traceRetained, true);
+    f.restored(new Map(f.before).set(DEMCR, TRCENA));
+  });
+
+  await t.test('an ITM restart after TCR readback prevents routing changes', async () => {
+    const f = fixture();
+    await f.preview();
+    let count = 0;
+    f.state.onWrite = (address, value) => {
+      if (address === TCR && value === 0) f.words.set(TER, 2);
+    };
+    await assert.rejects(f.capture(() => { count = f.writes.length; }), /ITM resumed/);
+    assert.deepEqual(f.writes.slice(count), [TER, TCR]);
+    assert.equal(f.words.get(DEMCR), TRCENA);
+    assert.equal(f.ops.at(-1), 5);
   });
 
   await t.test('external prescaler changes are reported without overwriting them or skipping RELEASE', async () => {

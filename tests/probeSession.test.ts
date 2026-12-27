@@ -875,7 +875,15 @@ function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud,
         activeTransport: { kind, clockHz: 1000000, arch: 'ARM_CORTEX_M', idcodeOrDpidr: 1 },
       } as ProbeXDiscoveredSession;
     }
-    receive(frame: ProbeXFrame) { this.handleIncomingBytes(encodeProbeXFrame(frame)); }
+    receive(frame: ProbeXFrame) {
+      const raw = encodeProbeXFrame(frame);
+      // The encoder masks off reserved bits. Inject them on the wire.
+      if ((fault === 'start-flags' && frame.payload[1] === 1) ||
+          (fault === 'release-flags' && frame.payload[1] === 5) ||
+          (fault === 'legacy-flags' && frame.aux === ProbeXStatus.UNSUPPORTED_OPCODE))
+        raw[1] = frame.flags | 0x80;
+      this.handleIncomingBytes(raw);
+    }
   }
   let frozen = false;
   const client: Session = new Session({
@@ -918,7 +926,7 @@ function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud,
       assert.equal(arg, op === 0 ? 0 : op === 1 ? baud : 42);
       if ((op === 1 && fault === 'start-lost') || (op === 5 && fault === 'release-lost'))
         throw Error('SWO response lost');
-      const status = fault === 'legacy' ? ProbeXStatus.UNSUPPORTED_OPCODE :
+      const status = fault === 'legacy' || fault === 'legacy-flags' ? ProbeXStatus.UNSUPPORTED_OPCODE :
         fault === 'busy' ? ProbeXStatus.BUSY :
         fault === 'conflict' && op === 1 ? ProbeXStatus.RESOURCE_CONFLICT :
         fault === 'discrete' && op === 1 ? ProbeXStatus.INVALID_ARGUMENT : ProbeXStatus.OK;
@@ -967,7 +975,7 @@ function swoTargetProbe(fault = '') {
     const view = new DataView(req.payload.buffer, req.payload.byteOffset);
     return [view.getUint32(4, true), view.getUint32(12, true)];
   });
-  const preview = () => probe.client.previewSwoTarget(2_000_000, 72_000_000);
+  const preview = (signal?: AbortSignal) => probe.client.previewSwoTarget(2_000_000, 72_000_000, signal);
   return { ...probe, registers, actions, preview };
 }
 
@@ -987,6 +995,34 @@ test('SWO preview is read-only and only the latest original approval on the same
     assert.ok(actions().every(action => action === 0), change);
     assert.equal(client.getSession()?.streaming, false);
   }
+});
+
+test('SWO cancellation revokes only its own preview, including delayed file picker replies', async t => {
+  mockSwoPlanner(t);
+  const { client, actions, preview, signal } = swoTargetProbe();
+  const cancelled = new AbortController();
+  const first = await preview(cancelled.signal);
+  cancelled.abort();
+  await assert.rejects(client.recordSwo(2_000_000, 0, signal, undefined, first), /preview expired/i);
+  assert.deepEqual(actions(), [0]);
+
+  const delayed = new AbortController();
+  const old = await preview(delayed.signal);
+  const latest = await preview();
+  delayed.abort();
+  await assert.rejects(client.recordSwo(2_000_000, 0, signal, undefined, old), /preview expired/i);
+  assert.deepEqual(actions(), [0, 0, 0]);
+  const result = await client.recordSwo(2_000_000, 0, signal, undefined, latest);
+  assert.equal(result.targetRestored, true);
+});
+
+test('SWO rejection before START consumes the matching approval', async t => {
+  mockSwoPlanner(t);
+  const { client, actions, preview, signal } = swoTargetProbe();
+  const approved = await preview();
+  for (const baud of [1_000_000, 2_000_000])
+    await assert.rejects(client.recordSwo(baud, 0, signal, undefined, approved), /preview expired/i);
+  assert.deepEqual(actions(), [0]);
 });
 
 test('SWO approved capture excludes other writers and consumes approval once', async t => {
@@ -1057,7 +1093,8 @@ test('SWO releases the receiver but never restores an old snapshot to a differen
   await assert.rejects(client.recordSwo(2_000_000, 0, signal, () => {
     registers.set(0x1ffff7e8, 42);
   }, approved), /target restore failed.*identity changed/i);
-  assert.deepEqual(actions(), [0, 0, 1, [ITM_TER, 1], [ITM_TCR, 0x10001], 2, 4, 2, 5]);
+  // A changed UID is detected before STOP. Only release the owned receiver.
+  assert.deepEqual(actions(), [0, 0, 1, [ITM_TER, 1], [ITM_TCR, 0x10001], 2, 5]);
   assert.equal(client.getSession()?.reconnectRequired, true);
   await assert.rejects(preview(), /reconnect/);
 });
@@ -1299,4 +1336,36 @@ test('Losing the target during SWO prevents automatic renewal and cleanup on sta
   await assert.rejects(client.attachTransport(Link.ArmJtag, 1000000), /reconnect/);
   await client.close();
   assert.equal(sent.length, 3);
+});
+
+test('SWO rejects raw frames through the frozen tail and permits them after RELEASE', async t => {
+  mockSwoPlanner(t);
+  const { client, sent, commands, signal } = swoProbe();
+  const rawRelease = () => client.sendRawRequest(0, 0x23, new Uint8Array());
+  const chunks: number[] = [];
+  await client.recordSwo(2_000_000, 0, signal, async (_, total) => {
+    chunks.push(total);
+    const count = sent.length;
+    await assert.rejects(rawRelease(), /Stop capture/);
+    assert.equal(sent.length, count);
+  });
+  assert.deepEqual(chunks, [1, 2]);
+  assert.deepEqual(commands, [0, 1, 2, 4, 2, 5]);
+  await rawRelease();
+  assert.equal(sent.at(-1)?.opcode, 0x23);
+});
+
+test('Reserved outer SWO flags cannot confirm START, RELEASE or an unsupported command', async t => {
+  mockSwoPlanner(t);
+  for (const fault of ['start-flags', 'release-flags']) {
+    const { client, commands, start } = swoProbe(fault);
+    await assert.rejects(start(), fault === 'start-flags' ? /START unconfirmed/ : /RELEASE unconfirmed/);
+    assert.equal(client.getSession()?.reconnectRequired, true);
+    await assert.rejects(start(), /reconnect/);
+    assert.deepEqual(commands, fault === 'start-flags' ? [0, 1] : [0, 1, 2, 4, 2, 5]);
+  }
+  const legacy = swoProbe('legacy-flags');
+  await assert.rejects(legacy.start(), /Invalid SWO error response flags/);
+  assert.deepEqual(legacy.commands, [0]);
+  assert.ok(!legacy.client.getSession()?.reconnectRequired);
 });
