@@ -99,6 +99,79 @@ test('workspaceNotice translates Error-prefixed, parameterized and joined Chines
   );
 });
 
+test('decodeArmCpuid, decodeTapOrDpIdentity and recommendTargets rank hardware and ELF matches', async () => {
+  const { decodeArmCpuid, decodeTapOrDpIdentity, recommendTargets } = await import(
+    '../src/engine/targetDetection'
+  );
+  const { emptyElf } = await import('../src/engine/workbenchSnapshot');
+
+  assert.equal(decodeArmCpuid(0x410fc241), 'Cortex-M4');
+  assert.equal(decodeArmCpuid(0x411fd210), 'Cortex-M33');
+  assert.equal(decodeArmCpuid(0x631f1320), 'STAR-MC1');
+
+  const swdM4 = decodeTapOrDpIdentity('ARM_CORTEX_M', Link.ArmSwd, 0x2ba01477, 0x410fc241);
+  assert.equal(swdM4.coreName, 'Cortex-M4');
+  assert.equal(swdM4.designerLabel, 'Arm CoreSight');
+  const m4Rec = recommendTargets({ hardware: swdM4 });
+  assert.ok(m4Rec);
+  assert.equal(m4Rec.source, 'probe');
+  const { pickerDirectory } = await import('../src/engine/pickerDirectory');
+  const { matchesDetectedTarget } = await import('../src/engine/targetDetection');
+  const f407 = m4Rec.candidates.find(c => c.name === 'STM32F407VG');
+  assert.ok(f407?.preview && matchesDetectedTarget(f407, swdM4));
+  for (const cpuid of [0x410fc231, 0x410fd213, 0x410fc241, 0x410fc201, 0x410fc601]) {
+    const hardware = decodeTapOrDpIdentity('ARM_CORTEX_M', Link.ArmSwd, 0x2ba01477, cpuid);
+    const result = recommendTargets({ hardware, elf: {
+      ...emptyElf, fileSize: 128, fileName: 'STM32U575RI.elf',
+      header: { ...emptyElf.header, architecture: 'ARM_CORTEX_M' },
+    } });
+    assert.ok(result?.candidates.length);
+    for (const row of result.candidates) {
+      const visible = pickerDirectory('', row.category).targets(row.vendor);
+      assert.ok(visible.some(t => t.id === row.id && t.family === row.family));
+      assert.ok(matchesDetectedTarget(row, hardware), row.name);
+      if (hardware.coreName === 'Cortex-M3') assert.doesNotMatch(row.preview?.core ?? row.coreArch ?? '', /M33/);
+      if (hardware.coreName === 'Cortex-M0') assert.doesNotMatch(row.preview?.core ?? row.coreArch ?? '', /M0\+/);
+    }
+  }
+  assert.ok(!m4Rec.candidates.some((c) => c.id === 'stm32f103zet6'));
+
+  const hpmTap = decodeTapOrDpIdentity('RISCV_RV32', Link.RiscvJtag, 0x1000563d);
+  assert.equal(hpmTap.designerLabel, 'HPMicro / Andes V5');
+  const selected = pickerDirectory('', 'board').targets('HPMicro').find(t => t.id === 'hpm6750evk2');
+  assert.ok(selected && matchesDetectedTarget(selected, hpmTap));
+  assert.ok(!matchesDetectedTarget(f407, hpmTap));
+  const hpmElf = {
+    ...emptyElf,
+    fileName: 'hello_world.elf',
+    fileSize: 4096,
+    header: { ...emptyElf.header, architecture: 'RISCV_RV32' as const },
+    sections: [
+      {
+        index: 1,
+        name: '.text',
+        type: 1,
+        typeName: 'PROGBITS',
+        flags: 6,
+        flagsText: 'AX',
+        addr: 0x80003000,
+        offset: 0x1000,
+        size: 1024,
+        link: 0,
+        info: 0,
+        addralign: 4,
+        entsize: 0,
+        region: 'FLASH' as const,
+        data: new Uint8Array(0),
+      },
+    ],
+    sourceFiles: [{ name: 'board.c', path: 'boards/hpm5100evk/board.c', language: 'c' as const, lines: [] }],
+  };
+  const hpmRec = recommendTargets({ hardware: hpmTap, elf: hpmElf });
+  assert.ok(hpmRec);
+  assert.equal(hpmRec.candidates[0]?.id, 'hpm5100evk');
+});
+
 test('detached popout panels forward register, memory and watch edits with panel fencing and cycle checks', async () => {
   const globals = ['window', 'BroadcastChannel'].map(
     (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const

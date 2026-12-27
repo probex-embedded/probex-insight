@@ -6,6 +6,7 @@ import { useI18nStore, workspaceNotice } from '../i18n';
 import { cortexGdbFlashProfile, deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
 import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
+import { decodeTapOrDpIdentity, type DetectedHardwareIdentity } from '../engine/targetDetection';
 import { checkHpmRamEntry, xpiPreview } from '../engine/hpmXpiLoader';
 import { memoryProfile } from '../engine/targetRegions';
 import { ramPolicy } from '../engine/targetMemory';
@@ -384,6 +385,65 @@ async function attachEntry(client: ProbeXSessionClient, mode: 'debug' | 'passive
   } finally {
     probeEntryBusy.setState(false);
     if (current()) state.setProbe(prev => ({ ...prev, status: 'connected' }));
+  }
+}
+
+export async function detectTargetFromProbe(): Promise<DetectedHardwareIdentity | null> {
+  if (useFirmwareStore.getState().isParsingElf || useFirmwareStore.getState().offlineCrashDump) {
+    return null;
+  }
+  const state = useSessionStore.getState();
+  const active = state.probexSession?.activeTransport;
+  if (active) {
+    return decodeTapOrDpIdentity(active.arch, active.kind, active.idcodeOrDpidr);
+  }
+  if (
+    state.isFlashing ||
+    state.probe.status === 'connecting' ||
+    probeEntryBusy.getState() ||
+    state.probexSession?.reconnectRequired
+  ) {
+    return null;
+  }
+  const serial = state.selectedProbeSerial;
+  if (state.probe.hostEnvironment === 'tauri' && !serial && !telemetryBus.probexClient) {
+    useUiStore.getState().setErrorBanner('请按序列号选择 USB 调试器');
+    return null;
+  }
+
+  probeEntryBusy.setState(true);
+  try {
+    if (closingSession) await closingSession;
+    if (transportQueryPending) await transportQueryPending.catch(() => undefined);
+    const liveClient = telemetryBus.probexClient;
+    if (liveClient && liveClient.isConnected() && !liveClient.getSession()?.activeTransport) {
+      return await liveClient.probeTargetIdentity();
+    }
+    const latest = useSessionStore.getState();
+    const device = latest.discoveredProbes.find((d) => d.serialNumber === serial);
+    const transport =
+      latest.probe.hostEnvironment === 'tauri' && (!device || device.source !== 'webusb')
+        ? new ProbeXTauriUsbTransport(serial || undefined)
+        : new ProbeXWebUsbTransport(serial || undefined, false);
+    const tempClient = new ProbeXSessionClient(transport, {
+      targetChipId: () => useSessionStore.getState().selectedChipId,
+      onWireLog: () => {},
+      onSessionUpdate: () => {},
+      onDisconnected: () => {},
+      onPeriodicBatch: () => {},
+      onMetricsDelta: () => {},
+    });
+    try {
+      const sess = await tempClient.connectAndDiscover();
+      if (serial && sess.transports.length) {
+        useSessionStore.getState().setProbeTransports(serial, sess.transports);
+      }
+      return await tempClient.probeTargetIdentity();
+    } finally {
+      await tempClient.close().catch(() => undefined);
+    }
+  } finally {
+    probeEntryBusy.setState(false);
   }
 }
 

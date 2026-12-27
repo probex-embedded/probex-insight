@@ -162,7 +162,7 @@ interface SessionState {
   ) => void;
   setProbexSession: (sess: ProbeXDiscoveredSession | null) => void;
   setWireCaptureEnabled: (enabled: boolean) => void;
-  setSelectedChipId: (chipId: string | ((prev: string) => string)) => void;
+  setSelectedChipId: (chipId: string | ((prev: string) => string)) => boolean;
   setDiscoveredProbes: (list: ProbeXUsbDeviceInfo[]) => void;
   setProbeTransports: (serial: string, transports: ProbeXDebugTransportRecord[]) => void;
   setSelectedProbeSerial: (sn: string | ((prev: string) => string)) => void;
@@ -236,7 +236,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     return { probexSession, probeTransportsBySerial, savedAttach };
   }),
   setWireCaptureEnabled: (wireCaptureEnabled) => set({ wireCaptureEnabled }),
-  setSelectedChipId: (chipId) =>
+  setSelectedChipId: (chipId) => {
+    let accepted = false;
     set((s) => {
       if (
         s.probexSession?.activeTransport ||
@@ -246,9 +247,12 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       ) return s;
       const selectedChipId = typeof chipId === 'function' ? chipId(s.selectedChipId) : chipId;
       if (selectedChipId && !supportedTarget(selectedChipId)) return s;
+      accepted = true;
       persistSelection(targetKey, selectedChipId);
       return {selectedChipId, activeCoreIndex: selectedChipId === s.selectedChipId ? s.activeCoreIndex : 0};
-    }),
+    });
+    return accepted;
+  },
   setDiscoveredProbes: (discoveredProbes) => set(s => ({
     discoveredProbes,
     probeTransportsBySerial: Object.fromEntries(Object.entries(s.probeTransportsBySerial)

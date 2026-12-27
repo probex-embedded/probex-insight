@@ -79,6 +79,8 @@ function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = 
     setStreaming(value) { streamDepth.push(value); },
   };
   class TestSession extends ProbeXSessionClient {
+    loseLink() { this.transport.isOpen = () => false; }
+    selectChip(id: string) { this.callbacks.targetChipId = () => id; }
     setDetached() {
       this.session = { ...this.session!, activeTransport: null, transports: [
         { kind, available: true, supportedFrequenciesHz: [1_000_000, 10_000_000] },
@@ -100,10 +102,117 @@ function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = 
     onPeriodicBatch: batch => batches.push(batch),
   });
   client.setAttachedArm();
-  const reply = (frame: ProbeXFrame, payload = new Uint8Array(), flags = ProbeXFlags.RESP) =>
+  const reply = (frame: ProbeXFrame, payload = new Uint8Array(), flags: number = ProbeXFlags.RESP) =>
     client.receive({ ...frame, payload, flags });
   return { client, sent, streamDepth, batches, errors, reply, target };
 }
+
+test('discovery sends only identification commands independently of the previous target', async () => {
+  for (const chip of ['', 'hpm6750evk2', 'stm32f103zet6']) {
+    for (const kind of [Link.ArmSwd, Link.RiscvJtag, Link.RiscvCjtag, Link.ArmJtag]) {
+      const { client, sent, reply } = mockCortexSession(kind);
+      client.selectChip(chip);
+      client.setDetached();
+      const probe = client.probeTargetIdentity();
+      let count = 0;
+      const next = async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(sent[count], 'expected a physical probe request');
+        return sent[count++]!;
+      };
+      const first = await next();
+      if (kind === Link.ArmSwd || kind === Link.ArmJtag) {
+        if (kind === Link.ArmSwd) {
+          assert.equal(first.opcode, ProbeXArmOp.PROBE_SWD);
+          reply(first, Buffer.from('010000007724a02b', 'hex'));
+          for (let i = 0; i < 4; i++) {
+            const power = await next();
+            assert.equal(power.opcode, ProbeXArmOp.TRANSFER_SWD);
+            reply(power, i === 3 ? Uint8Array.of(1,0,0,0,0,0,0,240) : Uint8Array.of(1));
+          }
+        } else {
+          assert.equal(first.opcode, ProbeXArmOp.ATTACH_JTAG);
+          reply(first, Buffer.from('7724a02b', 'hex'));
+        }
+        const snapshot = await next();
+        assert.equal(snapshot.opcode, ProbeXArmOp.NATIVE_DEBUG);
+        assert.equal(snapshot.payload[0], 1);
+        reply(snapshot, new Uint8Array(), ProbeXFlags.RESP_ERROR);
+        const cpuid = await next();
+        assert.equal(cpuid.opcode, ProbeXArmOp.MEM_READ);
+        assert.deepEqual(cpuid.payload, buildArmMemReadPayload(1e6, 0xe000ed00, 1));
+        reply(cpuid, Buffer.from('41c20f41','hex'));
+      } else {
+        assert.equal(first.opcode, ProbeXControlOp.CONFIGURE);
+        assert.equal(first.payload[0], kind);
+        const config = Buffer.alloc(12);
+        config[0] = kind;
+        reply(first, config);
+        const info = await next();
+        assert.equal(info.tunnelId, ProbeXTunnel.RiscvDebug);
+        const payload = Buffer.alloc(41);
+        payload.set([1, 31, kind]);
+        payload.writeUInt32LE(0x1000563d, 11);
+        payload.writeUInt32LE(0x71, 15);
+        reply(info, payload);
+      }
+      const release = await next();
+      assert.equal(release.opcode, ProbeXControlOp.RELEASE);
+      reply(release);
+      const identity = await probe;
+      assert.equal(identity?.transport, kind);
+      assert.equal(identity.coreName, kind === Link.ArmSwd || kind === Link.ArmJtag ? 'Cortex-M4' : 'Andes RV32');
+      assert.equal(client.getSession()?.activeTransport, null);
+      if (chip === '') {
+        await assert.rejects(client.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.MEM_READ), /不支持/);
+        assert.equal(sent.length, count);
+      }
+    }
+  }
+  const {client, sent} = mockCortexSession();
+  client.setDetached();
+  client.getSession()!.transports = [];
+  await assert.rejects(client.probeTargetIdentity(), /没有可用/);
+  assert.equal(sent.length, 0);
+});
+
+test('discovery rejects unconfirmed release and never probes the next transport', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+  for (const failure of ['refused', 'timeout', 'unplug', 'no target']) {
+    const { client, sent, reply } = mockCortexSession();
+    client.setDetached();
+    client.selectChip('');
+    const session = client.getSession()!;
+    session.transports.push({ ...session.transports[0]!, kind: Link.RiscvJtag });
+    const result = assert.rejects(client.probeTargetIdentity(), error => {
+      assert.match(String(error), /无法确认探测接口已释放/);
+      if (failure !== 'no target') assert.match(String(error), /DPIDR 0x2BA02477/);
+      return true;
+    });
+    await tick();
+    assert.equal(sent[0]?.opcode, ProbeXArmOp.PROBE_SWD);
+    if (failure !== 'no target') {
+      reply(sent[0]!, Buffer.from('010000007724a02b', 'hex'));
+      await tick();
+      if (failure === 'unplug') client.loseLink();
+    }
+    reply(sent.at(-1)!, new Uint8Array(), ProbeXFlags.RESP_ERROR);
+    await tick();
+    if (failure !== 'unplug') {
+      const release = sent.at(-1)!;
+      assert.equal(release.opcode, ProbeXControlOp.RELEASE);
+      if (failure === 'timeout') t.mock.timers.tick(3501);
+      else client.receive({ ...release, flags: ProbeXFlags.RESP_ERROR, aux: ProbeXStatus.UNAVAILABLE });
+    }
+    await result;
+    assert.equal(client.getSession()?.reconnectRequired, true);
+    assert.ok(!sent.some(f => f.tunnelId === ProbeXTunnel.Control && f.opcode === ProbeXControlOp.CONFIGURE));
+    const before = sent.length;
+    await assert.rejects(client.probeTargetIdentity(), /当前连接状态不允许探测/);
+    assert.equal(sent.length, before);
+  }
+});
 
 test('APv2 forwards the full component address once and never retries on APSEL', async () => {
   const { client, sent } = mockCortexSession(Link.ArmSwd);
@@ -633,9 +742,14 @@ test('SWD attach selects the requested DP and waits for both power acknowledgeme
     });
     client.setDetached();
     const attached = client.attachTransport(Link.ArmSwd, 1_000_000, 'passive');
-    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
-    await tick();
-    const first = sent[0]!;
+    let received = 0;
+    const nextFrame = async () => {
+      const deadline = performance.now() + 1500;
+      while (!sent[received] && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 1));
+      assert.ok(sent[received], 'Expected SWD request ' + received);
+      return sent[received++]!;
+    };
+    const first = await nextFrame();
     if (typeof target === 'number') {
       assert.equal(first.opcode, ProbeXArmOp.EXECUTE_DAP_BATCH);
       assert.equal(hex(first.payload), '40420f000300010007087756341201000000');
@@ -645,16 +759,14 @@ test('SWD attach selects the requested DP and waits for both power acknowledgeme
       reply(first, Buffer.from('010000007724a02b', 'hex'));
     }
     for (const body of ['000000001e000000', '0800000000000000', '0400000000000050']) {
-      await tick();
-      const frame = sent.at(-1)!;
+      const frame = await nextFrame();
       assert.equal(frame.opcode, ProbeXArmOp.TRANSFER_SWD);
       assert.equal(hex(frame.payload), '40420f00' + body);
       reply(frame, Uint8Array.of(1, 0, 0, 0));
     }
     for (const status of [0x70, 0xf0]) {
-      await new Promise(resolve => setTimeout(resolve, 5));
+      const frame = await nextFrame();
       assert.equal(client.getSession()?.activeTransport, null);
-      const frame = sent.at(-1)!;
       assert.equal(hex(frame.payload), '40420f0006000000');
       reply(frame, Uint8Array.of(1, 0, 0, 0, 0, 0, 0, status));
     }

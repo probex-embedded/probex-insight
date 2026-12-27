@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { wchCatalog, wchCapabilities, wchProfile } from '../engine/wch';
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Cpu, Search, SlidersHorizontal, X } from 'lucide-react';
+import { useStore } from 'zustand';
+import { ChevronDown, ChevronRight, Cpu, ScanSearch, Search, SlidersHorizontal, X } from 'lucide-react';
 import { supportedTarget } from '../engine/platform';
 import { bundledCortexTargets, type CortexCatalogDevice } from '../engine/cortexEngine';
 import { BUILTIN_CORTEX, buildImportedCores, importedCortexTarget, refreshCortexTransport, registerImportedCortexTarget } from '../engine/cortexPackRegistry';
@@ -9,13 +10,21 @@ import { pickerDirectory, resolvePickerDevice } from '../engine/pickerDirectory'
 import { pickerKey, type PickerTarget } from '../engine/targetPickerCatalog';
 import type { CatalogTarget } from '../engine/chipDatabase';
 import { targetProfile, type XpiBankConfig } from '../engine/targetProfile';
+import {
+  decodeTapOrDpIdentity,
+  matchesDetectedTarget,
+  recommendTargets,
+  type DetectedHardwareIdentity,
+} from '../engine/targetDetection';
 import { defaultXpiWindows, xpiWindowLabel, type HpmXpiFlashOptions, type HpmXpiOverrides } from '../engine/hpmXpiLoader';
 import { formatXpiSummary } from '../engine/hpmXpiOptions';
 import { HpmXpiFlashConfig, parseHexU32, type XpiFlashDraft } from './HpmXpiFlashConfig';
 import { CortexPackPicker } from './CortexPackPicker';
+import { detectTargetFromProbe, probeEntryBusy } from '../controllers/probeSessionController';
+import { useFirmwareStore } from '../stores/useFirmwareStore';
 import { useSessionStore } from '../stores/useSessionStore';
 import { Badge, Button, Dialog, Input, SegmentedControl } from '../ui';
-import { useI18n, useWorkspaceText } from '../i18n';
+import { useI18n, useWorkspaceText, workspaceNotice } from '../i18n';
 
 type Category = CatalogTarget['category'];
 
@@ -43,7 +52,7 @@ export function TargetSelectorDialog({
   onDismiss,
 }: {
   value: string;
-  onSelect: (id: string) => void;
+  onSelect: (id: string) => boolean | void;
   onDismiss: () => void;
 }) {
   const tr = useWorkspaceText();
@@ -72,6 +81,72 @@ export function TargetSelectorDialog({
   const [flashError, setFlashError] = useState<string | null>(null);
   const [showPacks, setShowPacks] = useState(() => !!imported && imported.packId !== BUILTIN_CORTEX);
   const [configure, setConfigure] = useState<CortexCatalogDevice>();
+  const elf = useFirmwareStore((s) => s.elf);
+  const offlineCrashDump = useFirmwareStore((s) => s.offlineCrashDump);
+  const probexSession = useSessionStore((s) => s.probexSession);
+  const selectedProbeSerial = useSessionStore((s) => s.selectedProbeSerial);
+  const hostEnvironment = useSessionStore((s) => s.probe.hostEnvironment);
+  const isFlashing = useSessionStore((s) => s.isFlashing);
+  const connecting = useSessionStore((s) => s.probe.status === 'connecting');
+  const entryBusy = useStore(probeEntryBusy);
+  const [detectedHw, setDetectedHw] = useState<DetectedHardwareIdentity | null>(null);
+  const [detecting, setDetecting] = useState(false);
+  const [detectNotice, setDetectNotice] = useState<string | null>(null);
+  const liveHw = useMemo(() => {
+    const active = probexSession?.activeTransport;
+    return active
+      ? decodeTapOrDpIdentity(active.arch, active.kind, active.idcodeOrDpidr)
+      : null;
+  }, [probexSession?.activeTransport]);
+  const recommendation = useMemo(
+    () =>
+      recommendTargets({
+        hardware: detectedHw ?? liveHw,
+        elf: elf.fileSize && !offlineCrashDump ? elf : undefined,
+      }),
+    [detectedHw, liveHw, elf, offlineCrashDump]
+  );
+  const canProbeTarget =
+    !offlineCrashDump &&
+    !isFlashing &&
+    !connecting &&
+    !entryBusy &&
+    !detecting &&
+    !probexSession?.reconnectRequired &&
+    (Boolean(probexSession) || hostEnvironment !== 'tauri' || Boolean(selectedProbeSerial));
+
+  const focusCandidate = (candidate: PickerTarget) => {
+    setQuery('');
+    setCategory(candidate.category);
+    setVendor(candidate.vendor);
+    if (candidate.category === 'chip') setFamily(candidate.family);
+    setSelectedId(candidate.id);
+    setFlashError(null);
+  };
+
+  const handleDetectTarget = async () => {
+    setDetecting(true);
+    setDetectNotice(null);
+    try {
+      const hw = await detectTargetFromProbe();
+      setDetectedHw(hw);
+      if (!hw) {
+        setDetectNotice(
+          tr('未探测到响应的目标芯片（请检查目标板供电、SWD/JTAG 接线或使用复位下连接）')
+        );
+        return;
+      }
+      // A core or TAP ID can be shared by many devices. Never replace a
+      // deliberate selection with the highest-ranked suggestion.
+      if (!activeTarget || activeTarget.id !== selectedId || !matchesDetectedTarget(activeTarget, hw))
+        setSelectedId('');
+    } catch (err) {
+      setDetectedHw(null);
+      setDetectNotice(workspaceNotice(locale, err instanceof Error ? err.message : String(err)));
+    } finally {
+      setDetecting(false);
+    }
+  };
   const q = query.trim();
   const { category, counts, vendors, targets } = useMemo(
     () => pickerDirectory(q, preferredCategory), [q, preferredCategory]);
@@ -94,7 +169,7 @@ export function TargetSelectorDialog({
   const visibleBoards = families.get('') ?? [];
 
   const finalList = category === 'chip' ? visibleChips : visibleBoards;
-  const activeTarget = finalList.find((t) => t.id === selectedId) ?? finalList[0] ?? null;
+  const activeTarget = finalList.find((t) => t.id === selectedId) ?? (detectedHw ? null : finalList[0] ?? null);
 
   useEffect(() => {
     const selected = document.querySelectorAll('[data-target-col] button[aria-pressed="true"]');
@@ -129,6 +204,15 @@ export function TargetSelectorDialog({
     setFlashError(null);
   };
 
+  const finishSelection = (id: string) => {
+    if (!supportedTarget(id) || onSelect(id) === false) {
+      setDetectNotice(tr('目标选择未生效，请检查连接状态或重新选择'));
+      setShowPacks(false);
+      return;
+    }
+    onDismiss();
+  };
+
   // Only the live engine may authorize a selection. Keep the list usable
   // during resolution, and discard stale replies after navigation or close.
   const pending = !showPacks && requested === targetId;
@@ -149,7 +233,7 @@ export function TargetSelectorDialog({
       setRequested(undefined);
       const restored = sameSelection && importedCortexTarget(imported.id);
       if (restored && device.coreProfile.trustZone !== 'optional' && device.banks.length === 1 && device.banks[0]?.autoSelect !== false) {
-        onSelect(restored.id);
+        finishSelection(restored.id);
       } else if ((sameSelection && !restored) || device.coreProfile.trustZone === 'optional' || device.banks.length !== 1 ||
           (!device.board && device.banks[0]?.autoSelect === false)) {
         setConfigure(device);
@@ -158,9 +242,8 @@ export function TargetSelectorDialog({
       } else {
         const registered = registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled', {},
           buildImportedCores(device, devices));
-        onSelect(registered.id);
+        finishSelection(registered.id);
       }
-      onDismiss();
     }).catch(error => {
       if (!active) return;
       setRequested(undefined);
@@ -198,8 +281,7 @@ export function TargetSelectorDialog({
       }
       setXpiFlashOptions(target.id, options);
     }
-    onSelect(target.id);
-    onDismiss();
+    finishSelection(target.id);
   };
 
   if (showPacks) {
@@ -219,10 +301,7 @@ export function TargetSelectorDialog({
             </span>
           </div>
           <CortexPackPicker initialQuery={configure?.name ?? query} initialDevice={configure}
-            onSelect={(id) => {
-              onSelect(id);
-              onDismiss();
-            }}
+            onSelect={finishSelection}
           />
         </div>
       </Dialog>
@@ -254,6 +333,17 @@ export function TargetSelectorDialog({
           <Button variant="secondary" className="h-8 shrink-0" onClick={() => setShowPacks(true)}>
             Cortex-M / DFP…
           </Button>
+          <Button
+            data-target-detect
+            variant="secondary"
+            className="h-8 shrink-0"
+            disabled={!canProbeTarget}
+            title={tr('根据探针探测到的 IDCODE / CPUID 或当前 ELF 特征推荐候选型号')}
+            onClick={() => void handleDetectTarget()}
+          >
+            <ScanSearch className="w-3.5 h-3.5 text-oz-accent-text" />
+            {detecting ? tr('探测中…') : tr('探测板载芯片')}
+          </Button>
           <div className="relative flex-1 min-w-[200px]">
             <Search className="w-3.5 h-3.5 text-oz-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
@@ -276,6 +366,64 @@ export function TargetSelectorDialog({
             )}
           </div>
         </div>
+
+        {detectedHw && !detectNotice && !activeTarget && (
+          <div role="status" className="text-xs text-oz-warning-text">{tr('探测结果无法唯一确定型号，请核对并选择目标')}</div>
+        )}
+        {detectNotice && (
+          <div role="status" className="text-xs text-oz-warning-text">
+            {detectNotice}
+          </div>
+        )}
+
+        {recommendation && (
+          <div
+            data-target-recommendations
+            className="rounded border border-oz-border bg-oz-surface px-2.5 py-2 space-y-1.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <Badge tone={recommendation.source === 'probe' ? 'accent' : 'neutral'}>
+                  {tr(recommendation.source === 'probe' ? '来自探针探测' : '来自 ELF 特征')}
+                </Badge>
+                <span className="font-mono text-[11px] text-oz-secondary truncate">
+                  {recommendation.summary}
+                </span>
+              </div>
+              {recommendation.suggestedQuery && query !== recommendation.suggestedQuery && (
+                <button
+                  type="button"
+                  onClick={() => setQuery(recommendation.suggestedQuery!)}
+                  className="text-[11px] text-oz-accent-text hover:underline cursor-pointer shrink-0"
+                >
+                  {en
+                    ? `Filter all ${recommendation.suggestedQuery} devices`
+                    : `筛选全部 ${recommendation.suggestedQuery} 型号`}
+                </button>
+              )}
+            </div>
+            {recommendation.candidates.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {recommendation.candidates.map((cand) => {
+                  const isCurrent = activeTarget?.id === cand.id;
+                  return (
+                    <Button
+                      key={cand.id}
+                      size="xs"
+                      mono
+                      variant={isCurrent ? 'accent' : 'secondary'}
+                      title={`${cand.vendor} › ${cand.category === 'chip' ? cand.family : tr('开发板')} › ${cand.name}`}
+                      onClick={() => focusCandidate(cand)}
+                      onDoubleClick={() => { if (cand.id === targetId) confirm(); }}
+                    >
+                      {cand.name}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {catalogError ? <div role="alert" className="text-xs text-oz-danger-text">{catalogError}</div>
           : (pending || (resolveId && !selectedBoard)) && <div role="status" className="text-xs text-oz-muted">{en ? 'Loading device details…' : '正在加载器件详情…'}</div>}
@@ -599,7 +747,7 @@ export function TargetPicker({
 }: {
   value: string;
   disabled: boolean;
-  onChange: (id: string) => void;
+  onChange: (id: string) => boolean | void;
 }) {
   const tr = useWorkspaceText();
   const { locale } = useI18n();
@@ -691,7 +839,7 @@ export function TargetSelect({
 }: {
   value: string;
   disabled: boolean;
-  onChange: (id: string) => void;
+  onChange: (id: string) => boolean | void;
 }) {
   const tr = useWorkspaceText();
   const [open, setOpen] = useState(false);

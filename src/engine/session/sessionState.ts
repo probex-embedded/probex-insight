@@ -135,11 +135,15 @@ export abstract class SessionState extends RequestQueue {
   protected operationId = 0;
   protected haltGeneration = 0;
 
-  protected requireReconnect(error: unknown): Error {
+  protected markReconnectRequired() {
     if (this.session && !this.session.reconnectRequired) {
       this.session = { ...this.session, reconnectRequired: true };
       this.callbacks.onSessionUpdate(this.session);
     }
+  }
+
+  protected requireReconnect(error: unknown): Error {
+    this.markReconnectRequired();
     return Error((error instanceof AggregateError ? error.message : 'Temporary breakpoint cleanup unconfirmed') + '. Disconnect and reconnect. ' + String(error));
   }
 

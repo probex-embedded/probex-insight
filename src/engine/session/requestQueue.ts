@@ -2,6 +2,13 @@
 import { supportsFrame } from '../platform';
 import { targetProfile } from '../targetProfile';
 import {
+  buildArmAttachJtagPayload,
+  buildArmDpTransfer,
+  buildArmMemReadPayload,
+  buildArmNativeDebugPayload,
+  buildArmProbeSwdPayload,
+  buildConfigurePayload,
+  ProbeXDebugTransportKind as Link,
   decodeProbeXFrame,
   describeProbeXFrame,
   encodeProbeXFrame,
@@ -40,6 +47,15 @@ interface PendingReq {
   startedAt: number;
   timer: number;
 }
+
+export class ProbeDiscoveryError extends Error {}
+
+type IdentityCommand =
+  | ['swd' | 'armSnapshot' | 'cpuid', number]
+  | ['armJtag', number, 0 | 5]
+  | ['dp', number, 0 | 4 | 8, number | undefined]
+  | ['configure', number, Link.RiscvJtag | Link.RiscvCjtag]
+  | ['interfaceInfo' | 'jtagWake'];
 
 export abstract class RequestQueue {
   protected abstract handleStreamFrame(frame: ProbeXFrame, raw: Uint8Array): void;
@@ -150,7 +166,33 @@ export abstract class RequestQueue {
     return this.sendRequest(tunnelId, opcode, payload, aux, timeoutMs);
   }
 
-  private async sendRequest(tunnelId: number, opcode: number, payload: Uint8Array, aux: number, timeoutMs: number) {
+  // Identification runs before a chip is selected. Only these fixed operations
+  // may use the unbound link. Public requests still use the target profile.
+  protected assertCanIdentify() {
+    this.assertScriptIdle();
+    if (!this.session || this.session.activeTransport || this.session.streaming ||
+        this.session.reconnectRequired || this.webProgramming || !this.transport.isOpen())
+      throw new ProbeDiscoveryError('当前连接状态不允许探测，请重新连接调试器');
+  }
+
+  protected async identityRequest(...cmd: IdentityCommand): Promise<ProbeXFrame> {
+    this.assertCanIdentify();
+    const send = (tunnel: number, op: number, payload: Uint8Array) =>
+      this.sendRequest(tunnel, op, payload, 0, 3500, true);
+    const arm = (op: ProbeXArmOp, payload: Uint8Array) => send(ProbeXTunnel.ArmCoreSight, op, payload);
+    switch (cmd[0]) {
+      case 'swd': return arm(ProbeXArmOp.PROBE_SWD, buildArmProbeSwdPayload(cmd[1]));
+      case 'armJtag': return arm(ProbeXArmOp.ATTACH_JTAG, buildArmAttachJtagPayload(cmd[1], cmd[2]));
+      case 'dp': return arm(ProbeXArmOp.TRANSFER_SWD, buildArmDpTransfer(cmd[1], cmd[2], cmd[3]));
+      case 'armSnapshot': return arm(ProbeXArmOp.NATIVE_DEBUG, buildArmNativeDebugPayload({ action: 1, clockHz: cmd[1], ap: 0 }));
+      case 'cpuid': return arm(ProbeXArmOp.MEM_READ, buildArmMemReadPayload(cmd[1], 0xe000_ed00, 1, 0));
+      case 'configure': return send(ProbeXTunnel.Control, ProbeXControlOp.CONFIGURE, buildConfigurePayload(cmd[2], cmd[1]));
+      case 'interfaceInfo': return send(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.GET_INTERFACE_INFO, new Uint8Array());
+      case 'jtagWake': return send(ProbeXTunnel.RawJtag, 2, new Uint8Array([0, 24, 0, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0x2a]));
+    }
+  }
+
+  private async sendRequest(tunnelId: number, opcode: number, payload: Uint8Array, aux: number, timeoutMs: number, identifying = false) {
     if (!this.transport.isOpen()) {
       throw new Error('ProbeX V2.0 session is not connected');
     }
@@ -158,7 +200,7 @@ export abstract class RequestQueue {
         (opcode === ProbeXRiscvOp.HALT || opcode === ProbeXRiscvOp.GET_HART_STATUS))) {
       throw Error('Disconnect and reconnect before continuing');
     }
-    if (!this.allowsFrame(tunnelId, opcode, payload))
+    if (!identifying && !this.allowsFrame(tunnelId, opcode, payload))
       throw Error('当前版本不支持此调试接口');
     const tag = this.allocTag();
     const frame: ProbeXFrame = {
