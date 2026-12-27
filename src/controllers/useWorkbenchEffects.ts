@@ -18,6 +18,7 @@ import {
   appendRttInfo,
   controlStep,
   haltTarget,
+  inspectRam,
   readMemoryWindow,
   runTarget,
 } from './debugExecutionController';
@@ -92,12 +93,12 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
   useEffect(() => {
     scanProbes();
     const discovery = window.setInterval(scanProbes, 2500);
-    const stopSync = startMainWindowSyncHost((cmd) => {
-      executePopoutRpcCommand(cmd);
+    const stopSync = startMainWindowSyncHost((cmd, reject) => {
+      executePopoutRpcCommand(cmd, reject);
       if (cmd.op === 'jumpToAddress') {
         dockController.openOrFocusPanel(cmd.isData ? 'memory-hex' : 'code-disasm');
       }
-    }, readMemoryWindow, addScopeChannel);
+    }, readMemoryWindow, addScopeChannel, inspectRam);
     return () => {
       window.clearInterval(discovery);
       stopSync();

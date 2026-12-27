@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useTargetEdit } from './useTargetEdit';
 import { ArrowUpRight, Plus } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { locationText, unavailableMessage } from '../engine/sourceInspection';
@@ -159,7 +160,7 @@ export const WatchLocalsView: React.FC<Props> = ({
   React.useLayoutEffect(() => {
     priorOffline.current = frames ? undefined : frameLocals;
   }, [frames, frameLocals]);
-  const [editingLocalKey, setEditingLocalKey] = useState<string | null>(null);
+  const [editingLocalKey, setEditingLocalKey] = useTargetEdit<string | null>(null);
   React.useEffect(() => {
     setEditingLocalKey(null);
   }, [cycle, isHalted, frameLocals?.frame, frameLocals?.functionName]);

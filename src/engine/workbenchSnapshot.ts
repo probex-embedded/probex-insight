@@ -143,6 +143,11 @@ export class WorkbenchSnapshot {
   }
   // Web DWARF locals use the same captured bytes as the unwinder, including
   // in popouts that do not have a live memory cache of their own.
+  setStackRegion(baseAddr: number, data: Uint8Array) {
+    this.snapshot = { ...this.snapshot, memoryRegions: [
+      { name: 'Stack', baseAddr, data: data.slice(), writable: false },
+    ] };
+  }
   readByte(a: number) {
     return this.bytes.get(a) ?? 0;
   }

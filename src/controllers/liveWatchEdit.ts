@@ -4,6 +4,7 @@ import { ramPolicy } from '../engine/targetMemory';
 import { encodeScalar, stoppedWatches, watchPath, widthOf } from '../engine/watchTypes';
 import { workspaceNotice, useI18nStore } from '../i18n';
 import { telemetryBus } from '../services/telemetryBus';
+import { dispatchPopoutRpc, isPopoutWindow } from '../services/windowSync';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import type { ParsedElfImage, WatchVariable } from '../types/debugger';
 
@@ -53,6 +54,48 @@ function notice(message: string) {
 // Bind the edit to the original target, not to a snapshot object: live reads
 // replace the latter every 50 ms while the user types.
 export function beginLiveWatchEdit(watch: WatchVariable) {
+  if (isPopoutWindow()) {
+    const state = useSessionStore.getState();
+    const dbg = useDebugStore.getState();
+    const { elf, offlineCrashDump } = useFirmwareStore.getState();
+    const session = state.probexSession;
+    const active = session?.activeTransport;
+    const chip = state.selectedChipId;
+    const hart = state.activeCoreIndex;
+    const watches = dbg.snapshot.watchVariables;
+    const target = watches.find((w) => w.id === watch.id);
+    const stopped = stoppedWatches(watches, chip, elf, hart);
+    if (
+      dbg.popoutEditVersion === undefined ||
+      !session ||
+      !active ||
+      session.targetLost ||
+      session.reconnectRequired ||
+      active.arch !== elf.header.architecture ||
+      session.streaming ||
+      state.isFlashing ||
+      state.gdbServerStatus.running ||
+      offlineCrashDump ||
+      dbg.status !== 'running' ||
+      dbg.selectedFrame ||
+      !dbg.liveRunningWatch ||
+      !deviceCapabilities(chip, session, hart).liveWatch ||
+      !target ||
+      !writableLiveWatch(target, chip, hart, elf, stopped, !!active.rv?.exact)
+    ) {
+      notice('该变量当前不可在线写入，请暂停目标后重试');
+      return;
+    }
+    return async (value: number) => {
+      dispatchPopoutRpc({
+        op: 'liveWatchWrite',
+        id: watch.id,
+        address: watch.address,
+        type: watch.type,
+        value,
+      }, dbg.popoutEditVersion);
+    };
+  }
   const client = telemetryBus.probexClient;
   const active = client?.getSession()?.activeTransport;
   const { selectedChipId: chip, activeCoreIndex: hart } = useSessionStore.getState();

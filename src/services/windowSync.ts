@@ -27,10 +27,15 @@ export type PopoutRpcCommand =
   | { op: 'toggleLiveRunningWatch' }
   | { op: 'toggleHaltOnly'; id: string }
   | { op: 'addWatchSymbol'; index: number; name: string; address: number }
+  | { op: 'addEvaluatedWatch'; name: string; addr: number; type: WatchValueType; initial?: number }
   | { op: 'changeWatchType'; id: string; type: WatchValueType; layout?: string }
   | { op: 'removeWatch'; id: string }
-  | { op: 'writeRegister'; name: string; value: number }
-  | { op: 'writeBytes'; addr: number; bytes: number[] }
+  | { op: 'editWatchValue'; id: string; value: number; cycle?: number }
+  | { op: 'editWatchField'; id: string; offset: number; address: number; text: string; cycle?: number }
+  | { op: 'editLocalVariable'; name: string; locationLabel: string; address?: number; text: string; cycle?: number }
+  | { op: 'liveWatchWrite'; id: string; address: number; type: WatchValueType; value: number }
+  | { op: 'writeRegister'; name: string; value: number; cycle?: number }
+  | { op: 'writeBytes'; addr: number; bytes: number[]; cycle?: number }
   | { op: 'requestHardwareMemoryPage'; baseAddr: number }
   | { op: 'clearTerminalLogs'; source: 'RTT' | 'SWO' }
   | { op: 'sendTerminal'; cmd: string; channel: 0 | 1; raw?: boolean }
@@ -50,7 +55,7 @@ export type PopoutRpcCommand =
   | { op: 'exportScopeRecording'; generation?: number }
   | { op: 'clearSamples' }
   | { op: 'clearFault' }
-  | { op: 'editPeripheralRegister'; periphName: string; regName: string; newVal: number }
+  | { op: 'editPeripheralRegister'; periphName: string; regName: string; newVal: number; cycle?: number }
   | { op: 'refreshPeripheralFromHardware'; periphName: string; regName?: string }
   | { op: 'addWatchpoint'; addr: number; size: number; access: 'write' | 'read' | 'rw' };
 
@@ -60,11 +65,13 @@ type TraceResult = Awaited<ReturnType<TraceArchive['range']>> | string;
 type ViewResult = TraceResult | Uint8Array;
 type ViewRequest = { kind: 'TRACE_REQUEST'; archive: number; span?: [number, number] } |
   { kind: 'MEMORY_REQUEST'; address: number; length: number } |
+  { kind: 'RAM_INSPECT_REQUEST'; address: number; length: number; local?: boolean } |
   { kind: 'SCOPE_ADD_REQUEST'; input: string; valueType: WatchValueType };
 
 export interface WindowSyncSnapshot {
   kind: 'STATE_SNAPSHOT';
   owner: string;
+  editVersion: number;
   themeId: ThemeId;
   density: UiDensity;
   locale: Locale;
@@ -78,8 +85,8 @@ export interface WindowSyncSnapshot {
   samplePeriod: number;
   gdbServerStatus: ReturnType<typeof useSessionStore.getState>['gdbServerStatus'];
   debug: DebugData;
-  scopeGeneration?: number;
   scopeHistory?: HistoryUpdate;
+  scopeGeneration?: number;
   profiles?: typeof telemetryBus.pcSampleCounts;
   coverage?: typeof telemetryBus.coverageMap;
   diskNotice: string | null;
@@ -95,13 +102,19 @@ export interface WindowSyncSnapshot {
   traceActive?: boolean;
 }
 
+const targetEdits = new Set<PopoutRpcCommand['op']>([
+  'writeRegister', 'writeBytes', 'editPeripheralRegister', 'editWatchValue',
+  'editWatchField', 'editLocalVariable', 'liveWatchWrite',
+]);
+
 export type PopoutPanelState = { panel: 'memory-hex'; address: number } |
   { panel: 'inspector'; tab: 'registers' | 'peripherals' };
 
 export type SyncMessage =
   | { kind: 'POPOUT_HELLO' | 'POPOUT_BYE' | 'POPOUT_ALIVE' | 'POPOUT_READY' | 'POPOUT_RETURN' | 'POPOUT_STATE'; owner: string; client: string; panel?: string; detachId?: string; state?: PopoutPanelState }
   | { kind: 'SCOPE_HISTORY'; owner: string; client: string; enabled: boolean }
-  | { kind: 'POPOUT_RPC'; owner: string; client: string; command: PopoutRpcCommand }
+  | { kind: 'POPOUT_RPC'; owner: string; client: string; editVersion?: number; command: PopoutRpcCommand }
+  | { kind: 'POPOUT_EDIT_ERROR'; owner: string; client: string; message: string }
   | { kind: 'POPOUT_ACK' | 'POPOUT_RETURN_ACK' | 'POPOUT_REVOKED'; owner: string; client: string; accepted?: boolean }
   | { kind: 'HOST_CLOSED'; owner: string }
   | (ViewRequest & { owner: string; client: string; id: number })
@@ -111,14 +124,14 @@ export type SyncMessage =
 let popoutCounter = 1;
 let popoutClient: {
   ch: BroadcastChannel; owner: string; client: string; detachId?: string;
-  scopeGeneration?: number;
   history?: boolean;
+  scopeGeneration?: number;
   connected: boolean; paused: boolean; returning?: (ok: boolean) => void;
   returned?: boolean;
   state?: PopoutPanelState;
   request?: (args: ViewRequest) => Promise<ViewResult>;
 } | null = null;
-// Only a popout displaying the long rolling window needs raw history pages.
+// Long rolling windows and armed single shots need samples between snapshots.
 export function subscribeScopeHistory() {
   const view = popoutClient;
   if (!view) return;
@@ -138,6 +151,10 @@ export const getPopoutTraceArchive = () => popoutTrace;
 export const isPopoutTraceRunning = () => popoutTraceActive;
 export async function readPopoutMemory(address: number, length: number) {
   const result = await popoutClient?.request?.({ kind: 'MEMORY_REQUEST', address, length });
+  return result instanceof Uint8Array && result.length === length ? result : undefined;
+}
+export async function inspectPopoutRam(address: number, length: number, local = false) {
+  const result = await popoutClient?.request?.({ kind: 'RAM_INSPECT_REQUEST', address, length, local });
   return result instanceof Uint8Array && result.length === length ? result : undefined;
 }
 export async function addPopoutScopeChannel(input: string, valueType: WatchValueType): Promise<void> {
@@ -254,13 +271,18 @@ export async function returnPopoutPanel(): Promise<boolean> {
  * Dispatches an interactive command from a detached multi-monitor pop-out window
  * back to the main window that owns the live ProbeX USB session.
  */
-export function dispatchPopoutRpc(command: PopoutRpcCommand): boolean {
+export function dispatchPopoutRpc(
+  command: PopoutRpcCommand,
+  editVersion = useDebugStore.getState().popoutEditVersion
+): boolean {
   if (!isPopoutWindow()) return false;
   const view = popoutClient;
   if (!view?.connected || view.paused || view.returned) return true; // Never fall back to a local target in a popup.
   try {
     if (command.op === 'exportScopeRecording') command = { ...command, generation: view.scopeGeneration };
-    view.ch.postMessage({ kind: 'POPOUT_RPC', owner: view.owner, client: view.client, command } satisfies SyncMessage);
+    view.ch.postMessage({ kind: 'POPOUT_RPC', owner: view.owner, client: view.client, command,
+      ...(targetEdits.has(command.op) ? { editVersion } : {}),
+    } satisfies SyncMessage);
     return true;
   } catch {
     return true;
@@ -349,7 +371,9 @@ export async function openPopoutPanelWindow(
   }
 }
 
-function buildSnapshotPayload(): WindowSyncSnapshot {
+let nextEditVersion = 0;
+
+function buildSnapshotPayload(editVersion: number): WindowSyncSnapshot {
   const ui = useUiStore.getState();
   const fw = useFirmwareStore.getState();
   const sess = useSessionStore.getState();
@@ -359,6 +383,7 @@ function buildSnapshotPayload(): WindowSyncSnapshot {
   return {
     kind: 'STATE_SNAPSHOT',
     owner: windowSyncOwnerId,
+    editVersion,
     themeId: ui.themeId,
     density: ui.density,
     locale,
@@ -369,8 +394,8 @@ function buildSnapshotPayload(): WindowSyncSnapshot {
     customSvd: fw.customSvd,
     probexSession: sess.probexSession,
     sampleHealth: sess.sampleHealth,
-    scopeGeneration: telemetryBus.waveformRing.history.generation,
     samplePeriod: ui.samplePeriod,
+    scopeGeneration: telemetryBus.waveformRing.history.generation,
     gdbServerStatus: sess.gdbServerStatus,
     diskNotice: ui.diskNotice,
     selectedChipId: sess.selectedChipId,
@@ -390,15 +415,40 @@ function buildSnapshotPayload(): WindowSyncSnapshot {
  * Starts the main-window BroadcastChannel publisher & bidirectional RPC host.
  */
 export function startMainWindowSyncHost(
-  onRemoteRpc?: (cmd: PopoutRpcCommand) => void,
+  onRemoteRpc?: (cmd: PopoutRpcCommand, reject: (message: string) => void) => void,
   readPage?: (address: number, length: number) => Promise<Uint8Array | undefined>,
   addScopeChannel?: (input: string, type: WatchValueType) => string | null,
+  inspectTargetRam?: (address: number, length: number, local?: boolean) => Promise<Uint8Array | undefined>,
 ): () => void {
   if (typeof BroadcastChannel === 'undefined') return () => undefined;
   const ch = new BroadcastChannel(SYNC_CHANNEL_NAME);
   let timer: number | null = null;
   // pagehide normally unsubscribes immediately. Expire crashed WebViews too.
   const subscribers = new Map<string, { seen: number; panel?: string; detachId?: string; history?: boolean }>();
+  // Keep edits valid through live sample refreshes. Re-evaluate on receipt too:
+  // a reconnect can precede delivery of the next throttled snapshot.
+  let editContext: unknown[] = [];
+  let editVersion = 0;
+  const currentEditVersion = () => {
+    const session = useSessionStore.getState();
+    const debug = useDebugStore.getState();
+    const firmware = useFirmwareStore.getState();
+    const client = telemetryBus.probexClient;
+    const link = session.probexSession;
+    const next = [
+      client, client?.getActiveCoreIndex?.(), client?.getSession?.()?.activeTransport,
+      link?.activeTransport, link?.activeTransport?.generation, link?.targetLost,
+      link?.reconnectRequired, link?.streaming, session.selectedChipId, session.activeCoreIndex,
+      session.isFlashing, session.gdbServerStatus.running, firmware.elf, firmware.offlineCrashDump,
+      telemetryBus.controlEpoch, debug.status, debug.selectedFrame, debug.liveRunningWatch,
+      debug.status === 'running' ? undefined : debug.snapshot.cycle,
+    ];
+    if (next.some((value, i) => value !== editContext[i])) {
+      editContext = next;
+      editVersion = ++nextEditVersion;
+    }
+    return editVersion;
+  };
   const activeSubscriber = (client: string) => {
     const sub = subscribers.get(client);
     if (!sub || !sub.detachId) return sub;
@@ -411,6 +461,7 @@ export function startMainWindowSyncHost(
     if (!subscribers.size) {
       if (timer !== null) window.clearTimeout(timer);
       timer = null;
+      editContext = [];
       publishedElf = undefined;
       publishedDump = undefined;
     }
@@ -492,7 +543,7 @@ export function startMainWindowSyncHost(
   let historyGeneration = -1;
   let historyWritten = 0;
   const publish = (full: boolean, initialHistory = false) => {
-    const msg = buildSnapshotPayload();
+    const msg = buildSnapshotPayload(currentEditVersion());
     const elf = msg.elf;
     if (!full && elf === publishedElf) delete msg.elf;
     const dump = msg.offlineCrashDump;
@@ -532,7 +583,9 @@ export function startMainWindowSyncHost(
     publishedElf = elf;
   };
   const schedulePublish = () => {
-    if (!publishedElf || timer !== null) return;
+    if (!publishedElf) return;
+    currentEditVersion();
+    if (timer !== null) return;
     timer = window.setTimeout(() => {
       timer = null;
       if (!subscribers.size) return;
@@ -619,24 +672,71 @@ export function startMainWindowSyncHost(
       const subscriber = activeSubscriber(msg.client);
       if (!subscriber) return;
       const op = msg.command?.op;
+      const reject = (message: string) => ch.postMessage({
+        kind: 'POPOUT_EDIT_ERROR', owner: windowSyncOwnerId, client: msg.client, message,
+      } satisfies SyncMessage);
       if (op === 'setChannelDisplay' && subscriber.panel !== 'live-scope' && subscriber.panel !== 'watch-locals') return;
       if (msg.command?.op === 'exportScopeRecording') {
         if (subscriber.panel !== 'live-scope' && subscriber.panel !== 'watch-locals') return;
-        if (msg.command.generation !== telemetryBus.waveformRing.history.generation) return;
+        if (msg.command.generation !== telemetryBus.waveformRing.history.generation) {
+          reject('没有可导出的采样记录');
+          return;
+        }
       }
       if (op === 'selectScopePeriod' && subscriber.panel !== 'live-scope' && subscriber.panel !== 'probe-bridge') return;
       if ((op === 'setRttPolling' || op === 'sendTerminal' || op === 'clearTerminalLogs') && subscriber.panel !== 'rtt-terminal') return;
-      if (op) onRemoteRpc?.(msg.command);
+      if (subscriber.panel) {
+        if ((op === 'writeRegister' || op === 'editPeripheralRegister' || op === 'refreshPeripheralFromHardware') &&
+            subscriber.panel !== 'inspector') return;
+        if (op === 'writeBytes' && subscriber.panel !== 'memory-hex') return;
+        if ((op === 'editWatchValue' || op === 'editWatchField' || op === 'editLocalVariable' || op === 'liveWatchWrite') &&
+            subscriber.panel !== 'watch-locals') return;
+        if (op === 'addEvaluatedWatch' && subscriber.panel !== 'watch-locals' && subscriber.panel !== 'code-disasm') return;
+      }
+      if (targetEdits.has(op)) {
+        if (!subscriber.panel) return;
+        if (msg.editVersion !== currentEditVersion() ||
+            (op !== 'liveWatchWrite' && (!('cycle' in msg.command) ||
+              msg.command.cycle !== useDebugStore.getState().snapshot.cycle))) {
+          reject('调试状态已改变，请重新编辑');
+          schedulePublish();
+          return;
+        }
+      }
+      if (op) onRemoteRpc?.(msg.command, reject);
       return;
     }
-    if (msg.kind === 'TRACE_REQUEST' || msg.kind === 'MEMORY_REQUEST' || msg.kind === 'SCOPE_ADD_REQUEST') {
+    if (msg.kind === 'TRACE_REQUEST' || msg.kind === 'MEMORY_REQUEST' || msg.kind === 'RAM_INSPECT_REQUEST' || msg.kind === 'SCOPE_ADD_REQUEST') {
       const expectedPanel = msg.kind === 'TRACE_REQUEST' ? 'trace-timeline' :
-        msg.kind === 'SCOPE_ADD_REQUEST' ? 'live-scope' : 'memory-hex';
+        msg.kind === 'SCOPE_ADD_REQUEST' ? 'live-scope' :
+        msg.kind === 'RAM_INSPECT_REQUEST' ? 'watch-locals' : 'memory-hex';
       if (activeSubscriber(msg.client)?.panel !== expectedPanel) return;
       const reply = (result?: ViewResult, error?: string) => {
         try { ch.postMessage({ kind: 'VIEW_REPLY', owner: windowSyncOwnerId, client: msg.client, id: msg.id, result, error } satisfies SyncMessage); }
         catch { /* the main window closed while reading data */ }
       };
+      if (msg.kind === 'RAM_INSPECT_REQUEST') {
+        const { address, length, local } = msg;
+        const target = useSessionStore.getState();
+        const debug = useDebugStore.getState();
+        if (
+          !Number.isInteger(address) ||
+          address < 0 ||
+          !Number.isInteger(length) ||
+          length <= 0 ||
+          length > 256 ||
+          address + length > 0x100000000 ||
+          target.isFlashing ||
+          debug.status !== 'halted'
+        ) {
+          reply(undefined, 'RAM inspection unavailable');
+          return;
+        }
+        void Promise.resolve()
+          .then(() => inspectTargetRam?.(address, length, local === true))
+          .then(result => result ? reply(result) : reply(undefined, 'RAM inspection unavailable'), error => reply(undefined, String(error)));
+        return;
+      }
       if (msg.kind === 'SCOPE_ADD_REQUEST') {
         if (!addScopeChannel) return reply(undefined, '主窗口不支持添加采样通道');
         try {
@@ -757,6 +857,10 @@ export function startPopoutWindowSyncClient(): () => void {
   ch.onmessage = (ev: MessageEvent<SyncMessage>) => {
     const msg = ev.data;
     if (msg?.owner !== owner) return;
+    if (msg.kind === 'POPOUT_EDIT_ERROR' && msg.client === client) {
+      useUiStore.getState().setErrorBanner(msg.message);
+      return;
+    }
     if (msg.kind === 'HOST_CLOSED') {
       hostLost();
       if (detachId) void closePopout().catch(() => undefined);
@@ -856,7 +960,7 @@ export function startPopoutWindowSyncClient(): () => void {
     }
     view.scopeGeneration = msg.scopeGeneration;
     telemetryBus.waveformRing.replaceSnapshot(msg.debug.samples, view.history ? msg.scopeHistory : undefined);
-    useDebugStore.setState(msg.debug);
+    useDebugStore.setState({ ...msg.debug, popoutEditVersion: msg.editVersion });
     if (detachId && !acknowledgedSnapshot) {
       acknowledgedSnapshot = true;
       ch.postMessage({ kind: 'POPOUT_READY', owner, client, detachId } satisfies SyncMessage);

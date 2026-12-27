@@ -211,6 +211,7 @@ export async function syncHardwareSnapshotOnHalt(
         if (!current()) return;
         if (!bytes.length) continue;
         if (sp && span === spans[0]) {
+          if (!elf.nativeImageId && elf.dwarfVariables?.length) cache.setStackRegion(sp, bytes);
           const frames = await hardwareFrames(elf, regs, sp >>> 0, bytes, nativeStack ? capture?.debug : null, unwindContext);
           if (frames?.length) stack = frames;
         } else {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useTargetEdit } from '../components/useTargetEdit';
 import { isPopoutWindow, readPopoutMemory } from '../services/windowSync';
 import { useWorkspaceText } from '../i18n';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -74,7 +75,7 @@ export const MemoryViewerPanel: React.FC<MemoryViewerPanelProps> = ({
   const popout = isPopoutWindow();
   const mainView = followGlobalFocus && !popout;
   const canRead = isHalted && !pending && !waitingForStep && !blocked && !probexSession?.streaming;
-  const canEdit = canRead && !popout;
+  const canEdit = canRead;
 
   const chip = useSessionStore(s => s.selectedChipId);
   const activeCoreIndex = useSessionStore(s => s.activeCoreIndex);
@@ -105,7 +106,7 @@ export const MemoryViewerPanel: React.FC<MemoryViewerPanelProps> = ({
   const [readError, setReadError] = useState<string | null>(null);
   const [format, setFormat] = useState<MemoryWordFormat>('u8');
   const [littleEndian, setLittleEndian] = useState(true);
-  const [editingByteAddr, setEditingByteAddr] = useState<number | null>(null);
+  const [editingByteAddr, setEditingByteAddr] = useTargetEdit<number | null>(null);
   const [byteDraft, setByteDraft] = useState('');
   const [searchInput, setSearchInput] = useState('');
   const [searchHits, setSearchHits] = useState<Set<number>>(new Set());

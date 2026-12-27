@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useTargetEdit } from './useTargetEdit';
 import { Activity, ChevronDown, ChevronRight, CornerDownRight, History, PanelBottomOpen, Pencil, Trash2 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import {
@@ -115,7 +116,7 @@ export function WatchTable({
     [types]
   );
   const chip = useSessionStore((s) => s.selectedChipId);
-  const [editing, setEditing] = useState<{
+  const [editing, setEditing] = useTargetEdit<{
     watch: WatchVariable;
     live?: (value: number) => Promise<void>;
   } | null>(null);

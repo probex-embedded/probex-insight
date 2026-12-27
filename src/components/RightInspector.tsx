@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useTargetEdit } from './useTargetEdit';
 import { contextMenuPosition } from '../ui/contextMenuPosition';
 import { useWorkspaceText } from '../i18n';
 import { parseRegisterValue } from '../engine/registers';
@@ -144,7 +145,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   });
   const [expandedPeriphRegs, setExpandedPeriphRegs] = useState<Record<string, boolean>>({});
   const [periphQuery, setPeriphQuery] = useState('');
-  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editingKey, setEditingKey] = useTargetEdit<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
   const [baselineSnapshot, setBaselineSnapshot] = useState<Record<string, number> | null>(null);
   const [baselineLabel, setBaselineLabel] = useState<string>('');
@@ -193,7 +194,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     const now = new Date();
     const ts = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
     setBaselineSnapshot(snap);
-    setBaselineLabel(`快照 ${ts}`);
+    setBaselineLabel(`${tr('快照')} ${ts}`);
   };
 
   const exportPeripheralSnapshot = () => {
@@ -798,7 +799,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     onClick={() => setOnlyShowDiffs((prev) => !prev)}
                     aria-pressed={onlyShowDiffs}
                     aria-label={`${tr("差异")} ${periphDiffCount}`}
-                    title={`基线: ${baselineLabel} · 点击仅显示有差异的外设寄存器`}
+                    title={`${tr('基线')}: ${baselineLabel} · ${tr('点击仅显示有差异的外设寄存器')}`}
                     className={`h-5 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono rounded border cursor-pointer whitespace-nowrap tabular-nums ${
                       onlyShowDiffs
                         ? 'bg-oz-warning-soft text-oz-warning-text border-oz-warning-border font-semibold'
@@ -870,7 +871,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         <button
                           type="button"
                           disabled={!periph.registers.some(canReadSvdRegister)}
-                          title={`通过 ProbeX MEM_READ 刷新 ${periph.name}`}
+                          title={`${tr('通过 ProbeX MEM_READ 刷新')} ${periph.name}`}
                           onClick={() => onRefreshPeripheralFromHardware(periph.name)}
                           className="p-0.5 text-oz-muted hover:text-oz-accent-text rounded cursor-pointer"
                         >
@@ -977,7 +978,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                               data-svd-register={snapKey}
                               title={
                                 isDiffFromBase && baseVal !== undefined
-                                  ? `${r.description}\n基线值: 0x${(baseVal >>> 0).toString(16).padStart(8, '0')}`
+                                  ? `${r.description}\n${tr('基线值')}: 0x${(baseVal >>> 0).toString(16).padStart(8, '0')}`
                                   : r.description
                               }
                               className={`${
@@ -1025,8 +1026,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                                 </button>
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   {isHardwareAttached && onRefreshPeripheralFromHardware && canReadSvdRegister(r) && (
-                                    <button type="button" title={`读取 ${snapKey} @ 0x${r.address.toString(16)}`}
-                                      aria-label={`读取 ${snapKey}`}
+                                    <button type="button" title={`${tr('读取')} ${snapKey} @ 0x${r.address.toString(16)}`}
+                                      aria-label={`${tr('读取')} ${snapKey}`}
                                       onClick={() => onRefreshPeripheralFromHardware(periph.name, r.name)}
                                       className="p-0.5 text-oz-muted hover:text-oz-accent-text cursor-pointer">
                                       <RefreshCw className="w-3 h-3" />
@@ -1034,7 +1035,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                                   )}
                                   {isDiffFromBase && baseVal !== undefined && (
                                     <span
-                                      title={`对比基线 (${baselineLabel}) 原值`}
+                                      title={`${tr('对比基线')} (${baselineLabel})`}
                                       className="text-[9px] text-oz-warning-text line-through opacity-85"
                                     >
                                       {(baseVal >>> 0).toString(16).padStart(8, '0')}
@@ -1057,7 +1058,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                                   ) : (
                                     <button
                                       type="button"
-                                      aria-label={`编辑 ${snapKey}`}
+                                      aria-label={`${tr('编辑')} ${snapKey}`}
                                       disabled={!isHalted || !canWriteSvdRegister(r)}
                                       onClick={() => {
                                         if (!isHalted || !canWriteSvdRegister(r)) return;

@@ -19,6 +19,8 @@ import { telemetryBus } from '../services/telemetryBus';
 export type DebugSnapshot = ReturnType<typeof blankSnapshot>;
 
 interface DebugState {
+  // Set only on snapshots received from the main window.
+  popoutEditVersion?: number;
   followPc: boolean;
   disconnectedSnapshot: DebugSnapshot | null;
   selectedFrame: StackFrame | null;

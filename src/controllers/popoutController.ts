@@ -3,16 +3,22 @@ import { selectCore, togglePeriodicStream } from './probeSessionController';
 import { exportScopeRecording, selectScopePeriod, setChannelDisplay } from './scopeSampling';
 import { openSignalDockPanel, openWatchWaveform } from './watchWaveform';
 import { dispatchPopoutRpc, type PopoutRpcCommand } from '../services/windowSync';
+import { evaluateCurrentFrameLocals, formatTypedScalar } from '../engine/dwarfInfoParser';
 import { rttPollPeriods } from '../engine/rttPoll';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { telemetryBus } from '../services/telemetryBus';
+import { beginLiveWatchEdit } from './liveWatchEdit';
 import {
+  addEvaluatedWatch,
   addWatchpoint,
   addWatchSymbol,
   changeWatchType,
   clearFault,
   clearSamples,
+  editLocalVariable,
   editPeripheralRegister,
+  editWatchField,
+  editWatchValue,
   jumpToAddress,
   refreshPeripheralFromHardware,
   resetProfiling,
@@ -47,7 +53,10 @@ export function setRttPolling(settings: Omit<Extract<PopoutRpcCommand, { op: 'se
 /**
  * Executes an incoming bidirectional RPC command from a detached multi-monitor pop-out window.
  */
-export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
+export function executePopoutRpcCommand(
+  cmd: PopoutRpcCommand,
+  reject: (message: string) => void = useUiStore.getState().setErrorBanner
+): void {
   switch (cmd.op) {
     case 'followPc': {
       const { snapshot, focusAddress } = useDebugStore.getState();
@@ -72,12 +81,30 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
         void selectCore(cmd.hart);
       break;
     }
-    case 'writeRegister':
+    case 'writeRegister': {
+      if (
+        typeof cmd.name !== 'string' ||
+        !Number.isInteger(cmd.value) ||
+        (cmd.cycle !== undefined && useDebugStore.getState().snapshot.cycle !== cmd.cycle)
+      )
+        return;
       void writeRegister(cmd.name, cmd.value);
       break;
-    case 'writeBytes':
+    }
+    case 'writeBytes': {
+      if (
+        !Number.isInteger(cmd.addr) ||
+        cmd.addr < 0 ||
+        !Array.isArray(cmd.bytes) ||
+        cmd.bytes.length < 1 ||
+        cmd.bytes.length > 8 ||
+        !cmd.bytes.every((b) => Number.isInteger(b) && b >= 0 && b <= 255) ||
+        (cmd.cycle !== undefined && useDebugStore.getState().snapshot.cycle !== cmd.cycle)
+      )
+        return;
       void writeBytes(cmd.addr, new Uint8Array(cmd.bytes));
       break;
+    }
     case 'requestHardwareMemoryPage':
       requestHardwareMemoryPage(cmd.baseAddr);
       break;
@@ -112,10 +139,79 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
       if (symbol) addWatchSymbol(symbol);
       break;
     }
+    case 'addEvaluatedWatch':
+      if (typeof cmd.name === 'string' && Number.isInteger(cmd.addr) && cmd.addr >= 0) {
+        addEvaluatedWatch(cmd.name, cmd.addr, cmd.type, cmd.initial);
+      }
+      break;
     case 'removeWatch':
       return removeWatch(cmd.id);
     case 'changeWatchType':
       return changeWatchType(cmd.id, cmd.type, cmd.layout);
+    case 'editWatchValue': {
+      const { snapshot } = useDebugStore.getState();
+      if (
+        typeof cmd.id !== 'string' ||
+        typeof cmd.value !== 'number' ||
+        !Number.isFinite(cmd.value) ||
+        (cmd.cycle !== undefined && snapshot.cycle !== cmd.cycle)
+      )
+        return;
+      editWatchValue(cmd.id, cmd.value);
+      break;
+    }
+    case 'editWatchField': {
+      const { snapshot } = useDebugStore.getState();
+      if (
+        typeof cmd.id !== 'string' ||
+        typeof cmd.text !== 'string' ||
+        (cmd.cycle !== undefined && snapshot.cycle !== cmd.cycle)
+      )
+        return;
+      const watch = snapshot.watchVariables.find((w) => w.id === cmd.id);
+      const field = watch?.children?.find(
+        (f) => f.offset === cmd.offset && f.address === cmd.address
+      );
+      if (field) editWatchField(cmd.id, field, cmd.text);
+      break;
+    }
+    case 'editLocalVariable': {
+      const state = useDebugStore.getState();
+      const { elf, offlineCrashDump } = useFirmwareStore.getState();
+      const { snapshot, hardwareCallStack } = state;
+      const frame = hardwareCallStack?.[0];
+      if (typeof cmd.name !== 'string' || typeof cmd.text !== 'string' || offlineCrashDump ||
+          state.status !== 'halted' || state.selectedFrame || snapshot.cycle !== cmd.cycle ||
+          (elf.nativeImageId ? frame?.address !== snapshot.pc : !elf.fileSize))
+        return reject('调试状态已改变，请重新编辑');
+
+      // Resolve from the owner's stop, using the same source as WatchLocalsPanel.
+      // Never take a writable address or register directly from the child.
+      const locals = elf.nativeImageId
+        ? (frame?.locals ?? []).map(({ raw, byteSize, scalarKind, bitsHigh, ...local }) => ({
+            ...local, byteSize, ...formatTypedScalar(raw, local.typeName, byteSize, scalarKind, bitsHigh),
+          }))
+        : evaluateCurrentFrameLocals(elf, snapshot.pc, snapshot.registers,
+            address => telemetryBus.snapshotCache.readByte(address)).locals;
+      const matches = locals.filter(local => local.name === cmd.name &&
+        local.locationLabel === cmd.locationLabel && local.address === cmd.address);
+      if (matches.length !== 1) return reject('无法确认局部变量的位置或可写状态');
+      editLocalVariable(matches[0]!, cmd.text, reject);
+      break;
+    }
+    case 'liveWatchWrite': {
+      if (typeof cmd.value !== 'number' || !Number.isFinite(cmd.value)) return;
+      const target = useDebugStore
+        .getState()
+        .snapshot.watchVariables.find(
+          (w) => w.id === cmd.id && w.address === cmd.address && w.type === cmd.type
+        );
+      if (target) {
+        const commit = beginLiveWatchEdit(target);
+        if (commit) void commit(cmd.value);
+      }
+      break;
+    }
     case 'toggleLiveRunningWatch':
       return toggleLiveRunningWatch();
     case 'toggleHaltOnly':
@@ -151,6 +247,13 @@ export function executePopoutRpcCommand(cmd: PopoutRpcCommand): void {
       clearFault();
       break;
     case 'editPeripheralRegister':
+      if (
+        typeof cmd.periphName !== 'string' ||
+        typeof cmd.regName !== 'string' ||
+        !Number.isInteger(cmd.newVal) ||
+        (cmd.cycle !== undefined && useDebugStore.getState().snapshot.cycle !== cmd.cycle)
+      )
+        return;
       editPeripheralRegister(cmd.periphName, cmd.regName, cmd.newVal);
       break;
     case 'refreshPeripheralFromHardware':
