@@ -96,6 +96,7 @@ fn trigger_order_survives_client_and_hart_handoffs() {
 struct ActiveUsbHandle {
     arm_native: crate::cortex_bridge::SharedNative,
     script: Option<std::sync::mpsc::Sender<crate::cortex_engine::ScriptJob>>,
+    script_route: Option<crate::cortex_lifecycle::DebugRoute>,
     script_epoch: u64,
     cpu1: Option<secondary_core::Parked>,
     workbench: session::Session,
@@ -124,6 +125,7 @@ impl ActiveUsbHandle {
         Self {
             arm_native: Default::default(),
             script: None,
+            script_route: None,
             script_epoch: 0,
             cpu1: None,
             workbench: Default::default(),
@@ -838,6 +840,13 @@ impl ProbeXUsbState {
             return Err("Debug session busy".into());
         }
         use crate::cortex_lifecycle::Command;
+        if matches!(
+            job.command,
+            Command::Attach { .. } | Command::Disconnect | Command::ResetHalt
+        ) && !crate::cortex_engine::arm_points(session).is_empty()
+        {
+            return Err("Clear breakpoints before changing the debug session".into());
+        }
         if matches!(job.command, Command::Attach { .. }) {
             if handle.script.is_some() {
                 return Err("Cortex script already attached".into());
@@ -851,7 +860,10 @@ impl ProbeXUsbState {
             .as_ref()
             .ok_or("Cortex script detached")?
             .send(job);
-        if disconnect {
+        if disconnect || sent.is_err() {
+            if disconnect || crate::cortex_engine::arm_points(session).is_empty() {
+                handle.script_route = None;
+            }
             handle.script = None;
             handle.script_epoch = handle.script_epoch.wrapping_add(1);
         }
@@ -862,6 +874,7 @@ impl ProbeXUsbState {
         let mut guard = self.active.lock().await;
         if self.order().is_ok_and(|o| o.verify(session).is_ok()) {
             if let Some(handle) = guard.as_mut() {
+                handle.script_route = None;
                 handle.script = None;
             }
         }
@@ -903,7 +916,9 @@ impl ProbeXUsbState {
                 reply,
             })
             .map_err(|_| "Cortex script worker stopped")?;
-            rx.await.map_err(|_| "Cortex script worker terminated")?
+            rx.await
+                .map_err(|_| "Cortex script worker terminated")?
+                .map(|(id, _)| id)
         } else if reset {
             crate::cortex_engine::generic_gdb_reset(app.clone(), session, owner, arm).await
         } else {
@@ -923,6 +938,30 @@ impl ProbeXUsbState {
             }
         }
         result.map(|_| ())
+    }
+
+    pub(crate) async fn bind_script_route(
+        &self,
+        session: u32,
+        route: crate::cortex_lifecycle::DebugRoute,
+    ) -> Result<(), String> {
+        let mut guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_mut().ok_or("USB closed")?;
+        if handle.script.is_none() {
+            return Err("Cortex script detached".into());
+        }
+        handle.script_route = Some(route);
+        Ok(())
+    }
+
+    pub(crate) async fn script_route(
+        &self,
+        session: u32,
+    ) -> Result<Option<crate::cortex_lifecycle::DebugRoute>, String> {
+        let guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        Ok(guard.as_ref().ok_or("USB closed")?.script_route)
     }
 
     pub(crate) async fn arm_native_state(
@@ -1731,95 +1770,64 @@ fn ensure_breakpoint_recovery_safe(handle: &ActiveUsbHandle) -> Result<(), Strin
     Ok(())
 }
 
-async fn restore_arm_point(
-    state: &ProbeXUsbState,
-    handle: &mut ActiveUsbHandle,
-    point: crate::cortex_engine::ArmBreakpoint,
-    release_fpb: bool,
-) -> Result<(), String> {
-    use crate::cortex_engine::ArmBreakpoint::*;
-    let (ap, clock, address, mask, installed, original) = match point {
-        Fpb {
-            ap,
-            clock_hz,
-            register,
-            installed,
-            original,
-            ..
-        } => (ap, clock_hz, register, u32::MAX, installed, original),
-        Software {
-            ap,
-            clock_hz,
-            address,
-            original,
-        } => {
-            let shift = (address & 2) * 8;
-            (
-                ap,
-                clock_hz,
-                address & !3,
-                0xffff << shift,
-                0xbe00 << shift,
-                u32::from(original) << shift,
-            )
-        }
-    };
-    let mut body = clock.to_le_bytes().to_vec();
-    body.extend_from_slice(&address.to_le_bytes());
-    body.extend_from_slice(&[1, 0, ap, 0]);
-    for attempt in 0..2 {
-        let packet = state.exchange_packet(handle, 3, 3, 0, &body, 3000).await?;
-        if packet.len() != 12 || packet[7] != 0 || packet[1] & 4 != 0 {
-            return Err("Failed to read breakpoint on disconnect".into());
-        }
-        let word = u32::from_le_bytes(packet[8..].try_into().unwrap());
-        if word & mask == original {
-            if release_fpb {
-                body[4..8].copy_from_slice(&probex_cortex::programmer::FP_CTRL.to_le_bytes());
-                let mut write = body.clone();
-                write.extend_from_slice(&2u32.to_le_bytes());
-                let reply = state.exchange_packet(handle, 3, 4, 0, &write, 3000).await?;
-                if reply.get(7) != Some(&0) || reply[1] & 4 != 0 {
-                    return Err("FP_CTRL restore write failed".into());
-                }
-                let packet = state.exchange_packet(handle, 3, 3, 0, &body, 3000).await?;
-                if packet.len() != 12 || packet[7] != 0 || packet[1] & 4 != 0 || packet[8] & 1 != 0
-                {
-                    return Err("FP_CTRL restore failed".into());
-                }
-            }
-            return Ok(());
-        }
-        if word & mask != installed || attempt != 0 {
-            return Err(format!("Cannot restore breakpoint at {address:#x}"));
-        }
-        let mut write = body.clone();
-        write.extend_from_slice(&((word & !mask) | original).to_le_bytes());
-        let reply = state.exchange_packet(handle, 3, 4, 0, &write, 3000).await?;
-        if reply.get(7) != Some(&0) || reply[1] & 4 != 0 {
-            return Err("Breakpoint restore write failed".into());
-        }
-    }
-    unreachable!()
-}
-
 async fn restore_arm_points(
     state: &ProbeXUsbState,
     handle: &mut ActiveUsbHandle,
     session: u32,
 ) -> Result<(), String> {
-    let mut result = Ok(());
-    for (token, point) in crate::cortex_engine::arm_points(session) {
-        let release = crate::cortex_engine::release_fpb(session, token, point);
-        match restore_arm_point(state, handle, point, release).await {
-            Ok(()) => crate::cortex_engine::forget_arm_point(session, token),
-            Err(error) => result = result.and(Err(error)),
+    use crate::cortex_async::AsyncBridge;
+    use crate::cortex_bridge::ExchangeReply;
+    use crate::cortex_engine::{arm_points, forget_thumb_steps, recover_point};
+
+    let points = arm_points(session);
+    if points.is_empty() {
+        forget_thumb_steps(session);
+        return Ok(());
+    }
+    let route = handle.script_route;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::task::spawn_blocking(move || {
+        let mut result = Ok(());
+        for (token, point) in points {
+            result = result.and(recover_point(
+                AsyncBridge(tx.clone()),
+                session,
+                token,
+                point,
+                route,
+            ));
+        }
+        result
+    });
+    // The close path already holds the USB lease. Pump requests directly
+    // instead of trying to acquire the same handle through the debug worker.
+    while let Some(frame) = rx.recv().await {
+        let response = state
+            .exchange_packet(
+                handle,
+                frame.tunnel,
+                frame.opcode,
+                0,
+                &frame.body,
+                frame.timeout_ms,
+            )
+            .await
+            .and_then(|packet| {
+                if packet.len() < 8 || packet[1] & 4 != 0 {
+                    return Err("Invalid breakpoint cleanup reply".into());
+                }
+                Ok(ExchangeReply {
+                    status: packet[7],
+                    body: packet[8..].to_vec(),
+                })
+            });
+        if frame.reply.send(response).is_err() {
+            break;
         }
     }
-    if result.is_ok() {
-        crate::cortex_engine::forget_thumb_steps(session);
-    }
-    result
+    task.await.map_err(|e| e.to_string())??;
+    forget_thumb_steps(session);
+    Ok(())
 }
 
 #[tauri::command]

@@ -116,12 +116,6 @@ const profiles: Record<string, TargetProfile> = {
       [1, 'AP1 · Core 1'],
     ],
   },
-  rp2350: {
-    cores: [
-      [0, 'AP0 · Core 0'],
-      [1, 'AP1 · Core 1'],
-    ],
-  },
 };
 
 for (const [key, device] of Object.entries(catalog)) {
