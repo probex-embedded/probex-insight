@@ -19,6 +19,9 @@ test('Scope locks complete sweeps and fades traces independently of cursors, axe
 test('Scope channel settings edit frozen axes, preserve exports and clip persistence in both languages', t =>
   checkInChromium(t, 'scopeChannels.html', { width: 480 }));
 
+test('Full workbench gates shortcuts, preview and offline replay with a simulated HPM target', t =>
+  checkInChromium(t, 'reliability.html'));
+
 test('Scope exports stored pages, exact probe ticks and a stable snapshot while recording continues', async t => {
   // IndexedDB completes in real time. Hold the load event until its transactions
   // finish so --dump-dom cannot outrun them by advancing the virtual clock.

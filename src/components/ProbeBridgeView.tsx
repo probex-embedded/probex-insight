@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { importedCortexTarget, requiresCortexHalt } from '../engine/cortexPackRegistry';
 import { ScopeRateSelect, useScopeRates } from './ScopeRateSelect';
 import { asyncCallback } from '../engine/asyncCallback';
 import { TargetPicker } from './TargetPicker';
@@ -6,6 +7,7 @@ import { supportedTarget } from '../engine/platform';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { telemetryBus } from '../services/telemetryBus';
+import { cancelExternalDownload } from '../controllers/probeSessionController';
 import { useDebugStore } from '../stores/useDebugStore';
 import { useSessionStore } from '../stores/useSessionStore';
 import { useWorkspaceText } from '../i18n';
@@ -82,7 +84,7 @@ interface ProbeBridgeViewProps {
   onFlashCurrentElf: (verify: boolean, resetAfter: boolean) => void;
   onFlashExternalFile: (file: File, baseAddr: number, verify: boolean, resetAfter: boolean) => void;
   selectedChipId: string;
-  onSelectChip: (chipId: string) => void;
+  onSelectChip: (chipId: string) => boolean | void;
   onConnectUnderReset: (kind: ProbeXDebugTransportKind, clockHz: number) => void;
   onExportDiagnostics: () => void;
   coreSlots: TargetCoreSlot[];
@@ -184,6 +186,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const halted = useDebugStore(s => s.status === 'halted');
   const debugOnly = targetProfile(selectedChipId).wch?.mode === 'debug' || engineProfile && (!engineProfile.flashAvailable || (caps.attached && activeCoreIndex !== engineProfile.ap));
   const wch = targetProfile(selectedChipId).wch;
+  const scripted = requiresCortexHalt(importedCortexTarget(selectedChipId));
   const managedDownload = !!selectedChip && !debugOnly && (!!wch || !!engineProfile || !!caps.loader || !!targetProfile(selectedChipId).memory);
   const downloadMethod = wch ? 'Code Flash' : engineProfile ? (engineProfile.builtin ? 'FLM' : 'DFP') : selectedChip?.arch === 'ARM_CORTEX_M' ? 'Flash' : caps.loader ? 'XPI' : 'RAM';
   const downloadRequirement = wch ? tr('WCH 下载需要核验身份、寄存器批量访问、Progbuf 和 FENCE.I') : engineProfile
@@ -485,9 +488,10 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                   <Button
                     variant="secondary"
                     disabled={!canAttach || unchanged}
+                    title={scripted ? tr('运行目标初始化流程并暂停，不下载固件') : undefined}
                     onClick={() => onAttachTransport(selectedKind, selectedFreqHz)}
                   >
-                    <StableLabel labels={[wch ? tr("连接并暂停") : tr("连接目标"), tr("应用设置")]} index={active ? 1 : 0} />
+                    <StableLabel labels={[wch || scripted ? tr("连接并暂停") : tr("连接目标"), scripted ? tr("应用并暂停") : tr("应用设置")]} index={active ? 1 : 0} />
                   </Button>
                 )}
               </>
@@ -583,7 +587,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
             </div>
             <Button
               variant="primary"
-              disabled={!caps.canDownload || !downloadReady || isFlashing}
+              disabled={!caps.canDownload || !downloadReady || isFlashing || gdbServerStatus.running}
               onClick={() => onFlashCurrentElf(verifyAfterFlash, resetAfterFlash)}
             >
               <Zap className="w-3.5 h-3.5" />
@@ -804,8 +808,8 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={!caps.canDownload || isFlashing}
-                  onClick={() => flashFileInputRef.current?.click()}
+                  disabled={!caps.canDownload || isFlashing || gdbServerStatus.running}
+                  onClick={() => { cancelExternalDownload(); flashFileInputRef.current?.click(); }}
                   className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-oz-text bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong rounded cursor-pointer disabled:opacity-45 whitespace-nowrap"
                 >
                   <FileUp className="w-3.5 h-3.5 text-oz-accent-text" />
@@ -817,7 +821,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                   <input
                     type="text"
                     value={binBaseAddrDraft}
-                    onChange={(e) => setBinBaseAddrDraft(e.target.value)}
+                    onChange={(e) => { cancelExternalDownload(); setBinBaseAddrDraft(e.target.value); }}
                     className="w-24 h-7 px-1.5 bg-oz-canvas text-oz-text border border-oz-border rounded"
                   />
                 </div>

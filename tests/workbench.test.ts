@@ -2024,11 +2024,12 @@ test('MCP checks endpoint permissions and consumes a stopped state only once', a
   const request = { id: 'one', peer: '127.0.0.1', lan: false, args: { purpose: 'Check PC' } };
   let revision = 1;
   let executions = 0;
+  const activeTransport = { rv: { step: true } };
   try {
     telemetryBus.probexClient = {
       getLinkKind: () => 'tauri-usb',
       isConnected: () => true,
-      getSession: () => ({ link: 'tauri-usb', activeTransport: { rv: { step: true } } }),
+      getSession: () => ({ link: 'tauri-usb', activeTransport }),
       engineState: async () => ({ sessionId: 20, hart: 0, revision, target: 'halted' }),
       supportsCapture: () => true,
       canPipelineSteps: () => true,
@@ -3274,13 +3275,10 @@ test('ARM multi-address source breakpoints install and remove every slot', async
     ],
   };
   try {
+    const activeTransport = { arch: 'ARM_CORTEX_M', kind: 0, clockHz: 1_000_000, name: 'SWD' };
     telemetryBus.probexClient = {
       isConnected: () => true,
-      getSession: () => ({
-        link: 'tauri-usb',
-        streaming: false,
-        activeTransport: { arch: 'ARM_CORTEX_M', kind: 0, clockHz: 1_000_000, name: 'SWD' },
-      }),
+      getSession: () => ({ link: 'tauri-usb', streaming: false, activeTransport }),
       installBreakpoint: async (address: number, token: number) => { installs.push([address, token]); },
       removeTemporaryBreakpoint: async (token: number) => { removals.push(token); },
       removeBreakpoint: async (token: number) => { removals.push(token); },
@@ -3298,7 +3296,12 @@ test('ARM multi-address source breakpoints install and remove every slot', async
     assert.deepEqual(installs, [[0x0800_0100, 1], [0x0800_0108, 2]]);
     const breakpoint = useDebugStore.getState().breakpoints[0]!;
     assert.deepEqual(breakpoint.extraAddresses, [0x0800_0108]);
+    assert.equal(breakpoint.sync, 'pending');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(useDebugStore.getState().breakpoints[0]?.enabled, true);
     deleteBreakpoint(breakpoint.id);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(useDebugStore.getState().breakpoints.length, 0);
     assert.deepEqual(removals.sort((a, b) => a - b), [1, 2]);
   } finally {
     telemetryBus.probexClient = original;
@@ -3914,7 +3917,9 @@ test('workbench keeps Auto and Software out of both hardware comparator banks', 
   assert.deepEqual(buildCurrentWorkspaceProfile().breakpoints.map(b => b.type), ['HW', 'SW', 'Auto', 'HW']);
   for (const native of [true, false]) {
     const installed: number[] = [];
+    const activeTransport = {};
     const client = {
+      getSession: () => ({ activeTransport }),
       async configureSession(points: { address: number }[]) {
         if (native) installed.push(...points.map(p => p.address));
         return native;
@@ -4002,7 +4007,8 @@ test('toolbar entry keeps USB across releases, binds downloads and never replays
   });
   t.mock.method(proto, 'attachTransport', async function(this: Client) {
     calls.push('attach');
-    update(this, {kind: 1, arch: 'RISCV_RV32', clockHz: 10000000});
+    update(this, {kind: 1, arch: 'RISCV_RV32', clockHz: 10000000, idcodeOrDpidr: 0x1000563d,
+      rv: {resetTransaction: true, fenceI: true}});
   });
   t.mock.method(proto, 'releaseTransport', async function(this: Client) {
     calls.push('release');

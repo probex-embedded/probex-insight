@@ -81,6 +81,24 @@ test('extended Thumb memory-step read addresses cover PUSH/POP/LDR/STR families'
   assert.equal(thumbMemoryReadAddresses(0x100, 0x4770, 0x20001000), null); // bx lr (register-only)
 });
 
+test('workspaceNotice translates Error-prefixed, parameterized and joined Chinese notices in en-US', async () => {
+  const { workspaceNotice } = await import('../src/i18n');
+  assert.equal(workspaceNotice('zh-CN', 'Error: 请先暂停目标'), 'Error: 请先暂停目标');
+  assert.equal(workspaceNotice('en-US', 'Error: 请先暂停目标'), 'Halt the target first.');
+  assert.equal(
+    workspaceNotice('en-US', '硬件数据观察点最多支持 4 个比较器槽位。'),
+    'Hardware data watchpoints support up to 4 comparator slots.'
+  );
+  assert.equal(
+    workspaceNotice('en-US', 'Error: JTAG IDCODE 与目标配置不符 · 0x1000563D'),
+    'JTAG IDCODE does not match the selected target · 0x1000563D'
+  );
+  assert.equal(
+    workspaceNotice('en-US', '支持 HPMicro RV32、Arm Cortex-M 与 WCH RISC-V 小端 ELF32 固件'),
+    'Supports HPMicro RV32, Arm Cortex-M and WCH RISC-V little-endian ELF32 firmware'
+  );
+});
+
 test('RAW recording follows the capture, including ELF replacement and exports already in progress', async t => {
   const { telemetryBus: bus } = await import('../src/services/telemetryBus');
   const { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } = await import('../src/stores');

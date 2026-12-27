@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { importedCortexTarget, requiresCortexHalt } from './engine/cortexPackRegistry';
 import { supportedTarget } from './engine/platform';
 import { deviceCapabilities } from './engine/deviceCapabilities';
 import { targetProfile } from './engine/targetProfile';
@@ -33,6 +34,7 @@ import {
     disconnectProbeX,
     probeEntryBusy,
     releaseTransport,
+    exitCrashDump,
     exportCrashDump,
     exportProfile,
     flashCurrentElf,
@@ -65,6 +67,26 @@ import { Badge, Banner, Button, IconButton, Select } from './ui';
 import { dockController } from './workbench/dockController';
 import { WorkbenchDock } from './workbench/WorkbenchDock';
 
+// Retain the toolbar and recovery actions if an unsupported dump field
+// reaches a panel in spite of format validation.
+class PanelBoundary extends React.Component<{ replay: boolean; zh: boolean; children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch(error: Error) { useUiStore.getState().setErrorBanner(error.message); }
+  componentDidUpdate(previous: Readonly<{ replay: boolean }>) {
+    if (this.state.failed && previous.replay !== this.props.replay) this.setState({ failed: false });
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    const { zh, replay } = this.props;
+    return <div className="flex-1 grid place-items-center">
+      <Button onClick={() => replay ? void exitCrashDump() : this.setState({ failed: false })}>
+        {replay ? (zh ? '退出离线复盘' : 'Exit offline review') : (zh ? '重新加载面板' : 'Reload panels')}
+      </Button>
+    </div>;
+  }
+}
+
 function WorkbenchEffects({ files }: { files: ReturnType<typeof computeActiveSourceFiles> }) {
   useWorkbenchEffects(files);
   return null;
@@ -82,10 +104,10 @@ export default function App() {
     elf: s.elf, localSourceFiles: s.localSourceFiles, pathRules: s.pathRules,
     diskElfPending: s.diskElfPending, importFailed: s.importFailed, isParsingElf: s.isParsingElf,
     offlineCrashDump: s.offlineCrashDump, customSvd: s.customSvd,
-    setOfflineCrashDump: s.setOfflineCrashDump,
+
   })));
   const sess = useSessionStore(useShallow(s => ({
-    activeCoreIndex: s.activeCoreIndex, verifiedDownload: s.verifiedDownload,
+    activeCoreIndex: s.activeCoreIndex, gdbConnected: s.gdbServerStatus.clientConnected, verifiedDownload: s.verifiedDownload,
     xpiOverrides: s.xpiFlashOverrides[s.selectedChipId],
     selectedChipId: s.selectedChipId, probexSession: s.probexSession, isFlashing: s.isFlashing,
     hostEnvironment: s.probe.hostEnvironment, connectionStatus: s.probe.status,
@@ -134,8 +156,8 @@ export default function App() {
     : sess.selectedProbeSerial || t('toolbar.selectProbe');
   const caps = deviceCapabilities(sess.selectedChipId, sess.probexSession, sess.activeCoreIndex);
   const wch = targetProfile(sess.selectedChipId).wch;
-  const canTransfer = (kind: string | undefined) => (!wch && !targetProfile(sess.selectedChipId).cortexEngine) ||
-    (kind === 'ram' ? caps.canLoadRam : caps.canDownload);
+  const scripted = requiresCortexHalt(importedCortexTarget(sess.selectedChipId));
+  const canTransfer = (kind: string | undefined) => kind === 'ram' ? caps.canLoadRam : caps.canDownload;
   const canDownload = Boolean(wch?.mode !== 'debug' && (!sess.probexSession?.activeTransport || canTransfer(downloadPlan?.kind)) && downloadPlan?.segments && !fw.diskElfPending && !sess.isFlashing && !fw.isParsingElf);
   const destination = fw.isParsingElf
     ? tr("解析中")
@@ -147,7 +169,9 @@ export default function App() {
   const confirmation = ui.confirmDownload;
   const external = confirmation?.external;
   const flashTarget = confirmation?.kind === 'flash' && targetProfile(confirmation.chip).cortexEngine;
-  const destinationHint = downloadPlan?.error ?? downloadPlan?.detail;
+  const destinationHint = downloadPlan?.error
+    ? workspaceNotice(locale, downloadPlan.error)
+    : downloadPlan?.detail;
 
   const displayedPeripherals = fw.customSvd
     ? fw.customSvd.peripherals
@@ -165,17 +189,22 @@ export default function App() {
     Boolean(sess.probexSession?.reconnectRequired);
   const controlPending = useStore(telemetryBus.pendingControls, count => count > 0);
   const gdbRunning = useSessionStore(s => s.gdbServerStatus.running);
-  const entryDisabled = entryBusy || sess.isFlashing || fw.isParsingElf || sess.connectionStatus === 'connecting' ||
+  const entryDisabled = !!fw.offlineCrashDump || entryBusy || sess.isFlashing || fw.isParsingElf || sess.connectionStatus === 'connecting' ||
     !sess.selectedChipId || offline || (!sess.probexSession && sess.hostEnvironment === 'tauri' && !sess.selectedProbeSerial);
+  const canControl = hardwareAttachedNow && !entryDisabled && !controlPending &&
+    !sess.gdbConnected && !ui.confirmDownload;
   const commandPaletteActions = useMemo(
     () =>
       buildCommandPaletteActions({
         tr,
         density: ui.density,
         selectedChipId: sess.selectedChipId,
+        canControl,
+        canProgram: !ui.confirmDownload && !entryDisabled && canDownload && !gdbRunning && !controlPending,
+        canErase: !!targetProfile(sess.selectedChipId).builtinFlash && canControl && !gdbRunning,
         onTriggerLoadElf: () => openWorkspaceFiles('elf', fileInputRef.current),
       }),
-    [tr, ui.density, sess.selectedChipId]
+    [tr, ui.density, sess.selectedChipId, entryDisabled, canDownload, gdbRunning, controlPending, canControl, ui.confirmDownload]
   );
 
   const handleDrop = (e: React.DragEvent) => {
@@ -269,7 +298,7 @@ export default function App() {
               <IconButton
                 variant="secondary"
                 title={sess.hostEnvironment === 'tauri' ? t('toolbar.refreshProbe') : tr('授权 / 扫描 ProbeX WebUSB 设备')}
-                aria-label={t('toolbar.refreshProbe')}
+                aria-label={sess.hostEnvironment === 'tauri' ? t('toolbar.refreshProbe') : tr('授权 / 扫描 ProbeX WebUSB 设备')}
                 disabled={probeSelectionLocked}
                 onClick={sess.hostEnvironment === 'tauri' ? scanProbes : requestWebUsbProbe}
               >
@@ -290,15 +319,16 @@ export default function App() {
             <Button
               variant={hardwareAttachedNow ? 'secondary' : 'accent'}
               className="w-38"
+              title={scripted && !hardwareAttachedNow ? tr('运行目标初始化流程并暂停，不下载固件') : undefined}
               data-testid={hardwareAttachedNow ? 'release-target' : 'attach-target'}
               disabled={entryDisabled || (hardwareAttachedNow && (controlPending || gdbRunning))}
               onClick={asyncCallback(async () => {
                 if (hardwareAttachedNow) releaseTransport();
-                else await connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb', wch ? 'halt' : 'attach');
+                else await connectProbeX(sess.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb', wch || scripted ? 'halt' : 'attach');
               })}
             >
               {hardwareAttachedNow ? <Unplug className="w-3.5 h-3.5" /> : <Plug className="w-3.5 h-3.5" />}
-              {hardwareAttachedNow ? t('toolbar.release') : wch ? (locale === 'en-US' ? 'Connect and Halt' : '连接并暂停') : sess.probexSession?.targetLost
+              {hardwareAttachedNow ? t('toolbar.release') : wch || scripted ? (locale === 'en-US' ? 'Connect and Halt' : '连接并暂停') : sess.probexSession?.targetLost
                 ? t('toolbar.reattach') : t('toolbar.attach')}
             </Button>
             {/* Start a new row by window width, never by the current translation
@@ -309,7 +339,7 @@ export default function App() {
                 className="w-40 max-[800px]:w-9"
                 aria-label={t('toolbar.downloadDebug')}
                 title={`${t('toolbar.downloadDebug')} (Ctrl+F5)`}
-                disabled={entryDisabled || !canDownload}
+                disabled={entryDisabled || !canDownload || gdbRunning || controlPending}
                 onClick={() => void flashCurrentElf(true, true)}
               >
                 <Download className="w-3.5 h-3.5" />
@@ -334,7 +364,7 @@ export default function App() {
                   <span className="hidden max-[1080px]:inline min-[1440px]:max-[1720px]:inline">{locale === 'zh-CN' ? '失联' : 'Lost'}</span>
                   <span className="max-[1080px]:hidden min-[1440px]:max-[1720px]:hidden">{t('toolbar.unavailable')}</span>
                 </Badge>}
-                {hardwareAttachedNow && fw.elf.fileSize > 0 && <Badge tone={verified ? 'success' : 'neutral'}
+                {hardwareAttachedNow && !fw.offlineCrashDump && fw.elf.fileSize > 0 && <Badge tone={verified ? 'success' : 'neutral'}
                   title={verified ? t('toolbar.verified') : t('toolbar.unverified')}>
                   <span className="hidden max-[1080px]:inline min-[1440px]:max-[1720px]:inline">{verified ? tr('已校验') : tr('未校验')}</span>
                   <span className="max-[1080px]:hidden min-[1440px]:max-[1720px]:hidden">{verified ? t('toolbar.verified') : t('toolbar.unverified')}</span>
@@ -360,7 +390,7 @@ export default function App() {
 
       <McpActivity />
       {/* Contextual Status & Confirmation Banners */}
-      {confirmation && confirmation.chip === sess.selectedChipId &&
+      {!fw.offlineCrashDump && confirmation && confirmation.chip === sess.selectedChipId &&
         (confirmation.kind !== 'flash_xip' || confirmation.xpiOverrides === sess.xpiOverrides) &&
         (external || (downloadPlan?.segments && confirmation.kind === downloadPlan.kind)) && (
         <Banner
@@ -375,7 +405,7 @@ export default function App() {
               <Button
                 variant="warning"
                 size="xs"
-                disabled={confirmation.elf !== fw.elf || !hardwareAttachedNow || !canTransfer(confirmation.kind) ||
+                disabled={confirmation.elf !== fw.elf || !hardwareAttachedNow || entryDisabled || gdbRunning || controlPending || !canTransfer(confirmation.kind) ||
                   (external ? fw.diskElfPending || fw.isParsingElf || sess.isFlashing : !canDownload)}
                 onClick={() => void flashCurrentElf(true, true, true)}
               >
@@ -388,6 +418,10 @@ export default function App() {
             {confirmation.kind === 'ram' ? tr("即将写入 RAM，校验后保持暂停 ·")
               : confirmation.kind === 'flash' ? tr("即将写入 Flash ·") : tr("即将写入 Flash XIP ·")} {external?.name ?? confirmation.elf.fileName} · {external?.detail ?? destinationHint} ·{' '}
             {flashTarget && (flashTarget.flashBank || flashTarget.autoBanks) && `${flashTarget.deviceName} · AP${flashTarget.ap} · ${flashTarget.flashBank?.name ?? flashTarget.autoBanks?.map(b => b.name).join(' + ')} · `}
+            {confirmation.kind === 'flash_xip' && <>
+              {supportedTarget(confirmation.chip)?.name} · Hart {confirmation.core} · {confirmation.xpiDetail} ·{' '}
+              {locale === 'zh-CN' ? '按探测到的整扇区擦写，保留范围外数据' : 'Whole detected sectors, preserving bytes outside the image'} ·{' '}
+            </>}
             {wch && `${supportedTarget(sess.selectedChipId)?.name} · ${wch.core} · Hart ${wch.hart} · `}{sess.probexSession?.deviceLabel}
           </span>
         </Banner>
@@ -401,10 +435,7 @@ export default function App() {
             <Button
               variant="secondary"
               size="xs"
-              onClick={() => {
-                fw.setOfflineCrashDump(null);
-                dbg.setStatus('halted');
-              }}
+              onClick={() => void exitCrashDump()}
             >
               {tr("退出离线复盘")}
             </Button>
@@ -452,12 +483,14 @@ export default function App() {
             </IconButton>
           }
         >
-          <span className="block max-h-[30vh] overflow-y-auto [overflow-wrap:anywhere]">{ui.errorBanner}</span>
+          <span className="block max-h-[30vh] overflow-y-auto [overflow-wrap:anywhere]">{workspaceNotice(locale, ui.errorBanner)}</span>
         </Banner>
       )}
 
       {/* Ozone-grade Dockable Multi-Panel Workbench */}
-      <WorkbenchDock />
+      <PanelBoundary replay={!!fw.offlineCrashDump} zh={locale === 'zh-CN'}>
+        <WorkbenchDock />
+      </PanelBoundary>
 
       {/* 24px Desktop Instrument Status Bar */}
       <StatusBar />
@@ -496,7 +529,7 @@ export default function App() {
               {tr("释放以解析本地 ELF 二进制固件")}
             </div>
             <div className="text-xs font-mono text-oz-muted">
-              {tr("当前版本已实现 HPMicro RV32 小端 ELF32 调试")}
+              {tr("支持 HPMicro RV32、Arm Cortex-M 与 WCH RISC-V 小端 ELF32 固件")}
             </div>
           </div>
         </div>

@@ -207,7 +207,7 @@ export const RttTerminalView: React.FC<Props> = ({
           {
             id: Date.now(),
             ts: new Date().toTimeString().slice(0, 8),
-            text: `[Native UART] 已连接 ${summary}`,
+            text: `[Native UART] ${tr('已连接')} ${summary}`,
           },
         ]);
       } catch (err) {
@@ -217,7 +217,7 @@ export const RttTerminalView: React.FC<Props> = ({
           {
             id: Date.now(),
             ts: new Date().toTimeString().slice(0, 8),
-            text: `[Native UART] 打开失败: ${err instanceof Error ? err.message : String(err)}`,
+            text: `[Native UART] ${tr('打开失败')}: ${err instanceof Error ? err.message : String(err)}`,
           },
         ]);
       }
@@ -257,7 +257,7 @@ export const RttTerminalView: React.FC<Props> = ({
         {
           id: Date.now(),
           ts: new Date().toTimeString().slice(0, 8),
-          text: `[WebSerial] 已连接串口 @ ${serialBaud} bps`,
+          text: `[WebSerial] ${tr('已连接串口')} @ ${serialBaud} bps`,
         },
       ]);
 
@@ -287,7 +287,7 @@ export const RttTerminalView: React.FC<Props> = ({
         {
           id: Date.now(),
           ts: new Date().toTimeString().slice(0, 8),
-          text: `[WebSerial] 打开失败: ${err instanceof Error ? err.message : String(err)}`,
+          text: `[WebSerial] ${tr('打开失败')}: ${err instanceof Error ? err.message : String(err)}`,
         },
       ]);
     }

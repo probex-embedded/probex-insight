@@ -9,21 +9,56 @@ import { dispatchPopoutRpc, isPopoutWindow } from '../services/windowSync';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { getTaskEpoch, u32ToLeBytes, isHardwareProbeAttached, requireHardware, appendRttInfo } from './debugShared';
 
-export async function writeRegister(name: string, value: number, valid?: () => boolean): Promise<void> {
+import type { ProbeXSessionClient } from '../engine/probexClient';
+
+// A stop poll is asynchronous. Do not carry an edit across a reconnect,
+// target switch, resumed execution or entry into offline review.
+function pendingEdit(client: ProbeXSessionClient, valid?: () => boolean) {
+  const epoch = telemetryBus.controlEpoch;
+  const transport = client.getSession()?.activeTransport;
+  const core = client.getActiveCoreIndex();
+  const chip = useSessionStore.getState().selectedChipId;
+  return () => {
+    const session = useSessionStore.getState();
+    if (
+      !transport ||
+      client !== telemetryBus.probexClient ||
+      transport !== client.getSession()?.activeTransport ||
+      core !== client.getActiveCoreIndex() ||
+      chip !== session.selectedChipId ||
+      epoch !== telemetryBus.controlEpoch ||
+      session.isFlashing ||
+      session.gdbServerStatus.clientConnected ||
+      useFirmwareStore.getState().offlineCrashDump ||
+      (valid && !valid())
+    )
+      throw Error('停机状态已改变，请重新编辑');
+  };
+}
+
+export async function writeRegister(
+  name: string,
+  value: number,
+  valid?: () => boolean,
+  report: (message: string) => void = useUiStore.getState().setErrorBanner
+): Promise<void> {
+  const { status, snapshot } = useDebugStore.getState();
   if (dispatchPopoutRpc({ op: 'writeRegister', name, value })) return;
   const c = telemetryBus.probexClient;
-  const { status, snapshot } = useDebugStore.getState();
   const { offlineCrashDump } = useFirmwareStore.getState();
-  if (!c || offlineCrashDump || status === 'uncertain' || status === 'running') return requireHardware();
+  if (!c || offlineCrashDump || status === 'uncertain' || status === 'running')
+    return requireHardware();
   try {
+    const check = pendingEdit(c, valid);
     const reg = snapshot.registers.find((r) => r.name === name || r.alias === name);
     if (!reg || reg.readOnly || !(await c.pollTargetHalted()).halted) {
       throw Error('请选择已暂停目标的可写寄存器');
     }
-    if (valid && !valid()) throw Error('停机状态已改变，请重新编辑');
+    check();
     if (reg.name === 'pc' && value & 1) throw Error('PC 必须按 2 字节对齐');
     await c.writeCoreRegister(reg.name, value);
-    await syncHardwareSnapshotOnHalt(c);
+    check();
+    if (!(await syncHardwareSnapshotOnHalt(c))) return;
     if (
       telemetryBus.snapshotCache.getSnapshot().registers.find((r) => r.name === reg.name)?.value !==
       value >>> 0
@@ -31,31 +66,52 @@ export async function writeRegister(name: string, value: number, valid?: () => b
       throw Error('寄存器回读不一致');
     }
   } catch (err) {
-    useUiStore.getState().setErrorBanner(String(err));
+    report(String(err));
   }
 }
 
-export async function writeBytes(addr: number, bytes: Uint8Array, valid?: () => boolean): Promise<void> {
-  if (dispatchPopoutRpc({ op: 'writeBytes', addr, bytes: Array.from(bytes) })) return;
-  const c = telemetryBus.probexClient;
+export async function writeBytes(
+  addr: number,
+  bytes: Uint8Array,
+  valid?: () => boolean,
+  report: (message: string) => void = useUiStore.getState().setErrorBanner
+): Promise<void> {
   const { status } = useDebugStore.getState();
+  if (
+    dispatchPopoutRpc({
+      op: 'writeBytes',
+      addr,
+      bytes: Array.from(bytes),
+    })
+  )
+    return;
+  const c = telemetryBus.probexClient;
   const { offlineCrashDump } = useFirmwareStore.getState();
   const { selectedChipId } = useSessionStore.getState();
-  if (!c || status === 'uncertain' || status === 'running' || offlineCrashDump) return requireHardware();
+  if (!c || status === 'uncertain' || status === 'running' || offlineCrashDump)
+    return requireHardware();
   try {
+    const check = pendingEdit(c, valid);
     const region = ramPolicy(selectedChipId, addr, bytes.length, c.getActiveCoreIndex());
-    if (c.getSession()?.activeTransport?.arch === 'RISCV_RV32' && !region) throw Error('地址超出目标 RAM 范围');
+    if (c.getSession()?.activeTransport?.arch === 'RISCV_RV32' && !region)
+      throw Error('地址超出目标 RAM 范围');
     if (!(await c.pollTargetHalted()).halted) throw Error('请先暂停目标');
-    if (valid && !valid()) throw Error('停机状态已改变，请重新编辑');
+    check();
     const active = c.getSession()?.activeTransport;
-    const rvProgbuf = active?.arch === 'RISCV_RV32' && c.features.progbuf && Boolean(active.rv?.progbufMethod);
+    const rvProgbuf =
+      active?.arch === 'RISCV_RV32' && c.features.progbuf && Boolean(active.rv?.progbufMethod);
     await (rvProgbuf ? c.writeProgbuf(addr, bytes) : c.writeMemory(addr, bytes));
+    check();
     if (region?.name === 'ILM') await c.fenceI();
-    const got = await (rvProgbuf ? c.readProgbuf(addr, bytes.length) : c.readMemory(addr, bytes.length));
+    check();
+    const got = await (rvProgbuf
+      ? c.readProgbuf(addr, bytes.length)
+      : c.readMemory(addr, bytes.length));
+    check();
     if (bytes.some((v, i) => got[i] !== v)) throw Error('内存回读不一致');
     await syncHardwareSnapshotOnHalt(c);
   } catch (err) {
-    useUiStore.getState().setErrorBanner(String(err));
+    report(String(err));
   }
 }
 

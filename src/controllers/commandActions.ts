@@ -24,6 +24,9 @@ export function buildCommandPaletteActions(opts: {
   tr: ReturnType<typeof useWorkspaceText>;
   density: UiDensity;
   selectedChipId: string;
+  canControl?: boolean;
+  canProgram?: boolean;
+  canErase?: boolean;
   onTriggerLoadElf: () => void;
 }): CommandPaletteAction[] {
   const { tr } = opts;
@@ -47,7 +50,7 @@ export function buildCommandPaletteActions(opts: {
     run: () => dockController.switchPerspective(p.id),
   }));
 
-  return [
+  const actions: CommandPaletteAction[] = [
     {
       id: 'run',
       label: tr('继续运行目标 (Resume)'),
@@ -164,4 +167,10 @@ export function buildCommandPaletteActions(opts: {
       run: toggleDensity,
     },
   ];
+  return actions.filter(({ id, category }) => {
+    if (category === 'Debug' && !opts.canControl) return false;
+    if (id === 'flash-elf') return opts.canProgram;
+    if (id === 'mass-erase' || id === 'rdp-unlock') return opts.canErase;
+    return true;
+  });
 }

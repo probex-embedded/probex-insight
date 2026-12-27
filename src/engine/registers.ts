@@ -64,6 +64,7 @@ const csr = {
 export async function readStopRegisters(client: ProbeXSessionClient, previous: RegisterInfo[], captured?: number[]) {
   if (client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M') {
     const core = await client.readCoreRegisters();
+    if (!Number.isInteger(core.PC)) throw Error('Incomplete Cortex-M stop registers');
     const last = new Map(previous.map((row) => [row.name, row]));
     const rows: RegisterInfo[] = [];
     const add = (name: string, group: RegisterInfo['group'], alias?: string) => {
@@ -88,7 +89,7 @@ export async function readStopRegisters(client: ProbeXSessionClient, previous: R
     add('PSP', 'special');
     add('PRIMASK', 'special');
     return {
-      core: { ...core, pc: ((core.PC ?? 0) & ~1) >>> 0 },
+      core: { ...core, pc: (core.PC! & ~1) >>> 0 },
       view: { rows },
     };
   }
@@ -97,7 +98,7 @@ export async function readStopRegisters(client: ProbeXSessionClient, previous: R
     const values = captured ?? await client.readRv32Registers([
       ...Array.from({ length: 32 }, (_, i) => 0x1000 + i), 0x7b1, ...ids,
     ]);
-    if (values.length !== 33 + ids.length) throw Error("Incomplete RV32 stop registers");
+    if (values.length !== 33 + ids.length || !Number.isInteger(values[32])) throw Error("Incomplete RV32 stop registers");
     const core: Record<string, number> = {};
     for (let i = 0; i < 32; i++) core['x' + i] = values[i]!;
     core.pc = values[32]!;

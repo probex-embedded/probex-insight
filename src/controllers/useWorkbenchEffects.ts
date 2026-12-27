@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useI18nStore } from '../i18n';
 import { hasFlashRun } from './flashPointController';
 import { asyncCallback } from '../engine/asyncCallback';
 import { createRttPoll } from '../engine/rttPoll';
@@ -57,6 +58,8 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
   const probexWsUrl = useSessionStore(s => s.probe.probexWsUrl);
   const probexSession = useSessionStore((s) => s.probexSession);
   const selectedChipId = useSessionStore((s) => s.selectedChipId);
+  const activeCore = useSessionStore(s => s.activeCoreIndex);
+  const xpiOverrides = useSessionStore(s => s.xpiFlashOverrides[selectedChipId]);
   const isFlashing = useSessionStore((s) => s.isFlashing);
   const rttCtrlAddr = useSessionStore((s) => s.rttCtrlAddr);
   const rttAutoPoll = useSessionStore((s) => s.rttAutoPoll);
@@ -78,11 +81,12 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
     return subscribeThemes(sync);
   }, [themeId]);
 
+  const locale = useI18nStore(s => s.locale);
   // 2. Sync window title
   useEffect(() => {
     const edition = hostEnvironment === 'tauri' ? 'Desktop' : 'WebUI';
-    document.title = `ProbeX Insight ${edition} — 嵌入式 ELF 调试工作台`;
-  }, [hostEnvironment]);
+    document.title = `ProbeX Insight ${edition} — ${locale === 'zh-CN' ? '嵌入式 ELF 调试工作台' : 'Embedded ELF Debugger'}`;
+  }, [hostEnvironment, locale]);
 
   // 3. Initial USB probe discovery + bidirectional multi-window sync host + unmount cleanup
   useEffect(() => {
@@ -104,10 +108,14 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
     };
   }, []);
 
-  // 4. Clear stale Flash XIP confirmation when target selection changes
+  // Attach and preview can complete before React commits the session update.
+  // Keep the preview only when it already belongs to the new session.
   useEffect(() => {
-    useUiStore.getState().setConfirmDownload(null);
-  }, [elf, selectedChipId, probexSession?.deviceLabel]);
+    const { confirmDownload: plan, setConfirmDownload } = useUiStore.getState();
+    if (plan && (plan.elf !== elf || plan.chip !== selectedChipId || plan.core !== activeCore ||
+        plan.transport !== probexSession?.activeTransport || plan.client !== telemetryBus.probexClient ||
+        plan.xpiOverrides !== xpiOverrides || gdbServerRunning || offlineCrashDump)) setConfirmDownload(null);
+  }, [elf, selectedChipId, probexSession?.activeTransport, activeCore, xpiOverrides, gdbServerRunning, offlineCrashDump]);
 
   // Select the source before React commits the new PC. Entering this mode
   // or choosing another tab manually must not snap back to a stationary PC.
@@ -273,13 +281,18 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
       // Suppress browser reload even during programming and on key repeat.
       const palette = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k';
       if (!palette && !['F5', 'F6', 'F10', 'F11'].includes(e.key)) return;
-      if (e.isComposing || e.keyCode === 229) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       if (useSessionStore.getState().isFlashing || e.repeat) return;
       if (palette) {
         useUiStore.getState().setCommandPaletteOpen((prev) => !prev);
         return;
       }
+      const ui = useUiStore.getState();
+      if (ui.commandPaletteOpen || ui.confirmDownload || useFirmwareStore.getState().offlineCrashDump ||
+          useSessionStore.getState().gdbServerStatus.clientConnected ||
+          document.querySelector('[aria-modal="true"], dialog[open], [role="alertdialog"]') ||
+          (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input,textarea,select,[role="textbox"]')))) return;
       if (e.key === 'F5') {
         if (e.ctrlKey) void flashCurrentElf(true, true);
         else runTarget();

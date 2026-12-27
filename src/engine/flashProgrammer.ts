@@ -13,6 +13,8 @@ import { targetProfile } from './targetProfile';
  *  - Chunked Programming & Readback CRC32 Verification over ProbeX V2.0 (`writeMemory` / `readMemory`)
  */
 
+import { CRC32_TABLE } from './crc32';
+export { crc32Bytes } from './crc32';
 import { ParsedElfImage } from '../types/debugger';
 import { parseElfBinary } from './elfParser';
 import { ProbeXSessionClient } from './probexClient';
@@ -363,26 +365,6 @@ export async function unlockChipReadProtection(
     message: msg,
   });
   return { driverName: driver.familyName, message: msg };
-}
-
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
-export function crc32Bytes(data: Uint8Array, seed = 0xffffffff): number {
-  let crc = seed >>> 0;
-  for (let i = 0; i < data.byteLength; i++) {
-    crc = CRC32_TABLE[(crc ^ data[i]!) & 0xff]! ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
 }
 
 export function crc32Segments(segments: FlashSegment[]): number {
@@ -815,7 +797,7 @@ export async function programAndVerifyTarget(
   if (hpmProfile.cortexEngine) throw Error('Imported Cortex-M images require the DFP download path');
   if (hpmProfile.memory) {
     if (client.targetId !== options.chipId) throw Error('下载目标与调试会话不一致');
-    const kind = hpmImageKind(segments, options.chipId);
+    const kind = hpmImageKind(segments, options.chipId, options.xpiOverrides);
     if (kind === 'flash_xip' && hpmProfile.loader !== 'xpi-v1')
       throw Error('当前目标未绑定 Flash 下载算法，仅支持 RAM 下载');
     const update = (stage: FlashProgress['stage'], percent: number, message: string) => {
@@ -833,7 +815,10 @@ export async function programAndVerifyTarget(
         if (stage === 'erase') options.beforeXpiErase?.(address);
         update(stage, Math.floor(95 * i / count), `XPI NOR · ${stage} @ 0x${address.toString(16)}`);
       }, options.hpmLoader, options.xpiOverrides);
-      if (options.resetAfter) await client.resetHalt();
+      if (options.resetAfter) {
+        update('verify', 98, 'XPI NOR 回读一致，正在复位');
+        await client.resetHalt();
+      }
       detail = `XPI NOR · 已更新 ${changed} 个扇区`;
     }
     update('done', 100, `${detail} · ${totalBytes} B 回读一致 · CRC32 0x${expectedCrc.toString(16).padStart(8, '0')}`);

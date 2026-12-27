@@ -24,6 +24,10 @@ import {
   flashCurrentElf,
   flashExternalFile,
   importSvdFile,
+  importCrashDump,
+  loadElfFile,
+  requestWebUsbProbe,
+  scanProbes,
   jumpToAddress,
   mountLocalFolder,
   openWorkspaceFiles,
@@ -51,7 +55,9 @@ import {
   writeRegister,
 } from '../controllers';
 import { callerRegisters } from '../engine/codeNavigation';
-import { useWorkspaceText } from '../i18n';
+import { Button } from '../ui';
+import { FileCode2, History, Usb } from 'lucide-react';
+import { useI18n, useWorkspaceText, workspaceNotice } from '../i18n';
 import { telemetryBus } from '../services/telemetryBus';
 import {
   computeActiveSourceFiles,
@@ -197,6 +203,54 @@ export const ExplorerPanel: React.FC<IDockviewPanelProps> = () => {
   );
 };
 
+function StartDebugging() {
+  const { t, locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const desktop = useSessionStore(s => s.probe.hostEnvironment === 'tauri');
+  const attached = useSessionStore(s => !!s.probexSession?.activeTransport);
+  const parsing = useFirmwareStore(s => s.isParsingElf);
+  const failed = useFirmwareStore(s => s.importFailed);
+  const dump = useFirmwareStore(s => s.offlineCrashDump);
+  const elfInput = React.useRef<HTMLInputElement>(null);
+  const dumpInput = React.useRef<HTMLInputElement>(null);
+  return (
+    <div data-debug-start className="h-full overflow-auto bg-oz-canvas flex flex-col p-4">
+      <section className="mx-auto my-auto w-full max-w-lg space-y-3">
+        <h2 className="text-sm font-semibold text-oz-text">
+          {dump ? dump.bundle.elfFileName : attached ? (zh ? '已附加目标' : 'Target attached')
+            : failed ? (zh ? '无法打开固件' : 'Could not open firmware') : (zh ? '开始调试' : 'Start debugging')}
+        </h2>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="accent" disabled={parsing} onClick={() => openWorkspaceFiles('elf', elfInput.current)}>
+            <FileCode2 className="size-4" />{parsing ? (zh ? '正在解析…' : 'Parsing…') : t('nav.openElf')}
+          </Button>
+          {!attached && !dump && <Button onClick={desktop ? scanProbes : requestWebUsbProbe}>
+            <Usb className="size-4" />{desktop ? (zh ? '扫描探针' : 'Scan probes') : (zh ? '授权 WebUSB' : 'Authorize WebUSB')}
+          </Button>}
+          <Button onClick={() => dumpInput.current?.click()}>
+            <History className="size-4" />{zh ? '导入故障快照' : 'Import crash dump'}
+          </Button>
+        </div>
+        <p className="text-xs leading-relaxed text-oz-muted">
+          {attached || dump
+            ? (zh ? '打开匹配的 ELF 查看源码和反汇编。此操作不会下载固件。' : 'Open the matching ELF for source and disassembly. This does not program the target.')
+            : (zh ? '可离线查看 ELF。调试板上程序时，请在顶栏选择探针和目标设备，再连接目标。' : 'Open an ELF offline, or select a probe and target in the toolbar to debug the device.')}
+        </p>
+        <input ref={elfInput} type="file" hidden accept=".elf,.axf,.out" onChange={e => {
+          const file = e.target.files?.[0];
+          if (file) void loadElfFile(file);
+          e.target.value = '';
+        }} />
+        <input ref={dumpInput} type="file" hidden accept=".probex-dump" onChange={e => {
+          const file = e.target.files?.[0];
+          if (file) void importCrashDump(file);
+          e.target.value = '';
+        }} />
+      </section>
+    </div>
+  );
+}
+
 export const CodeDisasmPanel: React.FC<IDockviewPanelProps> = () => {
   const density = useUiStore((s) => s.density);
   const elf = useFirmwareStore((s) => s.elf);
@@ -229,6 +283,7 @@ export const CodeDisasmPanel: React.FC<IDockviewPanelProps> = () => {
   const connected = useSessionStore((s) => !!s.probexSession?.activeTransport);
   const live = connected && halted && !offlineCrashDump;
   const canInspect = live && !selectedFrame;
+  if (!elf.fileSize && !activeSourceFiles.length && !isPopoutWindow()) return <StartDebugging />;
 
   return (
     <div className="h-full w-full flex flex-col min-h-0">
@@ -242,7 +297,7 @@ export const CodeDisasmPanel: React.FC<IDockviewPanelProps> = () => {
         selectedSourcePath={selectedSourcePath}
         openSourcePaths={openSourcePaths}
         pc={displayedPc}
-        cycle={cycle}
+        cycle={offlineCrashDump?.bundle.cycle ?? cycle}
         followPc={followPc}
         onFollowPc={(follow) => {
           if (dispatchPopoutRpc({op:'followPc', follow})) return;
@@ -304,7 +359,7 @@ export const InspectorPanel: React.FC<IDockviewPanelProps> = () => {
   const peripherals = useDebugStore((s) => s.snapshot.peripherals);
 
   const hardwareAttachedNow = Boolean(
-    probexSession?.activeTransport && telemetryBus.probexClient?.isConnected()
+    probexSession?.activeTransport && (isPopoutWindow() || telemetryBus.probexClient?.isConnected())
   );
   const frame = useDebugStore((s) => s.selectedFrame);
   const lost = useDebugStore((s) => s.disconnectedSnapshot);
@@ -416,6 +471,8 @@ export const ElfInspectorPanel: React.FC<IDockviewPanelProps> = () => {
 };
 
 export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
+  const tr = useWorkspaceText();
+  const { locale } = useI18n();
   const elf = useFirmwareStore((s) => s.elf);
   const importFailed = useFirmwareStore((s) => s.importFailed);
   const isParsingElf = useFirmwareStore((s) => s.isParsingElf);
@@ -449,14 +506,17 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
   const diskElfPending = useFirmwareStore((s) => s.diskElfPending);
   const canDownload = Boolean(!diskElfPending && downloadPlan?.segments && !isFlashing && !isParsingElf);
   const destination = isParsingElf
-    ? '解析中'
+    ? tr('解析中')
     : importFailed
-      ? '导入失败'
+      ? tr('导入失败')
       : downloadPlan?.error
-        ? '地址无效'
+        ? tr('地址无效')
         : downloadPlan?.label;
-  const destinationHint = downloadPlan?.error ?? downloadPlan?.detail;
+  const destinationHint = downloadPlan?.error
+    ? workspaceNotice(locale, downloadPlan.error)
+    : downloadPlan?.detail;
 
+  if (offlineCrashDump) return <div className="p-4 text-sm text-oz-secondary">{tr('离线复盘期间已禁用硬件操作。退出复盘后可重新操作目标。')}</div>;
   return (
     <Suspense fallback={<PanelLoadingFallback />}>
       <LazyProbeBridgeView

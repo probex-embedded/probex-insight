@@ -242,6 +242,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onDeleteWatchpoint,
 }) => {
   const tr = useWorkspaceText();
+  const pointState = (sync: 'pending' | 'unknown' | undefined) => sync === 'pending'
+    ? tr('等待探针确认') : sync === 'unknown' ? tr('未确认移除，请重试') : '';
   const policy = useDebugStore(s => s.breakpointPolicy);
   const chipId = useSessionStore(s => s.selectedChipId);
   const cortexPoints = cortexPointProfile(chipId);
@@ -472,8 +474,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           type="button"
           data-source-path={node.path}
           data-indexed={node.file.indexedAddress !== undefined}
-          title={node.file.indexedAddress !== undefined ? node.path + ' · DWARF' : `${node.path} · ${node.file.lines.length} 行${
-            node.mappedLineCount > 0 ? ` · ${node.mappedLineCount} 行关联反汇编` : ''
+          title={node.file.indexedAddress !== undefined ? node.path + ' · DWARF' : `${node.path} · ${node.file.lines.length} ${tr('行')}${
+            node.mappedLineCount > 0 ? ` · ${node.mappedLineCount} ${tr('行关联反汇编')}` : ''
           }`}
           onClick={() => onSelectSourceFile(node.path)}
           style={{ paddingLeft: `${indentPx + 14}px` }}
@@ -501,7 +503,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             {node.file.version && node.file.version !== 'verified' &&
               <span className="text-oz-warning-text" title={tr('请核对源码版本')}>⚠</span>}
             {node.bpCount > 0 && (
-              <span className="text-oz-danger-text font-semibold" title={`${node.bpCount} 个断点`}>
+              <span className="text-oz-danger-text font-semibold" title={`${node.bpCount} ${tr('个断点')}`}>
                 ●{node.bpCount}
               </span>
             )}
@@ -1013,7 +1015,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                       <div className="flex items-start gap-1.5 min-w-0">
                         <input
                           type="checkbox"
-                          disabled={bp.unresolved}
+                          aria-label={tr('断点') + ' 0x' + bp.address.toString(16) + ' ' + pointState(bp.sync)}
+                          disabled={bp.unresolved || bp.sync === 'pending'}
                           checked={bp.enabled}
                           onChange={() => onToggleBreakpointEnabled(bp.id)}
                           className="mt-0.5 accent-oz-danger cursor-pointer"
@@ -1021,7 +1024,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         <button
                           type="button"
                           disabled={bp.unresolved}
-                          title={bp.unresolved ? '源码位置无法确定，请重新设置断点' : [bp.address, ...bp.extraAddresses ?? []].map(a => '0x' + a.toString(16)).join(', ')}
+                          title={bp.unresolved ? tr('源码位置无法确定，请重新设置断点') : [bp.address, ...bp.extraAddresses ?? []].map(a => '0x' + a.toString(16)).join(', ')}
                           onClick={() => onJumpToAddress(bp.address, false)}
                           className="text-left min-w-0 cursor-pointer"
                         >
@@ -1030,12 +1033,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                               bp.enabled ? 'text-oz-text' : 'text-oz-faint line-through'
                             }`}
                           >
+                            {bp.sync && <span title={pointState(bp.sync)} className="text-oz-warning-text">{bp.sync === 'pending' ? '… ' : '? '}</span>}
                             {sharedCode.has(bp.id) && <span className="text-oz-accent-text">GDB · </span>}
                             0x{(bp.address >>> 0).toString(16).padStart(8, '0')}
                           </div>
                           <div className="text-[10px] font-mono text-oz-faint truncate tabular-nums">
                             {bp.sourceAnchor ? bp.sourceLocation : bp.symbolName ? demangleCppSymbol(bp.symbolName) : bp.sourceLocation ?? 'Code'}
-                            {bp.unresolved ? ' · 待解析' : bp.extraAddresses?.length ? ' · ' + (bp.extraAddresses.length + 1) + ' 个地址' : ''} · {bp.type} · #{bp.hitCount}
+                            {bp.unresolved ? ' · ' + tr('待解析') : bp.extraAddresses?.length ? ' · ' + (bp.extraAddresses.length + 1) + ' ' + tr('个地址') : ''} · {bp.type} · #{bp.hitCount}
                           </div>
                         </button>
                       </div>
@@ -1221,6 +1225,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   <div className="flex items-start gap-1.5 min-w-0">
                     <input
                       type="checkbox"
+                      aria-label={tr('观察点') + ' 0x' + wp.address.toString(16) + ' ' + pointState(wp.sync)}
+                      disabled={wp.sync === 'pending'}
                       checked={wp.enabled}
                       onChange={() => onToggleWatchpoint(wp.id)}
                       className="mt-0.5 accent-oz-warning cursor-pointer"
@@ -1235,6 +1241,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                           wp.enabled ? 'text-oz-warning-text' : 'text-oz-faint line-through'
                         }`}
                       >
+                        {wp.sync && <span title={pointState(wp.sync)} className="text-oz-warning-text">{wp.sync === 'pending' ? '… ' : '? '}</span>}
                         {sharedData.has(wp.id) && <span className="text-oz-accent-text">GDB · </span>}
                         0x{(wp.address >>> 0).toString(16).padStart(8, '0')}
                       </div>

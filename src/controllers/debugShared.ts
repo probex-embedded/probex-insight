@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { encodeScalar } from '../engine/watchTypes';
-import { RttLogEntry } from '../types/debugger';
 import { telemetryBus } from '../services/telemetryBus';
 import { isPopoutWindow } from '../services/windowSync';
 import { useDebugStore, useSessionStore, useUiStore } from '../stores';
+import type { RttLogEntry } from '../types/debugger';
 
 const MAX_LOGS = 250;
 

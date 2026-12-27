@@ -115,17 +115,34 @@ export class WorkbenchSnapshot {
   getSnapshot() {
     return this.snapshot;
   }
+  // An ELF change replaces symbols, not the hardware stop or its sample counter.
+  adoptStop(previous: ReturnType<typeof blankSnapshot>) {
+    const { pc, registers, cycle, elapsedMs } = previous;
+    this.start = performance.now() - elapsedMs;
+    this.snapshot = { ...this.snapshot, pc, registers, cycle, elapsedMs };
+  }
+  invalidateStop(pc?: number) {
+    this.bytes.clear();
+    this.snapshot = {
+      ...this.snapshot, pc: pc ?? 0, registers: [], stackFrames: [], memoryRegions: [],
+      watchVariables: this.snapshot.watchVariables.map(w => ({ ...w, value: NaN, bits: undefined, bitsHigh: undefined, children: undefined })),
+    };
+    return this.snapshot;
+  }
   capture(pc: number, registers: RegisterInfo[], steps = 1) {
     this.bytes.clear();
     this.snapshot = {
       ...this.snapshot,
       pc,
       registers,
+      memoryRegions: [],
       cycle: this.snapshot.cycle + steps,
       elapsedMs: performance.now() - this.start,
     };
     return this.snapshot;
   }
+  // Web DWARF locals use the same captured bytes as the unwinder, including
+  // in popouts that do not have a live memory cache of their own.
   readByte(a: number) {
     return this.bytes.get(a) ?? 0;
   }

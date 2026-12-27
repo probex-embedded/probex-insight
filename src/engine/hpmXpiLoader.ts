@@ -164,6 +164,22 @@ export function hpmImageKind(segments: FlashSegment[], chip = xpiReferenceTarget
   return kind;
 }
 
+function effectiveXpiBank(bank: XpiBankConfig, overrides: HpmXpiOverrides) {
+  const option = bank.name === 'xpi0_hybrid' ? overrides.xpi0
+    : bank.name === 'xpi0' || bank.name === 'xpi1' ? overrides[bank.name] : undefined;
+  return option ? { ...bank, ...normalizeXpiFlashOptions(option) } : bank;
+}
+
+export function xpiPreview(chip: string, segments: FlashSegment[], overrides: HpmXpiOverrides = {}) {
+  const used = new Set(segments.map(s => findXpiBankForRange(chip, s.address, s.address + s.data.length)));
+  return Array.from(used, bank => {
+    if (!bank) throw Error('Missing XPI bank configuration');
+    const { name, header, opt0, opt1 } = effectiveXpiBank(bank, overrides);
+    const words = header === 0xfcf90001 ? [header, opt0] : [header, opt0, opt1];
+    return xpiWindowLabel(name) + ' ' + words.map(w => '0x' + w.toString(16).padStart(8, '0')).join(' / ');
+  }).join(' · ');
+}
+
 export function checkBytes(expected: Uint8Array, actual: Uint8Array, address: number): void {
   if (actual.length !== expected.length) throw new Error('XPI readback length mismatch');
   const i = expected.findIndex((b, idx) => b !== actual[idx]);
@@ -188,18 +204,22 @@ function writeCpuLocalRam(client: ProbeXSessionClient, address: number, data: Ui
   return usesProgbufMemory(client) ? client.writeProgbuf(address, data) : client.writeMemory(address, data);
 }
 
-export async function loadHpmRam(client: ProbeXSessionClient, segments: FlashSegment[], entry: number) {
-  checkHpmTarget(client);
+export function checkHpmRamEntry(chip: string, segments: FlashSegment[], entry: number) {
   if (
-    hpmImageKind(segments, client.targetId) !== 'ram' ||
+    hpmImageKind(segments, chip) !== 'ram' ||
     !Number.isInteger(entry) ||
     entry & 1 ||
     !segments.some(
-      (s) => s.address <= entry && entry + 2 <= s.address + s.data.length && ramPolicy(client.targetId, entry, 2)?.name === 'ILM',
+      (s) => s.address <= entry && entry + 2 <= s.address + s.data.length && ramPolicy(chip, entry, 2)?.name === 'ILM',
     )
   ) {
     throw new Error('XPI invalid ILM entry');
   }
+}
+
+export async function loadHpmRam(client: ProbeXSessionClient, segments: FlashSegment[], entry: number) {
+  checkHpmTarget(client);
+  checkHpmRamEntry(client.targetId, segments, entry);
   await client.resetHalt();
   for (const { address, data } of segments) {
     await writeCpuLocalRam(client, address, data);
@@ -311,11 +331,7 @@ export async function programHpmXpi(
       groups.get(target)!.push({ ...src, address: src.address + offset, data: src.data.subarray(offset, offset + length) });
     }
   }
-  const jobs = [...groups].map(([bank, parts]) => {
-    const override = bank.name === 'xpi0_hybrid' ? xpiOverrides.xpi0 :
-      bank.name === 'xpi0' || bank.name === 'xpi1' ? xpiOverrides[bank.name] : undefined;
-    return { bank: override ? { ...bank, ...normalizeXpiFlashOptions(override) } : bank, parts };
-  });
+  const jobs = [...groups].map(([bank, parts]) => ({ bank: effectiveXpiBank(bank, xpiOverrides), parts }));
   if (!jobs.length) throw Error('Empty XPI plan');
   let bank = jobs[0]!.bank;
   if (client.hasRvTriggers()) throw new Error('XPI 算法使用 ILM 和工作栈，请先停用硬件断点和观察点。');

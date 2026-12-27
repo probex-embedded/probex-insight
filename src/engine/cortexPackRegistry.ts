@@ -20,6 +20,17 @@ export interface ImportedCortexTarget {
   swdTargetSel?: number;
 }
 
+// Passive attach is allowed only if every required script can be skipped.
+export function requiresCortexHalt(target: ImportedCortexTarget | undefined) {
+  if (!target) return false;
+  const { device, packId, supportPath, imagePath, securityState } = target;
+  if (securityState === 'secure' || securityState === 'non-secure') return true;
+  if (!device.hasScript && !device.debugCores?.some(core => core.hasScript)) return false;
+  return packId !== BUILTIN_CORTEX || !!supportPath || !!imagePath ||
+    (!!device.hasScript && !device.canSkipScriptOnPassiveAttach) ||
+    !!device.debugCores?.some(core => core.hasScript && !core.canSkipScriptOnPassiveAttach);
+}
+
 /** Manual AP list: selected processor first, then the requested extra APs. */
 export function manualImportedCores(
   selected: CortexCatalogDevice,

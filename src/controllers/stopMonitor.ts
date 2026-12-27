@@ -22,7 +22,7 @@ export function startStopMonitor() {
   const off = [
     useDebugStore.subscribe((s, prev) => {
       const client = telemetryBus.probexClient;
-      if (!client?.nativeSession || !client.isConnected() || flashBusy(client)) return;
+      if (useFirmwareStore.getState().offlineCrashDump || !client?.nativeSession || !client.isConnected() || flashBusy(client)) return;
       const next = s.snapshot.watchVariables, old = prev.snapshot.watchVariables;
       const pointsChanged = s.breakpoints !== prev.breakpoints || s.watchpoints !== prev.watchpoints;
       if (!pointsChanged && s.liveRunningWatch === prev.liveRunningWatch && (next === old || (next.length === old.length && next.every((w, i) =>
@@ -37,7 +37,7 @@ export function startStopMonitor() {
       });
     }),
     useDebugStore.subscribe((s,p) => { if (s.status !== p.status) refresh(); }),
-    useFirmwareStore.subscribe((s,p) => { if (s.elf !== p.elf) refresh(); }),
+    useFirmwareStore.subscribe((s,p) => { if (s.elf !== p.elf || s.offlineCrashDump !== p.offlineCrashDump) refresh(); }),
     useSessionStore.subscribe((s,p) => {
       if (s.isFlashing !== p.isFlashing || s.selectedChipId !== p.selectedChipId ||
           s.probexSession?.activeTransport !== p.probexSession?.activeTransport ||
@@ -51,7 +51,8 @@ export function startStopMonitor() {
 
 function observeSession() {
   const { status } = useDebugStore.getState();
-  const { elf } = useFirmwareStore.getState();
+  const { elf, offlineCrashDump } = useFirmwareStore.getState();
+  if (offlineCrashDump) return;
   const { isFlashing, gdbServerStatus: { running: gdbServerRunning } } = useSessionStore.getState();
   if ((status !== 'running' && status !== 'halted') || isFlashing || useSessionStore.getState().gdbServerStatus.clientConnected) return;
   const client = telemetryBus.probexClient;
@@ -149,7 +150,7 @@ function observeSession() {
         if (!current()) return;
         if (stop) { st.pc = stop.pc; st.cause = stop.cause; }
         const before = useDebugStore.getState().snapshot;
-        await syncHardwareSnapshotOnHalt(client, st.pc, capture);
+        if (!await syncHardwareSnapshotOnHalt(client, st.pc, capture)) return;
         if (!current()) return;
         const lastSnap = useDebugStore.getState().snapshot;
         if (lastSnap === before || (st.pc !== undefined && lastSnap.pc !== st.pc)) {

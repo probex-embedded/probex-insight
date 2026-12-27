@@ -330,6 +330,7 @@ export interface SourceAnchor {
 }
 
 export interface Breakpoint {
+  sync?: 'pending' | 'unknown';
   sourceAnchor?: SourceAnchor;
   extraAddresses?: number[];
   unresolved?: boolean;
@@ -348,6 +349,7 @@ export interface Breakpoint {
 }
 
 export interface Watchpoint {
+  sync?: 'pending' | 'unknown';
   id: string;
   address: number;
   size: number;
@@ -509,6 +511,7 @@ export interface CrashDumpBundle {
 export interface WaveformSample {
   timestampMs: number;
   cycle: number;
+  gapBefore?: boolean;
   values: Record<string, number>;
   irqEvent?: string;
 }

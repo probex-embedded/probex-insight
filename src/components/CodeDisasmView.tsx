@@ -723,7 +723,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
                       type="button"
                       onClick={() => preview ? onSelectSourceFile(key, requestedMode) : navigate({ address: sourceRow(sf, pc) >= 0 ? pc :
                         sf.lines.find(l => l.addresses.length)?.addresses[0] ?? addr, path: key, mode: requestedMode })}
-                      title={preview ? key + ' · 点击固定预览' : key}
+                      title={preview ? key + ' · ' + tr('点击固定预览') : key}
                       className="inline-flex items-center gap-1 cursor-pointer"
                     >
                       <span className={preview ? "italic" : undefined}>{sf.name}</span>
@@ -782,7 +782,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
           <TextButton
             type="button"
             onClick={() => setShowCoverage((v) => !v)}
-            title={tr("开启/关闭代码覆盖率热力与命中计数 (类似 Ozone Coverage)")}
+            title={tr("停点 PC 覆盖率与命中计数，仅包括暂停和单步观测到的指令")}
             className={`h-6 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono tabular-nums border rounded cursor-pointer whitespace-nowrap ${
               showCoverage
                 ? 'bg-oz-success-soft text-oz-success-text border-oz-success-border'
@@ -790,12 +790,12 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
             }`}
           >
             <Activity className="w-3 h-3" />
-            Cov {coveragePercent.toFixed(1)}%
+            Cov {elf.instructions.length ? coveragePercent.toFixed(1) + '%' : '—'}
           </TextButton>
           <TextButton
             type="button"
             onClick={() => setShowTraceDrawer((v) => !v)}
-            title={tr("展开/折叠最近指令执行轨迹 (Instruction Trace 回溯)")}
+            title={tr("最近的停点与单步 PC，不含连续指令流")}
             className={`h-6 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono tabular-nums border rounded cursor-pointer whitespace-nowrap ${
               showTraceDrawer
                 ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border'
@@ -1259,7 +1259,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
         >
           {flatDisasmRows.length === 0 ? (
             <div className="p-8 text-center text-sm text-oz-muted">
-              {tr("当前 ELF 镜像中未发现可执行代码节区（SHF_EXECINSTR）。请切换至 ELF Inspector 查看节区与符号表。")}
+              {!elf.fileSize ? tr("请在顶部工具栏打开 ELF") : tr("当前 ELF 镜像中未发现可执行代码节区（SHF_EXECINSTR）。请切换至 ELF Inspector 查看节区与符号表。")}
             </div>
           ) : (
             <div style={{ height: `${totalCount * rowHeight + 16}px` }}>
@@ -1353,7 +1353,7 @@ export const CodeDisasmView: React.FC<CodeDisasmViewProps> = ({
         <div className="h-32 bg-oz-panel border-t border-oz-border flex flex-col shrink-0">
           <div className="h-6 px-2.5 bg-oz-surface border-b border-oz-divider flex items-center justify-between text-[10px] font-mono">
             <span className="text-oz-text font-semibold">
-              {tr("指令执行轨迹回溯 (Instruction Trace · 最近")} {traceHistory?.length ?? 0} {tr("条)")}
+              {tr("停点与单步 PC（最近")} {traceHistory?.length ?? 0} {tr("条)")}
             </span>
             <div className="flex items-center gap-2">
               {onClearCoverage && (

@@ -97,20 +97,54 @@ export interface DecodedCrashDump {
   memoryRegions: MemoryRegionSlice[];
 }
 
-export function parseCrashDumpJson(text: string): DecodedCrashDump {
-  const parsed = JSON.parse(text) as Partial<CrashDumpBundle>;
-  if (parsed.format !== 'probex-crash-dump' || parsed.version !== 1) {
-    throw new Error('无效的 .probex-dump 离线故障快照文件格式。');
-  }
-  if (!Array.isArray(parsed.registers) || !parsed.fault || !parsed.rtos) {
-    throw new Error('快照文件缺少核心寄存器或故障上下文数据。');
-  }
-  const bundle = parsed as CrashDumpBundle;
-  const memoryRegions: MemoryRegionSlice[] = (bundle.memorySlices ?? []).map((s) => ({
-    name: s.name,
-    baseAddr: s.baseAddr >>> 0,
-    writable: false,
-    data: base64ToBytes(s.dataBase64 || ''),
-  }));
-  return { bundle, memoryRegions };
+function requireField(ok: unknown, field: string): asserts ok {
+  if (!ok) throw Error(`Invalid .probex-dump field: ${field}`);
+}
+
+const address = (value: number) => Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
+const text = (value: unknown) => typeof value === 'string';
+const rows = <T>(items: T[], valid: (item: T) => boolean) =>
+  Array.isArray(items) && items.every(item => item && typeof item === 'object' && valid(item));
+const frames = (items: StackFrame[]) => rows(items, f =>
+  text(f.functionName) && address(f.address) && address(f.sp) && Number.isInteger(f.level) &&
+  (!f.inlineCalls || rows(f.inlineCalls, c => text(c.name))) && (!f.locals || rows(f.locals, l => text(l.name))));
+
+export function parseCrashDumpJson(source: string): DecodedCrashDump {
+  // Check all the collections consumed by the workbench before publishing a dump.
+  const b: CrashDumpBundle = JSON.parse(source);
+  requireField(b?.format === 'probex-crash-dump' && b.version === 1, 'format/version');
+  requireField(text(b.capturedAt) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(b.capturedAt) &&
+    Number.isFinite(Date.parse(b.capturedAt)) &&
+    new Date(b.capturedAt.slice(0, 10)).toISOString().slice(0, 10) === b.capturedAt.slice(0, 10), 'capturedAt');
+  requireField(text(b.elfFileName) && b.elfFileName.trim() && (b.chipId === undefined || (text(b.chipId) && b.chipId.trim())), 'elfFileName/chipId');
+  requireField(['ARM_CORTEX_M', 'RISCV_RV32'].includes(b.architecture), 'architecture');
+  requireField(b.notes === undefined || text(b.notes), 'notes');
+  requireField(address(b.pc) && Number.isSafeInteger(b.cycle) && b.cycle >= 0, 'pc/cycle');
+  requireField(rows(b.registers, r => text(r.name) && Number.isFinite(r.value) &&
+    (!r.bitFields || Array.isArray(r.bitFields))), 'registers');
+  requireField(frames(b.stackFrames), 'stackFrames');
+  const f = b.fault;
+  requireField(f && typeof f.hasFault === 'boolean' && text(f.exceptionName) && text(f.exceptionCode) &&
+    rows(f.flags, flag => text(flag.name) && text(flag.summary)) &&
+    rows(f.rootCauses, c => text(c.title) && Array.isArray(c.remediation) && c.remediation.every(text)), 'fault');
+  const r = b.rtos;
+  requireField(r && text(r.kernel) && text(r.kernelVersion) && r.cpuLoad &&
+    [r.tickCount, r.tickRateHz, r.cpuLoad.isrPercent, r.cpuLoad.taskPercent, r.cpuLoad.idlePercent].every(Number.isFinite) &&
+    rows(r.tasks, t => text(t.name) && text(t.id) && address(t.pc) && address(t.sp) &&
+      Number.isFinite(t.cpuPercent) && frames(t.stackFrames)) &&
+    rows(r.syncObjects, o => text(o.name) && Array.isArray(o.waitingTasks)) &&
+    rows(r.timers, t => text(t.name)) && rows(r.lanes, l => text(l.name)), 'rtos');
+  requireField(rows(b.watchVariables, w => text(w.name) && text(w.id) && text(w.type) && address(w.address) &&
+    (!w.children || rows(w.children, c => text(c.name)))), 'watchVariables');
+  requireField(rows(b.rttTail, log => text(log.message) && Number.isFinite(log.timestampMs)), 'rttTail');
+  requireField(rows(b.memorySlices, m => text(m.name) && address(m.baseAddr) && text(m.dataBase64) &&
+    m.dataBase64.length <= 87384), 'memorySlices');
+  const memoryRegions = b.memorySlices.map((m, i) => {
+    const field = `memorySlices[${i}].dataBase64`;
+    let data: Uint8Array;
+    try { data = base64ToBytes(m.dataBase64); } catch { throw Error(`Invalid .probex-dump field: ${field}`); }
+    requireField(data.length <= 65536 && m.baseAddr + data.length <= 0x1_0000_0000, field);
+    return { name: m.name, baseAddr: m.baseAddr, writable: false, data };
+  });
+  return { bundle: b, memoryRegions };
 }

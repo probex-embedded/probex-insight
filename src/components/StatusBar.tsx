@@ -76,7 +76,7 @@ export const StatusBar: React.FC = () => {
         <span className="hidden sm:inline-flex items-center gap-1 text-oz-secondary truncate">
           <Cpu className="w-3 h-3 text-oz-faint shrink-0" />
           <span className="truncate" title={chip?.name ?? selectedChipId}>{chip?.name ?? selectedChipId}</span>
-          <span className="text-oz-faint">#{activeCoreIndex}</span>
+          {selectedChipId && <span className="text-oz-faint">#{activeCoreIndex}</span>}
         </span>
         <span className="hidden md:inline w-[12ch] h-[1lh] shrink-0 whitespace-nowrap text-oz-faint">
           {probe.metrics.lastLatencyMs !== null && isConnected && `RTT ${probe.metrics.lastLatencyMs.toFixed(1)}ms`}
@@ -123,6 +123,7 @@ export const StatusBar: React.FC = () => {
 };
 
 function ExecutionReadout() {
+  const tr = useWorkspaceText();
   const elf = useFirmwareStore(s => s.elf);
   const coverageVersion = useDebugStore(s => s.coverageVersion);
   const coveragePct = useMemo(() => {
@@ -133,9 +134,10 @@ function ExecutionReadout() {
 
   return (
     <>
-      <span className="inline-flex shrink-0 items-center gap-1 text-oz-faint">
+      <span className="inline-flex shrink-0 items-center gap-1 text-oz-faint"
+        title={tr('停点 PC 覆盖率与命中计数，仅包括暂停和单步观测到的指令')}>
         <Activity className="w-3 h-3 text-oz-success-text" />
-        Cov {coveragePct.toFixed(1)}%
+        Cov {elf.instructions.length ? coveragePct.toFixed(1) + '%' : '—'}
       </span>
     </>
   );

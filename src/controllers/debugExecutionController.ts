@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { managedPoint } from '../engine/flashPointShared';
-import { flashUncertain, parkedFlash, stepParkedFlash, stepFromFlashStop, hasFlashStop, forgetFlashStop, finishFlashRun, flashBusy, hasFlashRun, resumeFlashRun } from './flashPointController';
+import {
+  flashUncertain,
+  parkedFlash,
+  stepParkedFlash,
+  stepFromFlashStop,
+  hasFlashStop,
+  forgetFlashStop,
+  finishFlashRun,
+  flashBusy,
+  hasFlashRun,
+  resumeFlashRun,
+} from './flashPointController';
 import { matchesPoint } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
@@ -10,7 +21,7 @@ import { defaultRamAddress, ramPageSize } from '../engine/inspection';
 import { publishingStep } from '../engine/stepTiming';
 import { compileNativeRule } from '../engine/nativeBreakpoint';
 import { StepQueue, type StepMode } from '../engine/stepQueue';
-import { RtosTaskInfo } from '../types/debugger';
+import type { RtosTaskInfo } from '../types/debugger';
 import { ProbeXSessionClient, type EngineState, type ObStepCapture } from '../engine/probexClient';
 import { executionRows } from '../engine/trustZoneSnapshot';
 import { readStopRegisters } from '../engine/registers';
@@ -25,12 +36,32 @@ import { ProbeXQuickAction } from '../components/ProbeBridgeView';
 import { telemetryBus } from '../services/telemetryBus';
 import { dispatchPopoutRpc } from '../services/windowSync';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
-import { clearTemporaryBreakpoints, restoreHardwareDebugResources, pointsLocked } from './breakpointController';
-import { getTaskEpoch, advanceTaskEpoch, isHardwareProbeAttached, isHardwareAttachedNow, requireHardware, appendRttInfo } from './debugShared';
-import { writeRegister, readMemoryWindow } from './memoryRegisterController';
+import {
+  advanceTaskEpoch,
+  appendRttInfo,
+  encodeWatchValueBytes,
+  getTaskEpoch,
+  isHardwareAttachedNow,
+  isHardwareProbeAttached,
+  requireHardware,
+  u32ToLeBytes,
+} from './debugShared';
+import {
+  clearTemporaryBreakpoints,
+  pointsLocked,
+  restoreHardwareDebugResources,
+} from './breakpointController';
+import { readMemoryWindow, writeRegister } from './memoryRegisterController';
 import { watchedSpans } from './watchEvalController';
 
-export * from './debugShared';
+export {
+  appendRttInfo,
+  encodeWatchValueBytes,
+  isHardwareAttachedNow,
+  isHardwareProbeAttached,
+  requireHardware,
+  u32ToLeBytes,
+};
 export * from './breakpointController';
 export * from './memoryRegisterController';
 export * from './watchEvalController';
@@ -49,6 +80,8 @@ export function clearTarget(): void {
   const dbg = useDebugStore.getState();
   for (const watch of dbg.snapshot.watchVariables) cache.restoreWatch(watch);
   dbg.setSnapshot(cache.getSnapshot());
+  dbg.setBreakpoints(list => list.map(b => b.sync ? { ...b, enabled: false, sync: undefined } : b));
+  dbg.setWatchpoints(list => list.map(w => w.sync ? { ...w, enabled: false, sync: undefined } : w));
   useDebugStore.setState({ gdbPoints: [], hardwareRtosSnapshot: null, rtosIssue: null });
   dbg.setHardwareMemorySlice(null);
   // The selected address belongs to the workspace. Only discard live bytes.
@@ -82,7 +115,7 @@ export async function syncHardwareSnapshotOnHalt(
   hintedPc?: number,
   capture?: ObStepCapture,
   origin: 'step' | 'external' | 'halt' | 'reset' = 'halt'
-): Promise<void> {
+): Promise<true | undefined> {
   const deferTasks = origin === 'step' || origin === 'external';
   cancelTaskRefresh();
   const epoch = getTaskEpoch();
@@ -90,20 +123,23 @@ export async function syncHardwareSnapshotOnHalt(
   const dbg = useDebugStore.getState();
   const { setErrorBanner } = useUiStore.getState();
 
+  const cache = telemetryBus.snapshotCache;
+  const stackCore = client.getActiveCoreIndex();
+  const chip = useSessionStore.getState().selectedChipId;
+  const transport = client.getSession()?.activeTransport;
+  const controlEpoch = telemetryBus.controlEpoch;
+  const currentStillHalted = () =>
+    epoch === getTaskEpoch() && controlEpoch === telemetryBus.controlEpoch && telemetryBus.probexClient === client &&
+    telemetryBus.snapshotCache === cache && !!transport && client.getSession()?.activeTransport === transport &&
+    !useFirmwareStore.getState().offlineCrashDump && client.getActiveCoreIndex() === stackCore &&
+    useSessionStore.getState().selectedChipId === chip;
+  let published = false;
   try {
-    const cache = telemetryBus.snapshotCache;
-    const stackCore = client.getActiveCoreIndex();
-    const chip = useSessionStore.getState().selectedChipId;
     const { core: regs, view } = await readStopRegisters(client, cache.getSnapshot().registers, capture?.registers);
-    const effectivePc = regs.pc ?? regs.PC ?? hintedPc;
-    if (effectivePc === undefined) throw Error('未读到 PC');
+    const effectivePc = regs.pc ?? regs.PC;
+    if (effectivePc === undefined || !Number.isInteger(effectivePc)) throw Error('未读到 PC');
 
-    if (epoch !== getTaskEpoch() || telemetryBus.probexClient !== client || telemetryBus.snapshotCache !== cache) return;
-    const currentStillHalted = () =>
-      epoch === getTaskEpoch() && telemetryBus.probexClient === client &&
-      telemetryBus.snapshotCache === cache && client.getSession()?.activeTransport !== null &&
-      client.getActiveCoreIndex() === stackCore && useSessionStore.getState().selectedChipId === chip;
-
+    if (!currentStillHalted()) return;
     if (elf.header.architecture === 'ARM_CORTEX_M') {
       const semihost = await semihostingPacketsForHalt(
         elf,
@@ -199,6 +235,7 @@ export async function syncHardwareSnapshotOnHalt(
     if (capture?.stop_notice) appendRttInfo(capture.stop_notice, 'WARN');
     const hits = capture?.accepted && capture.session && capture.session.generation === client.nativeSession?.generation
       ? new Map(capture.session.hits) : null;
+    published = true;
     publishingStep(capture);
     useDebugStore.setState(prev => ({
       snapshot: lastSnap, hardwareCallStack: stack, selectedFrame: null, inspectedTaskId: null, disconnectedSnapshot: null,
@@ -305,7 +342,15 @@ export async function syncHardwareSnapshotOnHalt(
       if (valid()) setErrorBanner(String(e));
     }), 100);
     else await inspect();
+    if (current()) return true;
   } catch (err) {
+    if (!currentStillHalted()) return;
+    if (!published) {
+      useDebugStore.setState({
+        status: 'uncertain', snapshot: cache.invalidateStop(hintedPc), selectedFrame: null, stopLabel: null,
+        hardwareMemorySlice: null, hardwareCallStack: null, hardwareRtosSnapshot: null, hardwareFaultReport: null,
+      });
+    }
     setErrorBanner(String(err));
   }
 }
@@ -324,6 +369,9 @@ const externalStops = new WeakMap<ProbeXSessionClient, EngineState>();
 export function reflectExternalExecution(client: ProbeXSessionClient, state: EngineState) {
   if (telemetryBus.probexClient !== client || !client.getSession()?.activeTransport) return;
   const session = useSessionStore.getState();
+  // External programs can change the image without changing the USB session.
+  if (session.verifiedDownload && (state.programming || state.gdb))
+    useSessionStore.setState({ verifiedDownload: undefined });
   const previous = externalStops.get(client);
   externalStops.set(client, state);
   useDebugStore.setState({gdbPoints: state.gdbPoints});
@@ -387,7 +435,7 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
     if (action === 'resume' && ['uncertain', 'running'].includes(useDebugStore.getState().status)) return;
     cancelTaskRefresh();
   }
-  if (useSessionStore.getState().isFlashing || useFirmwareStore.getState().offlineCrashDump) return;
+  if (useSessionStore.getState().isFlashing || useSessionStore.getState().gdbServerStatus.clientConnected || useFirmwareStore.getState().offlineCrashDump) return;
   const client = telemetryBus.probexClient;
   const transport = client?.getSession()?.activeTransport;
   if (!client || !transport) return;
@@ -448,7 +496,14 @@ export function runProbeQuickAction(action: ProbeXQuickAction): void {
         if (arm) await restoreHardwareDebugResources(client);
         await syncHardwareSnapshotOnHalt(client, res.pc, capture ?? undefined, 'reset');
       } else if (action === 'read-regs') {
-        await syncHardwareSnapshotOnHalt(client);
+        const recheck = dbg.status === 'uncertain' || dbg.status === 'running';
+        if (recheck) {
+          const state = await client.pollTargetHalted();
+          if (!current() || useFirmwareStore.getState().offlineCrashDump) return;
+          if (!state.halted) throw Error('请先暂停目标');
+        }
+        if (!await syncHardwareSnapshotOnHalt(client)) return;
+        if (recheck) dbg.setStatus('halted');
         appendRttInfo(
           `ProbeX synced regs, stack & watch @ PC=0x${(telemetryBus.snapshotCache.getSnapshot().pc >>> 0).toString(16).padStart(8, '0')}`
         );
@@ -924,7 +979,7 @@ export async function controlStep(
   const current = () => c === telemetryBus.probexClient && !flashUncertain(c) && cache === telemetryBus.snapshotCache &&
     c.isConnected() && elf === useFirmwareStore.getState().elf && !useFirmwareStore.getState().offlineCrashDump &&
     !['running', 'uncertain'].includes(useDebugStore.getState().status) && !useSessionStore.getState().isFlashing &&
-    !telemetryBus.controlPending;
+    !useSessionStore.getState().gdbServerStatus.clientConnected && !telemetryBus.controlPending;
   if (!current()) return false;
   // A freshness-guarded command (MCP) must never merge into or queue behind an
   // in-flight step: its expected stop would already be obsolete.
@@ -1170,6 +1225,7 @@ export function setPcHere(address: number): void {
 }
 
 export function clearFault(): void {
+  if (useFirmwareStore.getState().offlineCrashDump) return;
   if (dispatchPopoutRpc({ op: 'clearFault' })) return;
   const dbg = useDebugStore.getState();
   if (dbg.status === 'fault') dbg.setStatus('halted');

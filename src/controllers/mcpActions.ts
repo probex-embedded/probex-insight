@@ -172,7 +172,8 @@ export async function performMcp(command: Command, enabled: () => boolean) {
         if (current()) {
           dbg.setStatus('halted');
           clearTemporaryBreakpoints();
-          await syncHardwareSnapshotOnHalt(client, res.pc, capture ?? undefined);
+          if (!await syncHardwareSnapshotOnHalt(client, res.pc, capture ?? undefined))
+            throw Error(text('停机现场同步失败', 'Halted snapshot unavailable'));
           reveal('code-disasm');
         }
       } else if (action === 'resume') {
@@ -187,7 +188,8 @@ export async function performMcp(command: Command, enabled: () => boolean) {
           dbg.setStatus('halted');
           clearTemporaryBreakpoints();
           if (arm) await restoreHardwareDebugResources(client);
-          await syncHardwareSnapshotOnHalt(client, res.pc, capture ?? undefined, 'reset');
+          if (!await syncHardwareSnapshotOnHalt(client, res.pc, capture ?? undefined, 'reset'))
+            throw Error(text('复位后现场同步失败', 'Post-reset snapshot unavailable'));
           reveal('code-disasm');
         }
       }
