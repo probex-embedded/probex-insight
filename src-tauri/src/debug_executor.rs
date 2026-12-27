@@ -587,6 +587,11 @@ fn matching_store(word: u32, regs: &[u32], addr: u32, size: u8, andes: bool) -> 
 #[test]
 fn retire_only_a_matching_rv32_store() {
     let mut regs = [0u32; 42];
+    regs[2] = 0x202710;
+    assert_eq!(
+        matching_store(0x006f_ce06, &regs, 0x20272c, 4, false),
+        Some(2)
+    );
     regs[2] = 0x208770;
     assert_eq!(matching_store(0xc72a, &regs, 0x2087fc, 4, false), Some(2));
     assert_eq!(matching_store(0xc72a, &regs, 0x2087f8, 4, false), None);
@@ -1810,7 +1815,7 @@ pub(super) async fn execute(
             if !timed_out
                 && !extra.contains(&(pc, None))
                 && (regs[41] >> 6) & 7 == 2
-                && session::cpu_span(&plan.memory, hart, base, words * 4)
+                && session::instruction_span(&plan.memory, hart, base, words * 4)
             {
                 let mut readv = vec![1, 0, 0, 0, 0];
                 readv.extend_from_slice(&base.to_le_bytes());
