@@ -12,17 +12,42 @@ import { SwoRecorder } from '../src/components/SwoRecorder';
 const output = document.querySelector('output');
 const root = createRoot(document.querySelector('#root'));
 const input = () => document.querySelector('input[list]');
-const capture = () => [...document.querySelectorAll('button')].at(-1);
+const capture = () => document.querySelector('[data-swo-capture]');
+const preview = () => document.querySelector('details button');
+const message = () => document.querySelector('details [role=status]').textContent;
 const tick = () => new Promise(resolve => setTimeout(resolve, 30));
 const assert = (ok, message) => { if (!ok) throw Error(message); };
+function edit(field, value) {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+}
+const plans = [];
+let resolvePreview;
+const plan = async request => {
+  plans.push(request);
+  if (plans.length === 1) return new Promise(resolve => { resolvePreview = resolve; });
+  if (request.max_divisor < 84) throw Error('No compatible divider');
+  return { requested_baud: request.requested_baud, divisor: 84, target_baud: 2000000, actual_baud: null };
+};
+const recordings = [];
 const render = readLimit => root.render(createElement(SwoRecorder, {
-  disabled: false, readLimit, record: async () => { throw Error('Unexpected capture'); },
+  disabled: false, readLimit, plan, record: async baud => {
+    recordings.push(baud);
+    return { baud: 1999000, total: 0, data: new Uint8Array() };
+  },
 }));
 try {
   let resolveOld;
   render(() => new Promise(resolve => { resolveOld = resolve; }));
   await tick();
   assert(capture().disabled, 'Capture enabled before CAPS');
+  assert(!document.querySelector('details').open, 'Divider preview should be optional');
+  document.querySelector('summary').click();
+  const [clock, divisor] = document.querySelectorAll('details input');
+  edit(clock, '168000000');
+  edit(divisor, '128');
+  await tick();
+  assert(preview().disabled, 'Preview enabled before CAPS');
   for (const max of [8000000, 10000000, 20000000, 50000000]) {
     render(async () => max);
     await tick();
@@ -33,16 +58,39 @@ try {
   resolveOld(8000000);
   await tick();
   assert(input().max === '50000000', 'Stale CAPS overwrote current limit');
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input(), '50000000');
-  input().dispatchEvent(new Event('input', { bubbles: true }));
+  assert(!plans.length, 'Planner ran without an explicit request');
+  preview().click();
+  await tick();
+  const first = plans[0];
+  assert(first.max_baud === 50000000 && first.requested_baud === 2000000 &&
+    first.trace_clock_hz === 168000000 && first.max_divisor === 128, 'Wrong plan inputs');
+  edit(divisor, '16');
+  await tick();
+  preview().click();
+  await tick();
+  resolvePreview({ divisor: 17, target_baud: 9876543 });
+  await tick();
+  assert(message().includes('No compatible divider'), 'Stale plan replaced failure details');
+  edit(divisor, '128');
+  await tick();
+  preview().click();
+  await tick();
+  assert(message().includes('84') && message().includes('2000000'), 'Missing estimate');
+  assert(!recordings.length && input().value === '2000000', 'Preview changed receiver settings');
+  capture().click();
+  await tick();
+  assert(recordings.length === 1 && recordings[0] === 2000000 &&
+    document.body.textContent.includes('1999000 baud'), 'Missing independent receiver rate');
+  edit(input(), '50000000');
   await tick();
   assert(!capture().disabled, 'Advertised rate blocked');
   render(async () => 8000000);
   await tick();
   assert(capture().disabled && input().value === '50000000', 'Silently changed or accepted rate');
+  assert(preview().disabled && !message(), 'Invalid rate kept old preview');
   render(async () => { throw Error('Unsupported'); });
   await tick();
-  assert(capture().disabled && !input().max, 'Failed CAPS reused old limit');
+  assert(capture().disabled && preview().disabled && !input().max, 'Failed CAPS reused old limit');
   output.textContent = 'PASS';
 } catch (e) {
   output.textContent = String(e);

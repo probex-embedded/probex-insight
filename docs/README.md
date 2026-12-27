@@ -24,6 +24,7 @@
 | 文档 | 内容说明 |
 | --- | --- |
 | [系统架构总览](architecture.md) | 前端 Dockview/Zustand 与 Rust 原生引擎（`nusb`、`gimli`、GDB RSP、MCP）的分层架构、单一真相源数据表与安全边界 |
+| [SWO 波特率与接口所有权](swo-baud.md) | 目标发送速率与探针接收能力、默认被动监听、目标配置权限和异常释放 |
 | [桌面调试命令的执行规则](debug-command-order.md) | Rust 调试状态机（`DebugEngine`）、命令流水线、PX01 增量快照、触发器仲裁、RISC-V 缓存一致性与多核控制权的完整工程契约 |
 | [Flashloader 地址与执行约束](flashloader-invariants.md) | 烧录路径的地址映射、擦除边界、安全校验与失败恢复不变量 |
 | [Cortex-M 问题清单与修复状态](cortex-m-issues.md) | Cortex-M（P0–P4）已知问题、模型/Mock 验证证据与待实板项目 |
