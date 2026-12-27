@@ -136,7 +136,7 @@
 
 ## 无法在无硬件环境修复/验证的剩余项（保持“待实板”标注）
 
-- 真实 ProbeX 固件上的 Cortex-M SWO 硬件引脚/TPIU 采集（固件协议无 SWO 流式 opcode；当前提供目标初始化、Semihosting 与串口桥接解码链路）。
+- Cortex-M SWO 引脚接线后的 TPIU 输出速率、数据完整性与持续接收能力。支持 SWO 的固件已提供 ARM `0x11` 采集命令，空采集和模拟数据的[验证边界](swo-baud.md#验收边界)与真实信号验证分开记录。
 - 真实 Cortex-M 板卡上的 TrustZone 双视图切换、安全调试解锁与 Secure Flash 烧录。
 - 厂商 DFP 包中真实 FLM/DFP 算法序列与目标复位/重新运行流程。
 - 真实 Cortex-M7/M55 等内核上 FLM 写缓冲 `DSB` 语义与缓存维护效果验证（调试器无法代替 CPU 执行 `DSB` 指令）。

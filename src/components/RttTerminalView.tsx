@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { SwoRecorder, type RecordSwo } from './SwoRecorder';
+import { SwoRecorder, type PreviewSwoTarget, type RecordSwo } from './SwoRecorder';
+import type { SwoCapabilities } from '../engine/protocol/swo';
 import { Download, RefreshCw, Search, Send, Trash2 } from 'lucide-react';
 import { rttPollPeriods } from '../engine/rttPoll';
 import React, { useMemo, useState } from 'react';
@@ -42,6 +43,9 @@ interface Props {
   swoPackets?: SwoItmPacket[];
   onClearSwo?: () => void;
   recordSwo?: RecordSwo;
+  readSwoCapabilities?: () => Promise<SwoCapabilities>;
+  swoDisabled?: boolean;
+  previewTarget?: PreviewSwoTarget;
   onSwoBytes?: (bytes: Uint8Array) => void;
 }
 
@@ -61,6 +65,9 @@ export const RttTerminalView: React.FC<Props> = ({
   swoPackets = [],
   onClearSwo,
   recordSwo,
+  readSwoCapabilities,
+  swoDisabled = false,
+  previewTarget,
   onSwoBytes,
 }) => {
   const tr = useWorkspaceText();
@@ -549,8 +556,9 @@ export const RttTerminalView: React.FC<Props> = ({
           </TextButton>
         </div>
       </div>
-      {rttChannel === 'SWO' && recordSwo && (
-        <SwoRecorder record={recordSwo} disabled={!isHardwareAttached || serialConnected} />
+      {rttChannel === 'SWO' && recordSwo && readSwoCapabilities && (
+        <SwoRecorder readCapabilities={readSwoCapabilities} record={recordSwo} previewTarget={previewTarget}
+          disabled={!isHardwareAttached || serialConnected || swoDisabled} />
       )}
       {rttChannel === 'SERIAL' && supportsTermios && (
         <fieldset disabled={serialConnected} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1 text-[11px] font-mono border-b border-oz-border">

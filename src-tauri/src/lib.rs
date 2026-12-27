@@ -120,6 +120,47 @@ fn plan_flash(
     probex_core::flash_map::plan(&windows, &spans)
 }
 
+#[tauri::command]
+fn plan_swo(
+    request: probex_core::swo_baud::Request,
+) -> Result<probex_core::swo_baud::Plan, String> {
+    probex_core::swo_baud::plan(request)
+}
+
+#[tauri::command]
+fn plan_swo_target_baud(
+    request: probex_core::swo_baud::Request,
+) -> Result<probex_core::swo_baud::Plan, String> {
+    probex_core::swo_target::plan_baud(request)
+}
+
+#[tauri::command]
+fn swo_trace_gate(demcr: u32) -> Result<Option<probex_core::swo_target::Edit>, String> {
+    probex_core::swo_target::trace_gate(demcr)
+}
+
+#[tauri::command]
+fn plan_swo_target(
+    request: probex_core::swo_baud::Request,
+    snapshot: probex_core::swo_target::Snapshot,
+) -> Result<probex_core::swo_target::Plan, String> {
+    probex_core::swo_target::plan(request, snapshot)
+}
+
+#[tauri::command]
+fn restore_swo_field(
+    edit: probex_core::swo_target::Edit,
+    current: u32,
+    retain_trace: bool,
+) -> Result<u32, String> {
+    probex_core::swo_target::restore(&edit, current, retain_trace)
+}
+
+#[tauri::command]
+fn parse_swo_rates(body: Vec<u8>, max_baud: u32) -> Result<probex_core::swo_baud::Rates, String> {
+    probex_core::swo_baud::parse_rates(&body, max_baud)
+}
+
 #[derive(Clone, Copy)]
 enum PanelWindow {
     Opening { owned: bool, cancelled: bool },
@@ -494,6 +535,12 @@ pub fn run() {
             probex_usb::probex_native_snapshot,
             probex_usb::probex_programming,
             plan_flash,
+            plan_swo,
+            plan_swo_target_baud,
+            swo_trace_gate,
+            plan_swo_target,
+            restore_swo_field,
+            parse_swo_rates,
             cortex_engine::cortex_program,
             cortex_engine::cortex_program_progress,
             cortex_engine::cortex_cancel_program,
@@ -545,4 +592,114 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        parse_swo_rates, plan_swo, plan_swo_target, plan_swo_target_baud, restore_swo_field,
+    };
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn swo_command_preserves_the_planner_wire_fields() {
+        let request = from_value(json!({
+            "requested_baud": 8_000_000,
+            "max_baud": 8_000_000,
+            "actual_baud": 8_000_000,
+            "trace_clock_hz": 120_000_000,
+            "max_divisor": 8192,
+        }))
+        .unwrap();
+        let plan = plan_swo(request).unwrap();
+        // The generic divider preview accepts 120 MHz, the STM32F103ZE does not.
+        assert!(plan_swo_target_baud(request).is_err());
+        assert_eq!(
+            to_value(plan).unwrap(),
+            json!({
+                "requested_baud": 8_000_000,
+                "divisor": 15,
+                "target_baud": 8_000_000,
+                "actual_baud": 8_000_000,
+            })
+        );
+    }
+
+    #[test]
+    fn swo_command_rejects_a_passive_request_above_the_probe_limit() {
+        let request = from_value(json!({
+            "requested_baud": 10_000_000,
+            "max_baud": 8_000_000,
+        }))
+        .unwrap();
+        assert!(plan_swo(request).is_err());
+    }
+
+    fn swo_target_plan(actual_baud: u32) -> Result<probex_core::swo_target::Plan, String> {
+        let request = from_value(json!({
+            "requested_baud": 2_000_000,
+            "max_baud": 8_000_000,
+            "actual_baud": actual_baud,
+            "trace_clock_hz": 72_000_000,
+            "max_divisor": 8192,
+        }))
+        .unwrap();
+        let snapshot = from_value(json!({
+            "demcr": 0x0100_0000, "dbg_cr": 0, "acpr": 0, "sppr": 1, "ffcr": 0x100,
+            "tcr": 0, "ter": 0, "lsr": 0, "devid": 0xca1,
+        }))
+        .unwrap();
+        plan_swo_target(request, snapshot)
+    }
+
+    #[test]
+    fn swo_target_commands_round_trip_the_prescaler_edit() {
+        let plan = to_value(swo_target_plan(2_000_000).unwrap()).unwrap();
+        assert_eq!(plan["baud"]["divisor"], 36);
+        let acpr = plan["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|edit| edit["address"] == 0xe004_0010u32)
+            .unwrap();
+        assert_eq!(acpr["after"], 35);
+        let edit = || from_value(acpr.clone()).unwrap();
+        assert_eq!(restore_swo_field(edit(), 35, false).unwrap(), 0);
+        assert!(restore_swo_field(edit(), 17, false).is_err());
+    }
+
+    #[test]
+    fn swo_target_command_rejects_incompatible_receiver_baud() {
+        assert!(swo_target_plan(4_000_000).is_err());
+    }
+
+    fn mixed_swo_rates() -> Vec<u8> {
+        let mut body = vec![1, 6, 1, 1];
+        for baud in [10_000u32, 50_000_000, 8_000_000, 50_000_000] {
+            body.extend(baud.to_le_bytes());
+        }
+        body
+    }
+
+    #[test]
+    fn swo_rates_preserve_the_continuous_limit_and_discrete_rates() {
+        let rates = parse_swo_rates(mixed_swo_rates(), 50_000_000).unwrap();
+        assert_eq!(
+            to_value(rates).unwrap(),
+            json!({
+                "min_baud": 10_000,
+                "max_baud": 50_000_000,
+                "continuous_max_baud": 8_000_000,
+                "discrete_bauds": [50_000_000],
+            })
+        );
+    }
+
+    #[test]
+    fn swo_rates_reject_truncation_and_caps_mismatch() {
+        let mut body = mixed_swo_rates();
+        body.pop();
+        assert!(parse_swo_rates(body, 50_000_000).is_err());
+        assert!(parse_swo_rates(mixed_swo_rates(), 8_000_000).is_err());
+    }
 }

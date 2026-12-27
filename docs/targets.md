@@ -58,7 +58,7 @@ WebUSB 烧录需要支持 WebAssembly JSPI 的浏览器（详见 [WebUI 与 Desk
 - **链路与内核差异**：支持 Arm SWD 与 Arm JTAG（设备未声明 JTAG 能力时提供手动 `Arm JTAG (?)` 选项，支持 TAP 链旁路配置如 STM32F103 5-bit / PSoC 6 18-bit）；PSoC 6（`CY8C624ABZI-S2D44`）额外包含 SWD/JTAG 切换与复位停核稳定性校验，并在 JTAG 模式下提示核对 `P6.4/P6.5` 复用与 `TDI/TDO` 接线；区分 Cortex-M0/M0+（无 DWT 数据观察点）、M23（受限观察点槽位）及 M33/M35P/M42/M52/M55/M85/STAR-MC1/2/3 的 CPUID/TrustZone/FPU/DSP/Helium/Cache 能力模型。
 - **统一调试与受控 Flash 断点**：内核 Halt/Resume/Step/Reset-Halt、寄存器/内存读写、FPB 硬件断点、DWT 观察点、受控 Cortex-M Flash 断点（补丁前校验 FPB remap 与 STM32F1 DMA 通道及恢复期时钟）、AP 选择与多核切换均经 Rust 引擎；内置 GDB RSP 支持 `ARM_CORTEX_M`（含 RTOS 线程视图）；MCP 支持 ARM 会话、单步、硬件断点/观察点目标、内存/表达式查询与 RAM 恢复。
 - **实时观测链路**：基于内置器件 SRAM 范围表（`cortex-sram.jsonl` / `cortex-sram-extra.jsonl`）支持 WebUI 与 Desktop 的 Live Watch 与 SignalWave 周期采样；支持 ARM RTT 上下行、SWO/ITM 目标侧初始化（`swo <cpu_hz> <baud_hz>`）及串口/Semihosting（`BKPT 0xAB`）解码链路。
-- **当前限制**：Cortex-M 硬件 SWO 线直采尚未接入探针固件，当前 SWO/ITM 经串口或 Semihosting 字节流解码。
+- **探针 SWO 接收**：支持 SWO 的固件可在空闲 Arm SWD 会话中[被动采集 NRZ 数据](user-guide.md#通过探针采集-swo)。目标需自行输出或由用户显式初始化。无接线验证仅覆盖能力查询、采集控制与资源释放，实际信号质量和丢包率待接线验证。
 
 ---
 
@@ -137,7 +137,7 @@ ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**Pr
 | **SignalWave 波形采样** | HPMicro：固件支持周期区域采样（`0x2D`）；Cortex-M：探针支持 Arm 周期采样且地址位于器件 SRAM 范围；启动时目标处于运行态且至少勾选 1 个可采样标量通道 |
 | **SEGGER RTT 终端** | 固件支持通过 SBA（HPMicro）或 MEM-AP（Cortex-M）读取控制块描述符；上行轮询与下行发送按能力位分别判断 |
 | **SEGGER SystemView** | 原生 USB（Desktop）或 WebUSB（支持双向 SBA RTT 的 HPM 目标）+ 已声明目标内存映射 + 停止内置 GDB 服务 + 固件含 `SysView` RTT 通道 |
-| **SWO / ITM 与 Semihosting** | 仅 Cortex-M 目标（`supportsSwo`）：支持目标侧 SWO 初始化脚本及经串口/Semihosting 字节流进入 SWO/ITM 解码链路 |
+| **SWO / ITM 与 Semihosting** | 探针接收要求 Cortex-M SWD 会话及固件 SWO 能力。目标侧初始化脚本另受 `supportsSwo` 限制。串口和 Semihosting 解码独立于探针接收能力。详见 [SWO 波特率与接口所有权](swo-baud.md) |
 | **RTOS Awareness** | 目标已连接且目标档案配置 `rtosAbi`（HPMicro 全系列 `andes-rv32`）或为 `ARM_CORTEX_M` 会话（支持 FreeRTOS / ThreadX / µC/OS-III / RT-Thread / Zephyr） |
 | **内置 GDB RSP 服务** | Desktop 原生 USB 或 Ethernet TCP + 运行控制 + 已声明目标内存映射（或 Cortex-M 引擎），目标暂停后可启动；支持 `RISCV_RV32`（HPMicro）与 `ARM_CORTEX_M`，暂不支持 WCH RISC-V。支持的 Cortex-M 和 HPM XPI 配置（含手动选择且无需目标脚本的外部 DFP 算法）默认启用 `vFlash` 烧录（除 `hpm5100evk` 外标为实验性）。使用 Flash 软件断点前需关闭下载，见 [gdb-vflash.md](gdb-vflash.md) |
 | **固件下载（RAM）** | HPMicro：目标档案支持 + 真实硬件链路 + 固件支持复位事务与 `FENCE.I` + 当前选中核 0 + 未处于波形采集中；Cortex-M：当前选中目标 AP、未处于采样中且具备已解析的 SRAM 范围；WCH RISC-V：核验芯片身份 + 寄存器批量访问 / Progbuf / `FENCE.I` + 匹配核且未处于采样中 |

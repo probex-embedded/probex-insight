@@ -256,6 +256,12 @@ export interface ProbeXFrame {
   payload: Uint8Array;
 }
 
+export class ProbeXResponseError extends Error {
+  constructor(readonly frame: ProbeXFrame) {
+    super(`ProbeX error ${statusName(frame.aux)} (tunnel=0x${frame.tunnelId.toString(16)} op=0x${frame.opcode.toString(16)})`);
+  }
+}
+
 export function encodeProbeXFrame(frame: ProbeXFrame): Uint8Array {
   const payloadLen = frame.payload.byteLength;
   if (payloadLen > PROBEX_MAX_PAYLOAD_BYTES) {
