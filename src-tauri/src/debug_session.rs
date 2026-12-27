@@ -421,6 +421,8 @@ impl FieldWalk<'_> {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    // Guard the passive-to-managed transition under the USB lock.
+    attach_revision: Option<u64>,
     #[serde(default)]
     memory: String,
     points: Vec<Point>,
@@ -751,6 +753,56 @@ pub async fn probex_live_watch(
     ))
 }
 
+fn check_passive_attach(
+    config: &Config,
+    engine: &DebugEngine,
+    workbench: &Session,
+    tracing: bool,
+) -> Result<(), String> {
+    if let Some(revision) = config.attach_revision {
+        if !engine.hart_zero_halted()
+            || engine.revision != revision
+            || engine.programming
+            || tracing
+            || workbench.enabled
+            || !workbench.bank.is_empty()
+            || !config.points.is_empty()
+            || config.release
+        {
+            return Err("Passive session changed or comparator bank busy".into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn passive_attach_requires_an_unchanged_idle_stop() {
+    let mut config: Config = serde_json::from_value(serde_json::json!({
+        "points": [], "watches": [], "payload": 128, "attachRevision": 7
+    }))
+    .unwrap();
+    let mut engine = DebugEngine::default();
+    let mut bank = Session::default();
+    engine.revision = 7;
+    assert!(check_passive_attach(&config, &engine, &bank, false).is_err());
+    engine.target = crate::debug_engine::Target::Halted;
+    check_passive_attach(&config, &engine, &bank, false).unwrap();
+    assert!(check_passive_attach(&config, &engine, &bank, true).is_err());
+    engine.programming = true;
+    assert!(check_passive_attach(&config, &engine, &bank, false).is_err());
+    engine.programming = false;
+    bank.enabled = true;
+    assert!(check_passive_attach(&config, &engine, &bank, false).is_err());
+    bank.enabled = false;
+    config.release = true;
+    assert!(check_passive_attach(&config, &engine, &bank, false).is_err());
+    config.release = false;
+    engine.revision += 1;
+    assert!(check_passive_attach(&config, &engine, &bank, false).is_err());
+    config.attach_revision = None;
+    check_passive_attach(&config, &engine, &bank, false).unwrap();
+}
+
 #[tauri::command]
 pub async fn probex_session_update(
     session_id: u32,
@@ -763,6 +815,7 @@ pub async fn probex_session_update(
     if h.engine.gdb_active() || h.engine.temporary {
         return Err("Debug session busy".into());
     }
+    check_passive_attach(&config, &h.engine, &h.workbench, h.trace.is_some())?;
     if config.release {
         clear(&state, h).await?;
         return Ok(h.workbench.view());

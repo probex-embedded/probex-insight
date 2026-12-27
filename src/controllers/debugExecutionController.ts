@@ -619,13 +619,29 @@ export function resetTarget(): void {
 
 const steps = new StepQueue<ObStepCapture>();
 
-export function hardwareGoalAvailable() {
+function idleGoalClient() {
   const client = telemetryBus.probexClient;
-  if (!client) return false;
+  if (!client) return;
   const idle = !telemetryBus.backgroundPaused && !steps.busy &&
     useDebugStore.getState().status === 'halted' && !client.hasRvTriggers() &&
     !useSessionStore.getState().gdbServerStatus.running;
-  if (!idle) return false;
+  return idle ? client : undefined;
+}
+
+// Adopt an empty bank only for the current, authorized hardware request.
+export async function prepareHardwareGoal(revision: number) {
+  const client = idleGoalClient();
+  if (!client || client.nativeSession || !Number.isSafeInteger(revision) || revision < 0 ||
+      client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M' ||
+      !client.supportsCapture('runTo')) return;
+  const { breakpoints, watchpoints, snapshot, liveRunningWatch } = useDebugStore.getState();
+  if (breakpoints.length || watchpoints.length) return;
+  await client.configureSession([], snapshot.watchVariables, false, liveRunningWatch, revision);
+}
+
+export function hardwareGoalAvailable() {
+  const client = idleGoalClient();
+  if (!client) return false;
   if (client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M') return true;
   return !!client.nativeSession && client.supportsCapture('runTo');
 }

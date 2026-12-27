@@ -4289,3 +4289,45 @@ test('failed attach leaves target and probe selectable and retries with the newl
     useDebugStore.setState(debug);
   }
 });
+
+test('MCP prepares an empty passive RV session once and leaves busy targets alone', async t => {
+  const { prepareHardwareGoal, hardwareGoalAvailable } = await import('../src/controllers/debugExecutionController');
+  const { useDebugStore } = await import('../src/stores');
+  const debug = useDebugStore.getState();
+  const { probexClient } = telemetryBus;
+  t.after(() => {
+    useDebugStore.setState(debug, true);
+    Object.assign(telemetryBus, { probexClient });
+  });
+  let updates = 0, armed = false;
+  const client = {
+    getSession: () => ({ link: 'tauri-usb' }),
+    hasRvTriggers: () => armed,
+    supportsCapture: () => true,
+    nativeSession: undefined as object | undefined,
+    async configureSession(points: unknown[], ...args: unknown[]) {
+      assert.equal(args[3], 17);
+      assert.deepEqual(points, []);
+      updates++;
+      this.nativeSession = {};
+      return true;
+    },
+  };
+  Object.assign(telemetryBus, { probexClient: client });
+  useDebugStore.setState({ status: 'running', breakpoints: [], watchpoints: [] });
+  await prepareHardwareGoal(17);
+  useDebugStore.setState({ status: 'halted' });
+  armed = true;
+  await prepareHardwareGoal(17);
+  armed = false;
+  await prepareHardwareGoal(NaN);
+  useDebugStore.setState({ breakpoints: [{ id: 'saved' } as typeof debug.breakpoints[number]] });
+  await prepareHardwareGoal(17);
+  useDebugStore.setState({ breakpoints: [] });
+  assert.equal(updates, 0);
+  assert.equal(hardwareGoalAvailable(), false);
+  await prepareHardwareGoal(17);
+  await prepareHardwareGoal(17);
+  assert.equal(updates, 1);
+  assert.equal(hardwareGoalAvailable(), true);
+});

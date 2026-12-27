@@ -151,7 +151,7 @@ export abstract class SessionState extends RequestQueue {
   protected configKey = '';
   nativeSession?: SessionView;
 
-  async configureSession(points: (Breakpoint | Watchpoint)[], watches: WatchVariable[], resetHits = false, live = false) {
+  async configureSession(points: (Breakpoint | Watchpoint)[], watches: WatchVariable[], resetHits = false, live = false, attachRevision?: number) {
     const transport = this.transport;
     const session = this.session;
     if (!session || !(transport instanceof ProbeXTauriUsbTransport)) return false;
@@ -162,10 +162,12 @@ export abstract class SessionState extends RequestQueue {
     const config = { memory: memoryProfile(this.targetId), points, live: live && this.features.sba, watches: watches.map(({ id, address, type, typeName, haltOnly }) => ({ id, address, type, typeName, haltOnly })),
       payload: Math.min(session.hello.probePayloadMax, session.limits.respMax), resetHits };
     const key = JSON.stringify(config, (k,v) => k === 'hitCount' || k === 'resetHits' ? undefined : v);
-    if (key === this.configKey && !resetHits) return true;
+    if (attachRevision !== undefined && (this.configPending || this.nativeSession))
+      throw Error('Session configuration changed during passive attach');
+    if (key === this.configKey && !resetHits && attachRevision === undefined) return true;
     this.configKey = key;
     const apply = async () => {
-      const view = await transport.sessionCommand<SessionView>('probex_session_update', { config });
+      const view = await transport.sessionCommand<SessionView>('probex_session_update', { config: { ...config, attachRevision } });
       this.nativeSession = view;
     };
     const pending = this.configPending ? this.configPending.then(apply, apply) : apply();
