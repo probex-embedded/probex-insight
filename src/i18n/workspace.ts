@@ -589,6 +589,22 @@ export const workspaceEnglish = {
   '选择速率': 'Select rate',
   '探针不支持此波特率，请选择可用速率': 'Unsupported baud rate. Choose an available rate.',
   '被动监听': 'Passive capture',
+  '配置目标并采集': 'Configure target and capture',
+  '只读预检': 'Read-only preflight',
+  '预检结果与请求不符': 'Preflight result does not match the request',
+  '当前无法配置目标。请检查 SWD 连接和占用情况。': 'Target setup unavailable. Check the SWD connection and resource usage.',
+  '填写实际跟踪时钟（非 SWCLK）。操作不停核。运行时换频会影响解码，断连或寄存器被改写可能导致恢复失败。':
+    'Enter the actual trace clock, distinct from SWCLK. The core stays running. Clock changes affect decoding. Disconnects or concurrent writes can prevent restoration.',
+  'TRCENA 关闭，ITM/TPIU 原值未知。确认后先开启 TRCENA，再读取并保存 ACPR、SPPR、FFCR、ITM_TER 和 ITM_TCR 的原值，配置 NRZ 与 ITM0。若已占用则退出。':
+    'TRCENA is off. ITM/TPIU values are unknown. After confirmation, Insight enables TRCENA, then reads and saves ACPR, SPPR, FFCR, ITM_TER and ITM_TCR before configuring NRZ and ITM0. Setup stops if trace is in use.',
+  '我确认目标为 STM32F103ZE，所填数值为实际 HCLK，PB3 空闲且跟踪资源由我独占，允许本次写入目标寄存器。':
+    'I confirm the STM32F103ZE target and actual HCLK, PB3 is free, and I have exclusive use of trace. I authorize target register writes for this capture.',
+  '掩码': 'Mask',
+  '预计误差': 'Estimated error',
+  '接收器已释放': 'Receiver released',
+  '目标寄存器已恢复': 'Target registers restored',
+  '已恢复本次改动，保留共享的 TRCENA': 'Capture settings restored, shared TRCENA retained',
+  '目标恢复未确认': 'Target restoration unconfirmed',
   '请求速率': 'Requested rate',
   '上次采集接收器回报': 'Last receiver rate',
   '目标分频预览（只读）': 'Target divider preview (read-only)',

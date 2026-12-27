@@ -223,8 +223,18 @@ export abstract class SessionState extends RequestQueue {
   }
 
   protected programmingLoader = false;
+  protected swoTargetActive = false;
+
+  get configuringSwoTarget() {
+    return this.swoTargetActive;
+  }
+
+  protected assertSwoTargetIdle() {
+    if (this.swoTargetActive) throw Error('Stop SWO target capture before modifying the target');
+  }
 
   async programming(active: boolean, haltedAccess = false) {
+    if (active) this.assertSwoTargetIdle();
     if (active) await this.readySession();
     if (this.transport instanceof ProbeXTauriUsbTransport) {
       await this.transport.programming(active);

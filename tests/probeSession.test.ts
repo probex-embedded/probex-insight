@@ -864,7 +864,7 @@ test('RISC-V stop includes in-flight frames, checks the 64-bit receipt and prese
 
 // A null RATES response leaves the request pending so tests can control delivery.
 function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud,
-  rates?: (Uint8Array | ProbeXStatus | null)[]) {
+  rates?: (Uint8Array | ProbeXStatus | null)[], registers?: Map<number, number>) {
   const commands: number[] = [];
   const controller = new AbortController();
   const sent: ProbeXFrame[] = [];
@@ -888,6 +888,19 @@ function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud,
         return;
       }
       assert.equal(req.tunnelId, 3);
+      if (registers && (req.opcode === ProbeXArmOp.MEM_READ || req.opcode === ProbeXArmOp.MEM_WRITE)) {
+        const view = new DataView(req.payload.buffer, req.payload.byteOffset);
+        const address = view.getUint32(4, true);
+        assert.equal(view.getUint16(8, true), 1);
+        assert.equal(req.payload[10], 0, 'STM32F103ZE must use AP0');
+        assert.ok(registers.has(address), 'unexpected register 0x' + address.toString(16));
+        const write = req.opcode === ProbeXArmOp.MEM_WRITE;
+        const payload = Buffer.alloc(write ? 0 : 4);
+        if (write) registers.set(address, view.getUint32(12, true));
+        else payload.writeUInt32LE(registers.get(address)!);
+        client.receive({ ...req, flags: ProbeXFlags.RESP, aux: 0, payload });
+        return;
+      }
       assert.equal(req.opcode, 0x11);
       const [op] = req.payload;
       commands.push(op!);
@@ -934,8 +947,120 @@ function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud,
     targetChipId: () => 'stm32f103zet6', onPeriodicBatch() {}, onSessionUpdate() {}, onWireLog() {}, onDisconnected() {}, onMetricsDelta() {},
   });
   client.attach();
-  return { client, commands, sent, start: () => client.recordSwo(baud, 1000, controller.signal) };
+  return { client, commands, sent, signal: controller.signal, start: () => client.recordSwo(baud, 1000, controller.signal) };
 }
+
+const ITM_TER = 0xe0000e00, ITM_TCR = 0xe0000e80;
+
+function swoTargetProbe(fault = '') {
+  const registers = new Map([
+    [0xe000ed00, 0x411fc231], [0xe0042000, 0x10016414], [0x1ffff7e0, 512],
+    [0x1ffff7e8, 1], [0x1ffff7ec, 2], [0x1ffff7f0, 3], [0xe000edf0, 0], [0x40021004, 0],
+    [0xe000edfc, 1 << 24], [0xe0042004, 0], [0xe0040fc8, 0x800], [0xe0000fb4, 0],
+    [0xe0040010, 0], [0xe00400f0, 1], [0xe0040304, 0x102], [ITM_TER, 0], [ITM_TCR, 0],
+  ]);
+  const probe = swoProbe(fault, Link.ArmSwd, 2_000_000, 8_000_000, undefined, registers);
+  // Keep SWO commands and target writes in wire order, ignoring register reads.
+  const actions = () => probe.sent.filter(req => req.opcode !== ProbeXArmOp.MEM_READ).map(req => {
+    if (req.opcode === ProbeXArmOp.SWO) return req.payload[0];
+    if (req.opcode !== ProbeXArmOp.MEM_WRITE) return req.opcode;
+    const view = new DataView(req.payload.buffer, req.payload.byteOffset);
+    return [view.getUint32(4, true), view.getUint32(12, true)];
+  });
+  const preview = () => probe.client.previewSwoTarget(2_000_000, 72_000_000);
+  return { ...probe, registers, actions, preview };
+}
+
+test('SWO preview is read-only and only the latest original approval on the same link is valid', async t => {
+  mockSwoPlanner(t);
+  for (const change of ['superseded', 'copy', 'baud', 'link', 'uid']) {
+    const { client, registers, actions, preview, signal } = swoTargetProbe();
+    const approved = await preview();
+    assert.equal(approved.plan.baud.divisor, 36);
+    assert.deepEqual(actions(), [0]);
+    if (change === 'superseded') await preview();
+    if (change === 'link') client.attach();
+    if (change === 'uid') registers.set(0x1ffff7e8, 42);
+    const baud = change === 'baud' ? 1_000_000 : 2_000_000;
+    const consent = change === 'copy' ? structuredClone(approved) : approved;
+    await assert.rejects(client.recordSwo(baud, 1000, signal, undefined, consent), /SWO|preview/i);
+    assert.ok(actions().every(action => action === 0), change);
+    assert.equal(client.getSession()?.streaming, false);
+  }
+});
+
+test('SWO approved capture excludes other writers and consumes approval once', async t => {
+  mockSwoPlanner(t);
+  const { client, registers, actions, preview, signal, sent } = swoTargetProbe();
+  const approved = await preview();
+  const trace = await client.recordSwo(2_000_000, 0, signal, async (_, total) => {
+    if (total !== 1) return;
+    assert.equal(registers.get(ITM_TER), 1);
+    assert.equal(registers.get(ITM_TCR), 0x10001);
+    const count = sent.length;
+    assert.equal(client.configuringSwoTarget, true);
+    await assert.rejects(client.writeMemory(ITM_TER, new Uint8Array(4)), /SWO/i);
+    await assert.rejects(client.writePeripheralRegister(ITM_TER, new Uint8Array(4)), /SWO/i);
+    await assert.rejects(client.writeCoreRegister('PC', 0), /SWO/i);
+    await assert.rejects(client.thumbRegisterBatch([], [[0, 0]]), /SWO/i);
+    await assert.rejects(client.armRegisterBatch([{ Write: [0, 0] }]), /SWO/i);
+    await assert.rejects(client.armNativePoint({ Remove: { point_id: 0 } }), /SWO/i);
+    await assert.rejects(client.thumbStore(0, 0, new Uint8Array(4)), /SWO/i);
+    await assert.rejects(client.clearCortexDebugPoints(), /SWO/i);
+    await assert.rejects(client.installBreakpoint(0x08000000), /SWO/i);
+    await assert.rejects(client.installWatchpoint(0x20000000, 4, 'write'), /SWO/i);
+    await assert.rejects(client.connectUnderReset(Link.ArmSwd, 1_000_000), /SWO/i);
+    await assert.rejects(client.programming(true), /SWO/i);
+    assert.equal(sent.length, count);
+  }, approved);
+  assert.equal(trace.targetRestored, true);
+  assert.equal(client.configuringSwoTarget, false);
+  assert.deepEqual([...trace.data], [1, 65]);
+  const completed = actions();
+  await assert.rejects(client.recordSwo(2_000_000, 1000, new AbortController().signal, undefined, approved), /SWO|preview/i);
+  assert.deepEqual(actions(), completed);
+});
+
+test('Closing a configured SWO capture restores ITM before STOP, drain, RELEASE and SWD detach', async t => {
+  mockSwoPlanner(t);
+  const { client, registers, actions, preview } = swoTargetProbe();
+  const before = new Map(registers);
+  const approved = await preview();
+  let closing: Promise<void> | undefined;
+  const trace = await client.recordSwo(2_000_000, 0, new AbortController().signal, () => {
+    closing ??= client.close();
+  }, approved);
+  await closing;
+  assert.deepEqual(actions(), [
+    0, 0, 1, [ITM_TER, 1], [ITM_TCR, 0x10001], 2, [ITM_TER, 0], [ITM_TCR, 0], 4, 2, 5, 0x23,
+  ]);
+  assert.deepEqual(registers, before);
+  assert.equal(trace.targetRestored, true);
+  assert.equal(client.getSession(), null);
+});
+
+test('SWO START refusal consumes approval without any target writes', async t => {
+  mockSwoPlanner(t);
+  const { client, actions, preview, signal } = swoTargetProbe('conflict');
+  const approved = await preview();
+  const start = () => client.recordSwo(2_000_000, 1000, signal, undefined, approved);
+  await assert.rejects(start(), /RESOURCE_CONFLICT/);
+  await assert.rejects(start(), /SWO|preview/i);
+  assert.deepEqual(actions(), [0, 0, 1]);
+  assert.ok(!client.getSession()?.reconnectRequired);
+});
+
+test('SWO releases the receiver but never restores an old snapshot to a different MCU', async t => {
+  mockSwoPlanner(t);
+  const { client, registers, actions, preview, signal } = swoTargetProbe();
+  const approved = await preview();
+  await assert.rejects(client.recordSwo(2_000_000, 0, signal, () => {
+    registers.set(0x1ffff7e8, 42);
+  }, approved), /target restore failed.*identity changed/i);
+  assert.deepEqual(actions(), [0, 0, 1, [ITM_TER, 1], [ITM_TCR, 0x10001], 2, 4, 2, 5]);
+  assert.equal(client.getSession()?.reconnectRequired, true);
+  await assert.rejects(preview(), /reconnect/);
+});
 
 test('SWO stop keeps the last ITM byte and releases the probe', async t => {
   mockSwoPlanner(t);

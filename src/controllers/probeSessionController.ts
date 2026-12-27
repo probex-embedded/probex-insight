@@ -1596,6 +1596,10 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
   const profile = targetProfile(state.selectedChipId);
   const ap = cortexTargetAp(profile, telemetryBus.probexClient?.getActiveCoreIndex());
   const stopping = gdbServerStatus.running || gdbServerStatus.recoveryRequired;
+  if (!stopping && telemetryBus.probexClient?.configuringSwoTarget) {
+    useUiStore.getState().setErrorBanner('请先停止 SWO 采集再启动 GDB');
+    return;
+  }
   if (!stopping && (!deviceCapabilities(state.selectedChipId, state.probexSession).gdb ||
       (arch !== 'RISCV_RV32' && arch !== 'ARM_CORTEX_M') || state.isFlashing ||
       useDebugStore.getState().status !== 'halted')) {
@@ -1733,6 +1737,7 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
 export async function runInitScript(scriptText: string): Promise<InitScriptLineResult[]> {
   if (useFirmwareStore.getState().offlineCrashDump) throw Error("Offline replay");
   const client = telemetryBus.probexClient;
+  if (client?.configuringSwoTarget) throw Error('请先停止 SWO 采集再执行初始化脚本');
   const hwReady = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
   if (!hwReady || !client) throw Error('请先连接硬件');
 

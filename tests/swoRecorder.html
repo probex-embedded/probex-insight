@@ -149,9 +149,128 @@ try {
   await tick();
   assert(!capture().disabled && choices().value === '20000000', 'Supported discrete input lost');
   assert(recordings.length === 1, 'Refreshing rates started capture');
+  const mode = () => document.querySelector('[data-swo-configure]');
+  assert(!mode(), 'Target setup offered on a receiver-only session');
   render(async () => { throw Error('Unsupported'); });
   await tick();
   assert(capture().disabled && preview().disabled && !input().max, 'Failed CAPS reused old limit');
+
+  const targetClock = () => document.querySelector('[data-swo-clock]');
+  const inspect = () => document.querySelector('[data-swo-inspect]');
+  const approve = () => document.querySelector('[data-swo-authorize]');
+  const changes = () => document.querySelector('[data-swo-changes]');
+  const target = {
+    traceClockHz: 72000000, gated: true,
+    plan: {
+      baud: { requested_baud: 2000000, target_baud: 2000000, divisor: 36, actual_baud: null },
+      edits: [{ name: 'DEMCR', address: 0xe000edfc, mask: 0x01000000, before: 2, after: 0x01000002 }],
+    },
+  };
+  let finishRead, finishRecording, activeSignal;
+  const sent = [];
+  const readCapabilities = async () => ({ max_baud: 8000000 });
+  const previewTarget = async (baud, hz) => {
+    assert(baud === 2000000 && hz === 72000000, 'Wrong preflight inputs');
+    return target;
+  };
+  const record = async (baud, ms, signal, receive, snapshot) => {
+    sent.push(snapshot);
+    activeSignal = signal;
+    if (sent.length === 1) return new Promise(resolve => { finishRecording = resolve; });
+    throw Error('RELEASE unconfirmed / restore incomplete');
+  };
+  function configure(props = {}) {
+    root.render(createElement(SwoRecorder, { readCapabilities, previewTarget, record, disabled: false, ...props }));
+  }
+  async function authorize() {
+    edit(targetClock(), '72000000');
+    await tick();
+    inspect().click();
+    await tick();
+    assert(capture().disabled && !approve().checked, 'Preflight authorized a write');
+    approve().click();
+    await tick();
+    assert(!capture().disabled, 'Explicit approval did not allow capture');
+  }
+  configure({ previewTarget: () => new Promise(resolve => { finishRead = resolve; }) });
+  edit(input(), '2000000');
+  await tick();
+  assert(!mode().checked && !inspect(), 'Passive listening must be the default');
+  mode().click();
+  await tick();
+  assert(inspect().disabled && capture().disabled && !targetClock().value, 'Missing trace clock allowed');
+  edit(targetClock(), '72000001');
+  await tick();
+  assert(inspect().disabled && targetClock().getAttribute('aria-invalid') === 'true', 'Impossible F103 clock allowed');
+  edit(targetClock(), '72000000');
+  await tick();
+  inspect().click();
+  await tick();
+  edit(targetClock(), '64000000');
+  await tick();
+  finishRead(target);
+  await tick();
+  assert(!changes() && !approve(), 'Stale clock response reused');
+  configure();
+  await tick();
+  await authorize();
+  assert(!sent.length && changes().textContent.includes('0xe000edfc') &&
+    changes().textContent.includes('0x00000002 → 0x01000002') &&
+    changes().textContent.includes('0x01000000') && changes().textContent.includes('0.000%') &&
+    text().includes('TRCENA') && text().includes('ITM_TCR'), 'Missing changes or gated register warning');
+  assert(panel.scrollWidth <= panel.clientWidth, 'Target setup overflowed in Chinese');
+  useI18nStore.getState().setLocale('en-US');
+  await tick();
+  assert(panel.scrollWidth <= panel.clientWidth && text().includes('PB3') && text().includes('unknown'),
+    'Target setup layout in English');
+  edit(input(), '1000000');
+  await tick();
+  assert(!approve() && capture().disabled, 'Baud edit kept consent');
+  edit(input(), '2000000');
+  await tick();
+  await authorize();
+  refresh();
+  await tick();
+  assert(!approve() && capture().disabled && mode().checked, 'CAPS refresh reused consent');
+  await authorize();
+  configure({ readCapabilities: async () => ({ max_baud: 8000000 }) });
+  await tick();
+  assert(!approve() && capture().disabled && mode().checked, 'Replacement link reused consent');
+  configure({ previewTarget: async () => ({ ...target, gated: false }) });
+  await tick();
+  await authorize();
+  assert(!text().includes('unknown'), 'Gated warning shown on accessible registers');
+  configure({ previewTarget: undefined });
+  await tick();
+  assert(mode().checked && !approve() && capture().disabled, 'Lost owner fell back to passive capture');
+  configure();
+  await tick();
+  await authorize();
+  mode().click();
+  await tick();
+  assert(!approve() && !inspect() && !capture().disabled, 'Explicit passive selection failed');
+  mode().click();
+  await tick();
+  assert(!approve() && capture().disabled, 'Mode switch kept consent');
+  await authorize();
+  capture().click();
+  await tick();
+  configure({ previewTarget: undefined }); // the new stream owns SWD
+  await tick();
+  assert(sent[0] === target && !activeSignal.aborted && !capture().disabled, 'Lost approved object or cancelled own stream');
+  capture().click();
+  assert(activeSignal.aborted, 'Stop did not reach target capture');
+  finishRecording({ baud: 2000000, total: 0, data: new Uint8Array(), targetRestored: true });
+  configure();
+  await tick();
+  assert(text().includes('Receiver released') && text().includes('Target registers restored') &&
+    text().includes('No data') && !approve() && capture().disabled, 'Missing independent cleanup status or reused approval');
+  await authorize();
+  capture().click();
+  await tick();
+  assert(sent.length === 2 && sent[1] === target && !approve() && capture().disabled &&
+    text().includes('RELEASE unconfirmed / restore incomplete') && !text().includes('Target registers restored'),
+    'Failed capture reused confirmation or hid cleanup failure');
   output.textContent = 'PASS';
 } catch (e) {
   output.textContent = String(e);

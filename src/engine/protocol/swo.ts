@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { parseSwoRates, planSwo, type SwoRates } from '../swoPlan';
+import type { SwoTarget } from '../swoTarget';
 import { ProbeXArmOp, ProbeXFlags, ProbeXResponseError, ProbeXStatus, ProbeXTunnel } from './frame';
 
 // The browser and Tauri frame transports share the same ARM 0x11 contract.
-export interface SwoRecording { baud: number; total: number; data: Uint8Array<ArrayBuffer> }
+export interface SwoRecording {
+  baud: number;
+  total: number;
+  data: Uint8Array<ArrayBuffer>;
+  targetRestored?: boolean;
+  traceRetained?: boolean;
+}
 enum Op { Caps, Start, Read, Status, Stop, Release, Rates }
 const CAPS_HAS_RATES = 0x80;
 type Exchange = (request: Uint8Array) => Promise<Uint8Array>;
@@ -15,6 +22,7 @@ export interface SwoCapabilities {
 
 // A lost START or RELEASE acknowledgement leaves ownership of the shared pin unknown.
 export class SwoOwnershipError extends Error {}
+export class SwoRestoreError extends Error {}
 
 function refusedStart(error: unknown) {
   if (!(error instanceof ProbeXResponseError)) return false;
@@ -80,7 +88,9 @@ export function swoBaudPresets(caps: SwoCapabilities): number[] {
 
 // Stream every verified chunk. The in-memory download retains only the newest MiB.
 export type SwoSink = (data: Uint8Array, total: number) => void | Promise<void>;
-export async function captureSwo(exchange: Exchange, baud: number, ms: number, stop: () => boolean, receive?: SwoSink): Promise<SwoRecording> {
+export async function captureSwo(
+  exchange: Exchange, baud: number, ms: number, stop: () => boolean, receive?: SwoSink, target?: SwoTarget,
+): Promise<SwoRecording> {
   if (!Number.isInteger(baud) || baud < MIN_SWO_BAUD || baud > 0xffff_ffff ||
       !Number.isSafeInteger(ms) || ms < 0)
     throw Error('Invalid SWO baud or duration');
@@ -90,6 +100,7 @@ export async function captureSwo(exchange: Exchange, baud: number, ms: number, s
   await planSwo(request);
   const capabilities = await readRates(exchange, caps);
   if (!swoBaudSupported(capabilities, baud)) throw Error('SWO baud not supported by this probe: ' + baud);
+  if (target) await target.preflight(baud, capabilities);
   if (stop()) throw Error('SWO cancelled');
   const start = await command(exchange, Op.Start, baud).catch((error: unknown) => {
     if (refusedStart(error)) throw error;
@@ -103,19 +114,37 @@ export async function captureSwo(exchange: Exchange, baud: number, ms: number, s
     if (reply.offset !== (offset >>> 0) || reply.state !== state || reply.baud !== start.baud || reply.capacity !== start.capacity)
       throw Error('SWO capture discontinuity');
   };
-  let failure: unknown;
-  try {
+  let restoreFailure: unknown;
+  let restored = false;
+  const restore = async () => {
+    if (!target || restored) return;
+    restored = true;
+    try { await target.restore(); }
+    catch (error) { restoreFailure = error; }
+  };
+  const collect = async () => {
     check(start, 1);
-    await planSwo({ ...request, actual_baud: start.baud });
+    if (target) await target.enable(start.baud, caps.baud, stop);
+    else await planSwo({ ...request, actual_baud: start.baud });
     const deadline = ms ? performance.now() + ms : Infinity;
+    let nextCheck = performance.now() + 1000;
     const buffer = new Uint8Array(1024 * 1024);
     let tail: number | undefined;
     while (tail !== 0) {
       if (tail === undefined && (stop() || performance.now() >= deadline)) {
+        // Quiesce the producer while the receiver can still collect the tail.
+        if (target) {
+          await target.verifyCapture();
+          await restore();
+        }
         const frozen = await send(Op.Stop);
         check(frozen, 2);
         tail = frozen.remaining;
         continue;
+      }
+      if (target && tail === undefined && performance.now() >= nextCheck) {
+        await target.verifyCapture();
+        nextCheck = performance.now() + 1000;
       }
       const reply = await send(Op.Read);
       check(reply, tail === undefined ? 1 : 2);
@@ -138,14 +167,27 @@ export async function captureSwo(exchange: Exchange, baud: number, ms: number, s
     data.set(buffer.subarray(pos, pos + data.length));
     data.set(buffer.subarray(0, pos), data.length - pos);
     return { baud: start.baud, total: offset, data };
-  } catch (error) {
-    failure = error;
-    throw error;
-  } finally {
-    await send(Op.Release).catch((error: unknown) => {
-      const reason = failure === undefined ? '' : String(failure) + '. ';
-      const cause = failure === undefined ? error : new AggregateError([failure, error]);
-      throw new SwoOwnershipError(reason + 'SWO RELEASE unconfirmed, reconnect before continuing', { cause });
-    });
+  };
+  // Preserve acquisition, rollback and release failures independently.
+  let recording: SwoRecording | undefined, failure: unknown;
+  try { recording = await collect(); }
+  catch (error) { failure = error; }
+  if (target) await restore();
+  const errors = [failure, restoreFailure].filter(error => error !== undefined);
+  const reason = recording ? '' : String(failure) + '. ';
+  const status = !target ? '' : restoreFailure !== undefined ? 'SWO target restore failed: ' + String(restoreFailure) + '. ' :
+    target.traceRetained ? 'SWO fields restored, shared TRCENA retained. ' :
+      target.touched ? 'SWO target restored. ' : 'SWO target unchanged. ';
+  try { await send(Op.Release); }
+  catch (error) {
+    const cause = errors.length ? new AggregateError([...errors, error]) : error;
+    throw new SwoOwnershipError(reason + status + 'SWO RELEASE unconfirmed, reconnect before continuing', { cause });
   }
+  if (restoreFailure !== undefined)
+    throw new SwoRestoreError(reason + status + 'Receiver released. Check target before reconnecting.', { cause: new AggregateError(errors) });
+  if (!recording) {
+    if (target) throw Error(reason + status + 'Receiver released.', { cause: failure });
+    throw failure;
+  }
+  return target ? { ...recording, targetRestored: true, traceRetained: target.traceRetained } : recording;
 }

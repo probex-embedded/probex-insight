@@ -39,7 +39,10 @@ import type { ProbeXDiscoveredSession, StepResult } from './probeTypes';
 import { ProbeXTauriUsbTransport } from './transport/tauriUsb';
 import { RiscvDebug } from './session/riscvDebug';
 import { ProbeDiscoveryError, ProbeXResponseError } from './session/requestQueue';
-import { captureSwo, readSwoCapabilities, SwoOwnershipError, type SwoRecording, type SwoSink } from './protocol/swo';
+import {
+  captureSwo, readSwoCapabilities, SwoOwnershipError, SwoRestoreError, type SwoRecording, type SwoSink,
+} from './protocol/swo';
+import { canConfigureSwoTarget, SwoTarget, type SwoTargetPreview } from './swoTarget';
 import { PeriodicCapture } from './session/capture';
 import { RttChannel } from './session/rtt';
 import { stepSourceOver, stepSourceOut } from './session/targetControl';
@@ -65,6 +68,7 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   public async setVoltagePreset(preset: ProbeXVoltagePreset): Promise<ProbeXElectricalStatus | null> {
+    this.assertSwoTargetIdle();
     if (this.scriptTarget) await this.releaseTransport();
     const res = await this.request(
       ProbeXTunnel.Control,
@@ -417,6 +421,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     clockHz: number,
     mode: 'debug' | 'passive' = 'debug'
   ): Promise<NonNullable<ProbeXDiscoveredSession['activeTransport']>> {
+    this.assertSwoTargetIdle();
     this.assertScriptIdle();
     this.validateLink(kind, clockHz);
     const wchTargetId = targetProfile(this.targetId).wch ? this.targetId : undefined;
@@ -528,6 +533,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     kind: ProbeXDebugTransportKind,
     clockHz: number
   ): Promise<NonNullable<ProbeXDiscoveredSession['activeTransport']>> {
+    this.assertSwoTargetIdle();
     if (targetProfile(this.targetId).wch) throw Error('WCH reset attach unavailable');
     const rec = this.session?.transports.find((t) => t.kind === kind && t.available);
     const safeClockHz =
@@ -656,8 +662,10 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   private swoRun?: { stop: boolean; done: Promise<SwoRecording> };
+  private swoPreview?: { target: SwoTarget; display?: SwoTargetPreview };
 
   private idleSwoSession() {
+    this.assertScriptIdle();
     if (this.session?.reconnectRequired) throw Error('Disconnect and reconnect before continuing');
     const active = this.session?.activeTransport;
     if (!this.session || active?.kind !== ProbeXDebugTransportKind.ArmSwd ||
@@ -685,20 +693,51 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   public async swoCapabilities() {
+    this.swoPreview = undefined;
     const active = this.idleSwoSession().activeTransport;
     const caps = await readSwoCapabilities(payload => this.exchangeSwo(active, payload));
     if (this.session?.activeTransport !== active) throw Error('SWO session changed');
     return caps;
   }
 
-  public async recordSwo(baud: number, ms: number, signal: AbortSignal, receive?: SwoSink) {
+  public async previewSwoTarget(baud: number, traceClockHz: number) {
+    this.swoPreview = undefined;
+    const active = this.idleSwoSession().activeTransport;
+    const chip = this.targetId;
+    const current = () => this.session?.activeTransport === active && !this.session?.reconnectRequired &&
+      !this.session?.targetLost && this.targetId === chip && this.armAp() === 0 && !this.programmingLoader;
+    if (!current() || !canConfigureSwoTarget(chip)) throw Error('SWO target setup requires STM32F103ZE on SWD AP0');
+    const target = new SwoTarget({
+      current,
+      traceInUse: () => this.watchTraceInUse(),
+      read: address => this.armWord(address),
+      write: (address, value) => this.writeSwoWord(address, value),
+    });
+    this.swoPreview = { target };
+    const caps = await readSwoCapabilities(payload => this.exchangeSwo(active, payload));
+    const display = await target.preview(baud, traceClockHz, caps);
+    if (this.swoPreview?.target !== target || !current() || this.session?.streaming)
+      throw Error('SWO preview expired');
+    this.swoPreview.display = display;
+    return display;
+  }
+
+  public async recordSwo(
+    baud: number, ms: number, signal: AbortSignal, receive?: SwoSink, preview?: SwoTargetPreview,
+  ) {
+    const approval = this.swoPreview;
+    this.swoPreview = undefined;
     const session = this.idleSwoSession();
     const active = session.activeTransport;
+    const target = preview && approval?.display === preview ? approval.target : undefined;
+    if (preview && (!target || preview.plan.baud.requested_baud !== baud))
+      throw Error('SWO preview expired. Preview and confirm again.');
     this.cancelMonitor();
+    this.swoTargetActive = !!target;
     const run = {
       stop: false,
       done: captureSwo(payload => this.exchangeSwo(active, payload), baud, ms,
-        (): boolean => signal.aborted || run.stop || this.session?.activeTransport !== active, receive),
+        (): boolean => signal.aborted || run.stop || this.session?.activeTransport !== active, receive, target),
     };
     this.swoRun = run;
     this.session = { ...session, streaming: true };
@@ -706,12 +745,13 @@ export class ProbeXSessionClient extends RiscvDebug {
     try {
       return await run.done;
     } catch (error) {
-      if (error instanceof SwoOwnershipError && this.session?.activeTransport === active)
+      if ((error instanceof SwoOwnershipError || error instanceof SwoRestoreError) && this.session?.activeTransport === active)
         this.markReconnectRequired();
       throw error;
     } finally {
       if (this.swoRun === run) {
         this.swoRun = undefined;
+        this.swoTargetActive = false;
         if (this.session && this.session.activeTransport === active) {
           this.session = { ...this.session, streaming: false };
           this.callbacks.onSessionUpdate(this.session);
@@ -747,6 +787,8 @@ export class ProbeXSessionClient extends RiscvDebug {
 
   protected resetPeriodicStream() {
     this.swoRun = undefined;
+    this.swoPreview = undefined;
+    this.swoTargetActive = false;
     this.capture.resetStream();
   }
 
@@ -835,6 +877,7 @@ export class ProbeXSessionClient extends RiscvDebug {
    * or RISC-V Debug Module Hart index (dmcontrol.hartsel).
    */
   public async selectTargetCore(apOrHartIndex: number) {
+    this.assertSwoTargetIdle();
     this.assertScriptIdle();
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
@@ -916,6 +959,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     swoBaudHz: number,
     portMask = 0xffffffff
   ): Promise<void> {
+    this.assertSwoTargetIdle();
     const active = this.session?.activeTransport;
     if (!active || active.arch !== 'ARM_CORTEX_M' || !supportsSwo(this.targetId,active.arch)) {
       throw new Error('所选设备或调试接口不支持 SWO/ITM。');
@@ -945,6 +989,7 @@ export class ProbeXSessionClient extends RiscvDebug {
    * Drives a ProbeX GPIO Tunnel (0x12) pin (e.g. nRST, BOOT0, PWR_EN, AUX0).
    */
   public async setGpioPin(pin: number, high: boolean): Promise<void> {
+    this.assertSwoTargetIdle();
     const payload = new Uint8Array([pin & 0xff, high ? 1 : 0]);
     try {
       await this.request(ProbeXTunnel.Gpio, 0x02, payload);
