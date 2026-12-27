@@ -39,7 +39,7 @@ import type { ProbeXDiscoveredSession, StepResult } from './probeTypes';
 import { ProbeXTauriUsbTransport } from './transport/tauriUsb';
 import { RiscvDebug } from './session/riscvDebug';
 import { ProbeDiscoveryError, ProbeXResponseError } from './session/requestQueue';
-import { captureSwo, readSwoBaudLimit, SwoOwnershipError, type SwoRecording, type SwoSink } from './protocol/swo';
+import { captureSwo, readSwoCapabilities, SwoOwnershipError, type SwoRecording, type SwoSink } from './protocol/swo';
 import { PeriodicCapture } from './session/capture';
 import { RttChannel } from './session/rtt';
 import { stepSourceOver, stepSourceOut } from './session/targetControl';
@@ -684,11 +684,11 @@ export class ProbeXSessionClient extends RiscvDebug {
     }
   }
 
-  public async swoBaudLimit() {
+  public async swoCapabilities() {
     const active = this.idleSwoSession().activeTransport;
-    const limit = await readSwoBaudLimit(payload => this.exchangeSwo(active, payload));
+    const caps = await readSwoCapabilities(payload => this.exchangeSwo(active, payload));
     if (this.session?.activeTransport !== active) throw Error('SWO session changed');
-    return limit;
+    return caps;
   }
 
   public async recordSwo(baud: number, ms: number, signal: AbortSignal, receive?: SwoSink) {

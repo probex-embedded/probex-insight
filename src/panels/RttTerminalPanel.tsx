@@ -29,11 +29,11 @@ export const RttTerminalPanel: React.FC<IDockviewPanelProps> = () => {
   const receiver = !offlineCrashDump && probexSession?.activeTransport?.kind === ProbeXDebugTransportKind.ArmSwd;
   const activeLink = probexSession?.activeTransport;
   const flashing = useSessionStore(s => s.isFlashing);
-  const readLimit = React.useCallback(async () => {
+  const readCapabilities = React.useCallback(async () => {
     const client = telemetryBus.probexClient;
     if (!client || client.getSession()?.activeTransport !== activeLink || useSessionStore.getState().isFlashing)
       throw Error('SWO unavailable');
-    return client.swoBaudLimit();
+    return client.swoCapabilities();
   }, [activeLink]);
   const displayedRttLogs = offlineCrashDump ? offlineCrashDump.bundle.rttTail : rttLogs;
   return (
@@ -46,7 +46,7 @@ export const RttTerminalPanel: React.FC<IDockviewPanelProps> = () => {
       showSwo={caps.swo || receiver}
       swoPackets={swoPackets}
       onClearSwo={() => clearTerminalLogs('SWO')}
-      readSwoLimit={receiver && !flashing ? readLimit : undefined}
+      readSwoCapabilities={receiver && !flashing ? readCapabilities : undefined}
       recordSwo={receiver ? async (baud, ms, signal, receive) => {
         const client = telemetryBus.probexClient;
         if (!client || client.getSession()?.activeTransport !== activeLink || useSessionStore.getState().isFlashing)

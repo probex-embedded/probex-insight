@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { useEffect, useId, useRef, useState } from 'react';
-import { MIN_SWO_BAUD, swoBaudPresets, type SwoRecording, type SwoSink } from '../engine/protocol/swo';
+import {
+  MIN_SWO_BAUD, swoBaudPresets, swoBaudSupported,
+  type SwoCapabilities, type SwoRecording, type SwoSink,
+} from '../engine/protocol/swo';
 import { planSwo, type SwoPlan } from '../engine/swoPlan';
 import { useWorkspaceText } from '../i18n';
-import { Input, TextButton } from '../ui';
+import { Input, Select, TextButton } from '../ui';
 
 export type RecordSwo = (baud: number, ms: number, signal: AbortSignal, receive: SwoSink) => Promise<SwoRecording>;
 
 interface Props {
   record: RecordSwo;
-  readLimit: () => Promise<number>;
+  readCapabilities: () => Promise<SwoCapabilities>;
   disabled: boolean;
   plan?: typeof planSwo;
 }
 
-function DividerPreview({ baud, limit, plan }: {
+function DividerPreview({ baud, caps, plan }: {
   baud: number;
-  limit: number | undefined;
+  caps: SwoCapabilities | undefined;
   plan: typeof planSwo;
 }) {
   const tr = useWorkspaceText();
@@ -29,16 +32,16 @@ function DividerPreview({ baud, limit, plan }: {
     setResult(undefined);
     setPending(false);
     return () => { revision.current++; };
-  }, [baud, limit, clock, maxDivisor, plan]);
+  }, [baud, caps, clock, maxDivisor, plan]);
 
   const valid = [Number(clock), Number(maxDivisor)].every(n => Number.isInteger(n) && n > 0 && n <= 0xffff_ffff);
   const calculate = async () => {
-    if (!limit || !valid || pending) return;
+    if (!caps || !valid || pending) return;
     const id = revision.current;
     setPending(true);
     try {
       const preview = await plan({
-        requested_baud: baud, max_baud: limit,
+        requested_baud: baud, max_baud: caps.max_baud,
         trace_clock_hz: Number(clock), max_divisor: Number(maxDivisor),
       });
       if (revision.current === id) setResult(preview);
@@ -57,7 +60,7 @@ function DividerPreview({ baud, limit, plan }: {
         value={clock} onChange={e => setClock(e.currentTarget.value)} /> Hz</label>
       <label>{tr('最大分频系数')} <Input type="number" min={1} max={0xffff_ffff} className="w-28"
         value={maxDivisor} onChange={e => setMaxDivisor(e.currentTarget.value)} /></label>
-      <TextButton type="button" disabled={!limit || !valid || pending} onClick={() => void calculate()}>
+      <TextButton type="button" disabled={!caps || !valid || pending} onClick={() => void calculate()}>
         {tr('计算分频')}
       </TextButton>
       <span role="status" className={typeof result === 'string' ? 'text-oz-danger-text' : 'text-oz-secondary'}>
@@ -68,12 +71,12 @@ function DividerPreview({ baud, limit, plan }: {
   </details>;
 }
 
-export function SwoRecorder({ record, readLimit, disabled, plan = planSwo }: Props) {
+export function SwoRecorder({ record, readCapabilities, disabled, plan = planSwo }: Props) {
   const tr = useWorkspaceText();
   const [baud, setBaud] = useState(2000000);
   const listId = useId();
   const [refresh, setRefresh] = useState(0);
-  const [limit, setLimit] = useState<number>();
+  const [caps, setCaps] = useState<SwoCapabilities>();
   const [ms, setMs] = useState(0);
   const [total, setTotal] = useState(0);
   const [saveAll, setSaveAll] = useState(false);
@@ -84,11 +87,11 @@ export function SwoRecorder({ record, readLimit, disabled, plan = planSwo }: Pro
   const current = useRef<AbortController | null>(null);
   useEffect(() => {
     let cancelled = false;
-    setLimit(undefined);
+    setCaps(undefined);
     setError('');
     if (!disabled) {
-      readLimit().then(max => {
-        if (!cancelled) setLimit(max);
+      readCapabilities().then(reply => {
+        if (!cancelled) setCaps(reply);
       }, e => {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
       });
@@ -97,9 +100,13 @@ export function SwoRecorder({ record, readLimit, disabled, plan = planSwo }: Pro
       cancelled = true;
       current.current?.abort();
     };
-  }, [disabled, readLimit, refresh]);
+  }, [disabled, readCapabilities, refresh]);
 
-  const valid = limit !== undefined && Number.isInteger(baud) && baud >= MIN_SWO_BAUD && baud <= limit;
+  const rates = caps?.rates;
+  const valid = caps !== undefined && swoBaudSupported(caps, baud);
+  const invalidRate = caps && !valid && (rates
+    ? tr('探针不支持此波特率，请选择可用速率')
+    : `${tr('波特率超出范围')} (${MIN_SWO_BAUD}–${caps.max_baud})`);
 
   const start = async () => {
     if (current.current || disabled || !valid) return;
@@ -148,16 +155,28 @@ export function SwoRecorder({ record, readLimit, disabled, plan = planSwo }: Pro
 
   return <div className="flex flex-wrap items-center gap-2 border-b border-oz-border px-3 py-1 text-[11px]">
     <span>{tr('被动监听')}</span>
-    <label>NRZ {tr('请求速率')} <Input type="number" min={MIN_SWO_BAUD} max={limit} list={listId} value={baud}
-      disabled={busy || !limit} aria-invalid={!!limit && !valid}
-      className="w-24" onChange={e => setBaud(e.currentTarget.valueAsNumber || 0)} /> baud</label>
-    {limit && <>
+    <label>NRZ {tr('请求速率')} <Input type="number" min={rates?.min_baud ?? MIN_SWO_BAUD}
+      max={caps?.max_baud} list={listId} value={baud} disabled={busy || !caps} aria-invalid={!!invalidRate}
+      className="w-32" onChange={e => setBaud(e.currentTarget.valueAsNumber || 0)} /> baud</label>
+    {caps && <>
       <datalist id={listId}>
-        {swoBaudPresets(limit).map(rate => <option key={rate} value={rate} />)}
+        {swoBaudPresets(caps).map(rate => <option key={rate} value={rate} />)}
       </datalist>
-      <span title={tr('具体速率由固件在启动时确认')}>{tr('探针上限')} {limit} baud</span>
+      {!rates && <span title={tr('具体速率由固件在启动时确认')}>{tr('探针上限')} {caps.max_baud} baud</span>}
+      {rates && rates.continuous_max_baud > 0 &&
+        <span>{tr('连续范围')} {rates.min_baud}–{rates.continuous_max_baud} baud</span>}
+      {rates && rates.discrete_bauds.length > 0 && (
+        <label>{rates.continuous_max_baud ? tr('额外档位') : tr('仅限以下档位')}{' '}
+          <Select size="xs" disabled={busy} className="w-36"
+            value={rates.discrete_bauds.includes(baud) ? baud : ''}
+            onChange={e => setBaud(Number(e.currentTarget.value))}>
+            <option disabled value="">{tr('选择速率')} ({rates.discrete_bauds.length})</option>
+            {rates.discrete_bauds.map(rate => <option key={rate} value={rate}>{rate} baud</option>)}
+          </Select>
+        </label>
+      )}
     </>}
-    <TextButton type="button" disabled={disabled || busy} onClick={() => setRefresh(n => n + 1)}>
+    <TextButton type="button" data-swo-refresh disabled={disabled || busy} onClick={() => setRefresh(n => n + 1)}>
       {tr('刷新速率')}
     </TextButton>
     <label><Input type="number" min={0} value={ms} disabled={busy}
@@ -173,11 +192,10 @@ export function SwoRecorder({ record, readLimit, disabled, plan = planSwo }: Pro
       <span>{tr('上次采集接收器回报')} {trace.baud} baud</span>
       <TextButton type="button" onClick={save}>{trace.total > trace.data.length ? tr('导出最近 1 MiB') : tr('导出原始数据')} · {trace.total} B</TextButton>
     </>}
-    <span role="status" className={error || (limit && !valid) ? 'text-oz-danger-text' : 'text-oz-muted'}>
-      {error || (limit && !valid ? `${tr('波特率超出范围')} (${MIN_SWO_BAUD}–${limit})` :
-        trace && !trace.data.length ? tr('未收到数据，请检查 SWO 接线和时钟') :
+    <span role="status" className={error || invalidRate ? 'text-oz-danger-text' : 'text-oz-muted'}>
+      {error || invalidRate || (trace && !trace.data.length ? tr('未收到数据，请检查 SWO 接线和时钟') :
         tr('使用 SWD，关闭 CDC 串口并预先配置目标 ITM 输出'))}
     </span>
-    <DividerPreview baud={baud} limit={valid && !disabled && !busy ? limit : undefined} plan={plan} />
+    <DividerPreview baud={baud} caps={valid && !disabled && !busy ? caps : undefined} plan={plan} />
   </div>;
 }

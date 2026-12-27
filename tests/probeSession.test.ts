@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { mockSwoPlanner } from './swoPlannerMock';
+import { mockSwoPlanner, rates20And50, rates50 } from './swoPlannerMock';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { ProbeXSessionClient, ProbeXTauriUsbTransport, type ProbeXClientCallbacks, type ProbeXDiscoveredSession } from '../src/engine/probexClient';
@@ -862,7 +862,9 @@ test('RISC-V stop includes in-flight frames, checks the 64-bit receipt and prese
   }
 });
 
-function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud) {
+// A null RATES response leaves the request pending so tests can control delivery.
+function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud,
+  rates?: (Uint8Array | ProbeXStatus | null)[]) {
   const commands: number[] = [];
   const controller = new AbortController();
   const sent: ProbeXFrame[] = [];
@@ -889,6 +891,16 @@ function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud) 
       assert.equal(req.opcode, 0x11);
       const [op] = req.payload;
       commands.push(op!);
+      if (op === 6) {
+        assert.deepEqual([...req.payload], [6, 0, 0, 0, 0]);
+        const reply = rates?.shift();
+        assert.notEqual(reply, undefined, 'unexpected SWO RATES');
+        if (reply == null) return;
+        if (typeof reply === 'number')
+          client.receive({ ...req, flags: ProbeXFlags.RESP_ERROR, aux: reply, payload: new Uint8Array() });
+        else client.receive({ ...req, flags: ProbeXFlags.RESP, aux: 0, payload: reply });
+        return;
+      }
       const arg = new DataView(req.payload.buffer, req.payload.byteOffset).getUint32(1, true);
       assert.equal(arg, op === 0 ? 0 : op === 1 ? baud : 42);
       if ((op === 1 && fault === 'start-lost') || (op === 5 && fault === 'release-lost'))
@@ -901,6 +913,10 @@ function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud) 
       const read = op === 2;
       const payload = new Uint8Array(read ? 25 : 24);
       payload.set([1, op!, read && fault === 'gap' ? 1 : 0, op === 0 || op === 5 ? 0 : frozen ? 2 : 1]);
+      if (op === 0 && rates) {
+        payload[2] = 0x80;
+        if (fault === 'receiver-busy') payload[3] = 1;
+      }
       const view = new DataView(payload.buffer);
       [read && fault === 'stale' ? 43 : 42, op === 0 ? max : baud, frozen ? 1 : 0, op === 4 ? 1 : 0, 8192]
         .forEach((v, i) => view.setUint32(4 + i * 4, v, true));
@@ -983,11 +999,74 @@ test('SWO reads the idle limit and checks it again before each START', async t =
   mockSwoPlanner(t);
   for (const baud of [10_000, 8_000_000, 10_000_000, 20_000_000, 50_000_000]) {
     const { client, commands, start } = swoProbe('', Link.ArmSwd, baud);
-    assert.equal(await client.swoBaudLimit(), baud);
+    assert.deepEqual(await client.swoCapabilities(), { max_baud: baud });
     assert.equal(client.getSession()?.streaming, false);
     assert.deepEqual(commands, [0]);
     assert.equal((await start()).baud, baud);
     assert.deepEqual(commands, [0, 0, 1, 2, 4, 2, 5]);
+  }
+});
+
+test('SWO queries advertised RATES and accepts continuous and discrete boundaries', async t => {
+  mockSwoPlanner(t);
+  for (const baud of [10_000, 8_000_000, 50_000_000]) {
+    const { client, commands, start } = swoProbe('', Link.ArmSwd, baud, 50_000_000, [rates50, rates50]);
+    assert.deepEqual(await client.swoCapabilities(), {
+      max_baud: 50_000_000,
+      rates: { min_baud: 10_000, max_baud: 50_000_000, continuous_max_baud: 8_000_000, discrete_bauds: [50_000_000] },
+    });
+    assert.deepEqual(commands, [0, 6]);
+    assert.equal((await start()).baud, baud);
+    assert.deepEqual(commands, [0, 6, 0, 6, 1, 2, 4, 2, 5]);
+  }
+});
+
+test('SWO refreshes RATES even at the same ceiling and rejects a newly unsupported rate', async t => {
+  mockSwoPlanner(t);
+  const { client, commands, start } = swoProbe('', Link.ArmSwd, 20_000_000, 50_000_000,
+    [rates20And50, rates50, rates20And50]);
+  assert.deepEqual((await client.swoCapabilities()).rates?.discrete_bauds, [20_000_000, 50_000_000]);
+  await assert.rejects(start(), /not supported/i);
+  assert.deepEqual(commands, [0, 6, 0, 6]);
+  assert.equal((await start()).baud, 20_000_000);
+  assert.deepEqual(commands, [0, 6, 0, 6, 0, 6, 1, 2, 4, 2, 5]);
+});
+
+test('An advertised SWO RATES failure never falls back to the CAPS ceiling', async t => {
+  mockSwoPlanner(t);
+  const busy = swoProbe('receiver-busy', Link.ArmSwd, 2_000_000, 50_000_000, []);
+  await assert.rejects(busy.start(), /busy/i);
+  assert.deepEqual(busy.commands, [0]);
+  for (const [reply, expected] of [
+    [ProbeXStatus.UNSUPPORTED_OPCODE, /UNSUPPORTED_OPCODE/],
+    [ProbeXStatus.UNAVAILABLE, /UNAVAILABLE/],
+    [ProbeXStatus.BUSY, /BUSY/],
+    [rates50.subarray(0, -1), /invalid SWO/i],
+  ] as const) {
+    const { client, commands, start } = swoProbe('', Link.ArmSwd, 2_000_000, 50_000_000, [reply]);
+    await assert.rejects(start(), expected);
+    assert.deepEqual(commands, [0, 6]);
+    assert.equal(client.getSession()?.streaming, false);
+    assert.ok(!client.getSession()?.reconnectRequired);
+  }
+});
+
+test('SWO rejects timed-out or stale RATES without sending START on either link', async t => {
+  mockSwoPlanner(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const stale of [false, true]) {
+    const { client, commands, sent, start } = swoProbe('', Link.ArmSwd, 2_000_000, 50_000_000, [null]);
+    const result = assert.rejects(start(), stale ? /session changed/ : /timeout/);
+    await tick();
+    assert.deepEqual(commands, [0, 6]);
+    if (stale) {
+      client.attach();
+      client.receive({ ...sent[1]!, flags: ProbeXFlags.RESP, aux: 0, payload: rates50 });
+    } else t.mock.timers.tick(3501);
+    await result;
+    assert.deepEqual(commands, [0, 6]);
+    assert.equal(client.getSession()?.streaming, false);
+    assert.ok(!client.getSession()?.reconnectRequired);
   }
 });
 
@@ -1004,7 +1083,7 @@ test('SWO rejects malformed rates and limits before START', async t => {
     assert.deepEqual(commands, [0]);
   }
   const jtag = swoProbe('', Link.ArmJtag);
-  await assert.rejects(jtag.client.swoBaudLimit(), /idle SWD/);
+  await assert.rejects(jtag.client.swoCapabilities(), /idle SWD/);
   assert.deepEqual(jtag.commands, []);
 });
 
@@ -1026,13 +1105,13 @@ test('Unconfirmed SWO ownership blocks reuse, link release and JTAG until reconn
     assert.deepEqual(commands, fault.includes('release') ? [0, 1, 2, 4, 2, 5] : [0, 1]);
     const count = sent.length;
     await assert.rejects(start(), /reconnect/);
-    await assert.rejects(client.swoBaudLimit(), /reconnect/);
+    await assert.rejects(client.swoCapabilities(), /reconnect/);
     await assert.rejects(client.releaseTransport(), /reconnect/);
     await assert.rejects(client.attachTransport(Link.ArmJtag, 1000000), /reconnect/);
     await client.close();
     assert.equal(sent.length, count);
     client.attach();
-    assert.equal(await client.swoBaudLimit(), 2000000);
+    assert.equal((await client.swoCapabilities()).max_baud, 2000000);
   }
 });
 
@@ -1041,7 +1120,7 @@ test('Explicit SWO START refusal leaves the SWD session usable', async t => {
   const { client, commands, sent, start } = swoProbe('conflict');
   await assert.rejects(start(), /RESOURCE_CONFLICT/);
   assert.ok(!client.getSession()?.reconnectRequired);
-  assert.equal(await client.swoBaudLimit(), 2000000);
+  assert.equal((await client.swoCapabilities()).max_baud, 2000000);
   assert.deepEqual(commands, [0, 1, 0]);
   await client.close();
   assert.equal(sent.at(-1)?.opcode, 0x23);

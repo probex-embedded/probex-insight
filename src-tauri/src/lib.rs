@@ -127,6 +127,11 @@ fn plan_swo(
     probex_core::swo_baud::plan(request)
 }
 
+#[tauri::command]
+fn parse_swo_rates(body: Vec<u8>, max_baud: u32) -> Result<probex_core::swo_baud::Rates, String> {
+    probex_core::swo_baud::parse_rates(&body, max_baud)
+}
+
 #[derive(Clone, Copy)]
 enum PanelWindow {
     Opening { owned: bool, cancelled: bool },
@@ -502,6 +507,7 @@ pub fn run() {
             probex_usb::probex_programming,
             plan_flash,
             plan_swo,
+            parse_swo_rates,
             cortex_engine::cortex_program,
             cortex_engine::cortex_program_progress,
             cortex_engine::cortex_cancel_program,
@@ -557,7 +563,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::plan_swo;
+    use super::{parse_swo_rates, plan_swo};
     use serde_json::{from_value, json, to_value};
 
     #[test]
@@ -590,5 +596,35 @@ mod tests {
         }))
         .unwrap();
         assert!(plan_swo(request).is_err());
+    }
+
+    fn mixed_swo_rates() -> Vec<u8> {
+        let mut body = vec![1, 6, 1, 1];
+        for baud in [10_000u32, 50_000_000, 8_000_000, 50_000_000] {
+            body.extend(baud.to_le_bytes());
+        }
+        body
+    }
+
+    #[test]
+    fn swo_rates_preserve_the_continuous_limit_and_discrete_rates() {
+        let rates = parse_swo_rates(mixed_swo_rates(), 50_000_000).unwrap();
+        assert_eq!(
+            to_value(rates).unwrap(),
+            json!({
+                "min_baud": 10_000,
+                "max_baud": 50_000_000,
+                "continuous_max_baud": 8_000_000,
+                "discrete_bauds": [50_000_000],
+            })
+        );
+    }
+
+    #[test]
+    fn swo_rates_reject_truncation_and_caps_mismatch() {
+        let mut body = mixed_swo_rates();
+        body.pop();
+        assert!(parse_swo_rates(body, 50_000_000).is_err());
+        assert!(parse_swo_rates(mixed_swo_rates(), 8_000_000).is_err());
     }
 }

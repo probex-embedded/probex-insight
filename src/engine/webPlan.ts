@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { prepareWebCortex } from './webCortex';
 
-type Planner = 'plan_flash' | 'plan_swo';
+type Planner = 'plan_flash' | 'plan_swo' | 'parse_swo_rates';
 type Exports = Record<Planner, () => void> & {
   memory: WebAssembly.Memory;
   reserve_input(length: number): number;

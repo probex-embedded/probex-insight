@@ -8,11 +8,15 @@
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { SwoRecorder } from '../src/components/SwoRecorder';
+import { useI18nStore } from '../src/i18n';
+import '../src/index.css';
 
 const output = document.querySelector('output');
 const root = createRoot(document.querySelector('#root'));
 const input = () => document.querySelector('input[list]');
 const capture = () => document.querySelector('[data-swo-capture]');
+const choices = () => document.querySelector('#root select');
+const refresh = () => document.querySelector('[data-swo-refresh]').click();
 const preview = () => document.querySelector('details button');
 const message = () => document.querySelector('details [role=status]').textContent;
 const tick = () => new Promise(resolve => setTimeout(resolve, 30));
@@ -30,8 +34,8 @@ const plan = async request => {
   return { requested_baud: request.requested_baud, divisor: 84, target_baud: 2000000, actual_baud: null };
 };
 const recordings = [];
-const render = readLimit => root.render(createElement(SwoRecorder, {
-  disabled: false, readLimit, plan, record: async baud => {
+const render = readCapabilities => root.render(createElement(SwoRecorder, {
+  disabled: false, readCapabilities, plan, record: async baud => {
     recordings.push(baud);
     return { baud: 1999000, total: 0, data: new Uint8Array() };
   },
@@ -49,13 +53,13 @@ try {
   await tick();
   assert(preview().disabled, 'Preview enabled before CAPS');
   for (const max of [8000000, 10000000, 20000000, 50000000]) {
-    render(async () => max);
+    render(async () => ({ max_baud: max }));
     await tick();
     assert(Number(input().max) === max, 'Wrong input ceiling ' + max);
     const rates = [...input().list.options].map(option => Number(option.value));
     assert(rates.includes(max) && rates.every(rate => rate <= max), 'Wrong presets ' + max);
   }
-  resolveOld(8000000);
+  resolveOld({ max_baud: 8000000 });
   await tick();
   assert(input().max === '50000000', 'Stale CAPS overwrote current limit');
   assert(!plans.length, 'Planner ran without an explicit request');
@@ -84,10 +88,67 @@ try {
   edit(input(), '50000000');
   await tick();
   assert(!capture().disabled, 'Advertised rate blocked');
-  render(async () => 8000000);
+  render(async () => ({ max_baud: 8000000 }));
   await tick();
   assert(capture().disabled && input().value === '50000000', 'Silently changed or accepted rate');
   assert(preview().disabled && !message(), 'Invalid rate kept old preview');
+
+  // Same CAPS ceiling with changing RATES. The manual input must survive every refresh.
+  const mixed = {
+    max_baud: 50000000,
+    rates: { min_baud: 100000, max_baud: 50000000, continuous_max_baud: 8000000, discrete_bauds: [50000000] },
+  };
+  let caps = { max_baud: mixed.max_baud };
+  useI18nStore.getState().setLocale('en-US');
+  render(async () => caps);
+  await tick();
+  const text = () => document.querySelector('#root').textContent;
+  assert(text().includes('Probe limit 50000000') && !choices(), 'Legacy CAPS implied exact rates');
+  edit(input(), '2000000');
+  await tick();
+  preview().click();
+  await tick();
+  assert(message().includes('2000000'), 'Expected legacy preview');
+  caps = mixed;
+  refresh();
+  await tick();
+  assert(!message() && !preview().disabled, 'Refresh kept a stale preview for a still-valid rate');
+  assert(input().min === '100000' && text().includes('Continuous range 100000–8000000') &&
+    text().includes('Additional rates') && choices().options[1].value === '50000000', 'Missing mixed ranges');
+  edit(input(), '20000000');
+  await tick();
+  assert(input().getAttribute('aria-invalid') === 'true' && preview().disabled && capture().disabled,
+    'Hole in mixed ranges allowed');
+  choices().value = '50000000';
+  choices().dispatchEvent(new Event('change', { bubbles: true }));
+  await tick();
+  assert(input().value === '50000000' && !capture().disabled && !preview().disabled, 'Discrete mode blocked');
+  edit(input(), '8000000');
+  await tick();
+  assert(!capture().disabled, 'Continuous upper boundary blocked');
+
+  const discrete = Array.from({ length: 32 }, (_, i) => (19 + i) * 1000000);
+  caps = {
+    max_baud: 50000000,
+    rates: { min_baud: discrete[0], max_baud: 50000000, continuous_max_baud: 0, discrete_bauds: discrete },
+  };
+  document.querySelector('#root').style.width = '360px';
+  refresh();
+  await tick();
+  assert(text().includes('Discrete rates only') && !text().includes('Continuous range'), 'Misleading discrete UI');
+  assert(input().value === '8000000' && capture().disabled && preview().disabled, 'Discrete-only cap ignored');
+  assert(choices().options.length === 33 && input().list.options.length === 32, 'Missing discrete options');
+  const panel = document.querySelector('#root');
+  assert(panel.scrollWidth <= panel.clientWidth, 'Rate list overflowed in English');
+  useI18nStore.getState().setLocale('zh-CN');
+  edit(input(), '20500000');
+  await tick();
+  assert(text().includes('仅限以下档位') && panel.scrollWidth <= panel.clientWidth, 'Discrete list layout in Chinese');
+  assert(capture().disabled && preview().disabled, 'Unsupported rate inside discrete limits');
+  edit(input(), '20000000');
+  await tick();
+  assert(!capture().disabled && choices().value === '20000000', 'Supported discrete input lost');
+  assert(recordings.length === 1, 'Refreshing rates started capture');
   render(async () => { throw Error('Unsupported'); });
   await tick();
   assert(capture().disabled && preview().disabled && !input().max, 'Failed CAPS reused old limit');

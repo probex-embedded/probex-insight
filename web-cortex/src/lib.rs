@@ -116,6 +116,19 @@ pub extern "C" fn plan_swo() {
     emit(&result);
 }
 
+#[no_mangle]
+pub extern "C" fn parse_swo_rates() {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        body: Vec<u8>,
+        max_baud: u32,
+    }
+    let result = serde_json::from_slice::<Request>(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(|req| probex_core::swo_baud::parse_rates(&req.body, req.max_baud));
+    emit(&result);
+}
+
 fn ask(q: probex_cortex::programmer::DfpQuery) {
     let mut value = match q.kind {
         QueryKind::Choices(options) => json!({"kind":"choices","choices":options}),

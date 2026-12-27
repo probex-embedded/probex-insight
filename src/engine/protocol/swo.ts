@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { planSwo } from '../swoPlan';
+import { parseSwoRates, planSwo, type SwoRates } from '../swoPlan';
 import { ProbeXArmOp, ProbeXFlags, ProbeXResponseError, ProbeXStatus, ProbeXTunnel } from './frame';
 
 // The browser and Tauri frame transports share the same ARM 0x11 contract.
 export interface SwoRecording { baud: number; total: number; data: Uint8Array<ArrayBuffer> }
-enum Op { Caps, Start, Read, Status, Stop, Release }
+enum Op { Caps, Start, Read, Status, Stop, Release, Rates }
+const CAPS_HAS_RATES = 0x80;
 type Exchange = (request: Uint8Array) => Promise<Uint8Array>;
+
+export interface SwoCapabilities {
+  max_baud: number;
+  rates?: SwoRates;
+}
 
 // A lost START or RELEASE acknowledgement leaves ownership of the shared pin unknown.
 export class SwoOwnershipError extends Error {}
@@ -20,7 +26,7 @@ function refusedStart(error: unknown) {
     ].includes(aux);
 }
 
-async function command(exchange: Exchange, op: Op, arg = 0) {
+async function command(exchange: Exchange, op: Exclude<Op, Op.Rates>, arg = 0) {
   const request = new Uint8Array(5);
   request[0] = op;
   new DataView(request.buffer).setUint32(1, arg, true);
@@ -39,17 +45,37 @@ async function command(exchange: Exchange, op: Op, arg = 0) {
 
 export const MIN_SWO_BAUD = 10_000;
 
-// V1 CAPS reports a ceiling. Only START confirms an individual clock divisor.
-export async function readSwoBaudLimit(exchange: Exchange): Promise<number> {
+async function idleCaps(exchange: Exchange) {
   const caps = await command(exchange, Op.Caps);
   if (caps.state) throw Error('SWO busy');
   if (caps.baud < MIN_SWO_BAUD) throw Error('Invalid SWO baud limit');
-  return caps.baud;
+  return caps;
 }
 
-export function swoBaudPresets(max: number): number[] {
-  const rates = [115_200, 500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000];
-  return [...rates.filter(rate => rate < max), max];
+// Only the CAPS flag enables RATES. An advertised query must succeed, even if
+// a previous capture on the same link returned a usable rate table.
+async function readRates(exchange: Exchange, caps: { baud: number; flags: number }): Promise<SwoCapabilities> {
+  const max_baud = caps.baud;
+  if (!(caps.flags & CAPS_HAS_RATES)) return { max_baud };
+  const bytes = await exchange(Uint8Array.of(Op.Rates, 0, 0, 0, 0));
+  return { max_baud, rates: await parseSwoRates(bytes, max_baud) };
+}
+
+export async function readSwoCapabilities(exchange: Exchange) {
+  return readRates(exchange, await idleCaps(exchange));
+}
+
+export function swoBaudSupported({ max_baud, rates }: SwoCapabilities, baud: number): boolean {
+  if (!Number.isInteger(baud) || baud < MIN_SWO_BAUD || baud > max_baud) return false;
+  if (!rates) return true;
+  return (baud >= rates.min_baud && baud <= rates.continuous_max_baud) || rates.discrete_bauds.includes(baud);
+}
+
+export function swoBaudPresets(caps: SwoCapabilities): number[] {
+  const { max_baud, rates } = caps;
+  const presets = [115_200, 500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000, max_baud];
+  if (rates) presets.push(rates.min_baud, rates.continuous_max_baud, ...rates.discrete_bauds);
+  return [...new Set(presets)].filter(rate => swoBaudSupported(caps, rate)).sort((a, b) => a - b);
 }
 
 // Stream every verified chunk. The in-memory download retains only the newest MiB.
@@ -58,16 +84,19 @@ export async function captureSwo(exchange: Exchange, baud: number, ms: number, s
   if (!Number.isInteger(baud) || baud < MIN_SWO_BAUD || baud > 0xffff_ffff ||
       !Number.isSafeInteger(ms) || ms < 0)
     throw Error('Invalid SWO baud or duration');
-  const max = await readSwoBaudLimit(exchange);
-  const request = { requested_baud: baud, max_baud: max };
+  // Match backend START ordering. A request above CAPS needs no RATES exchange.
+  const caps = await idleCaps(exchange);
+  const request = { requested_baud: baud, max_baud: caps.baud };
   await planSwo(request);
+  const capabilities = await readRates(exchange, caps);
+  if (!swoBaudSupported(capabilities, baud)) throw Error('SWO baud not supported by this probe: ' + baud);
   if (stop()) throw Error('SWO cancelled');
   const start = await command(exchange, Op.Start, baud).catch((error: unknown) => {
     if (refusedStart(error)) throw error;
     throw new SwoOwnershipError('SWO START unconfirmed, reconnect before continuing', { cause: error });
   });
   const { id } = start;
-  const send = (op: Op) => command(exchange, op, id);
+  const send = (op: Op.Read | Op.Stop | Op.Release) => command(exchange, op, id);
   let offset = 0;
   const check = (reply: typeof start, state: number) => {
     if (reply.flags) throw Error('SWO gap, framing or DMA error (flags ' + reply.flags + ')');
