@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { mockSwoPlanner } from './swoPlannerMock';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { ProbeXSessionClient, ProbeXTauriUsbTransport, type ProbeXClientCallbacks, type ProbeXDiscoveredSession } from '../src/engine/probexClient';
@@ -864,6 +865,7 @@ test('RISC-V stop includes in-flight frames, checks the 64-bit receipt and prese
 function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud) {
   const commands: number[] = [];
   const controller = new AbortController();
+  const sent: ProbeXFrame[] = [];
   class Session extends ProbeXSessionClient {
     attach() {
       this.session = {
@@ -878,14 +880,22 @@ function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud) 
     label: 'SWO', linkKind: 'webusb', isOpen: () => true, async open() {}, async close() {},
     async sendFrame(bytes) {
       const req = decodeProbeXFrame(bytes)!;
+      sent.push(req);
+      if (req.tunnelId === 0 && req.opcode === 0x23) {
+        client.receive({ ...req, flags: ProbeXFlags.RESP, aux: 0, payload: new Uint8Array() });
+        return;
+      }
       assert.equal(req.tunnelId, 3);
       assert.equal(req.opcode, 0x11);
       const [op] = req.payload;
       commands.push(op!);
       const arg = new DataView(req.payload.buffer, req.payload.byteOffset).getUint32(1, true);
       assert.equal(arg, op === 0 ? 0 : op === 1 ? baud : 42);
+      if ((op === 1 && fault === 'start-lost') || (op === 5 && fault === 'release-lost'))
+        throw Error('SWO response lost');
       const status = fault === 'legacy' ? ProbeXStatus.UNSUPPORTED_OPCODE :
         fault === 'busy' ? ProbeXStatus.BUSY :
+        fault === 'conflict' && op === 1 ? ProbeXStatus.RESOURCE_CONFLICT :
         fault === 'discrete' && op === 1 ? ProbeXStatus.INVALID_ARGUMENT : ProbeXStatus.OK;
       if (op === 4) frozen = true;
       const read = op === 2;
@@ -898,16 +908,21 @@ function swoProbe(fault = '', kind = Link.ArmSwd, baud = 2_000_000, max = baud) 
         payload[24] = frozen ? 65 : 1;
         controller.abort();
       }
-      client.receive({ ...req, flags: status ? ProbeXFlags.RESP_ERROR : ProbeXFlags.RESP, aux: status, payload });
+      if (op === 1 && fault === 'zero-id') view.setUint32(4, 0, true);
+      if (op === 5 && fault === 'bad-release') payload[3] = 2;
+      const flags = status ? ProbeXFlags.RESP_ERROR : ProbeXFlags.RESP;
+      client.receive({ ...req, flags: op === 1 && fault === 'more' ? flags | ProbeXFlags.MORE : flags,
+        aux: status, payload: status ? new Uint8Array() : payload });
     },
   }, {
     targetChipId: () => 'stm32f103zet6', onPeriodicBatch() {}, onSessionUpdate() {}, onWireLog() {}, onDisconnected() {}, onMetricsDelta() {},
   });
   client.attach();
-  return { client, commands, start: () => client.recordSwo(baud, 1000, controller.signal) };
+  return { client, commands, sent, start: () => client.recordSwo(baud, 1000, controller.signal) };
 }
 
-test('SWO stop keeps the last ITM byte and releases the probe', async () => {
+test('SWO stop keeps the last ITM byte and releases the probe', async t => {
+  mockSwoPlanner(t);
   const { commands, client, start } = swoProbe();
   const pending = start();
   assert.equal(client.getSession()?.streaming, true);
@@ -918,7 +933,8 @@ test('SWO stop keeps the last ITM byte and releases the probe', async () => {
   assert.equal(client.getSession()?.streaming, false);
 });
 
-test('SWO rejects JTAG without I/O, preserves BUSY and never starts on legacy firmware', async () => {
+test('SWO rejects JTAG without I/O, preserves BUSY and never starts on legacy firmware', async t => {
+  mockSwoPlanner(t);
   for (const fault of ['legacy', 'busy', 'jtag']) {
     const { commands, client, start } = swoProbe(fault, fault === 'jtag' ? Link.ArmJtag : Link.ArmSwd);
     await assert.rejects(start(), fault === 'legacy' ? /不支持 SWO/ : fault === 'busy' ? /BUSY/ : /idle SWD/);
@@ -927,16 +943,19 @@ test('SWO rejects JTAG without I/O, preserves BUSY and never starts on legacy fi
   }
 });
 
-test('SWO discards bad data and releases only its own capture ID', async () => {
+test('SWO discards bad data and releases only its own capture ID', async t => {
+  mockSwoPlanner(t);
   for (const fault of ['gap', 'stale']) {
     const { commands, client, start } = swoProbe(fault);
     await assert.rejects(start(), /SWO/);
     assert.deepEqual(commands, [0, 1, 2, 5]);
+    assert.ok(!client.getSession()?.reconnectRequired);
     assert.equal(client.getSession()?.streaming, false);
   }
 });
 
-test('continuous SWO streams past one MiB and retains a chronological raw tail', async () => {
+test('continuous SWO streams past one MiB and retains a chronological raw tail', async t => {
+  mockSwoPlanner(t);
   const { captureSwo } = await import('../src/engine/protocol/swo');
   let sent = 0, received = 0, released = false;
   const trace = await captureSwo(async request => {
@@ -960,7 +979,8 @@ test('continuous SWO streams past one MiB and retains a chronological raw tail',
   assert.ok(trace.data.every((v, i) => v === (received - trace.data.length + i) % 251));
 });
 
-test('SWO reads the idle limit and checks it again before each START', async () => {
+test('SWO reads the idle limit and checks it again before each START', async t => {
+  mockSwoPlanner(t);
   for (const baud of [10_000, 8_000_000, 10_000_000, 20_000_000, 50_000_000]) {
     const { client, commands, start } = swoProbe('', Link.ArmSwd, baud);
     assert.equal(await client.swoBaudLimit(), baud);
@@ -971,7 +991,8 @@ test('SWO reads the idle limit and checks it again before each START', async () 
   }
 });
 
-test('SWO rejects malformed rates and limits before START', async () => {
+test('SWO rejects malformed rates and limits before START', async t => {
+  mockSwoPlanner(t);
   for (const baud of [9999, NaN, 12345.5, 0x1_0000_0000]) {
     const { commands, start } = swoProbe('', Link.ArmSwd, baud);
     await assert.rejects(start(), /Invalid SWO baud/);
@@ -987,9 +1008,91 @@ test('SWO rejects malformed rates and limits before START', async () => {
   assert.deepEqual(jtag.commands, []);
 });
 
-test('SWO does not retry a rejected intermediate rate on a discrete 50 Mbaud probe', async () => {
+test('SWO does not retry a rejected intermediate rate on a discrete 50 Mbaud probe', async t => {
+  mockSwoPlanner(t);
   const { client, commands, start } = swoProbe('discrete', Link.ArmSwd, 20_000_000, 50_000_000);
   await assert.rejects(start(), /INVALID_ARGUMENT/);
   assert.deepEqual(commands, [0, 1]);
   assert.equal(client.getSession()?.streaming, false);
+});
+
+test('Unconfirmed SWO ownership blocks reuse, link release and JTAG until reconnect', async t => {
+  mockSwoPlanner(t);
+  for (const fault of ['start-lost', 'zero-id', 'more', 'release-lost', 'bad-release']) {
+    const { client, commands, sent, start } = swoProbe(fault);
+    await assert.rejects(start(), /SWO/);
+    assert.equal(client.getSession()?.reconnectRequired, true, fault);
+    assert.equal(client.getSession()?.streaming, false);
+    assert.deepEqual(commands, fault.includes('release') ? [0, 1, 2, 4, 2, 5] : [0, 1]);
+    const count = sent.length;
+    await assert.rejects(start(), /reconnect/);
+    await assert.rejects(client.swoBaudLimit(), /reconnect/);
+    await assert.rejects(client.releaseTransport(), /reconnect/);
+    await assert.rejects(client.attachTransport(Link.ArmJtag, 1000000), /reconnect/);
+    await client.close();
+    assert.equal(sent.length, count);
+    client.attach();
+    assert.equal(await client.swoBaudLimit(), 2000000);
+  }
+});
+
+test('Explicit SWO START refusal leaves the SWD session usable', async t => {
+  mockSwoPlanner(t);
+  const { client, commands, sent, start } = swoProbe('conflict');
+  await assert.rejects(start(), /RESOURCE_CONFLICT/);
+  assert.ok(!client.getSession()?.reconnectRequired);
+  assert.equal(await client.swoBaudLimit(), 2000000);
+  assert.deepEqual(commands, [0, 1, 0]);
+  await client.close();
+  assert.equal(sent.at(-1)?.opcode, 0x23);
+});
+
+test('An old SWO recording cannot send cleanup or change state on a replacement link', async t => {
+  mockSwoPlanner(t);
+  const { client, commands } = swoProbe();
+  await assert.rejects(client.recordSwo(2000000, 1000, new AbortController().signal, () => {
+    client.attach();
+    client.getSession()!.streaming = true;
+  }), /SWO/);
+  assert.deepEqual(commands, [0, 1, 2]);
+  assert.equal(client.getSession()?.streaming, true);
+  assert.ok(!client.getSession()?.reconnectRequired);
+});
+
+test('SWO release failure still requires reconnect when the sink also fails', async t => {
+  mockSwoPlanner(t);
+  const { client, commands } = swoProbe('release-lost');
+  await assert.rejects(client.recordSwo(2000000, 1000, new AbortController().signal, () => {
+    throw Error('sink failed');
+  }), /sink failed/);
+  assert.deepEqual(commands, [0, 1, 2, 5]);
+  assert.equal(client.getSession()?.reconnectRequired, true);
+});
+
+test('Closing a live SWO session drains and releases before giving up SWD', async t => {
+  mockSwoPlanner(t);
+  const { client, commands, sent } = swoProbe();
+  let closing: Promise<void> | undefined;
+  const trace = await client.recordSwo(2000000, 0, new AbortController().signal, () => {
+    closing ??= client.close();
+  });
+  await closing;
+  assert.deepEqual([...trace.data], [1, 65]);
+  assert.deepEqual(commands, [0, 1, 2, 4, 2, 5]);
+  assert.equal(sent.at(-1)?.opcode, 0x23);
+  assert.equal(client.getSession(), null);
+});
+
+test('Losing the target during SWO prevents automatic renewal and cleanup on stale pins', async t => {
+  mockSwoPlanner(t);
+  const { client, commands, sent } = swoProbe();
+  await assert.rejects(client.recordSwo(2000000, 0, new AbortController().signal, () => {
+    client.markTargetLost();
+  }), /SWO/);
+  assert.deepEqual(commands, [0, 1, 2]);
+  assert.equal(client.getSession()?.streaming, false);
+  assert.equal(client.getSession()?.reconnectRequired, true);
+  await assert.rejects(client.attachTransport(Link.ArmJtag, 1000000), /reconnect/);
+  await client.close();
+  assert.equal(sent.length, 3);
 });

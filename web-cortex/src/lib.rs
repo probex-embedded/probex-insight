@@ -108,6 +108,14 @@ pub extern "C" fn plan_flash() {
     emit(&result);
 }
 
+#[no_mangle]
+pub extern "C" fn plan_swo() {
+    let result = serde_json::from_slice::<probex_core::swo_baud::Request>(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(probex_core::swo_baud::plan);
+    emit(&result);
+}
+
 fn ask(q: probex_cortex::programmer::DfpQuery) {
     let mut value = match q.kind {
         QueryKind::Choices(options) => json!({"kind":"choices","choices":options}),

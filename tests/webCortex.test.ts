@@ -755,3 +755,41 @@ test('WebUI routes XPI spans through the shipped planner without accessing USB',
   await assert.rejects(planFlash([windows[0]!, [0x90000000, 0x2000000, 0x80000000]], spans), /aliases/);
   assert.equal(requests, 2);
 });
+
+test('SWO plans use the shipped Cortex module without opening a probe', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(readFileSync('public/probex-cortex.wasm')));
+  const { planSwo } = await import('../src/engine/swoPlan');
+  const passive = { requested_baud: 8_000_000, max_baud: 8_000_000 };
+  const target = { ...passive, trace_clock_hz: 120_000_000, max_divisor: 8192 };
+  const [preview, listening] = await Promise.all([
+    planSwo(target), planSwo({ ...passive, actual_baud: 8_160_000 }),
+  ]);
+  assert.deepEqual(preview, { requested_baud: 8_000_000, divisor: 15, target_baud: 8_000_000, actual_baud: null });
+  assert.deepEqual(listening, { requested_baud: 8_000_000, divisor: null, target_baud: null, actual_baud: 8_160_000 });
+  await assert.rejects(planSwo({ ...passive, actual_baud: 8_160_001 }), /2%/);
+  await assert.rejects(planSwo({ ...target, trace_clock_hz: 100_000_000 }), /divisor/);
+  await assert.rejects(planSwo({ ...target, max_divisor: 14 }), /divisor/);
+  // Each end is within 2% of 8 Mbaud, but their mutual error exceeds 2%.
+  await assert.rejects(planSwo({ ...target, trace_clock_hz: 118_200_000, actual_baud: 8_120_000 }), /divisor/);
+});
+
+test('SWO plans gate START and release a capture with excessive receiver error', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(readFileSync('public/probex-cortex.wasm')));
+  const { captureSwo } = await import('../src/engine/protocol/swo');
+  const ops: number[] = [];
+  const exchange = async (request: Uint8Array) => {
+    const op = request[0]!;
+    ops.push(op);
+    const reply = new Uint8Array(24);
+    reply.set([1, op, 0, op === 1 ? 1 : 0]);
+    const view = new DataView(reply.buffer);
+    view.setUint32(4, 7, true);
+    view.setUint32(8, op === 0 ? 8_000_000 : 7_839_999, true);
+    view.setUint32(20, 8192, true);
+    return reply;
+  };
+  await assert.rejects(captureSwo(exchange, 8_000_001, 1, () => false), /maximum/);
+  assert.deepEqual(ops.splice(0), [0]);
+  await assert.rejects(captureSwo(exchange, 8_000_000, 1, () => false), /2%/);
+  assert.deepEqual(ops, [0, 1, 5]);
+});

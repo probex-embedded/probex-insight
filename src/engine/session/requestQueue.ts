@@ -20,6 +20,7 @@ import {
   ProbeXControlOp,
   ProbeXFlags,
   ProbeXFrame,
+  ProbeXResponseError,
   ProbeXRiscvOp,
   ProbeXStatus,
   ProbeXTunnel,
@@ -32,11 +33,7 @@ import type {
   ProbeXClientCallbacks,
 } from '../probeTypes';
 
-export class ProbeXResponseError extends Error {
-  constructor(readonly frame: ProbeXFrame) {
-    super(`ProbeX error ${statusName(frame.aux)} (tunnel=0x${frame.tunnelId.toString(16)} op=0x${frame.opcode.toString(16)})`);
-  }
-}
+export { ProbeXResponseError } from '../protocol/frame';
 
 export class ProbeXTimeout extends Error {}
 
@@ -327,7 +324,7 @@ export abstract class RequestQueue {
       this.rejectAllPending(error);
       if (this.session) {
         this.resetPeriodicStream();
-        this.session = { ...this.session, activeTransport: null, streaming: false };
+        this.session = { ...this.session, activeTransport: null, streaming: false, reconnectRequired: true };
         this.callbacks.onSessionUpdate(this.session);
         this.callbacks.onSamplingError?.(error.message);
       }

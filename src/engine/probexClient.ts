@@ -27,6 +27,7 @@ import {
   ProbeXControlOp,
   ProbeXDebugTransportKind,
   ProbeXElectricalStatus,
+  ProbeXFlags,
   ProbeXFrame,
   ProbeXRiscvOp,
   ProbeXStatus,
@@ -38,7 +39,7 @@ import type { ProbeXDiscoveredSession, StepResult } from './probeTypes';
 import { ProbeXTauriUsbTransport } from './transport/tauriUsb';
 import { RiscvDebug } from './session/riscvDebug';
 import { ProbeDiscoveryError, ProbeXResponseError } from './session/requestQueue';
-import { captureSwo, readSwoBaudLimit, type SwoRecording, type SwoSink } from './protocol/swo';
+import { captureSwo, readSwoBaudLimit, SwoOwnershipError, type SwoRecording, type SwoSink } from './protocol/swo';
 import { PeriodicCapture } from './session/capture';
 import { RttChannel } from './session/rtt';
 import { stepSourceOver, stepSourceOut } from './session/targetControl';
@@ -188,6 +189,7 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   protected validateLink(kind: ProbeXDebugTransportKind, clockHz: number): void {
+    if (this.session?.reconnectRequired) throw Error('Disconnect and reconnect before continuing');
     if (targetProfile(this.targetId).wch && !supportsLink(wchLinks(this.targetId, this.session?.transports ?? []), {kind,clockHz}))
       throw Error('WCH interface or clock unavailable');
     if (!supportsTransport(this.targetId, kind))
@@ -580,12 +582,14 @@ export class ProbeXSessionClient extends RiscvDebug {
     if (!this.session) return;
     this.cancelMonitor();
     this.forgetCortexPoints();
+    if (this.swoRun) this.session = { ...this.session, reconnectRequired: true, streaming: false };
     this.session = { ...this.session, activeTransport: null, targetLost: true };
     this.callbacks.onSessionUpdate(this.session);
   }
 
   public async releaseTransport(): Promise<void> {
     this.assertScriptIdle();
+    if (this.session?.reconnectRequired) throw Error('Disconnect and reconnect before continuing');
     if (this.transport instanceof ProbeXTauriUsbTransport) await this.transport.drainTemporaryRuns();
     if (this.session?.streaming) {
       await this.stopPeriodicSampling();
@@ -654,6 +658,7 @@ export class ProbeXSessionClient extends RiscvDebug {
   private swoRun?: { stop: boolean; done: Promise<SwoRecording> };
 
   private idleSwoSession() {
+    if (this.session?.reconnectRequired) throw Error('Disconnect and reconnect before continuing');
     const active = this.session?.activeTransport;
     if (!this.session || active?.kind !== ProbeXDebugTransportKind.ArmSwd ||
         active.arch !== 'ARM_CORTEX_M' || this.session.streaming || this.swoRun)
@@ -661,10 +666,17 @@ export class ProbeXSessionClient extends RiscvDebug {
     return this.session;
   }
 
-  private async exchangeSwo(payload: Uint8Array) {
+  private async exchangeSwo(active: ProbeXDiscoveredSession['activeTransport'], payload: Uint8Array) {
+    // STOP and RELEASE must never target a replacement link, even if its ID matches.
+    if (!active || this.session?.activeTransport !== active) throw Error('SWO session changed');
     try {
-      return (await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.SWO, payload)).payload;
+      const frame = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.SWO, payload);
+      if (this.session?.activeTransport !== active) throw Error('SWO session changed');
+      if (frame.flags & ProbeXFlags.MORE) throw Error('Unexpected SWO continuation');
+      return frame.payload;
     } catch (e) {
+      if (e instanceof ProbeXResponseError && (e.frame.flags & ProbeXFlags.MORE))
+        throw Error('Unexpected SWO continuation', { cause: e });
       if (payload[0] === 0 && e instanceof ProbeXResponseError &&
           [ProbeXStatus.UNSUPPORTED_OPCODE, ProbeXStatus.UNAVAILABLE].includes(e.frame.aux))
         throw Error('当前探针或固件不支持 SWO', { cause: e });
@@ -674,7 +686,7 @@ export class ProbeXSessionClient extends RiscvDebug {
 
   public async swoBaudLimit() {
     const active = this.idleSwoSession().activeTransport;
-    const limit = await readSwoBaudLimit(payload => this.exchangeSwo(payload));
+    const limit = await readSwoBaudLimit(payload => this.exchangeSwo(active, payload));
     if (this.session?.activeTransport !== active) throw Error('SWO session changed');
     return limit;
   }
@@ -685,7 +697,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     this.cancelMonitor();
     const run = {
       stop: false,
-      done: captureSwo(payload => this.exchangeSwo(payload), baud, ms,
+      done: captureSwo(payload => this.exchangeSwo(active, payload), baud, ms,
         (): boolean => signal.aborted || run.stop || this.session?.activeTransport !== active, receive),
     };
     this.swoRun = run;
@@ -693,10 +705,18 @@ export class ProbeXSessionClient extends RiscvDebug {
     this.callbacks.onSessionUpdate(this.session);
     try {
       return await run.done;
+    } catch (error) {
+      if (error instanceof SwoOwnershipError && this.session?.activeTransport === active)
+        this.markReconnectRequired();
+      throw error;
     } finally {
-      this.swoRun = undefined;
-      if (this.session) this.session = { ...this.session, streaming: false };
-      this.callbacks.onSessionUpdate(this.session);
+      if (this.swoRun === run) {
+        this.swoRun = undefined;
+        if (this.session && this.session.activeTransport === active) {
+          this.session = { ...this.session, streaming: false };
+          this.callbacks.onSessionUpdate(this.session);
+        }
+      }
     }
   }
 
@@ -726,6 +746,7 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   protected resetPeriodicStream() {
+    this.swoRun = undefined;
     this.capture.resetStream();
   }
 

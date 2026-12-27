@@ -120,6 +120,13 @@ fn plan_flash(
     probex_core::flash_map::plan(&windows, &spans)
 }
 
+#[tauri::command]
+fn plan_swo(
+    request: probex_core::swo_baud::Request,
+) -> Result<probex_core::swo_baud::Plan, String> {
+    probex_core::swo_baud::plan(request)
+}
+
 #[derive(Clone, Copy)]
 enum PanelWindow {
     Opening { owned: bool, cancelled: bool },
@@ -494,6 +501,7 @@ pub fn run() {
             probex_usb::probex_native_snapshot,
             probex_usb::probex_programming,
             plan_flash,
+            plan_swo,
             cortex_engine::cortex_program,
             cortex_engine::cortex_program_progress,
             cortex_engine::cortex_cancel_program,
@@ -545,4 +553,42 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_swo;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn swo_command_preserves_the_planner_wire_fields() {
+        let request = from_value(json!({
+            "requested_baud": 8_000_000,
+            "max_baud": 8_000_000,
+            "actual_baud": 8_000_000,
+            "trace_clock_hz": 120_000_000,
+            "max_divisor": 8192,
+        }))
+        .unwrap();
+        let plan = plan_swo(request).unwrap();
+        assert_eq!(
+            to_value(plan).unwrap(),
+            json!({
+                "requested_baud": 8_000_000,
+                "divisor": 15,
+                "target_baud": 8_000_000,
+                "actual_baud": 8_000_000,
+            })
+        );
+    }
+
+    #[test]
+    fn swo_command_rejects_a_passive_request_above_the_probe_limit() {
+        let request = from_value(json!({
+            "requested_baud": 10_000_000,
+            "max_baud": 8_000_000,
+        }))
+        .unwrap();
+        assert!(plan_swo(request).is_err());
+    }
 }

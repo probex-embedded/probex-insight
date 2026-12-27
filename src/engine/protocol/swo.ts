@@ -1,8 +1,24 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { planSwo } from '../swoPlan';
+import { ProbeXArmOp, ProbeXFlags, ProbeXResponseError, ProbeXStatus, ProbeXTunnel } from './frame';
+
 // The browser and Tauri frame transports share the same ARM 0x11 contract.
 export interface SwoRecording { baud: number; total: number; data: Uint8Array<ArrayBuffer> }
 enum Op { Caps, Start, Read, Status, Stop, Release }
 type Exchange = (request: Uint8Array) => Promise<Uint8Array>;
+
+// A lost START or RELEASE acknowledgement leaves ownership of the shared pin unknown.
+export class SwoOwnershipError extends Error {}
+
+function refusedStart(error: unknown) {
+  if (!(error instanceof ProbeXResponseError)) return false;
+  const { tunnelId, opcode, flags, payload, aux } = error.frame;
+  return tunnelId === ProbeXTunnel.ArmCoreSight && opcode === ProbeXArmOp.SWO &&
+    flags === ProbeXFlags.RESP_ERROR && !payload.length && [
+      ProbeXStatus.UNSUPPORTED_OPCODE, ProbeXStatus.UNAVAILABLE, ProbeXStatus.INVALID_ARGUMENT,
+      ProbeXStatus.NOT_CONFIGURED, ProbeXStatus.RESOURCE_CONFLICT,
+    ].includes(aux);
+}
 
 async function command(exchange: Exchange, op: Op, arg = 0) {
   const request = new Uint8Array(5);
@@ -15,7 +31,7 @@ async function command(exchange: Exchange, op: Op, arg = 0) {
   const id = word(4), baud = word(8), offset = word(12), remaining = word(16), capacity = word(20);
   const data = bytes.subarray(24), flags = bytes[2]!, state = bytes[3]!;
   if (state > 2 || !capacity || remaining + data.length > capacity || data.length > 4096 ||
-      (op !== Op.Read && data.length) || (op === Op.Start && !id) ||
+      (op !== Op.Read && data.length) || (op === Op.Start && (!id || state !== 1)) ||
       (op >= Op.Read && id !== arg) || (op === Op.Release && state !== 0))
     throw Error('Invalid SWO response or capture ID');
   return { id, baud, state, offset, remaining, capacity, flags, data };
@@ -43,9 +59,13 @@ export async function captureSwo(exchange: Exchange, baud: number, ms: number, s
       !Number.isSafeInteger(ms) || ms < 0)
     throw Error('Invalid SWO baud or duration');
   const max = await readSwoBaudLimit(exchange);
-  if (baud > max) throw Error('SWO baud exceeds probe maximum ' + max);
+  const request = { requested_baud: baud, max_baud: max };
+  await planSwo(request);
   if (stop()) throw Error('SWO cancelled');
-  const start = await command(exchange, Op.Start, baud);
+  const start = await command(exchange, Op.Start, baud).catch((error: unknown) => {
+    if (refusedStart(error)) throw error;
+    throw new SwoOwnershipError('SWO START unconfirmed, reconnect before continuing', { cause: error });
+  });
   const { id } = start;
   const send = (op: Op) => command(exchange, op, id);
   let offset = 0;
@@ -54,9 +74,10 @@ export async function captureSwo(exchange: Exchange, baud: number, ms: number, s
     if (reply.offset !== (offset >>> 0) || reply.state !== state || reply.baud !== start.baud || reply.capacity !== start.capacity)
       throw Error('SWO capture discontinuity');
   };
+  let failure: unknown;
   try {
     check(start, 1);
-    if (Math.abs(start.baud - baud) > baud / 50) throw Error('SWO baud mismatch > 2%');
+    await planSwo({ ...request, actual_baud: start.baud });
     const deadline = ms ? performance.now() + ms : Infinity;
     const buffer = new Uint8Array(1024 * 1024);
     let tail: number | undefined;
@@ -88,7 +109,14 @@ export async function captureSwo(exchange: Exchange, baud: number, ms: number, s
     data.set(buffer.subarray(pos, pos + data.length));
     data.set(buffer.subarray(0, pos), data.length - pos);
     return { baud: start.baud, total: offset, data };
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    await send(Op.Release);
+    await send(Op.Release).catch((error: unknown) => {
+      const reason = failure === undefined ? '' : String(failure) + '. ';
+      const cause = failure === undefined ? error : new AggregateError([failure, error]);
+      throw new SwoOwnershipError(reason + 'SWO RELEASE unconfirmed, reconnect before continuing', { cause });
+    });
   }
 }
