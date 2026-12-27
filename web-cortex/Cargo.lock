@@ -289,6 +289,7 @@ version = "0.1.0"
 dependencies = [
  "probex-core",
  "probex-cortex",
+ "probex-step",
  "serde",
  "serde_json",
 ]

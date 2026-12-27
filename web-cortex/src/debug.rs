@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! WebUSB debug requests use the Arm that ran the descriptor's attach hooks.
+use crate::breakpoints::*;
 use crate::{cortex_lifecycle::arm_pc, emit, DEBUG, INPUT};
 use probex_core::ArmCoreRegOp as Reg;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+// Each worker has a private Wasm instance and exactly one attached lifecycle.
+pub(super) const SESSION: u32 = 1;
 
 #[derive(Deserialize)]
 struct Request {
@@ -15,6 +19,16 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Operation {
+    InstallBreakpoint {
+        token: u32,
+        address: u32,
+        #[serde(default, rename = "allowSram")]
+        allow_sram: bool,
+    },
+    RemoveBreakpoint {
+        token: u32,
+    },
+    ClearBreakpoints,
     Halt,
     Resume,
     Step,
@@ -51,7 +65,7 @@ fn transfer(
         || bytes.len() > 16 * 1024 * 1024
         || address.checked_add(bytes.len() as u32 - 1).is_none()
     {
-        return Err("Invalid APv2 transfer".into());
+        return Err("Invalid Cortex-M transfer".into());
     }
     arm.debug_memory(address, bytes, read)?;
     Ok(if read { json!(bytes) } else { json!({}) })
@@ -60,24 +74,36 @@ fn transfer(
 fn execute(request: Request) -> Result<Value, String> {
     DEBUG.with_borrow_mut(|state| {
         let session = state.as_mut().ok_or("Cortex script detached")?;
-        let route = session.route.ok_or("Missing APv2 route")?;
-        if route.ap != request.ap {
+        let (ap, transport) = session.debug_port();
+        if ap != request.ap || session.arm.active_ap() != ap {
             return Err("Debug selector changed".into());
         }
         let arm = &mut session.arm;
         use Operation::*;
         Ok(match request.operation {
+            InstallBreakpoint {
+                token,
+                address,
+                allow_sram,
+            } => arm_breakpoint_install(arm, SESSION, ap, token, address, transport, allow_sram)?,
+            RemoveBreakpoint { token } => {
+                arm_breakpoint_remove(arm, SESSION, ap, token)?;
+                json!({})
+            }
+            ClearBreakpoints => {
+                arm_breakpoints_clear(arm, SESSION, ap)?;
+                json!({})
+            }
             Halt => {
                 arm.halt()?;
                 json!({"pc":arm_pc(arm)?})
             }
             Resume => {
-                arm.resume()?;
-                json!({"halted":arm.halted()?})
+                json!({"halted":resume_from_point(arm, SESSION, ap)?})
             }
             Step => {
-                let dfsr = arm.step_with_dfsr()?;
-                json!({"pc":arm_pc(arm)?,"dfsr":dfsr})
+                let (dfsr, pc) = step_from_point(arm, SESSION, ap)?;
+                json!({"pc":pc,"dfsr":dfsr})
             }
             Status => {
                 let s = arm.core_status()?;
@@ -109,7 +135,7 @@ fn execute(request: Request) -> Result<Value, String> {
             }
             ReadMemory { address, length } => {
                 if length > 16 * 1024 * 1024 {
-                    return Err("APv2 read too large".into());
+                    return Err("Cortex-M read too large".into());
                 }
                 transfer(arm, address, &mut vec![0; length as usize], true)?
             }

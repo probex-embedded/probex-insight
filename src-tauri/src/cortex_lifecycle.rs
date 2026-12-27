@@ -248,6 +248,18 @@ pub(crate) struct Lifecycle {
 }
 
 impl Lifecycle {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn debug_port(&self) -> (u8, crate::breakpoints::PointTransport) {
+        (
+            self.route.map_or(self.settings.ap, |r| r.ap),
+            crate::breakpoints::PointTransport {
+                clock_hz: self.settings.clock_hz,
+                link: self.settings.link,
+                route: self.route,
+            },
+        )
+    }
+
     fn hook(&mut self, name: &str, report: &mut dyn FnMut(Progress)) -> Result<(), String> {
         self.arm.hook(
             self.settings.script.as_ref(),
