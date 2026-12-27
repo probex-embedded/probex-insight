@@ -1234,7 +1234,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       <div className="@container min-h-8 pl-1.5 scroll-safe-end py-0.5 bg-oz-panel border-b border-oz-border flex flex-wrap items-center justify-between gap-x-1 shrink-0">
         {/* Keep the readouts above WebKitGTK's overlay scrollbar, including
             when larger sample values cause horizontal overflow mid-capture. */}
-        <div data-scope-legend className="flex grow basis-40 @max-[780px]:basis-16 @max-[520px]:basis-10 h-7 pt-0.5 items-start gap-3 text-[11px] leading-4 font-mono tabular-nums min-w-0 overflow-x-auto empty:hidden">
+        <div data-scope-legend className="flex grow basis-40 @max-[780px]:basis-16 @max-[520px]:basis-5 h-7 pt-0.5 items-start gap-3 text-[11px] leading-4 font-mono tabular-nums min-w-0 overflow-x-auto empty:hidden">
           {plottedVars.map((w) => {
             const val = readoutValues[w.id] ?? w.value;
             return (
@@ -1356,7 +1356,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
             title={tr('导出 CSV')}
             className="px-1.5 py-0.5 inline-flex items-center gap-0.5 text-[10px] font-mono text-oz-muted hover:text-oz-text hover:bg-oz-elevated rounded cursor-pointer whitespace-nowrap"
           >
-            <Download className="w-3 h-3" />
+            <Download className="w-3 h-3 @max-[520px]:hidden" />
             CSV
           </button>
           <button
