@@ -16,6 +16,7 @@ mod debug_eval;
 mod debug_image;
 mod gdb_server;
 pub(crate) use probex_step::hpm_step;
+mod lan_discovery;
 mod mcp;
 mod probe_link;
 mod probex_usb;
@@ -233,6 +234,17 @@ impl PanelRegistry {
 #[derive(Default)]
 struct DetachedWindows(Mutex<PanelRegistry>);
 
+// A detached panel must fit the same half-screen width as the workbench.
+fn panel_min_width(config: &tauri::Config) -> f64 {
+    config
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .and_then(|window| window.min_width)
+        .unwrap_or(480.0)
+}
+
 #[tauri::command]
 // Named Tauri IPC arguments are part of the frontend contract.
 #[allow(clippy::too_many_arguments)]
@@ -275,7 +287,7 @@ async fn probex_open_panel_window(
     let created = WebviewWindowBuilder::new(app, &safe_label, WebviewUrl::App(url_path.into()))
         .title(format!("ProbeX Insight — {title}"))
         .inner_size(width.unwrap_or(920.0), height.unwrap_or(620.0))
-        .min_inner_size(520.0, 360.0)
+        .min_inner_size(panel_min_width(app.config()), 360.0)
         .resizable(true)
         .build();
     let committed = detached
@@ -327,6 +339,15 @@ async fn probex_recover_panel_window(
         }
     }
     Ok(())
+}
+
+#[test]
+fn panel_minimum_fits_a_half_screen_at_double_scale() {
+    let mut config: tauri::Config =
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    assert!(panel_min_width(&config) <= 1920.0 / 2.0 / 2.0);
+    config.app.windows[0].min_width = Some(460.0);
+    assert_eq!(panel_min_width(&config), 460.0);
 }
 
 #[test]
@@ -437,6 +458,7 @@ pub fn run() {
             }
         })
         .manage(SerialState::default())
+        .manage(lan_discovery::LanDiscoveryState::default())
         .invoke_handler(tauri::generate_handler![
             updates::check_update,
             updates::download_update,
@@ -493,6 +515,12 @@ pub fn run() {
             probex_v2_open,
             probex_v2_send,
             probex_v2_close,
+            lan_discovery::probex_lan_interfaces,
+            lan_discovery::probex_lan_scan_start,
+            lan_discovery::probex_lan_scan_status,
+            lan_discovery::probex_lan_scan_stop,
+            lan_discovery::probex_tcp_register_endpoint,
+            lan_discovery::probex_tcp_check_endpoint,
             probex_gdb_flash_journal,
             probex_gdb_server_start,
             probex_gdb_server_stop,

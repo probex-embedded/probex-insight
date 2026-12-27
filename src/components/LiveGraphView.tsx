@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ExternalLink,
   Layers,
@@ -20,7 +20,9 @@ import {
 } from '../types/debugger';
 import { getThemeChannelColor, ThemeDefinition } from '../theme/themes';
 import { WaveformRingBuffer } from '../engine/waveformRingBuffer';
-import { CursorMeasurement, OscilloscopeCanvas } from './OscilloscopeCanvas';
+import { CursorMeasurement, OscilloscopeCanvas, type WindowStats } from './OscilloscopeCanvas';
+import { ScopeChannelLabel, ScopeReadout } from './ScopeChannelLabel';
+import { StableLabel } from '../ui';
 
 interface LiveGraphViewProps {
   activeTheme: ThemeDefinition;
@@ -35,6 +37,8 @@ interface LiveGraphViewProps {
   onToggleWatchPlot: (id: string) => void;
   onClearSamples: () => void;
 }
+
+const statText = (value: number) => Number.isFinite(value) ? value.toFixed(2) : '—';
 
 export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   activeTheme,
@@ -66,6 +70,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   const [trigLevelDraft, setTrigLevelDraft] = useState(String(defaultTrigLevel));
   const [rearmNonce, setRearmNonce] = useState(0);
   const [trigStatus, setTrigStatus] = useState<'free' | 'armed' | 'triggered'>('free');
+  const [channelStats, setChannelStats] = useState<WindowStats>({});
   const [sharedScale, setSharedScale] = useState(false);
   const [cursors, setCursors] = useState<CursorMeasurement>({
     sampleA: null,
@@ -83,31 +88,6 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
       setTrigLevelDraft(String(lvl));
     }
   }, [watchVariables, trigger.channelId]);
-
-  const channelStats = useMemo(() => {
-    const stats: Record<string, { min: number; max: number; avg: number }> = {};
-    for (const w of watchVariables) {
-      let min = Infinity;
-      let max = -Infinity;
-      let sum = 0;
-      let count = 0;
-      for (const s of samples) {
-        const v = s.values[w.id];
-        if (typeof v === 'number' && Number.isFinite(v)) {
-          if (v < min) min = v;
-          if (v > max) max = v;
-          sum += v;
-          count++;
-        }
-      }
-      stats[w.id] = {
-        min: count > 0 ? min : w.value,
-        max: count > 0 ? max : w.value,
-        avg: count > 0 ? sum / count : w.value,
-      };
-    }
-    return stats;
-  }, [watchVariables, samples]);
 
   const commitTriggerLevel = () => {
     const parsed = parseFloat(trigLevelDraft);
@@ -127,7 +107,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-oz-canvas">
+    <div className="flex-1 flex flex-col min-h-16 overflow-auto bg-oz-canvas">
       {/* SignalWave Hardware Trigger & Stimulus Bar */}
       <div className="px-4 py-2 bg-oz-panel border-b border-oz-border flex flex-wrap items-center justify-between gap-3 shrink-0">
         {/* Left: SignalWave Trigger Controls */}
@@ -164,11 +144,11 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
               setTrigger((prev) => ({ ...prev, channelId: e.target.value, level: lvl }));
               setTrigLevelDraft(String(lvl));
             }}
-            className="h-6 px-1.5 text-[11px] bg-oz-canvas text-oz-text border border-oz-border rounded disabled:opacity-40 cursor-pointer"
+            className="h-6 w-32 truncate px-1.5 text-[11px] bg-oz-canvas text-oz-text border border-oz-border rounded disabled:opacity-40 cursor-pointer"
           >
             {watchVariables.map((w) => (
               <option key={w.id} value={w.id}>
-                {w.name}
+                {w.alias ? `${w.alias} (${w.name})` : w.name}
               </option>
             ))}
           </select>
@@ -215,16 +195,15 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
             </button>
           </div>
 
-          {trigger.mode === 'single' && (
-            <button
-              type="button"
-              onClick={() => setRearmNonce((n) => n + 1)}
-              className="h-6 px-2 inline-flex items-center gap-1 text-[10px] text-oz-accent-text bg-oz-accent-soft border border-oz-accent-border rounded cursor-pointer whitespace-nowrap"
-            >
-              <RotateCcw className="w-3 h-3" />
-              Re-arm
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={trigger.mode !== 'single'}
+            onClick={() => setRearmNonce((n) => n + 1)}
+            className="h-6 px-2 inline-flex items-center gap-1 text-[10px] text-oz-accent-text bg-oz-accent-soft border border-oz-accent-border rounded cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <RotateCcw className="w-3 h-3" />
+            Re-arm
+          </button>
 
           <span
             className={`text-[11px] font-semibold whitespace-nowrap ${
@@ -235,11 +214,8 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                 : 'text-oz-faint'
             }`}
           >
-            {trigStatus === 'triggered'
-              ? 'Triggered'
-              : trigStatus === 'armed'
-              ? 'Armed'
-              : 'Free-Run'}
+            <StableLabel labels={['Free-Run', 'Armed', 'Triggered', tr('已同步')]}
+              index={trigStatus === 'triggered' ? (trigger.mode === 'off' ? 3 : 2) : trigStatus === 'armed' ? 1 : 0} />
           </span>
 
           <div className="w-px h-4 bg-oz-border mx-0.5" />
@@ -257,7 +233,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
               }`}
             >
               {splitMode ? <Rows2 className="w-3 h-3" /> : <Layers className="w-3 h-3" />}
-              Tracks: {splitMode ? tr('垂直分轨') : tr('叠加显示')}
+              <StableLabel labels={[`Tracks: ${tr('叠加显示')}`, `Tracks: ${tr('垂直分轨')}`]} index={splitMode ? 1 : 0} />
             </button>
           )}
 
@@ -273,7 +249,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                 : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text cursor-pointer'
             }`}
           >
-            Y-Axis: {sharedScale ? 'Shared' : 'Auto'}
+            <StableLabel labels={[tr('独立 Y 轴'), tr('共用 Y 轴')]} index={!splitMode && sharedScale ? 1 : 0} />
           </button>
 
           {!singleChannel && plottedCount > 1 && onSplitDockPanels && (
@@ -293,7 +269,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
       </div>
 
       {/* Main Expanded SignalWave Oscilloscope */}
-      <div className="flex-1 flex flex-col min-h-0">
+      <div className="scope-plot flex-auto shrink-0 flex flex-col">
         <OscilloscopeCanvas
           samples={samples}
           ringBuffer={ringBuffer}
@@ -302,9 +278,11 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
           expanded
           trigger={trigger}
           rearmNonce={rearmNonce}
+          onWindowStats={setChannelStats}
+          onRollingMode={() => setTrigger(prev => ({ ...prev, mode: 'off' }))}
           sharedScale={!splitMode && sharedScale}
           splitChannels={splitMode}
-          showYAxisLabels={singleChannel || sharedScale || splitMode}
+          showYAxisLabels
           colorIndices={colorIndices}
           onTriggerStatusChange={setTrigStatus}
           onCursorsChange={setCursors}
@@ -316,26 +294,26 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
       {singleChannel && watchVariables[0] ? (
         (() => {
           const w = watchVariables[0]!;
-          const st = channelStats[w.id]!;
+          const st = channelStats[w.id] ?? { min: NaN, max: NaN, avg: NaN, last: NaN };
           const channelColor = getThemeChannelColor(activeTheme, colorIndices?.[w.id] ?? 0);
-          const curVal = samples.at(-1)?.values[w.id] ?? w.value;
+          const curVal = st.last;
           const yA = cursors.sampleA?.values[w.id];
           const yB = cursors.sampleB?.values[w.id];
           const dy = typeof yA === 'number' && typeof yB === 'number' ? yB - yA : null;
           return (
-            <div className="bg-oz-panel border-t border-oz-border px-3 py-1.5 shrink-0 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono tabular-nums">
-              <div className="flex items-center gap-2 min-w-0">
+            <div className="bg-oz-panel border-t border-oz-border px-3 py-1.5 shrink-0 flex items-center justify-between gap-3 text-[11px] font-mono tabular-nums whitespace-nowrap overflow-x-auto">
+              <div className="flex items-center gap-2">
                 <span className="w-2.5 h-0.5 inline-block shrink-0" style={{ backgroundColor: channelColor }} />
-                <span className="text-oz-text font-semibold">{w.name}</span>
+                <ScopeChannelLabel watch={w} />
                 <span className="text-oz-faint">0x{(w.address >>> 0).toString(16).padStart(8, '0')}</span>
               </div>
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-3">
                 <span className="text-oz-accent-text font-semibold">
-                  {Number.isFinite(curVal) ? curVal.toFixed(3) : '—'} {w.unit ?? ''}
+                  <ScopeReadout value={curVal} unit={w.unit} />
                 </span>
-                <span className="text-oz-secondary">Min {st.min.toFixed(2)}</span>
-                <span className="text-oz-secondary">Max {st.max.toFixed(2)}</span>
-                <span className="text-oz-muted">Avg {st.avg.toFixed(2)}</span>
+                <span className="text-oz-secondary">Min {statText(st.min)}</span>
+                <span className="text-oz-secondary">Max {statText(st.max)}</span>
+                <span className="text-oz-muted">Avg {statText(st.avg)}</span>
                 {typeof yA === 'number' && <span className="text-oz-secondary">A {yA.toFixed(3)}</span>}
                 {typeof yB === 'number' && <span className="text-oz-secondary">B {yB.toFixed(3)}</span>}
                 {dy !== null && (
@@ -349,9 +327,9 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
           );
         })()
       ) : (
-        <div className="bg-oz-panel border-t border-oz-border px-4 py-2 shrink-0 overflow-x-auto">
-          <table className="w-full text-[11px] font-mono tabular-nums">
-            <thead className="text-[10px] text-oz-faint border-b border-oz-border">
+        <div className="bg-oz-panel border-t border-oz-border px-4 scroll-safe-bottom shrink-0 max-h-56 overflow-auto">
+          <table className="w-full text-[11px] font-mono tabular-nums whitespace-nowrap [&_tr>*+*]:pl-2">
+            <thead className="sticky top-0 bg-oz-panel text-[10px] text-oz-faint border-b border-oz-border">
               <tr>
                 <th className="py-1 text-left font-medium w-8">{tr('图')}</th>
                 <th className="py-1 text-left font-medium">{tr('变量符号')}</th>
@@ -368,9 +346,10 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                 )}
               </tr>
             </thead>
-            <tbody className="divide-y divide-oz-divider">
+            <tbody className="divide-y divide-oz-divider [&_td]:py-0.5">
               {watchVariables.map((w, idx) => {
-                const st = channelStats[w.id]!;
+                const st = channelStats[w.id] ?? { min: NaN, max: NaN, avg: NaN, last: NaN };
+                const curVal = st.last;
                 const channelColor = getThemeChannelColor(activeTheme, colorIndices?.[w.id] ?? idx);
                 const yA = cursors.sampleA?.values[w.id];
                 const yB = cursors.sampleB?.values[w.id];
@@ -381,6 +360,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                     <td className="py-1">
                       <input
                         type="checkbox"
+                        aria-label={tr('开启/关闭实时波形绘图') + ' ' + w.name}
                         checked={w.plotEnabled}
                         onChange={() => onToggleWatchPlot(w.id)}
                         style={{ accentColor: channelColor }}
@@ -393,18 +373,18 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
                           className="w-2.5 h-0.5 inline-block"
                           style={{ backgroundColor: channelColor }}
                         />
-                        {w.name}
+                        <ScopeChannelLabel watch={w} />
                       </span>
                     </td>
                     <td className="py-1 text-oz-faint">
                       0x{(w.address >>> 0).toString(16).padStart(8, '0')}
                     </td>
                     <td className="py-1 text-right text-oz-accent-text font-semibold">
-                      {Number.isFinite(samples.at(-1)?.values[w.id]??w.value)?(samples.at(-1)?.values[w.id]??w.value).toFixed(3):'—'} {w.unit ?? ''}
+                      <ScopeReadout value={curVal} unit={w.unit} />
                     </td>
-                    <td className="py-1 text-right text-oz-secondary">{st.min.toFixed(2)}</td>
-                    <td className="py-1 text-right text-oz-secondary">{st.max.toFixed(2)}</td>
-                    <td className="py-1 text-right text-oz-muted">{st.avg.toFixed(2)}</td>
+                    <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{statText(st.min)}</td>
+                    <td className="py-1 text-right text-oz-secondary min-w-[15ch]">{statText(st.max)}</td>
+                    <td className="py-1 text-right text-oz-muted min-w-[15ch]">{statText(st.avg)}</td>
                     <td className="py-1 text-right text-oz-secondary">
                       {typeof yA === 'number' ? yA.toFixed(3) : '—'}
                     </td>

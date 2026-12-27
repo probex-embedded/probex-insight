@@ -1,0 +1,108 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>ProbeX memory viewer regression</title>
+<output>Pending</output>
+<div id="viewer" style="height:560px;width:940px"></div>
+<script type="module">
+import { createElement } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import '../src/index.css';
+import { MemoryViewerPanel } from '../src/panels/MemoryViewerPanel';
+import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../src/stores';
+import { requestHardwareMemoryPage } from '../src/controllers/debugExecutionController';
+import { telemetryBus } from '../src/services/telemetryBus';
+
+const sleep = (ms = 180) => new Promise(resolve => setTimeout(resolve, ms));
+const viewer = document.querySelector('#viewer');
+const output = document.querySelector('output');
+const reads = [];
+const banners = [];
+let fail = false;
+let latency = 12;
+const session = { activeTransport: { arch: 'RISCV_RV32' }, streaming: false };
+const targetId = 'hpm5100evk';
+const entry = 0x80003000, pc = 0x80005aec, mmio = 0x40000020;
+telemetryBus.probexClient = {
+  targetId, isConnected: () => true, getActiveCoreIndex: () => 0, getSession: () => session,
+  async readMemoryPage(address, length) {
+    reads.push([address, length]);
+    if (latency) await sleep(latency);
+    if (fail) throw Error('Synthetic bus fault');
+    return new Uint8Array(length).fill(0x5a);
+  },
+};
+useUiStore.subscribe(s => { if (s.errorBanner) banners.push(s.errorBanner); });
+useSessionStore.setState({ selectedChipId: targetId, probexSession: session });
+const sections = [
+  ['.nor_cfg_option', 0x80000400], ['.boot_header', 0x80001000], ['.start', entry],
+  ['.vectors', 0], ['.text', 0x80003748],
+].map(([name, addr]) => ({ name, addr, size: 16, region: addr ? 'FLASH' : 'RAM' }));
+useFirmwareStore.setState(s => ({ elf: { ...s.elf, sections } }));
+useDebugStore.setState({ status: 'halted', memoryFocusAddr: entry,
+  snapshot: telemetryBus.snapshotCache.capture(pc, [{ name: 'pc', value: pc, group: 'core' }]) });
+const check = (ok, label) => {
+  if (!ok) throw Error(label + ' ' + JSON.stringify(reads));
+};
+const cell = address => viewer.querySelector('[data-memory-address="' + address + '"]');
+const alert = () => viewer.querySelector('[role=alert]')?.textContent || '';
+const clickRead = async () => {
+  reads.length = 0;
+  [...viewer.querySelectorAll('button')].find(b => /^(Read|读取)$/.test(b.textContent.trim())).click();
+  await sleep();
+};
+const checkFailure = address => {
+  check(reads.length === 1 && reads[0][0] === address && reads[0][1] === 256, 'Unexpected retries');
+  check(alert().includes('0x' + address.toString(16)) && alert().includes('Synthetic bus fault'), 'Missing inline error');
+  check(cell(address).textContent === '--', 'Stale value after failed read');
+};
+async function run() {
+  const root = createRoot(viewer);
+  flushSync(() => root.render(createElement(MemoryViewerPanel)));
+  await sleep();
+  check(cell(entry)?.disabled && cell(entry).textContent === '5a', 'Missing read-only Flash');
+  check(reads.some(([a]) => a === entry + 256), 'No Flash prefetch');
+  reads.length = 0;
+  const list = viewer.querySelector('.overflow-y-auto');
+  list.scrollTop = 1500;
+  // Headless virtual time can advance before native scroll events are delivered.
+  list.dispatchEvent(new Event('scroll'));
+  await sleep();
+  check(reads.some(([a]) => a >= entry + 768), 'No Flash pagination after scroll');
+  const shortcut = name => [...viewer.querySelectorAll('button')].find(b => b.textContent.trim() === name);
+  check(shortcut('.vectors') && shortcut('.text'), 'Missing vector or code shortcut');
+  reads.length = 0;
+  shortcut('.text').click();
+  await sleep();
+  check(reads[0]?.[0] === 0x80003740 && cell(0x80003748)?.disabled &&
+    cell(0x80003748).textContent === '5a', 'No automatic Flash read from .text');
+  // Removing the error row resizes the viewport. Neither a synchronous
+  // failure nor an outstanding read may be replayed by the resize.
+  fail = true;
+  for (latency of [0, 1, 12]) {
+    reads.length = 0;
+    requestHardwareMemoryPage(entry);
+    await sleep();
+    checkFailure(entry);
+    await clickRead();
+    checkFailure(entry);
+  }
+  fail = false;
+  await clickRead();
+  check(!alert() && reads.filter(([a]) => a === entry).length === 1, 'Retry did not recover');
+  check(cell(entry).textContent === '5a', 'Missing new value');
+  reads.length = 0;
+  requestHardwareMemoryPage(mmio);
+  await sleep();
+  check(!reads.length, 'Automatic MMIO read');
+  fail = true;
+  await clickRead();
+  checkFailure(mmio);
+  fail = false;
+  await clickRead();
+  check(!alert() && reads.length === 1 && cell(mmio)?.disabled, 'MMIO read must be one-shot');
+  check(!banners.length, 'Global error banner');
+}
+run().then(() => { output.textContent = 'PASS'; }, err => { output.textContent = String(err); });
+</script>

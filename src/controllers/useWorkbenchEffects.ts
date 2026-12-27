@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useI18nStore } from '../i18n';
 import { hasFlashRun } from './flashPointController';
 import { asyncCallback } from '../engine/asyncCallback';
 import { createRttPoll } from '../engine/rttPoll';
@@ -7,7 +8,7 @@ import { executePopoutRpcCommand } from './popoutController';
 import { stoppedWatches } from '../engine/watchTypes';
 import { sourceRow } from '../engine/sourceLineIndex';
 import { useEffect, useLayoutEffect } from 'react';
-import { getThemeById } from '../theme/themes';
+import { applyThemeToDocument, getThemesVersion, subscribeThemes } from '../theme/themes';
 import { SourceFile } from '../types/debugger';
 import { telemetryBus } from '../services/telemetryBus';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
@@ -18,6 +19,7 @@ import {
   controlStep,
   haltTarget,
   inspectRam,
+  readMemoryWindow,
   runTarget,
 } from './debugExecutionController';
 import { dockController } from '../workbench/dockController';
@@ -47,6 +49,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
 
   const elf = useFirmwareStore((s) => s.elf);
   const codeViewMode = useFirmwareStore((s) => s.codeViewMode);
+  const autoSplitSource = useFirmwareStore((s) => s.autoSplitSource);
   const customSvd = useFirmwareStore((s) => s.customSvd);
   const loadedFlm = useFirmwareStore((s) => s.loadedFlm);
   const pathRules = useFirmwareStore((s) => s.pathRules);
@@ -56,6 +59,8 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
   const probexWsUrl = useSessionStore(s => s.probe.probexWsUrl);
   const probexSession = useSessionStore((s) => s.probexSession);
   const selectedChipId = useSessionStore((s) => s.selectedChipId);
+  const activeCore = useSessionStore(s => s.activeCoreIndex);
+  const xpiOverrides = useSessionStore(s => s.xpiFlashOverrides[selectedChipId]);
   const isFlashing = useSessionStore((s) => s.isFlashing);
   const rttCtrlAddr = useSessionStore((s) => s.rttCtrlAddr);
   const rttAutoPoll = useSessionStore((s) => s.rttAutoPoll);
@@ -67,34 +72,33 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
   const watchpoints = useDebugStore((s) => s.watchpoints);
   const liveRunningWatch = useDebugStore((s) => s.liveRunningWatch);
 
-  // 1. Sync visual theme to DOM root
+  // 1. Sync visual theme (built-in or custom) to DOM root
   useEffect(() => {
-    const activeTheme = getThemeById(themeId);
-    document.documentElement.dataset.theme = activeTheme.id;
-    document.documentElement.style.colorScheme = activeTheme.isDark ? 'dark' : 'light';
-    if (activeTheme.isDark) {
-      document.documentElement.classList.add('dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-    }
+    const sync = () => {
+      void getThemesVersion();
+      applyThemeToDocument(themeId);
+    };
+    sync();
+    return subscribeThemes(sync);
   }, [themeId]);
 
+  const locale = useI18nStore(s => s.locale);
   // 2. Sync window title
   useEffect(() => {
     const edition = hostEnvironment === 'tauri' ? 'Desktop' : 'WebUI';
-    document.title = `ProbeX Insight ${edition} — 嵌入式 ELF 调试工作台`;
-  }, [hostEnvironment]);
+    document.title = `ProbeX Insight ${edition} — ${locale === 'zh-CN' ? '嵌入式 ELF 调试工作台' : 'Embedded ELF Debugger'}`;
+  }, [hostEnvironment, locale]);
 
   // 3. Initial USB probe discovery + bidirectional multi-window sync host + unmount cleanup
   useEffect(() => {
     scanProbes();
     const discovery = window.setInterval(scanProbes, 2500);
-    const stopSync = startMainWindowSyncHost((cmd) => {
-      executePopoutRpcCommand(cmd);
+    const stopSync = startMainWindowSyncHost((cmd, reject) => {
+      executePopoutRpcCommand(cmd, reject);
       if (cmd.op === 'jumpToAddress') {
         dockController.openOrFocusPanel(cmd.isData ? 'memory-hex' : 'code-disasm');
       }
-    }, inspectRam, addScopeChannel);
+    }, readMemoryWindow, addScopeChannel, inspectRam);
     return () => {
       window.clearInterval(discovery);
       stopSync();
@@ -105,10 +109,14 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
     };
   }, []);
 
-  // 4. Clear stale Flash XIP confirmation when target selection changes
+  // Attach and preview can complete before React commits the session update.
+  // Keep the preview only when it already belongs to the new session.
   useEffect(() => {
-    useUiStore.getState().setConfirmDownload(null);
-  }, [elf, selectedChipId, probexSession?.deviceLabel]);
+    const { confirmDownload: plan, setConfirmDownload } = useUiStore.getState();
+    if (plan && (plan.elf !== elf || plan.chip !== selectedChipId || plan.core !== activeCore ||
+        plan.transport !== probexSession?.activeTransport || plan.client !== telemetryBus.probexClient ||
+        plan.xpiOverrides !== xpiOverrides || gdbServerRunning || offlineCrashDump)) setConfirmDownload(null);
+  }, [elf, selectedChipId, probexSession?.activeTransport, activeCore, xpiOverrides, gdbServerRunning, offlineCrashDump]);
 
   // Select the source before React commits the new PC. Entering this mode
   // or choosing another tab manually must not snap back to a stationary PC.
@@ -245,6 +253,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
       const next = state.snapshot.watchVariables, prev = previous.snapshot.watchVariables;
       if (next === prev || (next.length === prev.length && next.every((w, i) =>
         w.name === prev[i]!.name && w.address === prev[i]!.address && w.type === prev[i]!.type &&
+        w.alias === prev[i]!.alias && w.unit === prev[i]!.unit && w.yMin === prev[i]!.yMin && w.yMax === prev[i]!.yMax &&
         w.plotEnabled === prev[i]!.plotEnabled && w.haltOnly === prev[i]!.haltOnly && w.typeName === prev[i]!.typeName))) return;
       window.clearTimeout(timer);
       timer = window.setTimeout(persist, 250);
@@ -253,7 +262,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
     window.addEventListener('pagehide', flush);
     return () => { unsubscribe(); window.clearTimeout(timer); window.removeEventListener('pagehide', flush); };
   }, [
-    elf.workspaceKey, loading, offlineCrashDump, sources, tabs, selected, codeViewMode, memory, serial, attach,
+    elf.workspaceKey, loading, offlineCrashDump, sources, tabs, selected, codeViewMode, autoSplitSource, memory, serial, attach,
     breakpoints,
     watchpoints,
     rttCtrlAddr,
@@ -273,12 +282,18 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
       // Suppress browser reload even during programming and on key repeat.
       const palette = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k';
       if (!palette && !['F5', 'F6', 'F10', 'F11'].includes(e.key)) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       if (useSessionStore.getState().isFlashing || e.repeat) return;
       if (palette) {
         useUiStore.getState().setCommandPaletteOpen((prev) => !prev);
         return;
       }
+      const ui = useUiStore.getState();
+      if (ui.commandPaletteOpen || ui.confirmDownload || useFirmwareStore.getState().offlineCrashDump ||
+          useSessionStore.getState().gdbServerStatus.clientConnected ||
+          document.querySelector('[aria-modal="true"], dialog[open], [role="alertdialog"]') ||
+          (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input,textarea,select,[role="textbox"]')))) return;
       if (e.key === 'F5') {
         if (e.ctrlKey) void flashCurrentElf(true, true);
         else runTarget();

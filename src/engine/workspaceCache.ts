@@ -3,6 +3,7 @@ import type { ParsedElfImage, SourceFile, WorkspaceProfile } from '../types/debu
 
 export type WorkspaceView = WorkspaceProfile & {
   mode?: import('../types/debugger').CodeViewMode;
+  autoSplitSource?: boolean;
   tabs?: string[];
   selected?: string | null;
   memory?: number | null;

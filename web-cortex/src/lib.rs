@@ -165,6 +165,8 @@ fn run() -> Result<(), String> {
             ),
             Progress::Query(q) => ask(q),
         },
+        // SAFETY: The worker reads its cancellation flag synchronously without
+        // accessing Wasm memory or calling back into this instance.
         || unsafe { cancelled() != 0 },
     )
 }

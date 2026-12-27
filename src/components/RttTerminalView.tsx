@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { SwoRecorder, type RecordSwo } from './SwoRecorder';
 import { Download, RefreshCw, Search, Send, Trash2 } from 'lucide-react';
 import { rttPollPeriods } from '../engine/rttPoll';
 import React, { useMemo, useState } from 'react';
 import { useWorkspaceText } from '../i18n';
 import { RttLogEntry, SwoItmPacket, UiDensity } from '../types/debugger';
-import { Input, TextButton } from '../ui';
+import { IconButton, Input, Select, StableLabel, TextButton } from '../ui';
 
 import {
   isNativeSerialAvailable,
@@ -14,7 +15,6 @@ import {
   SerialPortDescriptor,
 } from '../engine/nativeSerial';
 import { useI18n } from '../i18n';
-import { IconButton, Select } from '../ui';
 
 const TerminalScreen = React.lazy(() => import('./TerminalScreen'));
 
@@ -41,6 +41,7 @@ interface Props {
   showSwo?: boolean;
   swoPackets?: SwoItmPacket[];
   onClearSwo?: () => void;
+  recordSwo?: RecordSwo;
   onSwoBytes?: (bytes: Uint8Array) => void;
 }
 
@@ -59,6 +60,7 @@ export const RttTerminalView: React.FC<Props> = ({
   showSwo = false,
   swoPackets = [],
   onClearSwo,
+  recordSwo,
   onSwoBytes,
 }) => {
   const tr = useWorkspaceText();
@@ -208,7 +210,7 @@ export const RttTerminalView: React.FC<Props> = ({
           {
             id: Date.now(),
             ts: new Date().toTimeString().slice(0, 8),
-            text: `[Native UART] 已连接 ${summary}`,
+            text: `[Native UART] ${tr('已连接')} ${summary}`,
           },
         ]);
       } catch (err) {
@@ -218,7 +220,7 @@ export const RttTerminalView: React.FC<Props> = ({
           {
             id: Date.now(),
             ts: new Date().toTimeString().slice(0, 8),
-            text: `[Native UART] 打开失败: ${err instanceof Error ? err.message : String(err)}`,
+            text: `[Native UART] ${tr('打开失败')}: ${err instanceof Error ? err.message : String(err)}`,
           },
         ]);
       }
@@ -258,7 +260,7 @@ export const RttTerminalView: React.FC<Props> = ({
         {
           id: Date.now(),
           ts: new Date().toTimeString().slice(0, 8),
-          text: `[WebSerial] 已连接串口 @ ${serialBaud} bps`,
+          text: `[WebSerial] ${tr('已连接串口')} @ ${serialBaud} bps`,
         },
       ]);
 
@@ -288,7 +290,7 @@ export const RttTerminalView: React.FC<Props> = ({
         {
           id: Date.now(),
           ts: new Date().toTimeString().slice(0, 8),
-          text: `[WebSerial] 打开失败: ${err instanceof Error ? err.message : String(err)}`,
+          text: `[WebSerial] ${tr('打开失败')}: ${err instanceof Error ? err.message : String(err)}`,
         },
       ]);
     }
@@ -304,6 +306,9 @@ export const RttTerminalView: React.FC<Props> = ({
   }, [rttLogs, rttChannel, rttSearch]);
 
   const rttMode = rttChannel === 'ALL' || rttChannel === 'RTT0' || rttChannel === 'RTT1';
+  const canPoll = isHardwareAttached && !!onToggleRttAutoPoll;
+  const polling = canPoll && rttAutoPoll;
+  const canSendRtt = isHardwareAttached && !!onSendRttCommand;
   const handleSendCmd = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = cmdInput.trim();
@@ -317,7 +322,7 @@ export const RttTerminalView: React.FC<Props> = ({
       setCmdInput('');
       return;
     }
-    if (!onSendRttCommand || !rttMode) return;
+    if (!canSendRtt || !rttMode) return;
     history.current = [...history.current.slice(-49), trimmed];
     historyIndex.current = history.current.length;
     onSendRttCommand(trimmed, terminalChannel);
@@ -345,13 +350,13 @@ export const RttTerminalView: React.FC<Props> = ({
   const metadataColumns = (showTimestamps ? 1 : 0) + (rttChannel === 'SERIAL' ? 0 : rttChannel === 'SWO' ? 1 : 2);
   const columns = metadataColumns ? `repeat(${metadataColumns}, max-content) ` : '';
   return (
-    <section className="min-w-0 w-full h-full flex-1 bg-oz-panel flex flex-col min-h-0 @container/dock">
+    <section className="min-w-0 w-full h-full flex-1 bg-oz-panel flex flex-col min-h-0 overflow-auto @container/dock">
       <div
         className={`${
           isCompact ? 'h-8 px-2.5' : 'h-9 px-3'
-        } bg-oz-surface border-b border-oz-border flex items-center justify-between gap-3 shrink-0`}
+        } bg-oz-surface border-b border-oz-border flex items-center justify-between gap-3 shrink-0 @max-[780px]/dock:h-auto @max-[780px]/dock:py-1`}
       >
-        <div className="flex items-center gap-2 overflow-x-auto">
+        <div className="flex items-center gap-x-2 gap-y-1 overflow-x-auto @max-[780px]/dock:flex-wrap">
           <div className="flex items-center gap-0.5 bg-oz-canvas p-0.5 rounded border border-oz-border shrink-0">
             {(['ALL', 'RTT0', 'RTT1', 'SWO', 'SERIAL'] as const).filter(ch=>showSwo || ch !== 'SWO').map((ch) => (
               <TextButton
@@ -399,7 +404,7 @@ export const RttTerminalView: React.FC<Props> = ({
                     value={selectedNativePort}
                     onChange={(e) => setSelectedNativePort(e.target.value)}
                     disabled={serialConnected}
-                    className="max-w-[160px]"
+                    className="w-[160px]"
                   >
                     {nativePorts.length === 0 ? (
                       <option value="">{t('serial.noPorts')}</option>
@@ -437,15 +442,16 @@ export const RttTerminalView: React.FC<Props> = ({
               {showSwo && onSwoBytes && (
                 <TextButton
                   type="button"
+                  aria-pressed={swoSerialDecode}
                   title={tr('将串口字节按 SWO/ITM 帧解码到 SWO 视图（SWO 引脚经串口桥接收时开启）')}
                   onClick={() => setSwoSerialDecode((v) => !v)}
                   className={`h-6 px-2 text-[10px] font-mono rounded border cursor-pointer whitespace-nowrap ${
                     swoSerialDecode
-                      ? 'border-oz-success-border text-oz-success-text bg-oz-success-soft font-medium'
+                      ? 'border-oz-success-border text-oz-success-text bg-oz-success-soft'
                       : 'border-oz-border text-oz-muted hover:text-oz-text'
                   }`}
                 >
-                  {swoSerialDecode ? tr('SWO 解码: 开') : tr('SWO 解码')}
+                  <StableLabel labels={[tr('SWO 解码'), tr('SWO 解码: 开')]} index={swoSerialDecode ? 1 : 0} />
                 </TextButton>
               )}
               <TextButton
@@ -457,19 +463,19 @@ export const RttTerminalView: React.FC<Props> = ({
                     : 'border-oz-success-border text-oz-success-text bg-oz-success-soft'
                 }`}
               >
-                {serialConnected
-                  ? t('serial.disconnect')
-                  : nativeSerialMode
-                    ? t('serial.nativeConnect')
-                    : t('serial.webConnect')}
+                <StableLabel
+                  labels={[nativeSerialMode ? t('serial.nativeConnect') : t('serial.webConnect'), t('serial.disconnect')]}
+                  index={serialConnected ? 1 : 0}
+                />
               </TextButton>
             </div>
-          ) : terminal ? null : (
-            <div className="relative shrink-0">
+          ) : (
+            <div className={`relative shrink-0 ${terminal ? 'invisible' : ''}`}>
               <Search className="w-3 h-3 text-oz-faint absolute left-2 top-1/2 -translate-y-1/2" />
               <Input
                 size="xs"
                 type="text"
+                disabled={terminal}
                 value={rttSearch}
                 onChange={(e) => setRttSearch(e.target.value)}
                 placeholder={tr('过滤日志...')}
@@ -477,10 +483,11 @@ export const RttTerminalView: React.FC<Props> = ({
               />
             </div>
           )}
-          {isHardwareAttached && onToggleRttAutoPoll && rttMode && (
+          {rttMode && (
             <Select
               size="xs"
               aria-label={tr('RTT 轮询周期')}
+              disabled={!canPoll}
               value={period}
               onChange={(e) => onPeriod(+e.target.value)}
             >
@@ -491,32 +498,35 @@ export const RttTerminalView: React.FC<Props> = ({
               ))}
             </Select>
           )}
-          {isHardwareAttached && onToggleRttAutoPoll && rttMode && (
+          {rttMode && (
             <TextButton
               type="button"
               onClick={onToggleRttAutoPoll}
+              disabled={!canPoll}
+              aria-pressed={polling}
               title={tr('定时 经由 ProbeX V2.0 拉取 RTT 上行环形缓冲')}
-              className={`px-2 py-0.5 text-[11px] font-mono rounded border cursor-pointer whitespace-nowrap shrink-0 ${
-                rttAutoPoll
-                  ? 'border-oz-success-border text-oz-success-text bg-oz-success-soft font-medium'
+              className={`px-2 py-0.5 text-[11px] font-mono rounded border disabled:opacity-45 whitespace-nowrap shrink-0 ${
+                polling
+                  ? 'border-oz-success-border text-oz-success-text bg-oz-success-soft'
                   : 'border-oz-border text-oz-muted hover:text-oz-text'
               }`}
             >
-              {rttAutoPoll ? tr('自动轮询: 开') : tr('自动轮询')}
+              <StableLabel labels={[tr('自动轮询'), tr('自动轮询: 开')]} index={polling ? 1 : 0} />
             </TextButton>
           )}
-          {!terminal && <TextButton
+          <TextButton
             type="button"
+            disabled={terminal}
             aria-pressed={showTimestamps}
             onClick={() => setShowTimestamps((v) => !v)}
-            className={`px-2 py-0.5 text-[11px] rounded border cursor-pointer whitespace-nowrap shrink-0 ${
+            className={`px-2 py-0.5 text-[11px] rounded border cursor-pointer whitespace-nowrap shrink-0 disabled:invisible ${
               showTimestamps
                 ? 'border-oz-accent-border text-oz-accent-text bg-oz-accent-soft'
                 : 'border-oz-border text-oz-muted'
             }`}
           >
             {tr('时间戳')}
-          </TextButton>}
+          </TextButton>
           <TextButton
             type="button"
             onClick={handleExportRtt}
@@ -539,6 +549,9 @@ export const RttTerminalView: React.FC<Props> = ({
           </TextButton>
         </div>
       </div>
+      {rttChannel === 'SWO' && recordSwo && (
+        <SwoRecorder record={recordSwo} disabled={!isHardwareAttached || serialConnected} />
+      )}
       {rttChannel === 'SERIAL' && supportsTermios && (
         <fieldset disabled={serialConnected} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1 text-[11px] font-mono border-b border-oz-border">
           <span>termios</span>
@@ -552,7 +565,7 @@ export const RttTerminalView: React.FC<Props> = ({
           <TextButton type="button" onClick={() => setLine(rawTermios)}>Raw</TextButton>
         </fieldset>
       )}
-      <div className="flex-1 flex flex-col min-h-0 bg-oz-code-bg">
+      <div className="flex-1 flex flex-col min-h-16 bg-oz-code-bg">
         {terminal && writeError && rttChannel === 'SERIAL' && <div role="alert" className="text-oz-danger-text">{writeError}</div>}
         {terminal ? (
           <React.Suspense fallback={null}>
@@ -561,7 +574,7 @@ export const RttTerminalView: React.FC<Props> = ({
               chunks={rttChannel === 'SERIAL' ? serialLines : rttLogs.filter(entry => entry.channel === rttChannel)}
               onInput={rttChannel === 'SERIAL'
                 ? serialConnected ? sendSerial : undefined
-                : isHardwareAttached && onSendRttCommand ? data => onSendRttCommand(data, terminalChannel, true) : undefined}
+                : canSendRtt ? data => onSendRttCommand(data, terminalChannel, true) : undefined}
             />
           </React.Suspense>
         ) : <div
@@ -632,7 +645,7 @@ export const RttTerminalView: React.FC<Props> = ({
           )}
         </div>}
 
-        {!terminal && (rttChannel === 'SERIAL' || (rttMode && onSendRttCommand)) && <form
+        {!terminal && (rttChannel === 'SERIAL' || rttMode) && <form
           onSubmit={handleSendCmd}
           className={`${
             isCompact ? 'h-8 px-2.5' : 'h-9 px-3'
@@ -645,6 +658,7 @@ export const RttTerminalView: React.FC<Props> = ({
             size="xs"
             type="text"
             aria-label={tr('RTT 命令')}
+            disabled={rttMode && !canSendRtt}
             onKeyDown={(e) => {
               if (!['ArrowUp', 'ArrowDown'].includes(e.key)) return;
               e.preventDefault();
@@ -667,9 +681,10 @@ export const RttTerminalView: React.FC<Props> = ({
           />
           <TextButton
             type="submit"
+            disabled={rttMode && !canSendRtt}
             className={`${
               isCompact ? 'h-6 px-2.5 text-[11px]' : 'h-7 px-3 text-xs'
-            } shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 font-medium bg-oz-elevated hover:bg-oz-hover text-oz-text border border-oz-border-strong rounded cursor-pointer shrink-0`}
+            } shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 font-medium bg-oz-elevated hover:bg-oz-hover text-oz-text border border-oz-border-strong rounded disabled:opacity-45`}
           >
             <Send className="w-3 h-3" />
             {tr('发送')}

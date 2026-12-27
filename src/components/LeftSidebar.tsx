@@ -29,6 +29,7 @@ import {
   FileCode2,
   FileText,
   FolderUp,
+  RotateCcw,
   ChevronsDownUp,
   ChevronsUpDown,
   X,
@@ -241,6 +242,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onDeleteWatchpoint,
 }) => {
   const tr = useWorkspaceText();
+  const pointState = (sync: 'pending' | 'unknown' | undefined) => sync === 'pending'
+    ? tr('等待探针确认') : sync === 'unknown' ? tr('未确认移除，请重试') : '';
   const policy = useDebugStore(s => s.breakpointPolicy);
   const chipId = useSessionStore(s => s.selectedChipId);
   const cortexPoints = cortexPointProfile(chipId);
@@ -471,8 +474,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           type="button"
           data-source-path={node.path}
           data-indexed={node.file.indexedAddress !== undefined}
-          title={node.file.indexedAddress !== undefined ? node.path + ' · DWARF' : `${node.path} · ${node.file.lines.length} 行${
-            node.mappedLineCount > 0 ? ` · ${node.mappedLineCount} 行关联反汇编` : ''
+          title={node.file.indexedAddress !== undefined ? node.path + ' · DWARF' : `${node.path} · ${node.file.lines.length} ${tr('行')}${
+            node.mappedLineCount > 0 ? ` · ${node.mappedLineCount} ${tr('行关联反汇编')}` : ''
           }`}
           onClick={() => onSelectSourceFile(node.path)}
           style={{ paddingLeft: `${indentPx + 14}px` }}
@@ -500,7 +503,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             {node.file.version && node.file.version !== 'verified' &&
               <span className="text-oz-warning-text" title={tr('请核对源码版本')}>⚠</span>}
             {node.bpCount > 0 && (
-              <span className="text-oz-danger-text font-semibold" title={`${node.bpCount} 个断点`}>
+              <span className="text-oz-danger-text font-semibold" title={`${node.bpCount} ${tr('个断点')}`}>
                 ●{node.bpCount}
               </span>
             )}
@@ -523,8 +526,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           ? 'w-full h-full flex-1'
           : widthPx
           ? 'border-r border-oz-border shrink-0'
-          : `${isCompact ? 'w-[252px]' : 'w-[284px]'} border-r border-oz-border shrink-0`
-      } bg-oz-panel flex flex-col min-h-0`}
+          : `${isCompact ? 'w-[204px]' : 'w-[220px]'} border-r border-oz-border shrink-0`
+      } bg-oz-panel flex flex-col min-h-0 min-w-0`}
     >
       {/* Hidden local source directory picker */}
       <input
@@ -569,7 +572,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           >
             <span>{t.label}</span>
             {t.count !== null && (
-              <span className="font-mono text-[10px] text-oz-faint tabular-nums">
+              <span className="min-w-[4ch] text-right font-mono text-[10px] text-oz-faint tabular-nums">
                 {t.count}
               </span>
             )}
@@ -608,29 +611,30 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-1">
               <button
                 type="button"
+                title={tr("打开本地源码目录")}
                 onClick={() => onOpenFolder(folderInputRef.current)}
-                className={`flex-1 ${
+                className={`flex-1 min-w-0 ${
                   isCompact ? 'h-6 text-[11px]' : 'h-7 text-xs'
-                } px-2 inline-flex items-center justify-center gap-1.5 font-medium text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border rounded transition-colors whitespace-nowrap cursor-pointer`}
+                } px-1 inline-flex items-center justify-center gap-1 font-medium text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border rounded transition-colors whitespace-nowrap cursor-pointer`}
               >
                 <FolderUp className="w-3.5 h-3.5 text-oz-accent-text shrink-0" />
-                <span>{tr("打开本地源码目录")}</span>
+                <span className="truncate">{tr("打开本地源码目录")}</span>
               </button>
-              {hasLocalMountedFiles && (
-                <button
-                  type="button"
-                  title={tr("卸载已挂载的本地目录")}
-                  onClick={onClearLocalFolder}
-                  className={`${
-                    isCompact ? 'h-6 px-1.5 text-[10px]' : 'h-7 px-2 text-[11px]'
-                  } text-oz-muted hover:text-oz-danger-text bg-oz-canvas border border-oz-border rounded cursor-pointer whitespace-nowrap shrink-0`}
-                >
-                  {tr("重置")}
-                </button>
-              )}
+              <button
+                type="button"
+                title={tr("卸载已挂载的本地目录")}
+                aria-label={tr("卸载已挂载的本地目录")}
+                disabled={!hasLocalMountedFiles}
+                onClick={onClearLocalFolder}
+                className={`${
+                  isCompact ? 'h-6 w-6' : 'h-7 w-7'
+                } inline-flex items-center justify-center text-oz-muted enabled:hover:text-oz-danger-text bg-oz-canvas border border-oz-border rounded enabled:cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0`}
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
               <button
                 type="button"
                 title={allCollapsed ? tr("展开全部目录") : tr("折叠全部目录")}
@@ -1011,7 +1015,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                       <div className="flex items-start gap-1.5 min-w-0">
                         <input
                           type="checkbox"
-                          disabled={bp.unresolved}
+                          aria-label={tr('断点') + ' 0x' + bp.address.toString(16) + ' ' + pointState(bp.sync)}
+                          disabled={bp.unresolved || bp.sync === 'pending'}
                           checked={bp.enabled}
                           onChange={() => onToggleBreakpointEnabled(bp.id)}
                           className="mt-0.5 accent-oz-danger cursor-pointer"
@@ -1019,7 +1024,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         <button
                           type="button"
                           disabled={bp.unresolved}
-                          title={bp.unresolved ? '源码位置无法确定，请重新设置断点' : [bp.address, ...bp.extraAddresses ?? []].map(a => '0x' + a.toString(16)).join(', ')}
+                          title={bp.unresolved ? tr('源码位置无法确定，请重新设置断点') : [bp.address, ...bp.extraAddresses ?? []].map(a => '0x' + a.toString(16)).join(', ')}
                           onClick={() => onJumpToAddress(bp.address, false)}
                           className="text-left min-w-0 cursor-pointer"
                         >
@@ -1028,12 +1033,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                               bp.enabled ? 'text-oz-text' : 'text-oz-faint line-through'
                             }`}
                           >
+                            {bp.sync && <span title={pointState(bp.sync)} className="text-oz-warning-text">{bp.sync === 'pending' ? '… ' : '? '}</span>}
                             {sharedCode.has(bp.id) && <span className="text-oz-accent-text">GDB · </span>}
                             0x{(bp.address >>> 0).toString(16).padStart(8, '0')}
                           </div>
                           <div className="text-[10px] font-mono text-oz-faint truncate tabular-nums">
                             {bp.sourceAnchor ? bp.sourceLocation : bp.symbolName ? demangleCppSymbol(bp.symbolName) : bp.sourceLocation ?? 'Code'}
-                            {bp.unresolved ? ' · 待解析' : bp.extraAddresses?.length ? ' · ' + (bp.extraAddresses.length + 1) + ' 个地址' : ''} · {bp.type} · #{bp.hitCount}
+                            {bp.unresolved ? ' · ' + tr('待解析') : bp.extraAddresses?.length ? ' · ' + (bp.extraAddresses.length + 1) + ' ' + tr('个地址') : ''} · {bp.type} · #{bp.hitCount}
                           </div>
                         </button>
                       </div>
@@ -1219,6 +1225,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   <div className="flex items-start gap-1.5 min-w-0">
                     <input
                       type="checkbox"
+                      aria-label={tr('观察点') + ' 0x' + wp.address.toString(16) + ' ' + pointState(wp.sync)}
+                      disabled={wp.sync === 'pending'}
                       checked={wp.enabled}
                       onChange={() => onToggleWatchpoint(wp.id)}
                       className="mt-0.5 accent-oz-warning cursor-pointer"
@@ -1233,6 +1241,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                           wp.enabled ? 'text-oz-warning-text' : 'text-oz-faint line-through'
                         }`}
                       >
+                        {wp.sync && <span title={pointState(wp.sync)} className="text-oz-warning-text">{wp.sync === 'pending' ? '… ' : '? '}</span>}
                         {sharedData.has(wp.id) && <span className="text-oz-accent-text">GDB · </span>}
                         0x{(wp.address >>> 0).toString(16).padStart(8, '0')}
                       </div>

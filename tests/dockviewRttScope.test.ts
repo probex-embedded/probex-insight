@@ -76,6 +76,13 @@ test('detached Scope and RTT share the owning workbench state and fence other pa
       await sender.parked;
     }
 
+    const historyUpdates = () => sent.filter(m => m.kind === 'STATE_SNAPSHOT' && m.scopeHistory);
+    assert.equal(historyUpdates().length, 0);
+    input({ kind: 'SCOPE_HISTORY', ...rttFull.meta, enabled: true });
+    assert.equal(historyUpdates().length, 0);
+    input({ kind: 'SCOPE_HISTORY', ...scopeFull.meta, enabled: true });
+    assert.equal(historyUpdates().length, 1);
+    input({ kind: 'SCOPE_HISTORY', ...scopeFull.meta, enabled: false });
     rpc(scopeFull, { op: 'setRttPolling', enabled: true, channel: 1 });
     rpc(scopeFull, { op: 'sendTerminal', cmd: 'wrong panel', channel: 0 });
     assert.equal(useSessionStore.getState().rttAutoPoll, false);
@@ -107,17 +114,22 @@ test('detached Scope and RTT share the owning workbench state and fence other pa
       input({ kind: 'POPOUT_HELLO', ...rttFull.meta });
       const update = sent.slice(start).find(msg => msg.kind === 'STATE_SNAPSHOT');
       assert.ok(update?.kind === 'STATE_SNAPSHOT');
-      return update.debug;
+      return update;
     };
     rpc(scopeFull, { op: 'clearTerminalLogs', source: 'RTT' });
     assert.deepEqual(useDebugStore.getState().rttLogs, logs);
     rpc(rttFull, { op: 'clearTerminalLogs', source: 'RTT' });
-    const cleared = snapshot();
+    const cleared = snapshot().debug;
     assert.deepEqual(cleared.rttLogs, []);
     assert.deepEqual(cleared.swoPackets, packets);
+    rpc(scopeFull, { op: 'selectScopePeriod', periodUs: 250 });
+    assert.equal(snapshot().samplePeriod, 250);
+    rpc(rttFull, { op: 'selectScopePeriod', periodUs: 500 });
+    rpc(scopeFull, { op: 'selectScopePeriod', periodUs: -1 });
+    assert.equal(useUiStore.getState().samplePeriod, 250);
     useDebugStore.getState().setRttLogs([...logs]);
     rpc(rttFull, { op: 'clearTerminalLogs', source: 'SWO' });
-    const next = snapshot();
+    const next = snapshot().debug;
     assert.deepEqual(next.rttLogs, logs);
     assert.deepEqual(next.swoPackets, []);
 
@@ -132,6 +144,14 @@ test('detached Scope and RTT share the owning workbench state and fence other pa
     const accept = sent.find(msg => msg.kind === 'VIEW_REPLY' && msg.id === 3);
     assert.ok(accept?.kind === 'VIEW_REPLY' && accept.result === '');
     assert.equal(useDebugStore.getState().snapshot.watchVariables.at(-1)?.address, 0x20000004);
+    const id = useDebugStore.getState().snapshot.watchVariables.at(-1)!.id;
+    const display = { alias: 'Current', unit: 'A', yMin: -5, yMax: 5, name: 'wrong', address: 0 };
+    rpc(rttFull, { op: 'setChannelDisplay', id, display });
+    assert.equal(useDebugStore.getState().snapshot.watchVariables.at(-1)!.alias, undefined);
+    rpc(scopeFull, { op: 'setChannelDisplay', id, display });
+    const updated = snapshot().debug.snapshot.watchVariables.at(-1)!;
+    assert.deepEqual([updated.name, updated.address, updated.alias, updated.unit, updated.yMin, updated.yMax],
+      ['0x20000004', 0x20000004, 'Current', 'A', -5, 5]);
 
     await Promise.resolve();
     for (const sender of [scopeFull, rttFull]) input({ kind: 'POPOUT_RETURN', ...sender.meta });

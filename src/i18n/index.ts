@@ -34,7 +34,7 @@ const MESSAGES = {
     'toolbar.reattach': '重新附加',
     'toolbar.unavailable': '目标不可用',
     'toolbar.unverified': 'ELF 未验证',
-    'toolbar.verified': 'ELF 下载已校验',
+    'toolbar.verified': '上次 ELF 下载已校验',
     'toolbar.downloadDebug': '下载并调试',
     'toolbar.destination': '下载区域',
     'toolbar.run': '运行',
@@ -91,7 +91,7 @@ const MESSAGES = {
     'toolbar.reattach': 'Reattach',
     'toolbar.unavailable': 'Target unavailable',
     'toolbar.unverified': 'ELF unverified',
-    'toolbar.verified': 'ELF download verified',
+    'toolbar.verified': 'Last ELF download verified',
     'toolbar.downloadDebug': 'Download & Debug',
     'toolbar.destination': 'Download area',
     'toolbar.run': 'Run',
@@ -172,9 +172,18 @@ export function useWorkspaceText(): (key: WorkspaceKey) => string {
 
 // Engine messages may include a dynamic detail after the separator.
 export function workspaceNotice(locale: Locale, message: string): string {
-  if (locale === 'zh-CN') return message;
-  if (Object.hasOwn(workspaceEnglish, message)) return workspaceEnglish[message as WorkspaceKey];
-  const [label = message] = message.split(' · ', 1);
-  if (!Object.hasOwn(workspaceEnglish, label)) return message;
-  return workspaceEnglish[label as WorkspaceKey] + message.slice(label.length);
+  if (locale === 'zh-CN' || !message) return message;
+  const trimmed = message.startsWith('Error: ') ? message.slice(7) : message;
+  if (Object.hasOwn(workspaceEnglish, trimmed)) return workspaceEnglish[trimmed as WorkspaceKey];
+  const watchSlots = /^硬件数据观察点最多支持 (\d+) 个比较器槽位。$/.exec(trimmed);
+  if (watchSlots) return `Hardware data watchpoints support up to ${watchSlots[1]} comparator slots.`;
+  const unsupportedTransport = /^ProbeX 不支持 (.+)$/.exec(trimmed);
+  if (unsupportedTransport) return `ProbeX does not support ${unsupportedTransport[1]}`;
+  const parts = trimmed.split(' · ');
+  if (parts.length > 1 && parts.some((p) => Object.hasOwn(workspaceEnglish, p))) {
+    return parts
+      .map((p) => (Object.hasOwn(workspaceEnglish, p) ? workspaceEnglish[p as WorkspaceKey] : p))
+      .join(' · ');
+  }
+  return message;
 }

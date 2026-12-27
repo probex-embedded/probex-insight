@@ -1336,7 +1336,9 @@ pub async fn probex_v2_open(
         .lock()
         .map_err(|_| "Debug worker unavailable")?
         .take();
-    let (product_label, bulk, mut rx_queue) = probe_link::open(vid, pid, serial_number).await?;
+    let lan = webview.state::<crate::lan_discovery::LanDiscoveryState>();
+    let (product_label, bulk, mut rx_queue) =
+        probe_link::open(vid, pid, serial_number, &lan).await?;
     let worker = worker::open(packed_steps.unwrap_or(false))?;
     *state
         .worker

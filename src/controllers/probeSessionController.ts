@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { ScopeRecording } from '../engine/scopeRecording';
+import { importedCortexTarget, requiresCortexHalt } from '../engine/cortexPackRegistry';
 import { createStore } from 'zustand/vanilla';
 import { useI18nStore, workspaceNotice } from '../i18n';
 import { cortexGdbFlashProfile, deviceCapabilities } from '../engine/deviceCapabilities';
 import { supportsTransport } from '../engine/platform';
 import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, supportsSwo, cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
+import { decodeTapOrDpIdentity, type DetectedHardwareIdentity } from '../engine/targetDetection';
+import { checkHpmRamEntry, xpiPreview } from '../engine/hpmXpiLoader';
 import { memoryProfile } from '../engine/targetRegions';
 import { ramPolicy } from '../engine/targetMemory';
 import { dispatchPopoutRpc } from '../services/windowSync';
-import { ramRange } from '../engine/inspection';
-import { isLiveScalarSymbol, stoppedWatches, scopeLayout, watchSpan, widthOf, readScalar } from '../engine/watchTypes';
+import { isLanProbeIdle, mergeLanProbes } from '../services/lanDiscovery';
+import { stoppedWatches, readScalar } from '../engine/watchTypes';
+import { currentScopePlan, reportScopeWarning, scopeRateWarning } from './scopeSampling';
+import { scopeFrameSamples } from '../engine/scopeRates';
 import { bindWebUsbSelection } from '../stores/useSessionStore';
 import { parkedFlash, releaseParked, gdbPointPolicy, finishFlashRun, flashUncertain, forgetFlashStop, flashBusy, hasFlashRun, recoverFlashRun } from './flashPointController';
 import { persistentSerial, preferredLink, resolveProbeLink, supportsLink } from '../engine/attachPreference';
 import { TraceArchive } from '../engine/traceArchive';
-import { WaveformSample } from '../types/debugger';
 import { inspectSegments, selectProbe } from '../engine/hardwareSession';
 import { createGdbLog } from '../engine/probeBridge';
 import { findChipById } from '../engine/chipDatabase';
@@ -70,15 +75,32 @@ function refreshTraceThrottled(capture: TraceArchive): void {
   useDebugStore.getState().bumpTraceVersion();
 }
 
+function publishScopeStats(health: typeof telemetryBus.sampleMetrics) {
+  if (health.syncTimer !== undefined) {
+    clearTimeout(health.syncTimer);
+    health.syncTimer = undefined;
+  }
+  const { waveformRing: rb, streamWatches } = telemetryBus;
+  const n = rb.getLength();
+  if (health !== telemetryBus.sampleMetrics || !n || telemetryBus.traceCapture) return;
+  telemetryBus.lastStreamStatsSyncMs = performance.now();
+  const span = rb.getTimestampAt(n - 1) - rb.getTimestampAt(0);
+  useSessionStore.getState().setSampleHealth({
+    rate: span > 0 ? Math.round((1000 * (n - 1)) / span) : 0,
+    gaps: health.gaps,
+    late: health.late,
+  });
+  useDebugStore.getState().setSamples(
+    rb.exportWindowSlice(Math.max(0, n - MAX_SAMPLES), n, streamWatches.map(w => w.id))
+  );
+}
+
 export function handlePeriodicProbeBatch(batch: ProbeXPeriodicSampleBatch): void {
   const health = telemetryBus.sampleMetrics;
-  if (
-    batch.seq !== undefined &&
+  const gap = !!batch.gap || batch.seq !== undefined &&
     health.seq !== undefined &&
-    batch.seq !== ((health.seq + 1) & 65535)
-  ) {
-    health.gaps++;
-  }
+    batch.seq !== ((health.seq + 1) & 65535);
+  if (gap) health.gaps++;
   health.seq = batch.seq;
   if (batch.late) health.late++;
 
@@ -87,21 +109,28 @@ export function handlePeriodicProbeBatch(batch: ProbeXPeriodicSampleBatch): void
   const { spans, bytes, offsets } = telemetryBus.streamLayout;
   if (!watchVars.length || batch.sampleBytes !== bytes || batch.records.some(r => r.data.length !== bytes)) return;
 
-  const mappedSamples: WaveformSample[] = batch.records.map((rec, idx) => {
+  if (batch.records.length > 0) {
+    if (!health.recording) {
+      const recording = new ScopeRecording(watchVars, message => {
+        if (telemetryBus.sampleMetrics !== health || health.recording !== recording) return;
+        const banner = useUiStore.getState().setErrorBanner;
+        banner(workspaceNotice(useI18nStore.getState().locale, '原始采样存储异常，正在停止采集') + ' · ' + message);
+        void telemetryBus.probexClient?.stopPeriodicSampling().catch(error => banner(String(error)));
+      });
+      health.recording = recording;
+    }
+    health.recording.append(batch, gap);
+    // Both buffers copy the scalar columns synchronously. Reuse the decoder
+    // scratch space instead of allocating a second array of sample objects.
     const values: Record<string, number> = {};
-    const dv = new DataView(rec.data.buffer, rec.data.byteOffset, rec.data.byteLength);
-    watchVars.forEach((w, i) => {
-      values[w.id] = readScalar(dv, offsets[i]!, w.type);
-    });
-    return {
-      timestampMs: rec.timestampMs,
-      cycle: rb.getTotalWritten() + idx,
-      values,
-    };
-  });
-
-  if (mappedSamples.length > 0) {
-    rb.pushBatch(mappedSamples);
+    for (const rec of batch.records) {
+      const dv = new DataView(rec.data.buffer, rec.data.byteOffset, rec.data.byteLength);
+      for (let i = 0; i < watchVars.length; i++) {
+        const w = watchVars[i]!;
+        values[w.id] = readScalar(dv, offsets[i]!, w.type);
+      }
+      rb.push(rec.timestampMs, rb.getTotalWritten(), values, undefined, gap && rec === batch.records[0]);
+    }
 
     const now = performance.now();
     const dbg = useDebugStore.getState();
@@ -117,25 +146,13 @@ export function handlePeriodicProbeBatch(batch: ProbeXPeriodicSampleBatch): void
         cache.cache(address, latest.subarray(offset, offset + length), retain);
       dbg.setSnapshot(cache.getSnapshot());
     }
-    if (now - telemetryBus.lastStreamStatsSyncMs >= 240) {
-      telemetryBus.lastStreamStatsSyncMs = now;
-      const n = rb.getLength();
-      const span = n > 1 ? rb.getTimestampAt(n - 1) - rb.getTimestampAt(0) : 0;
-      useSessionStore.getState().setSampleHealth({
-        rate: span > 0 ? Math.round((1000 * (n - 1)) / span) : 0,
-        gaps: health.gaps,
-        late: health.late,
-      });
-      useDebugStore
-        .getState()
-        .setSamples(
-          rb.exportWindowSlice(
-            Math.max(0, n - MAX_SAMPLES),
-            n,
-            watchVars.map((w) => w.id)
-          )
-        );
-    }
+  }
+  // Ethernet DMA sends a burst of frames, then may pause for over 600 ms.
+  // Publish the tail even if no more frames arrive in this capture.
+  const delay = 240 - (performance.now() - telemetryBus.lastStreamStatsSyncMs);
+  if (delay <= 0) publishScopeStats(health);
+  else if (health.syncTimer === undefined) {
+    health.syncTimer = setTimeout(() => publishScopeStats(health), delay);
   }
 }
 
@@ -157,7 +174,9 @@ let closingSession: Promise<void> | undefined;
  * instead of a hardcoded list.
  */
 export function ensureProbeTransports(serial: string): void {
-  if (!serial || transportQueryPending || closingSession) return;
+  // HELLO releases a probe's existing transport. A LAN selection must never
+  // take over a remote session just to populate the clock dropdown.
+  if (!serial || serial.startsWith('tcp://') || transportQueryPending || closingSession || probeEntryBusy.getState()) return;
   const state = useSessionStore.getState();
   if (
     state.probexSession ||
@@ -209,14 +228,15 @@ export function scanProbes(): void {
   scanning = true;
   const { setDiscoveredProbes, setSelectedProbeSerial, setProbe } = useSessionStore.getState();
   void listProbeXUsbDevices()
-    .then((list) => {
+    .then((rawList) => {
+      const list = mergeLanProbes(rawList);
       const state = useSessionStore.getState();
       if (JSON.stringify(list) === JSON.stringify(state.discoveredProbes)) {
         ensureProbeTransports(state.selectedProbeSerial);
         return;
       }
       setDiscoveredProbes(list);
-      setSelectedProbeSerial((old) => selectProbe(list, old));
+      if (!probeEntryBusy.getState()) setSelectedProbeSerial((old) => selectProbe(list, old));
       const tcp = list.filter((device) => device.serialNumber.startsWith('tcp://')).length;
       appendRttInfo(`ProbeX · USB × ${list.length - tcp} · TCP × ${tcp}`);
     })
@@ -229,14 +249,16 @@ export function scanProbes(): void {
 }
 
 export function requestWebUsbProbe(): void {
-  const { setDiscoveredProbes, setSelectedProbeSerial, setProbe } = useSessionStore.getState();
+  const { setDiscoveredProbes, selectedProbeSerial, setProbe } = useSessionStore.getState();
+  const attempt = connectionAttempt;
   const { setErrorBanner } = useUiStore.getState();
   void requestProbeXUsbDevice()
     .then(async (picked) => {
       const list = await listProbeXUsbDevices();
       const merged = list.some((d) => d.serialNumber === picked.serialNumber) ? list : [...list, picked];
       setDiscoveredProbes(merged);
-      setSelectedProbeSerial(picked.serialNumber);
+      if (attempt !== connectionAttempt || selectedProbeSerial !== useSessionStore.getState().selectedProbeSerial) return;
+      await selectProbeSerial(picked.serialNumber);
       appendRttInfo(`WebUSB 已授权设备：${picked.productName} (${picked.serialNumber})`);
     })
     .catch((err) => {
@@ -248,6 +270,11 @@ export function requestWebUsbProbe(): void {
 }
 
 export async function disconnectProbeX(): Promise<void> {
+  if (probeEntryBusy.getState()) return;
+  await closeProbeSession();
+}
+
+async function closeProbeSession(): Promise<void> {
   const client = telemetryBus.probexClient;
   if (client && flashBusy(client)) return;
   if (!client || !flashUncertain(client)) useUiStore.getState().setErrorBanner(null);
@@ -306,7 +333,7 @@ export async function disconnectProbeX(): Promise<void> {
 
 export const probeEntryBusy = createStore<boolean>(() => false);
 
-async function attachEntry(client: ProbeXSessionClient, mode: 'debug' | 'passive',
+async function attachEntry(client: ProbeXSessionClient, mode: 'debug' | 'passive' | 'halt',
   preview?: ProbeXDebugTransportRecord[], requested?: {kind: ProbeXDebugTransportKind; clockHz: number}) {
   const state = useSessionStore.getState();
   const chip = state.selectedChipId;
@@ -332,14 +359,21 @@ async function attachEntry(client: ProbeXSessionClient, mode: 'debug' | 'passive
     await recoverFlashRun(client, state.selectedProbeSerial, true);
     if (!current()) return;
     useDebugStore.getState().setStatus('uncertain');
-    await client.attachTransport(attach.kind, attach.clockHz, mode);
+    await client.attachTransport(attach.kind, attach.clockHz, mode === 'halt' ? 'debug' : mode);
     if (!current()) return;
     const core = targetProfile(chip).cores?.[0]?.[0] ?? client.getActiveCoreIndex();
     if (core !== client.getActiveCoreIndex()) await client.selectTargetCore(core);
     if (!current()) return;
     state.setActiveCoreIndex(client.getActiveCoreIndex());
-    const stop = await client.pollTargetHalted();
+    let stop = await client.pollTargetHalted();
     if (!current()) return;
+    if (mode === 'halt' && !stop.halted) {
+      await client.halt(false);
+      if (!current()) return;
+      stop = await client.pollTargetHalted();
+      if (!current()) return;
+      if (!stop.halted) throw Error('Target did not halt');
+    }
     useDebugStore.setState({ disconnectedSnapshot: null, status: stop.halted ? 'halted' : 'running' });
     if (stop.halted) await syncHardwareSnapshotOnHalt(client, stop.pc);
     if (current()) return client;
@@ -354,19 +388,102 @@ async function attachEntry(client: ProbeXSessionClient, mode: 'debug' | 'passive
   }
 }
 
+export async function detectTargetFromProbe(): Promise<DetectedHardwareIdentity | null> {
+  if (useFirmwareStore.getState().isParsingElf || useFirmwareStore.getState().offlineCrashDump) {
+    return null;
+  }
+  const state = useSessionStore.getState();
+  const active = state.probexSession?.activeTransport;
+  if (active) {
+    return decodeTapOrDpIdentity(active.arch, active.kind, active.idcodeOrDpidr);
+  }
+  if (
+    state.isFlashing ||
+    state.probe.status === 'connecting' ||
+    probeEntryBusy.getState() ||
+    state.probexSession?.reconnectRequired
+  ) {
+    return null;
+  }
+  const serial = state.selectedProbeSerial;
+  if (state.probe.hostEnvironment === 'tauri' && !serial && !telemetryBus.probexClient) {
+    useUiStore.getState().setErrorBanner('请按序列号选择 USB 调试器');
+    return null;
+  }
+
+  probeEntryBusy.setState(true);
+  try {
+    if (closingSession) await closingSession;
+    if (transportQueryPending) await transportQueryPending.catch(() => undefined);
+    const liveClient = telemetryBus.probexClient;
+    if (liveClient && liveClient.isConnected() && !liveClient.getSession()?.activeTransport) {
+      return await liveClient.probeTargetIdentity();
+    }
+    const latest = useSessionStore.getState();
+    const device = latest.discoveredProbes.find((d) => d.serialNumber === serial);
+    const transport =
+      latest.probe.hostEnvironment === 'tauri' && (!device || device.source !== 'webusb')
+        ? new ProbeXTauriUsbTransport(serial || undefined)
+        : new ProbeXWebUsbTransport(serial || undefined, false);
+    const tempClient = new ProbeXSessionClient(transport, {
+      targetChipId: () => useSessionStore.getState().selectedChipId,
+      onWireLog: () => {},
+      onSessionUpdate: () => {},
+      onDisconnected: () => {},
+      onPeriodicBatch: () => {},
+      onMetricsDelta: () => {},
+    });
+    try {
+      const sess = await tempClient.connectAndDiscover();
+      if (serial && sess.transports.length) {
+        useSessionStore.getState().setProbeTransports(serial, sess.transports);
+      }
+      return await tempClient.probeTargetIdentity();
+    } finally {
+      await tempClient.close().catch(() => undefined);
+    }
+  } finally {
+    probeEntryBusy.setState(false);
+  }
+}
+
+export async function selectProbeSerial(serial: string): Promise<void> {
+  const state = useSessionStore.getState();
+  if (serial === state.selectedProbeSerial) return;
+  if (state.isFlashing || state.probe.status === 'connecting' || probeEntryBusy.getState()) return;
+  if (!state.probexSession) {
+    state.setSelectedProbeSerial(serial);
+    return;
+  }
+  if (state.probexSession.activeTransport || state.probexSession.reconnectRequired) return;
+  // closeProbeSession publishes disconnected before the native close completes.
+  // Keep attach/download excluded until the new selection has been committed.
+  probeEntryBusy.setState(true);
+  try {
+    await closeProbeSession();
+    const after = useSessionStore.getState();
+    if (after.selectedProbeSerial === state.selectedProbeSerial && !after.probexSession) {
+      after.setSelectedProbeSerial(serial);
+    }
+  } finally {
+    probeEntryBusy.setState(false);
+  }
+}
+
 export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach' | 'download' | 'probe' | 'halt' = 'attach') {
   if (link === 'virtual-v2') return requireHardware();
-  if (useFirmwareStore.getState().isParsingElf) return;
+  if (useFirmwareStore.getState().isParsingElf || useFirmwareStore.getState().offlineCrashDump) return;
   const sessState = useSessionStore.getState();
   if (!sessState.selectedChipId) {
     useUiStore.getState().setErrorBanner('请先选择目标设备');
     return;
   }
   if (sessState.probe.status === 'connecting' || sessState.isFlashing || probeEntryBusy.getState()) return;
+  const mode = intent === 'attach' ? 'passive' : intent === 'halt' ? 'halt' : 'debug';
   if (sessState.probexSession) {
     const existing = telemetryBus.probexClient;
     if (existing && !sessState.probexSession.activeTransport && intent !== 'probe')
-      return attachEntry(existing, intent === 'attach' ? 'passive' : 'debug');
+      return attachEntry(existing, mode);
     return;
   }
   if (link === 'tauri-usb' && !sessState.selectedProbeSerial) {
@@ -381,7 +498,7 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
   }
 
   const attempt = ++connectionAttempt;
-  const { setProbe, setProbexSession, selectedChipId: chipId } = sessState;
+  const { setProbe, setProbexSession } = sessState;
   const preferredSn = sessState.selectedProbeSerial || undefined;
 
   const { setErrorBanner } = useUiStore.getState();
@@ -411,8 +528,12 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
     let metrics = { framesRx: 0, bytesRx: 0, rpcTx: 0, rpcRx: 0, latencyMs: undefined as number | undefined };
     let pendingMetrics = false;
     let attached = false;
-    const client = new ProbeXSessionClient(transport, {
-      targetChipId: () => chipId,
+    // An idle probe can be retargeted after a failed attach or a release.
+    // Late cleanup of an attached or retired client must keep its own profile.
+    let boundChip = sessState.selectedChipId;
+    const client: ProbeXSessionClient = new ProbeXSessionClient(transport, {
+      targetChipId: () => client === telemetryBus.probexClient && !client.getSession()?.activeTransport
+        ? useSessionStore.getState().selectedChipId : boundChip,
       onWireLog: (ev) => {
         useSessionStore.getState().setProbe((prev) => ({
           ...prev,
@@ -424,6 +545,7 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
       },
       onSessionUpdate: (sess) => {
         if (telemetryBus.probexClient !== client) return;
+        if (sess?.activeTransport) boundChip = useSessionStore.getState().selectedChipId;
         if (sess) attached = !!sess.activeTransport;
         if (sess && !preferredSn && transport instanceof ProbeXWebUsbTransport && transport.serialNumber &&
             !useSessionStore.getState().selectedProbeSerial) {
@@ -435,6 +557,8 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
           useDebugStore.getState().bumpTraceVersion();
           telemetryBus.traceCapture = null;
         }
+        if (!sess?.streaming && telemetryBus.sampleMetrics.syncTimer !== undefined)
+          publishScopeStats(telemetryBus.sampleMetrics);
         if (sess?.streaming && performance.now() - telemetryBus.lastSessionSyncMs < 250) return;
         telemetryBus.lastSessionSyncMs = sess?.streaming ? performance.now() : 0;
         useSessionStore.getState().setProbexSession(sess);
@@ -479,9 +603,11 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
             (link !== 'tauri-usb' && link !== 'webusb') || !persistentSerial(serial)) return;
 
         appendRttInfo(`调试器断连 (${reason || 'link lost'})，等待 ${serial} 重新上线`, 'WARN');
+        const lan = link === 'tauri-usb' && serial.startsWith('tcp://');
+        let reconnectAttempt = attempt;
         const stillWaiting = () => {
           const now = useSessionStore.getState();
-          return attempt === connectionAttempt && now.autoReconnect && !telemetryBus.manualDisconnect &&
+          return reconnectAttempt === connectionAttempt && now.autoReconnect && !telemetryBus.manualDisconnect &&
             now.selectedProbeSerial === serial && now.selectedChipId === previous.selectedChipId &&
             now.savedAttach === previous.savedAttach && !now.probexSession && now.probe.status !== 'connecting';
         };
@@ -490,13 +616,22 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
           if (!stillWaiting()) return;
           // The UI inventory can still contain the unplugged device. Never
           // open a stale or ambiguous serial, or take over a newer selection.
-          void listProbeXUsbDevices().then(devices => {
+          const online = lan
+            ? isLanProbeIdle(serial)
+            : listProbeXUsbDevices().then(devices =>
+              devices.filter(d => d.source === link && d.serialNumber === serial).length === 1);
+          void online.catch(() => false).then(async available => {
             if (!stillWaiting()) return;
-            if (devices.filter(d => d.source === link && d.serialNumber === serial).length !== 1) {
-              telemetryBus.reconnectTimer = window.setTimeout(reconnect, 2500);
-              return;
+            if (available) {
+              const opening = connectProbeX(link, 'probe');
+              if (!lan) return opening;
+              // The TCP listener can still be releasing the check socket or
+              // have become busy again. Retry only while we own this attempt.
+              reconnectAttempt = connectionAttempt;
+              await opening;
+              if (!stillWaiting()) return;
             }
-            void connectProbeX(link, 'probe');
+            telemetryBus.reconnectTimer = window.setTimeout(reconnect, 2500);
           });
         };
         scanProbes();
@@ -542,7 +677,7 @@ export async function connectProbeX(link: ProbeXConnectionLink, intent: 'attach'
       );
 
       if (intent !== 'probe' && client === telemetryBus.probexClient)
-        return await attachEntry(client, intent === 'attach' ? 'passive' : 'debug', sessState.probeTransportsBySerial[sessState.selectedProbeSerial]);
+        return await attachEntry(client, mode, sessState.probeTransportsBySerial[sessState.selectedProbeSerial]);
     } catch (err) {
       await client.close().catch(() => undefined);
       if (telemetryBus.probexClient !== client) return;
@@ -571,6 +706,7 @@ function waitForFlashRecovery(retry: () => void) {
 }
 
 export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number): void {
+  if (useFirmwareStore.getState().offlineCrashDump) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   if (!supportsTransport(client.targetId, kind) || !supportsLink(client.getSession()?.transports ?? [], {kind, clockHz})) {
@@ -579,7 +715,7 @@ export function attachTransport(kind: ProbeXDebugTransportKind, clockHz: number)
   }
   const attach = () => {
     if (client === telemetryBus.probexClient)
-      void attachEntry(client, targetProfile(client.targetId).wch ? 'debug' : 'passive', undefined, {kind, clockHz});
+      void attachEntry(client, targetProfile(client.targetId).wch || requiresCortexHalt(importedCortexTarget(client.targetId)) ? 'halt' : 'passive', undefined, {kind, clockHz});
   };
   if (client.getSession()?.activeTransport) {
     if (waitForFlashRecovery(() => attachTransport(kind, clockHz))) return;
@@ -639,31 +775,57 @@ function releaseActiveTransport(afterRelease?: () => void, next?: ProbeXDebugTra
 }
 
 export function connectUnderReset(kind: ProbeXDebugTransportKind, clockHz: number): void {
-  if (waitForFlashRecovery(() => connectUnderReset(kind, clockHz))) return;
+  if (useFirmwareStore.getState().offlineCrashDump) return;
   const client = telemetryBus.probexClient;
-  if (!client) return;
-  void client
-    .connectUnderReset(kind, clockHz)
-    .then(async (res) => {
-      if (client !== telemetryBus.probexClient) return;
-      useSessionStore.getState().setActiveCoreIndex(client.getActiveCoreIndex());
+  const state = useSessionStore.getState();
+  const session = client?.getSession();
+  if (!client || !session || session.reconnectRequired || !client.isConnected() ||
+      probeEntryBusy.getState() || state.probe.status === 'connecting' || state.isFlashing ||
+      state.gdbServerStatus.running || telemetryBus.backgroundPaused || telemetryBus.switchingCore) return;
+  const chip = state.selectedChipId;
+  const current = () => client === telemetryBus.probexClient && client.isConnected() &&
+    useSessionStore.getState().selectedChipId === chip;
+  if (waitForFlashRecovery(() => { if (current()) connectUnderReset(kind, clockHz); })) return;
+
+  // RELEASE temporarily clears activeTransport. Keep the original target
+  // selected until nRST release and all of the client's cleanup have finished.
+  probeEntryBusy.setState(true);
+  state.setProbe(prev => ({ ...prev, status: 'connecting', errorMessage: undefined }));
+  useUiStore.getState().setConfirmDownload(null);
+  cancelTaskRefresh();
+  telemetryBus.controlEpoch++;
+  telemetryBus.controlPending++;
+  useDebugStore.getState().setStatus('uncertain');
+  void (async () => {
+    try {
+      if (session.targetLost && (client.nativeSession || client.hasRvTriggers() || hasFlashRun(client)))
+        throw Error('Previous debug resources require an explicit USB disconnect');
+      await recoverFlashRun(client, state.selectedProbeSerial, true);
+      if (!current()) return;
+      const res = await client.connectUnderReset(kind, clockHz);
+      if (!current()) return;
+      state.setActiveCoreIndex(client.getActiveCoreIndex());
       await restoreHardwareDebugResources(client);
-      useSessionStore.getState().setProbe((prev) => ({ ...prev, errorMessage: undefined }));
+      if (!current()) return;
       useDebugStore.getState().setStatus('halted');
       appendRttInfo(
         `Connect-Under-Reset ok: ${res.name} @ ${(res.clockHz / 1e6).toFixed(2)} MHz · ID=0x${res.idcodeOrDpidr.toString(16).padStart(8, '0')}`
       );
       await syncHardwareSnapshotOnHalt(client);
-    })
-    .catch((err) => {
-      useSessionStore.getState().setProbe((prev) => ({
-        ...prev,
-        errorMessage: err instanceof Error ? err.message : String(err),
+    } catch (err) {
+      if (current()) state.setProbe(prev => ({
+        ...prev, errorMessage: err instanceof Error ? err.message : String(err),
       }));
-    });
+    } finally {
+      telemetryBus.controlPending--;
+      probeEntryBusy.setState(false);
+      if (current()) state.setProbe(prev => ({ ...prev, status: 'connected' }));
+    }
+  })();
 }
 
 export function setVoltagePreset(preset: ProbeXVoltagePreset): void {
+  if (useFirmwareStore.getState().offlineCrashDump) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   void client.setVoltagePreset(preset).catch((err) => {
@@ -675,6 +837,7 @@ export function setVoltagePreset(preset: ProbeXVoltagePreset): void {
 }
 
 export function togglePeriodicStream(enable: boolean, periodUs: number, trace?: boolean): void {
+  if (useFirmwareStore.getState().offlineCrashDump) return;
   if (waitForFlashRecovery(() => togglePeriodicStream(enable, periodUs, trace))) return;
   if (dispatchPopoutRpc({ op: 'togglePeriodicStream', enable, periodUs, trace })) return;
   const client = telemetryBus.probexClient;
@@ -719,41 +882,19 @@ export function togglePeriodicStream(enable: boolean, periodUs: number, trace?: 
     if (!caps.periodic) throw Error('调试器不支持连续周期采样');
     if (client.getSession()?.streaming || client.getActiveStreamTag() !== null)
       throw Error('请等待上一条周期采样结束');
-    const {snapshot, liveRunningWatch} = useDebugStore.getState();
-    const stopped = stoppedWatches(snapshot.watchVariables, selectedChipId, elf, client.getActiveCoreIndex());
-    const scalar = snapshot.watchVariables.filter(w => !stopped.has(w.id) &&
-      isLiveScalarSymbol(elf, w.name, w.address, w.typeName));
-    const watches = scalar.filter(w => w.plotEnabled);
-    if (!watches.length || watches.length > 8) throw Error('请选择 1 至 8 个可实时读取的标量通道，停机刷新项不参与波形');
-    const valid = (w: typeof watches[number]) => {
-      const { address, length } = watchSpan(w.address, widthOf(w.type));
-      return ramRange(selectedChipId, address, length);
-    };
-    if (!watches.every(valid)) throw Error('波形通道必须位于目标 RAM');
-    // A paced stream owns the bus. Include unplotted live scalars within
-    // the same firmware budget, without adding graph channels.
-    const shared = caps.liveWatch && liveRunningWatch ? scalar.filter(w => !w.plotEnabled && valid(w)) : [];
-    let layout = scopeLayout(watches);
-    for (const w of shared) {
-      const next = scopeLayout([...watches, w]);
-      if (next.spans.length <= 8 && next.bytes <= 64) {
-        watches.push(w);
-        layout = next;
-      }
-    }
-    const regions = layout.spans.map(({address, length}) => ({
-      addr: address, bytes: length,
-    }));
+    const { watches, layout, regions, rates, error } = currentScopePlan(client.getSession(), client.getActiveCoreIndex());
+    const locale = useI18nStore.getState().locale;
+    if (error) return setErrorBanner(workspaceNotice(locale, error));
+    if (!rates.periods.includes(periodUs)) return reportScopeWarning(scopeRateWarning(rates, periodUs, locale));
+    telemetryBus.resetScope(periodUs);
     telemetryBus.streamLayout = layout;
     telemetryBus.lastLivePublish = 0;
-    telemetryBus.sampleMetrics = { seq: undefined, gaps: 0, late: 0 };
     setSampleHealth({ rate: 0, gaps: 0, late: 0 });
-    telemetryBus.waveformRing.clear();
     useDebugStore.getState().setSamples([]);
     telemetryBus.streamWatches = watches;
     setErrorBanner(null);
     void client
-      .startPeriodicSampling(regions, periodUs, 16, true)
+      .startPeriodicSampling(regions, periodUs, scopeFrameSamples(rates, periodUs), true)
       .catch((err) => setErrorBanner(String(err)));
   } catch (err) {
     setErrorBanner(String(err));
@@ -771,6 +912,7 @@ export function sendRawProbeXFrame(
   aux: number,
   payloadHex: string
 ): void {
+  if (useFirmwareStore.getState().offlineCrashDump) return;
   const client = telemetryBus.probexClient;
   if (!client) return;
   const cleanHex = payloadHex.replace(/[^0-9a-fA-F]/g, '');
@@ -799,14 +941,18 @@ async function withProgrammingLease<T>(
 ) {
   const session = useSessionStore.getState();
   const ui = useUiStore.getState();
+  if (useFirmwareStore.getState().offlineCrashDump) return;
   if (parkedFlash(client)) {
     try { await releaseParked(client); }
     catch (error) { ui.setErrorBanner(String(error)); return; }
   }
-  if (hasFlashRun(client) || session.isFlashing || telemetryBus.executingStep || telemetryBus.controlPending) {
+  if (useFirmwareStore.getState().offlineCrashDump || client !== telemetryBus.probexClient ||
+      useSessionStore.getState().gdbServerStatus.running || hasFlashRun(client) ||
+      useSessionStore.getState().isFlashing || telemetryBus.executingStep || telemetryBus.controlPending) {
     ui.setErrorBanner('调试操作尚未结束');
     return;
   }
+  if (progress) session.setFlashProgress(null);
   session.setIsFlashing(true);
   let released = false;
   try {
@@ -825,10 +971,14 @@ async function withProgrammingLease<T>(
     return result;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (progress && !released) session.setFlashProgress({
-      stage: 'error', percent: 0, bytesDone: 0, bytesTotal: 0, speedKBps: 0, crc32: 0,
-      message: `烧录失败: ${message}`,
-    });
+    if (progress && !released) {
+      const last = useSessionStore.getState().flashProgress;
+      if (last && client === telemetryBus.probexClient) useDebugStore.getState().setStatus('uncertain');
+      session.setFlashProgress({
+        percent: 0, bytesDone: 0, bytesTotal: 0, speedKBps: 0, crc32: 0, ...last,
+        stage: 'error', message: `${last ? last.message + ' · ' : ''}烧录失败: ${message}`,
+      });
+    }
     ui.setErrorBanner(message);
   } finally {
     session.setIsFlashing(false);
@@ -843,15 +993,31 @@ async function downloadEntry(verify: boolean, resetAfter: boolean, confirmed: bo
   const state = useSessionStore.getState();
   const firmware = useFirmwareStore.getState();
   if (probeEntryBusy.getState() || state.isFlashing || state.probe.status === 'connecting') return;
+  if (firmware.offlineCrashDump || state.gdbServerStatus.running || telemetryBus.controlPending || telemetryBus.executingStep) return;
   if (!confirmed && !state.probexSession?.activeTransport) {
     if (!state.selectedChipId) {
       useUiStore.getState().setErrorBanner('请先选择目标设备并连接 ProbeX');
       return;
     }
     if (!firmware.elf?.fileSize || firmware.diskElfPending || firmware.isParsingElf || firmware.offlineCrashDump) return;
+    const plan = computeDownloadPlan(firmware.elf, state.selectedChipId, firmware.importFailed,
+      firmware.isParsingElf, firmware.offlineCrashDump, state.xpiFlashOverrides[state.selectedChipId]);
+    if (!plan?.segments) {
+      useUiStore.getState().setErrorBanner(plan?.error ?? '请先成功加载 ELF');
+      return;
+    }
     const client = await connectProbeX(state.probe.hostEnvironment === 'tauri' ? 'tauri-usb' : 'webusb', 'download');
     if (!client || client !== telemetryBus.probexClient || firmware.elf !== useFirmwareStore.getState().elf ||
         state.selectedChipId !== useSessionStore.getState().selectedChipId) return;
+  }
+  const client = telemetryBus.probexClient;
+  const current = useSessionStore.getState();
+  if (client && targetProfile(current.selectedChipId).memory &&
+      (client.targetId !== current.selectedChipId ||
+       !deviceCapabilities(current.selectedChipId, client.getSession(), client.getActiveCoreIndex()).canDownload)) {
+    useUiStore.getState().setConfirmDownload(null);
+    useUiStore.getState().setErrorBanner('请检查目标、调试接口与下载能力，切换至 Hart 0 并停止采样。');
+    return;
   }
   await programCurrentElf(verify, resetAfter, confirmed);
 }
@@ -868,7 +1034,12 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   const sess = useSessionStore.getState();
 
   if (!client || !client.isConnected() || !client.getSession()?.activeTransport) {
+    if (confirmed) ui.setConfirmDownload(null);
     ui.setErrorBanner('请先连接 ProbeX 并 Attach 调试接口后再执行烧录。');
+    return;
+  }
+  if (fw.offlineCrashDump || sess.gdbServerStatus.running || telemetryBus.executingStep || telemetryBus.controlPending) {
+    ui.setConfirmDownload(null);
     return;
   }
   const activeProfile = targetProfile(sess.selectedChipId);
@@ -878,6 +1049,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   }
 
   if (fw.diskElfPending) {
+    if (confirmed) ui.setConfirmDownload(null);
     ui.setErrorBanner('ELF 已更新，请先断开调试器以重载新版本。');
     return;
   }
@@ -886,16 +1058,18 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   if (confirmed && !pending) return;
   if (confirmed && !activeProfile.cortexEngine && pending?.transport && (pending.transport !== client.getSession()?.activeTransport ||
       pending.core !== client.getActiveCoreIndex() || pending.client !== client || pending.chip !== sess.selectedChipId ||
-      pending.elf !== fw.elf)) {
+      pending.elf !== fw.elf || pending.session !== client.getDesktopSessionId?.())) {
     ui.setConfirmDownload(null);
     ui.setErrorBanner('Download session changed');
     return;
   }
   const external = confirmed && !ramOnly ? ui.confirmDownload?.external : undefined;
-  if (external && ((!activeProfile.cortexEngine && !activeProfile.wch) || ui.confirmDownload?.client !== client ||
-      ui.confirmDownload.chip !== sess.selectedChipId || ui.confirmDownload.elf !== fw.elf ||
-      ui.confirmDownload.session !== client.getDesktopSessionId() || fw.offlineCrashDump ||
-      (ui.confirmDownload.webTransport && ui.confirmDownload.webTransport !== client.getSession()?.activeTransport))) {
+  if (external && (pending?.client !== client || pending.transport !== client.getSession()?.activeTransport ||
+      pending.core !== client.getActiveCoreIndex() || client.targetId !== sess.selectedChipId ||
+      pending.xpiOverrides !== sess.xpiFlashOverrides[sess.selectedChipId] || client.getSession()?.streaming ||
+      pending.chip !== sess.selectedChipId || pending.elf !== fw.elf ||
+      pending.session !== client.getDesktopSessionId?.() || fw.offlineCrashDump ||
+      (pending.webTransport && pending.webTransport !== client.getSession()?.activeTransport))) {
     ui.setConfirmDownload(null);
     ui.setErrorBanner('DFP download session changed');
     return;
@@ -905,21 +1079,22 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     ? { segments: external.segments, kind: ui.confirmDownload?.kind, main: undefined, error: undefined }
     : computeDownloadPlan(fw.elf, sess.selectedChipId, fw.importFailed, fw.isParsingElf, fw.offlineCrashDump, xpiOverrides);
   if (sess.isFlashing || fw.isParsingElf || !downloadPlan?.segments) {
-    if (confirmed && ui.confirmDownload?.kind === 'flash_xip') ui.setConfirmDownload(null);
+    if (confirmed) ui.setConfirmDownload(null);
     ui.setErrorBanner(downloadPlan?.error ?? '请先成功加载 ELF');
     return;
   }
 
   const { segments, main } = downloadPlan;
-  if (activeProfile.wch && confirmed && (!pending || pending.kind !== downloadPlan.kind ||
-      (!external && pending.wchEntry !== fw.elf.header.entryPoint) ||
-      pending.wchImage?.length !== segments.length || pending.wchImage.some((prev,i) => {
+  const xpiDetail = downloadPlan.kind === 'flash_xip' ? xpiPreview(sess.selectedChipId, segments, xpiOverrides) : undefined;
+  if (confirmed && (!pending || pending.kind !== downloadPlan.kind ||
+      (activeProfile.wch && !external && pending.wchEntry !== fw.elf.header.entryPoint) ||
+      pending.previewImage.length !== segments.length || pending.previewImage.some((prev,i) => {
         const next = segments[i]!;
         return prev.address !== next.address || prev.data.length !== next.data.length ||
           prev.data.some((value,j) => value !== next.data[j]);
       }))) {
     ui.setConfirmDownload(null);
-    ui.setErrorBanner('WCH download plan changed');
+    ui.setErrorBanner('Download plan changed');
     return;
   }
   const recordVerification = () => {
@@ -960,7 +1135,9 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
       if (!confirmed || ui.confirmDownload?.client !== client || ui.confirmDownload.elf !== fw.elf ||
           ui.confirmDownload.chip !== sess.selectedChipId || ui.confirmDownload.session !== usbSession ||
           ui.confirmDownload.transport !== active || ui.confirmDownload.kind !== downloadPlan.kind) {
-        ui.setConfirmDownload({ elf: fw.elf, client, chip: sess.selectedChipId, session: usbSession, transport: active, core, webTransport: web ? active : undefined, kind: downloadPlan.kind });
+        ui.setConfirmDownload({ elf: fw.elf, client, chip: sess.selectedChipId, session: usbSession, transport: active, core,
+          previewImage: segments.map(s => ({ ...s, data: s.data.slice() })),
+          webTransport: web ? active : undefined, kind: downloadPlan.kind });
         return;
       }
       ui.setConfirmDownload(null);
@@ -1138,11 +1315,16 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     (downloadPlan.kind === 'flash_xip' || downloadPlan.kind === 'flash') &&
     (!confirmed || ui.confirmDownload?.client !== client || ui.confirmDownload.elf !== fw.elf ||
       ui.confirmDownload.chip !== sess.selectedChipId || ui.confirmDownload.kind !== downloadPlan.kind ||
-      ui.confirmDownload.xpiOverrides !== xpiOverrides)
+      ui.confirmDownload.xpiOverrides !== xpiOverrides || ui.confirmDownload.xpiDetail !== xpiDetail)
   ) {
-    ui.setConfirmDownload({ elf: fw.elf, client, chip: sess.selectedChipId, kind: downloadPlan.kind, xpiOverrides,
+    if (external) {
+      ui.setConfirmDownload(null);
+      ui.setErrorBanner('XPI settings changed');
+      return;
+    }
+    ui.setConfirmDownload({ elf: fw.elf, client, chip: sess.selectedChipId, kind: downloadPlan.kind, xpiOverrides, xpiDetail,
       wchEntry: activeProfile.wch ? fw.elf.header.entryPoint : undefined,
-      wchImage: activeProfile.wch ? segments.map(s => ({...s,data:s.data.slice()})) : undefined,
+      previewImage: segments.map(s => ({ ...s, data: s.data.slice() })), session: client.getDesktopSessionId?.(),
       transport: client.getSession()?.activeTransport ?? undefined, core: client.getActiveCoreIndex() });
     return;
   }
@@ -1152,7 +1334,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   ui.setConfirmDownload(null);
   const targetElf = fw.elf;
   const entryPoint = external ? undefined : targetElf.header.entryPoint;
-  const authorized = activeProfile.wch ? segments.map(s => ({...s,data:s.data.slice()})) : segments;
+  const authorized = confirmed && pending ? pending.previewImage : segments;
   const transport = client.getSession()?.activeTransport;
   const chipId = sess.selectedChipId;
   const flm = fw.loadedFlm;
@@ -1163,6 +1345,12 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   const loadOnly = !!activeProfile.wch || !!activeProfile.cortexM && downloadPlan.kind === 'ram';
   const effectiveReset = !loadOnly && (managedDownload || resetAfter);
   return withProgrammingLease(client, async () => {
+    if ((external || activeProfile.memory) && (useFirmwareStore.getState().offlineCrashDump || client !== telemetryBus.probexClient ||
+        client.getSession()?.activeTransport !== transport || targetElf !== useFirmwareStore.getState().elf ||
+        (confirmed && (client.getDesktopSessionId?.() !== pending?.session || client.getActiveCoreIndex() !== pending?.core)) ||
+        client.targetId !== chipId ||
+        chipId !== useSessionStore.getState().selectedChipId || useSessionStore.getState().xpiFlashOverrides[chipId] !== xpiOverrides))
+      throw Error('Download session changed');
     if (activeProfile.wch && (!transport || client.getSession()?.activeTransport !== transport ||
         client.getSession()?.activeTransport !== sess.probexSession?.activeTransport ||
         targetElf !== useFirmwareStore.getState().elf || chipId !== useSessionStore.getState().selectedChipId ||
@@ -1178,7 +1366,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     telemetryBus.traceArchive = null;
     dbg.bumpTraceVersion();
     dbg.setTraceHistory([]);
-    telemetryBus.waveformRing.clear();
+    telemetryBus.resetScope();
     dbg.setSamples([]);
     dbg.setRttLogs([]);
 
@@ -1203,7 +1391,7 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
     }
 
     appendRttInfo(
-      `下载 ${targetElf.fileName}: ${res.totalBytes}B · CRC32=0x${res.crc32.toString(16).padStart(8, '0')} · ${res.verified ? 'VERIFIED' : 'MISMATCH'}`
+      `下载 ${external?.name ?? targetElf.fileName}: ${res.totalBytes}B · CRC32=0x${res.crc32.toString(16).padStart(8, '0')} · ${res.verified ? 'VERIFIED' : 'MISMATCH'}`
     );
     if (effectiveReset || loadOnly) {
       useDebugStore.getState().setStatus('halted');
@@ -1212,69 +1400,64 @@ export async function programCurrentElf(verify: boolean, resetAfter: boolean, co
   });
 }
 
-export async function flashExternalFile(
-  file: File,
-  baseAddr: number,
-  verify: boolean,
-  resetAfter: boolean
-) {
+// A picker result is a preview only. Keep the file bytes, transport and settings
+// together until the user accepts this specific plan.
+let fileRequest = 0;
+export function cancelExternalDownload() {
+  fileRequest++;
+  const ui = useUiStore.getState();
+  if (ui.confirmDownload?.external) ui.setConfirmDownload(null);
+}
+
+export async function flashExternalFile(file: File, baseAddr: number, _verify: boolean, _resetAfter: boolean) {
+  const request = ++fileRequest;
+  const ui = useUiStore.getState();
+  ui.setConfirmDownload(null);
   const client = telemetryBus.probexClient;
-  if (!client || !client.isConnected() || !client.getSession()?.activeTransport) {
-    useUiStore.getState().setErrorBanner('请先连接 ProbeX 并 Attach 调试接口后再执行烧录。');
+  const active = client?.getSession()?.activeTransport;
+  const state = useSessionStore.getState();
+  const fw = useFirmwareStore.getState();
+  if (fw.offlineCrashDump || state.isFlashing || state.gdbServerStatus.running || fw.isParsingElf || fw.diskElfPending) return;
+  if (!client?.isConnected() || !active) {
+    ui.setErrorBanner('请先连接 ProbeX 并 Attach 调试接口后再执行烧录。');
     return;
   }
-  const { selectedChipId, xpiFlashOverrides } = useSessionStore.getState();
-  const { loadedFlm } = useFirmwareStore.getState();
-
-  const readFile = async () => {
-    const lower = file.name.toLowerCase();
-    return lower.endsWith('.hex')
+  const chip = state.selectedChipId;
+  const profile = targetProfile(chip);
+  const core = client.getActiveCoreIndex();
+  const session = client.getDesktopSessionId?.();
+  const xpiOverrides = state.xpiFlashOverrides[chip];
+  const webTransport = client.getSession()?.link === 'webusb' ? active : undefined;
+  try {
+    const raw = file.name.toLowerCase().endsWith('.hex')
       ? parseIntelHex(await file.text(), file.name)
       : parseBinImage(new Uint8Array(await file.arrayBuffer()), baseAddr, file.name);
-  };
-  const engine = targetProfile(selectedChipId).cortexEngine;
-  if (engine || targetProfile(selectedChipId).wch) {
-    const ui = useUiStore.getState();
-    ui.setConfirmDownload(null);
-    const session = client.getDesktopSessionId();
-    const originalTransport = client.getSession()?.activeTransport;
-    const webTransport = (engine?.builtin || targetProfile(selectedChipId).wch) && client.getSession()?.link === 'webusb'
-      ? client.getSession()?.activeTransport ?? undefined : undefined;
-    try {
-      const { segments, kind, bytes, ranges } = inspectSegments(await readFile(), selectedChipId);
-      if (originalTransport !== client.getSession()?.activeTransport || (session === undefined && !webTransport) || (webTransport && webTransport !== client.getSession()?.activeTransport) ||
-          client !== telemetryBus.probexClient || client.getDesktopSessionId() !== session ||
-          selectedChipId !== useSessionStore.getState().selectedChipId || client.getActiveCoreIndex() !== (engine?.ap ?? targetProfile(selectedChipId).wch?.hart ?? 0) ||
-          !client.getSession()?.activeTransport || !bytes) throw Error('DFP download session changed');
-      const detail = ranges.map(({ start, end }) => `0x${start.toString(16)}–0x${(end - 1).toString(16)}`).join(' · ');
-      ui.setConfirmDownload({
-        elf: useFirmwareStore.getState().elf, client, chip: selectedChipId, session, core: client.getActiveCoreIndex(), webTransport, transport: client.getSession()?.activeTransport ?? undefined, kind,
-        wchImage: targetProfile(selectedChipId).wch ? segments.map(s => ({...s,data:s.data.slice()})) : undefined,
-        external: { name: file.name, segments, detail: `${detail} · ${bytes} B` },
-      });
-    } catch (error) {
-      ui.setErrorBanner(String(error));
-    }
-    return;
-  }
-  return withProgrammingLease(client, async () => {
-    const segments = await readFile();
-    const res = await programAndVerifyTarget(client, segments, {
-      flm: loadedFlm,
-      chipId: selectedChipId,
-      xpiOverrides: xpiFlashOverrides[selectedChipId],
-      verify,
-      resetAfter,
-      onProgress: (p) => useSessionStore.getState().setFlashProgress(p),
+    if (request !== fileRequest) return;
+    const { segments, kind, bytes, ranges } = inspectSegments(raw, chip, xpiOverrides);
+    if (profile.memory && kind === 'ram') checkHpmRamEntry(chip, segments, 0);
+    const now = useSessionStore.getState();
+    const firmware = useFirmwareStore.getState();
+    if (!bytes || client !== telemetryBus.probexClient || !client.isConnected() ||
+        client.targetId !== chip || chip !== now.selectedChipId || session !== client.getDesktopSessionId?.() ||
+        active !== client.getSession()?.activeTransport || client.getSession()?.streaming ||
+        core !== client.getActiveCoreIndex() || core !== (profile.cortexEngine?.ap ?? profile.wch?.hart ?? 0) ||
+        ((profile.cortexEngine || profile.wch) && session === undefined &&
+          !(webTransport && (profile.cortexEngine?.builtin || profile.wch))) ||
+        (profile.memory && !deviceCapabilities(chip, client.getSession(), core).canDownload) ||
+        firmware.offlineCrashDump || firmware.elf !== fw.elf || firmware.isParsingElf || firmware.diskElfPending ||
+        now.isFlashing || now.gdbServerStatus.running || now.xpiFlashOverrides[chip] !== xpiOverrides)
+      throw Error('Download session changed');
+    const detail = ranges.map(({ start, end }) => `0x${start.toString(16)}–0x${(end - 1).toString(16)}`).join(' · ');
+    ui.setErrorBanner(null);
+    ui.setConfirmDownload({
+      elf: fw.elf, client, chip, session, core, webTransport, transport: active, kind, xpiOverrides,
+      previewImage: segments.map(s => ({ ...s, data: s.data.slice() })),
+      xpiDetail: kind === 'flash_xip' ? xpiPreview(chip, segments, xpiOverrides) : undefined,
+      external: { name: file.name, segments, detail: `${detail} · ${bytes} B` },
     });
-    appendRttInfo(
-      `Flash ${file.name}: ${res.totalBytes}B · CRC32=0x${res.crc32.toString(16).padStart(8, '0')} · ${res.verified ? 'VERIFIED' : 'MISMATCH'}`
-    );
-    if (resetAfter || targetProfile(selectedChipId).loader) {
-      useDebugStore.getState().setStatus('halted');
-      await syncHardwareSnapshotOnHalt(client);
-    }
-  }, true);
+  } catch (error) {
+    if (request === fileRequest) ui.setErrorBanner(String(error));
+  }
 }
 
 export function massEraseChip(): void {
@@ -1343,6 +1526,9 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
         throw error;
       }
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
+      // Switching AP already succeeded even if the following halt fails.
+      telemetryBus.resetScope();
+      dbg.setSamples([]);
       session.setActiveCoreIndex(client.getActiveCoreIndex());
       dbg.setStatus('uncertain');
       state = await client.halt(false).then(
@@ -1359,10 +1545,10 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
       // The same local address can refer to entirely different bytes on another hart.
       const cache = telemetryBus.resetSnapshotCache(useFirmwareStore.getState().elf);
       for (const watch of dbg.snapshot.watchVariables) cache.restoreWatch(watch);
-      telemetryBus.waveformRing.clear();
+      if (!arm) telemetryBus.resetScope();
       useDebugStore.setState({
         status: state.halted ? 'halted' : 'running', snapshot: cache.getSnapshot(),
-        selectedFrame: null, stopLabel: null, hardwareCallStack: null, hardwareMemorySlice: null,
+        selectedFrame: null, stopLabel: null, hardwareCallStack: null, hardwareMemorySlice: null, memoryRequest: null,
         hardwareRtosSnapshot: null, rtosIssue: null, hardwareFaultReport: null, disconnectedSnapshot: null,
         inspectedTaskId: null, samples: [], traceHistory: [], focusAddress: null,
       });
@@ -1377,6 +1563,7 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
 }
 
 export async function selectCore(apOrHart: number): Promise<void> {
+  if (useFirmwareStore.getState().offlineCrashDump) return;
   if (dispatchPopoutRpc({op: 'selectCore', hart: apOrHart})) return;
   const client = telemetryBus.probexClient;
   if (client?.isConnected() && client.getSession()?.activeTransport) {
@@ -1397,6 +1584,7 @@ function desktopGdb() {
 }
 
 export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Auto' | 'SW' | 'HW' = 'HW'): void {
+  if (useFirmwareStore.getState().offlineCrashDump) return;
   if (waitForFlashRecovery(() => toggleGdbServer(port, allowFlash, pointMode))) return;
   const tauriInternals = desktopGdb();
 
@@ -1543,6 +1731,7 @@ export function toggleGdbServer(port: number, allowFlash = false, pointMode: 'Au
 }
 
 export async function runInitScript(scriptText: string): Promise<InitScriptLineResult[]> {
+  if (useFirmwareStore.getState().offlineCrashDump) throw Error("Offline replay");
   const client = telemetryBus.probexClient;
   const hwReady = Boolean(client && client.isConnected() && client.getSession()?.activeTransport);
   if (!hwReady || !client) throw Error('请先连接硬件');
@@ -1577,6 +1766,7 @@ export async function runInitScript(scriptText: string): Promise<InitScriptLineR
 }
 
 export function toggleGpioPin(pin: number): void {
+  if (useFirmwareStore.getState().offlineCrashDump) return;
   useSessionStore.getState().setGpioPins((prev) =>
     prev.map((g) => {
       if (g.pin !== pin) return g;

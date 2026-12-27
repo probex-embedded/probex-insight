@@ -20,6 +20,7 @@ import { openSignalDockPanel, openWatchWaveform } from '../controllers/watchWave
 import { evaluateCurrentFrameLocals, formatTypedScalar } from '../engine/dwarfInfoParser';
 import { beginLiveWatchEdit, writableLiveWatch } from '../controllers/liveWatchEdit';
 import { stoppedWatches } from '../engine/watchTypes';
+import { isPopoutWindow } from '../services/windowSync';
 import { telemetryBus } from '../services/telemetryBus';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { getThemeById } from '../theme/themes';
@@ -69,7 +70,7 @@ export const WatchLocalsPanel: React.FC<IDockviewPanelProps> = () => {
 
   const activeTheme = useMemo(() => getThemeById(themeId), [themeId]);
   const hardwareAttachedNow = Boolean(
-    probexSession?.activeTransport && telemetryBus.probexClient?.isConnected()
+    probexSession?.activeTransport && (isPopoutWindow() || telemetryBus.probexClient?.isConnected())
   );
 
   const busy = useSessionStore(s => s.isFlashing || s.gdbServerStatus.running);
@@ -120,15 +121,12 @@ export const WatchLocalsPanel: React.FC<IDockviewPanelProps> = () => {
               }
             : undefined
           : evaluateCurrentFrameLocals(elf, displayedPc, displayedRegisters, (addr) => {
-              if (offlineCrashDump) {
-                const clean = addr >>> 0;
-                for (const r of offlineCrashDump.memoryRegions) {
-                  const off = clean - (r.baseAddr >>> 0);
-                  if (off >= 0 && off < r.data.byteLength) return r.data[off]!;
-                }
-                return 0;
+              const clean = addr >>> 0;
+              for (const r of offlineCrashDump?.memoryRegions ?? snapshot.memoryRegions) {
+                const off = clean - (r.baseAddr >>> 0);
+                if (off >= 0 && off < r.data.byteLength) return r.data[off]!;
               }
-              return telemetryBus.snapshotCache.readByte(addr);
+              return offlineCrashDump ? 0 : telemetryBus.snapshotCache.readByte(addr);
             }),
     [
       needLocals,
@@ -136,6 +134,7 @@ export const WatchLocalsPanel: React.FC<IDockviewPanelProps> = () => {
       displayedPc,
       displayedRegisters,
       displayedCycle,
+      snapshot.memoryRegions,
       offlineCrashDump,
       selectedFrame,
       topFrame,

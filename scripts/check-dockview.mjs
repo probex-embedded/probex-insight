@@ -8,6 +8,31 @@ const panels = ['Code / Disasm', 'Explorer', 'Registers & SVD', 'Watch & Locals'
   'RTT / UART', 'PC Profiling', 'Live Scope', 'RTOS Tasks', 'Trace Timeline',
   'Fault Inspector', 'ELF Inspector', 'Probe & Flash'];
 
+async function checkThemeDrawer(js) {
+  const canvas = () => js("return document.documentElement.style.getPropertyValue('--oz-canvas')");
+  const pick = text => js(`const b=[...document.querySelectorAll('dialog[open] button')]
+    .find(b=>b.textContent.startsWith(arguments[0])); b?.click(); return !!b;`, text);
+  const original = await canvas();
+  await js(`document.querySelector('button[title^="Switch curated themes"]').click()`);
+  await wait('theme dialog focus', () => js('return !!document.activeElement.closest("dialog[open]")'));
+  const selected = await js(`return document.querySelector('dialog button[aria-pressed="true"]').textContent`);
+  assert(await pick('Customize Palette'));
+  await wait('color picker', () => js('return !!document.querySelector("dialog input[type=color]")'));
+  await js(`const input=document.querySelector('dialog input[type=color]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'#ff00aa');
+    input.dispatchEvent(new Event('change',{bubbles:true}));`);
+  await wait('theme preview', async () => await canvas() === '#FF00AA');
+  assert(await pick('Curated Themes'));
+  await wait('reselect original theme', () => pick(selected));
+  await wait('theme restored', async () => await canvas() === original);
+  assert(await js(`const b=document.querySelector('dialog button[aria-label=Close]');
+    const r=b.getBoundingClientRect(), hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+    if (!b.contains(hit)) return false; b.click(); return true;`), 'Top bar must not cover the drawer close button');
+  await wait('theme trigger refocused', () => js(`return document.activeElement.matches('button[title^="Switch curated themes"]')`));
+  assert.equal(await canvas(), original);
+  console.log('PASS theme drawer focus, preview rollback and close');
+}
+
 async function check(ui) {
   const {js} = ui;
   const tabs = () => js('return [...document.querySelectorAll(".dv-tab")].map(t=>t.textContent.trim())');
@@ -25,6 +50,7 @@ async function check(ui) {
   assert(!await js('return !!document.querySelector("[data-debug-engine]")'), 'Use a fresh test profile without an ELF');
   await js("localStorage.setItem('probex.locale','en-US')");
   await reload();
+  await checkThemeDrawer(js);
   assert(await action('Maximize panel group'));
   await wait('restore maximized group', () => action('Restore panel layout'));
 

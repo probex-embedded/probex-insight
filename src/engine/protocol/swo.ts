@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// The browser and Tauri frame transports share the same ARM 0x11 contract.
+export interface SwoRecording { baud: number; total: number; data: Uint8Array<ArrayBuffer> }
+enum Op { Caps, Start, Read, Status, Stop, Release }
+type Exchange = (request: Uint8Array) => Promise<Uint8Array>;
+
+async function command(exchange: Exchange, op: Op, arg = 0) {
+  const request = new Uint8Array(5);
+  request[0] = op;
+  new DataView(request.buffer).setUint32(1, arg, true);
+  const bytes = await exchange(request);
+  if (bytes.length < 24 || bytes[0] !== 1 || bytes[1] !== op) throw Error('Invalid SWO header');
+  const view = new DataView(bytes.buffer, bytes.byteOffset);
+  const word = (at: number) => view.getUint32(at, true);
+  const id = word(4), baud = word(8), offset = word(12), remaining = word(16), capacity = word(20);
+  const data = bytes.subarray(24), flags = bytes[2]!, state = bytes[3]!;
+  if (state > 2 || !capacity || remaining + data.length > capacity || data.length > 4096 ||
+      (op !== Op.Read && data.length) || (op === Op.Start && !id) ||
+      (op >= Op.Read && id !== arg) || (op === Op.Release && state !== 0))
+    throw Error('Invalid SWO response or capture ID');
+  return { id, baud, state, offset, remaining, capacity, flags, data };
+}
+
+// Stream every verified chunk. The in-memory download retains only the newest MiB.
+export type SwoSink = (data: Uint8Array, total: number) => void | Promise<void>;
+export async function captureSwo(exchange: Exchange, baud: number, ms: number, stop: () => boolean, receive?: SwoSink): Promise<SwoRecording> {
+  if (!Number.isInteger(baud) || baud < 10000 || baud > 8000000 || !Number.isSafeInteger(ms) || ms < 0)
+    throw Error('SWO: 10000–8000000 baud, duration >= 0 ms');
+  const caps = await command(exchange, Op.Caps);
+  if (caps.state || baud > caps.baud) throw Error('SWO busy or baud exceeds probe maximum ' + caps.baud);
+  if (stop()) throw Error('SWO cancelled');
+  const start = await command(exchange, Op.Start, baud);
+  const { id } = start;
+  const send = (op: Op) => command(exchange, op, id);
+  let offset = 0;
+  const check = (reply: typeof start, state: number) => {
+    if (reply.flags) throw Error('SWO gap, framing or DMA error (flags ' + reply.flags + ')');
+    if (reply.offset !== (offset >>> 0) || reply.state !== state || reply.baud !== start.baud || reply.capacity !== start.capacity)
+      throw Error('SWO capture discontinuity');
+  };
+  try {
+    check(start, 1);
+    if (Math.abs(start.baud - baud) > baud / 50) throw Error('SWO baud mismatch > 2%');
+    const deadline = ms ? performance.now() + ms : Infinity;
+    const buffer = new Uint8Array(1024 * 1024);
+    let tail: number | undefined;
+    while (tail !== 0) {
+      if (tail === undefined && (stop() || performance.now() >= deadline)) {
+        const frozen = await send(Op.Stop);
+        check(frozen, 2);
+        tail = frozen.remaining;
+        continue;
+      }
+      const reply = await send(Op.Read);
+      check(reply, tail === undefined ? 1 : 2);
+      const n = reply.data.length;
+      if ((!n && (reply.remaining || tail !== undefined)) || (tail !== undefined && tail !== n + reply.remaining))
+        throw Error('Invalid SWO drain count');
+      if (n) {
+        const pos = offset % buffer.length;
+        const first = Math.min(n, buffer.length - pos);
+        buffer.set(reply.data.subarray(0, first), pos);
+        buffer.set(reply.data.subarray(first), 0);
+        offset += n;
+      }
+      await receive?.(reply.data, offset);
+      if (tail !== undefined) tail = reply.remaining;
+      else if (!n) await new Promise(resolve => setTimeout(resolve, 1));
+    }
+    const data = new Uint8Array(Math.min(offset, buffer.length));
+    const pos = offset > buffer.length ? offset % buffer.length : 0;
+    data.set(buffer.subarray(pos, pos + data.length));
+    data.set(buffer.subarray(0, pos), data.length - pos);
+    return { baud: start.baud, total: offset, data };
+  } finally {
+    await send(Op.Release);
+  }
+}

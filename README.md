@@ -57,7 +57,7 @@ Desktop 和 WebUI 都能调试 HPMicro RV32、Arm Cortex-M 与实验性的 WCH R
 
 | 功能 | Desktop | WebUI |
 | --- | --- | --- |
-| 探针连接 | Windows、macOS、Linux 原生 USB，或通过 `PROBEX_TCP` 指定 ProbeX Ethernet 地址。参见[连接指南](docs/user-guide.md#2-选择目标芯片与连接调试器) | WebUSB + Rust/WASM。使用支持 WebUSB 的浏览器，在 HTTPS 或 localhost 下授权探针 |
+| 探针连接 | Windows、macOS、Linux 原生 USB。以太网探针可从顶栏扫描或手动添加，也可通过 `PROBEX_TCP` 指定地址。参见[连接指南](docs/user-guide.md#2-选择目标芯片与连接调试器) | WebUSB + Rust/WASM。使用支持 WebUSB 的浏览器，在 HTTPS 或 localhost 下授权探针 |
 | Cortex-M 烧录 | 内置算法，也可导入 CMSIS DFP / J-Link 包 | 内置算法，浏览器需支持 WebAssembly JSPI |
 | 源码 | 在已授权目录中按需查找 | 授权挂载本地源码目录一次即可按需加载，也可手动 `+ 源码` |
 | GDB / MCP | 本机实时服务 | [可选桥接](docs/web-parity.md)只提供已暂停的 RV32 快照，不能控制执行或写入目标 |

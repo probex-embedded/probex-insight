@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { DapFault, DapRestoreError, discoverAdiV6 } from './adiV6Discovery';
 import { supportsFrame } from '../platform';
 import { targetProfile } from '../targetProfile';
 import {
+  buildArmAttachJtagPayload,
+  buildArmDpTransfer,
+  buildArmMemReadPayload,
+  buildArmNativeDebugPayload,
+  buildArmProbeSwdPayload,
+  buildConfigurePayload,
+  ProbeXDebugTransportKind as Link,
   decodeProbeXFrame,
   describeProbeXFrame,
   encodeProbeXFrame,
   formatHexPreview,
   isSessionFaultFrame,
+  PROBEX_HEADER_BYTES,
   ProbeXArmOp,
   ProbeXControlOp,
   ProbeXFlags,
@@ -39,6 +48,15 @@ interface PendingReq {
   startedAt: number;
   timer: number;
 }
+
+export class ProbeDiscoveryError extends Error {}
+
+type IdentityCommand =
+  | ['swd' | 'jtagDpidr' | 'armSnapshot' | 'cpuid', number]
+  | ['armJtag', number, 0 | 5]
+  | ['dp', number, 0 | 4 | 8, number | undefined]
+  | ['configure', number, Link.RiscvJtag | Link.RiscvCjtag]
+  | ['interfaceInfo' | 'jtagWake'];
 
 export abstract class RequestQueue {
   protected abstract handleStreamFrame(frame: ProbeXFrame, raw: Uint8Array): void;
@@ -149,7 +167,61 @@ export abstract class RequestQueue {
     return this.sendRequest(tunnelId, opcode, payload, aux, timeoutMs);
   }
 
-  private async sendRequest(tunnelId: number, opcode: number, payload: Uint8Array, aux: number, timeoutMs: number) {
+  // Identification runs before a chip is selected. Only these fixed operations
+  // may use the unbound link. Public requests still use the target profile.
+  protected assertCanIdentify() {
+    this.assertScriptIdle();
+    if (!this.session || this.session.activeTransport || this.session.streaming ||
+        this.session.reconnectRequired || this.webProgramming || !this.transport.isOpen())
+      throw new ProbeDiscoveryError('当前连接状态不允许探测，请重新连接调试器');
+  }
+
+  // Only discovery can issue these unbound transfers. Never accept an AP
+  // address or target memory address from a caller.
+  protected async readAdiV6Cpuid(clockHz: number, jtag = false) {
+    try {
+      return await discoverAdiV6(async (flags, value) => {
+        this.assertCanIdentify();
+        const body = buildArmDpTransfer(clockHz, 0, value);
+        body[4] = flags;
+        const { payload } = await this.sendRequest(
+          ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, body, 0, 3500, true
+        ).catch(error => {
+          if (error instanceof ProbeXResponseError && error.frame.aux === ProbeXStatus.IO_FAULT)
+            throw new DapFault();
+          throw error;
+        });
+        const read = value === undefined;
+        if (payload[0] === 4) throw new DapFault();
+        if (payload[0] !== 1 || payload.length !== (read ? 8 : 4)) throw Error('Invalid DAP response');
+        return read ? new DataView(payload.buffer, payload.byteOffset).getUint32(4, true) : 0;
+      }, jtag);
+    } catch (error) {
+      if (error instanceof DapRestoreError)
+        throw new ProbeDiscoveryError('无法恢复调试端口状态，请重新连接调试器');
+      throw error;
+    }
+  }
+
+  protected async identityRequest(...cmd: IdentityCommand): Promise<ProbeXFrame> {
+    this.assertCanIdentify();
+    const send = (tunnel: number, op: number, payload: Uint8Array) =>
+      this.sendRequest(tunnel, op, payload, 0, 3500, true);
+    const arm = (op: ProbeXArmOp, payload: Uint8Array) => send(ProbeXTunnel.ArmCoreSight, op, payload);
+    switch (cmd[0]) {
+      case 'jtagDpidr': return arm(ProbeXArmOp.TRANSFER_SWD, buildArmDpTransfer(cmd[1], 0));
+      case 'swd': return arm(ProbeXArmOp.PROBE_SWD, buildArmProbeSwdPayload(cmd[1]));
+      case 'armJtag': return arm(ProbeXArmOp.ATTACH_JTAG, buildArmAttachJtagPayload(cmd[1], cmd[2]));
+      case 'dp': return arm(ProbeXArmOp.TRANSFER_SWD, buildArmDpTransfer(cmd[1], cmd[2], cmd[3]));
+      case 'armSnapshot': return arm(ProbeXArmOp.NATIVE_DEBUG, buildArmNativeDebugPayload({ action: 1, clockHz: cmd[1], ap: 0 }));
+      case 'cpuid': return arm(ProbeXArmOp.MEM_READ, buildArmMemReadPayload(cmd[1], 0xe000_ed00, 1, 0));
+      case 'configure': return send(ProbeXTunnel.Control, ProbeXControlOp.CONFIGURE, buildConfigurePayload(cmd[2], cmd[1]));
+      case 'interfaceInfo': return send(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.GET_INTERFACE_INFO, new Uint8Array());
+      case 'jtagWake': return send(ProbeXTunnel.RawJtag, 2, new Uint8Array([0, 24, 0, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0x2a]));
+    }
+  }
+
+  private async sendRequest(tunnelId: number, opcode: number, payload: Uint8Array, aux: number, timeoutMs: number, identifying = false) {
     if (!this.transport.isOpen()) {
       throw new Error('ProbeX V2.0 session is not connected');
     }
@@ -157,7 +229,7 @@ export abstract class RequestQueue {
         (opcode === ProbeXRiscvOp.HALT || opcode === ProbeXRiscvOp.GET_HART_STATUS))) {
       throw Error('Disconnect and reconnect before continuing');
     }
-    if (!this.allowsFrame(tunnelId, opcode, payload))
+    if (!identifying && !this.allowsFrame(tunnelId, opcode, payload))
       throw Error('当前版本不支持此调试接口');
     const tag = this.allocTag();
     const frame: ProbeXFrame = {
@@ -215,6 +287,31 @@ export abstract class RequestQueue {
   }
 
   protected handleIncomingBytes(raw: Uint8Array): void {
+    // A Pico worker may send up to five complete 0x10 data frames per USB IN.
+    // Validate the entire transfer before delivering any constituent block.
+    if (raw[0] === ProbeXTunnel.ArmCoreSight && raw[1] === ProbeXFlags.STREAM_MORE &&
+        raw[6] === ProbeXArmOp.SAMPLE_STREAM && raw.length >= PROBEX_HEADER_BYTES) {
+      const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      const tag = view.getUint16(2, true);
+      if (tag !== this.getActiveStreamTag()) return;
+      const frames: Uint8Array[] = [];
+      for (let off = 0; off < raw.length;) {
+        if (off + PROBEX_HEADER_BYTES > raw.length || raw[off] !== raw[0] || raw[off+1] !== raw[1] ||
+            view.getUint16(off+2, true) !== tag || raw[off+6] !== raw[6] || raw[off+7] !== 0) return;
+        const end = off + PROBEX_HEADER_BYTES + view.getUint16(off+4, true);
+        if (end > raw.length) return;
+        frames.push(raw.subarray(off, end));
+        off = end;
+      }
+      if (frames.length > 1) {
+        for (const bytes of frames) this.receiveFrame(bytes);
+        return;
+      }
+    }
+    this.receiveFrame(raw);
+  }
+
+  private receiveFrame(raw: Uint8Array): void {
     const frame = decodeProbeXFrame(raw);
     if (!frame) return;
 
@@ -239,7 +336,10 @@ export abstract class RequestQueue {
 
     const typeBits = frame.flags & ProbeXFlags.TYPE_MASK;
 
-    if (typeBits === ProbeXFlags.STREAM) {
+    if (typeBits === ProbeXFlags.STREAM ||
+        (typeBits === ProbeXFlags.RESP && frame.tag === this.getActiveStreamTag() &&
+         frame.tunnelId === ProbeXTunnel.ArmCoreSight &&
+         (frame.opcode === ProbeXArmOp.PERIODIC_DUMP || frame.opcode === ProbeXArmOp.SAMPLE_STREAM))) {
       this.handleStreamFrame(frame, raw);
       return;
     }

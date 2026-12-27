@@ -150,7 +150,7 @@ ProbeX Insight 支持原生 ProbeX USB V2.0 调试器（如 **ProbeX OB**、**Pr
 
 | 功能 | 浏览器 WebUSB | Desktop |
 | --- | --- | --- |
-| 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举与通过 `PROBEX_TCP` 指定的以太网连接，支持原生单步采集 |
+| 连接与调试 | 需要支持 WebUSB 的浏览器、安全上下文和设备授权。可执行目标支持的运行控制、寄存器与内存访问 | 原生 USB 枚举、局域网扫描与手动 TCP 地址（含 `PROBEX_TCP`），支持原生单步采集 |
 | Cortex-M 烧录 | 内置 7,193 条器件/处理器记录，使用 `probex-cortex.wasm`（WebAssembly JSPI）与 WebUSB | 同一套内置算法与多区域规划，另支持导入外部 CMSIS DFP / J-Link 包 |
 | ELF 与源码 | 授权挂载本地源码目录一次即可按需自动加载（也支持手动 `+ 源码`），`npm run build:web` 使用共享 `probex-debug.wasm`（Rust/WASM）索引，保留 TypeScript 回退 | 使用原生 `object` 与 `gimli`，支持授权目录内按需关联源码及优化变量求值 |
 | 调用栈 | 共享 Rust/WASM 回溯，回退模式使用基础 CFI | 原生回溯与任务上下文解析 |

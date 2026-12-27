@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useTargetEdit } from './useTargetEdit';
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import type { PeripheralRegister, PeripheralRegisterField } from '../types/debugger';
@@ -67,7 +68,7 @@ export const SvdRegisterDetail: React.FC<{
   const [hoveredField, setHoveredField] = useState<string | null>(null);
   const [expandedDescs, setExpandedDescs] = useState<Record<string, boolean>>({});
   const [regDescExpanded, setRegDescExpanded] = useState(false);
-  const [editingField, setEditingField] = useState<string | null>(null);
+  const [editingField, setEditingField] = useTargetEdit<string | null>(null);
   const [fieldDraft, setFieldDraft] = useState('');
 
   const regWritable = isHalted && canWriteSvdRegister(r);
@@ -187,7 +188,7 @@ export const SvdRegisterDetail: React.FC<{
                     }}
                     title={
                       owner
-                        ? `Bit ${bit} · ${owner.name} [${owner.bits}] = ${bitVal}${canToggleBit ? ' (点击翻转)' : ''}`
+                        ? `Bit ${bit} · ${owner.name} [${owner.bits}] = ${bitVal}${canToggleBit ? ` (${tr('点击翻转')})` : ''}`
                         : `Bit ${bit} · Reserved (${bitVal})`
                     }
                     className={`flex flex-col items-center justify-center rounded-[2px] py-[1px] border text-[9px] font-mono leading-tight transition-colors ${

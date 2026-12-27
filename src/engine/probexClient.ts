@@ -3,12 +3,14 @@ import { matchesWchId, wchLinks, type WchDebugProfile, type WchIsp } from './wch
 import { pickSupportedClockHz, supportsLink, transportFrequenciesHz } from './attachPreference';
 import { supportsTransport } from './platform';
 import { cortexTargetAp, supportsSwo, targetProfile } from './targetProfile';
+import { decodeTapOrDpIdentity, formatHardwareSummary, type DetectedHardwareIdentity } from './targetDetection';
 import {
   buildRiscvReadMemoryPayload,
   buildArmAttachJtagPayload,
   buildArmDpSelectPayload,
   buildArmDpTransfer,
   buildSwdTargetSelect,
+  parseArmNativeDebugResponse,
   parseSwdTargetSelect,
   buildArmProbeSwdPayload,
   buildConfigurePayload,
@@ -35,7 +37,8 @@ import { ParsedElfImage } from '../types/debugger';
 import type { ProbeXDiscoveredSession, StepResult } from './probeTypes';
 import { ProbeXTauriUsbTransport } from './transport/tauriUsb';
 import { RiscvDebug } from './session/riscvDebug';
-import { ProbeXResponseError } from './session/requestQueue';
+import { ProbeDiscoveryError, ProbeXResponseError } from './session/requestQueue';
+import { captureSwo, type SwoRecording, type SwoSink } from './protocol/swo';
 import { PeriodicCapture } from './session/capture';
 import { RttChannel } from './session/rtt';
 import { stepSourceOver, stepSourceOut } from './session/targetControl';
@@ -140,7 +143,10 @@ export class ProbeXSessionClient extends RiscvDebug {
     if (kind === ProbeXDebugTransportKind.RiscvJtag || kind === ProbeXDebugTransportKind.RiscvCjtag) {
       if (!info.idcode || info.idcode === 0xffffffff) throw new Error('Invalid RISC-V IDCODE');
       const expected = targetProfile(this.targetId).idcode;
-      if (expected !== undefined && info.idcode !== expected) throw Error('JTAG IDCODE 与目标配置不符');
+      if (expected !== undefined && info.idcode !== expected)
+        throw Error(
+          `JTAG IDCODE 与目标配置不符 · 0x${(info.idcode >>> 0).toString(16).toUpperCase().padStart(8, '0')}`
+        );
       const dm = await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.GET_DM_INFO);
       if (dm.payload.length !== 28 || !dm.payload[0]) throw new Error('Invalid RISC-V debug module');
       await this.selectHart(0);
@@ -209,10 +215,10 @@ export class ProbeXSessionClient extends RiscvDebug {
     }
   }
 
-  private async powerUpSwd(clockHz: number) {
-    const transfer = (offset: 0 | 4 | 8, value?: number) => this.request(
-      ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, buildArmDpTransfer(clockHz, offset, value),
-    );
+  private async powerUpSwd(clockHz: number, identifying = false) {
+    const transfer = (offset: 0 | 4 | 8, value?: number) => identifying
+      ? this.identityRequest('dp', clockHz, offset, value)
+      : this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, buildArmDpTransfer(clockHz, offset, value));
     // Clear sticky errors, select bank 0 and request both power domains.
     for (const [offset, value] of [[0, 0x1e], [8, 0], [4, 0x5000_0000]] as const) {
       const { payload } = await transfer(offset, value);
@@ -227,6 +233,181 @@ export class ProbeXSessionClient extends RiscvDebug {
       await new Promise(resolve => setTimeout(resolve, 2));
     } while (performance.now() < deadline);
     throw Error('SWD debug/system power-up timed out');
+  }
+
+  /**
+   * Non-intrusive hardware identity discovery across available probe interfaces.
+   * Reads SWD DPIDR (+ architectural SCB CPUID 0xE000ED00) or JTAG IDCODE without
+   * resetting, halting, or writing target RAM/Flash, and always releases the link.
+   */
+  public async probeTargetIdentity(): Promise<DetectedHardwareIdentity | null> {
+    this.assertScriptIdle();
+    const active = this.session?.activeTransport;
+    if (active) {
+      return decodeTapOrDpIdentity(active.arch, active.kind, active.idcodeOrDpidr);
+    }
+    this.assertCanIdentify();
+    const transports = this.session?.transports ?? [];
+    if (!transports.some(t => t.available && [
+      ProbeXDebugTransportKind.ArmSwd, ProbeXDebugTransportKind.ArmJtag,
+      ProbeXDebugTransportKind.RiscvJtag, ProbeXDebugTransportKind.RiscvCjtag,
+    ].includes(t.kind))) throw new ProbeDiscoveryError('当前调试器没有可用的目标探测接口');
+    const safeClock = (kind: ProbeXDebugTransportKind) => {
+      const rec = transports.find((t) => t.kind === kind && t.available);
+      if (!rec) return null;
+      const rates = transportFrequenciesHz(rec);
+      return rates.length ? (pickSupportedClockHz(rates, 1_000_000) ?? rates[0]!) : 1_000_000;
+    };
+    // Report an identity only after the probe confirms it has returned to idle.
+    // A failed release also forbids trying another link on this session.
+    const attempt = async (probe: () => Promise<DetectedHardwareIdentity | undefined>) => {
+      let found: DetectedHardwareIdentity | undefined;
+      let blocked: ProbeDiscoveryError | undefined;
+      try {
+        found = await probe();
+      } catch (error) {
+        // A non-responsive target can still answer on the next transport.
+        if (error instanceof ProbeDiscoveryError) blocked = error;
+      }
+      try {
+        this.assertCanIdentify();
+        await this.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
+      } catch (error) {
+        this.markReconnectRequired();
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new ProbeDiscoveryError([
+          '无法确认探测接口已释放，请断开并重新连接调试器',
+          found && formatHardwareSummary(found), reason,
+        ].filter(Boolean).join(' · '));
+      }
+      if (blocked) {
+        this.markReconnectRequired();
+        throw blocked;
+      }
+      return found;
+    };
+    const readArmCpuid = async (clockHz: number): Promise<number | undefined> => {
+      try {
+        const res = await this.identityRequest('armSnapshot', clockHz);
+        const cpuid = parseArmNativeDebugResponse(res.payload, 1).cpuid;
+        if (cpuid && cpuid !== 0xffff_ffff) return cpuid >>> 0;
+      } catch (error) {
+        if (error instanceof ProbeDiscoveryError) throw error;
+        // Fallback to direct 32-bit MEM_READ of architectural SCS CPUID (0xE000ED00).
+      }
+      try {
+        const res = await this.identityRequest('cpuid', clockHz);
+        if (res.payload.byteLength === 4) {
+          const cpuid = new DataView(
+            res.payload.buffer,
+            res.payload.byteOffset,
+            4
+          ).getUint32(0, true);
+          if (cpuid && cpuid !== 0xffff_ffff) return cpuid >>> 0;
+        }
+      } catch (error) {
+        if (error instanceof ProbeDiscoveryError) throw error;
+        // Target AP0 may be in deep sleep or protected; DPIDR alone is still valid.
+      }
+      return undefined;
+    };
+
+    const swdClock = safeClock(ProbeXDebugTransportKind.ArmSwd);
+    if (swdClock !== null) {
+      const found = await attempt(async () => {
+        const res = await this.identityRequest('swd', swdClock);
+        const parsed = parseArmProbeSwdResponse(res.payload);
+        if (parsed.ack === 1 && (parsed.dpidr & 1) && parsed.dpidr !== 0xffff_ffff) {
+          let cpuid: number | undefined;
+          try {
+            await this.powerUpSwd(swdClock, true);
+            cpuid = ((parsed.dpidr >>> 12) & 15) === 3
+              ? await this.readAdiV6Cpuid(swdClock)
+              : await readArmCpuid(swdClock);
+          } catch (error) {
+            if (error instanceof ProbeDiscoveryError) throw error;
+            // Keep DPIDR even if debug power-up is gated.
+          }
+          return decodeTapOrDpIdentity(
+            'ARM_CORTEX_M',
+            ProbeXDebugTransportKind.ArmSwd,
+            parsed.dpidr,
+            cpuid
+          );
+        }
+      });
+      if (found) return found;
+    }
+
+    for (const rvKind of [
+      ProbeXDebugTransportKind.RiscvJtag,
+      ProbeXDebugTransportKind.RiscvCjtag,
+    ] as const) {
+      const rvClock = safeClock(rvKind);
+      if (rvClock === null) continue;
+      const found = await attempt(async () => {
+        const cfgRes = await this.identityRequest('configure', rvClock, rvKind);
+        const cfg = parseConfigureResponse(cfgRes.payload);
+        if (cfg.activeKind !== rvKind) return;
+        let infoRes;
+        try {
+          infoRes = await this.identityRequest('interfaceInfo');
+        } catch (error) {
+          if (error instanceof ProbeDiscoveryError) throw error;
+          if (
+            rvKind === ProbeXDebugTransportKind.RiscvJtag &&
+            this.session?.tunnels.some((t) => t.tunnelId === ProbeXTunnel.RawJtag)
+          ) {
+            await this.identityRequest('jtagWake');
+            infoRes = await this.identityRequest('interfaceInfo');
+          }
+        }
+        if (infoRes) {
+          const info = parseRiscvInterfaceInfoResponse(infoRes.payload);
+          if (info.idcode && info.idcode !== 0xffff_ffff && (info.idcode & 1)) {
+            return decodeTapOrDpIdentity('RISCV_RV32', rvKind, info.idcode);
+          }
+        }
+      });
+      if (found) return found;
+    }
+
+    const armJtagClock = safeClock(ProbeXDebugTransportKind.ArmJtag);
+    if (armJtagClock !== null) {
+      for (const bypass of [0, 5] as const) {
+        const found = await attempt(async () => {
+          const res = await this.identityRequest('armJtag', armJtagClock, bypass);
+          const { idcode } = parseArmAttachJtagResponse(res.payload);
+          if (idcode !== 0x1000_563d) {
+            // The TAP IDCODE does not identify the DP version. Older probes
+            // may only support the legacy snapshot command on JTAG.
+            let dpv3 = false;
+            try {
+              const { payload } = await this.identityRequest('jtagDpidr', armJtagClock);
+              dpv3 = payload.length === 8 && payload[0] === 1 && (payload[4]! & 1) === 1 &&
+                (payload[5]! >>> 4) === 3;
+            } catch (error) {
+              if (error instanceof ProbeDiscoveryError) throw error;
+            }
+            let cpuid: number | undefined;
+            try {
+              cpuid = dpv3 ? await this.readAdiV6Cpuid(armJtagClock, true) : await readArmCpuid(armJtagClock);
+            } catch (error) {
+              if (error instanceof ProbeDiscoveryError) throw error;
+            }
+            return decodeTapOrDpIdentity(
+              'ARM_CORTEX_M',
+              ProbeXDebugTransportKind.ArmJtag,
+              idcode,
+              cpuid
+            );
+          }
+        });
+        if (found) return found;
+      }
+    }
+
+    return null;
   }
 
   public async attachTransport(
@@ -470,6 +651,39 @@ export class ProbeXSessionClient extends RiscvDebug {
     }
   }
 
+  private swoRun?: { stop: boolean; done: Promise<SwoRecording> };
+
+  public async recordSwo(baud: number, ms: number, signal: AbortSignal, receive?: SwoSink) {
+    const active = this.session?.activeTransport;
+    if (!this.session || active?.kind !== ProbeXDebugTransportKind.ArmSwd ||
+        active.arch !== 'ARM_CORTEX_M' || this.session.streaming || this.swoRun)
+      throw Error('SWO requires an idle SWD link on a supported target');
+    this.cancelMonitor();
+    const run = {
+      stop: false,
+      done: captureSwo(async payload => {
+        try {
+          return (await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.SWO, payload)).payload;
+        } catch (e) {
+          if (payload[0] === 0 && e instanceof ProbeXResponseError &&
+              [ProbeXStatus.UNSUPPORTED_OPCODE, ProbeXStatus.UNAVAILABLE].includes(e.frame.aux))
+            throw Error('当前探针或固件不支持 SWO', { cause: e });
+          throw e;
+        }
+      }, baud, ms, (): boolean => signal.aborted || run.stop || this.session?.activeTransport !== active, receive),
+    };
+    this.swoRun = run;
+    this.session = { ...this.session, streaming: true };
+    this.callbacks.onSessionUpdate(this.session);
+    try {
+      return await run.done;
+    } finally {
+      this.swoRun = undefined;
+      if (this.session) this.session = { ...this.session, streaming: false };
+      this.callbacks.onSessionUpdate(this.session);
+    }
+  }
+
   private systemView?: { stop: boolean; done: Promise<void> };
 
   public startSystemView(ctrl: number, receive: (data: Uint8Array, channel:number)=>void) {
@@ -508,6 +722,11 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   public async stopPeriodicSampling(): Promise<void> {
+    if (this.swoRun) {
+      this.swoRun.stop = true;
+      await this.swoRun.done;
+      return;
+    }
     if (this.systemView) {
       this.systemView.stop = true;
       return this.systemView.done;

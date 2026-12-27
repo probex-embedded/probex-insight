@@ -5,7 +5,8 @@ import { newWindowToken, openPopoutPanelWindow, type PopoutPanelState } from '..
 import { useUiStore } from '../stores';
 import { getPanelDefinition, PanelId } from './panelRegistry';
 import {
-  buildDefaultPerspectiveLayout,
+  arrangeDefaultPerspective,
+  defaultGroups,
   PerspectiveId,
   storageKeyForPerspective,
 } from './perspectives';
@@ -24,9 +25,43 @@ type ParkedTab = {
 };
 type DetachedPanel = { scope: string; panelId: string; tab?: ParkedTab };
 type Layout = SerializedDockview & {
+  // Older snapshots cannot tell us if the user moved a splitter. Keep them intact.
+  responsive?: boolean;
   parkedTabs?: ParkedTab[];
   inspectorTab?: ReturnType<typeof useUiStore.getState>['inspectorTab'];
 };
+
+// Dockview serializes maximizedNode in the grid but omits it from SerializedDockview.
+const maximized = (grid: Layout['grid']) => 'maximizedNode' in grid && !!grid.maximizedNode;
+
+function sameArrangement(a: Layout['grid'], b: Layout['grid']) {
+  // Dockview resizes its splits proportionally with the host. A change in
+  // split sizes at a fixed host size, however, is a user edit.
+  const resized = a.width !== b.width || a.height !== b.height || maximized(a) || maximized(b);
+  const shape = (grid: Layout['grid']) => JSON.stringify(grid.root, (key, value) =>
+    key === 'activeView' || (resized && key === 'size') ? undefined : value);
+  return a.orientation === b.orientation && shape(a) === shape(b);
+}
+
+// Opening an extra panel can split a group and redistribute every splitter.
+// Only ignore that redistribution when the surviving tabs kept their slots.
+function tabGroups(node: Layout['grid']['root']): { id: string; views: string[] }[] {
+  return Array.isArray(node.data) ? node.data.flatMap(tabGroups) : [node.data];
+}
+
+function onlyExtraTabsChanged(before: Layout['grid'], after: Layout['grid'], required: Set<string>) {
+  const a = tabGroups(before.root);
+  const b = tabGroups(after.root);
+  const ids = new Set(b.flatMap(g => g.views));
+  if ([...required].some(id => !ids.has(id))) return false;
+  const old = new Set(a.flatMap(g => g.views));
+  if (old.size === ids.size && [...old].every(id => ids.has(id))) return false;
+  const retained = (groups: typeof a) => groups.flatMap(g => {
+    const views = g.views.filter(id => old.has(id) && ids.has(id));
+    return views.length ? [[g.id, ...views]] : [];
+  });
+  return JSON.stringify(retained(a)) === JSON.stringify(retained(b));
+}
 
 // Locate a logical tab slot by surviving siblings, without reordering any
 // tabs the user moved while this one was out of the dock.
@@ -83,6 +118,7 @@ function closestGroup(api: DockviewApi, panel: IDockviewPanel) {
 
 class WorkbenchDockController {
   private api: DockviewApi | null = null;
+  private defaultGrid?: Layout['grid'];
   private suffix = '';
   private activePerspective: PerspectiveId = this.readStoredPerspective();
   private memoryInstanceCounter = 1;
@@ -107,6 +143,43 @@ class WorkbenchDockController {
     ];
   }
 
+  private defaultTabs(grid: Layout['grid']) {
+    return new Set<string>(defaultGroups(this.activePerspective, grid.width, grid.height).flatMap(g => g.tabs));
+  }
+
+  private keepDefaults(layout: SerializedDockview) {
+    if (!this.defaultGrid) return false;
+    if (this.journal().length || (!sameArrangement(this.defaultGrid, layout.grid) &&
+        !onlyExtraTabsChanged(this.defaultGrid, layout.grid, this.defaultTabs(layout.grid)))) {
+      this.defaultGrid = undefined;
+      return false;
+    }
+    return true;
+  }
+
+  private arrangeDefaults() {
+    const api = this.api!;
+    arrangeDefaultPerspective(api, this.activePerspective);
+    this.defaultGrid = api.toJSON().grid;
+  }
+
+  // Called after Dockview has measured the host, and on divider/tab edits.
+  updateDefaultLayout() {
+    const api = this.api;
+    const baseline = this.defaultGrid;
+    if (!api || !baseline || !api.width || !api.height || api.hasMaximizedGroup()) return;
+    const layout = api.toJSON();
+    if (!this.keepDefaults(layout)) return;
+    // Pause reflow while extra panels are open. Record their geometry too,
+    // so a subsequent divider drag is still recognized as a custom layout.
+    if (api.panels.length > this.defaultTabs(layout.grid).size) {
+      this.defaultGrid = layout.grid;
+    } else if (maximized(baseline) || api.width !== baseline.width || api.height !== baseline.height ||
+        !sameArrangement(baseline, layout.grid)) {
+      this.arrangeDefaults();
+    }
+  }
+
   private snapshot(): Layout | undefined {
     const api = this.api;
     if (!api) return;
@@ -114,6 +187,7 @@ class WorkbenchDockController {
     const tabs = this.journal().filter(tab => !Object.hasOwn(layout.panels, tab.panel.id));
     return {
       ...layout,
+      responsive: this.keepDefaults(layout) || undefined,
       parkedTabs: tabs.length ? tabs : undefined,
       inspectorTab: useUiStore.getState().inspectorTab,
     };
@@ -193,6 +267,7 @@ class WorkbenchDockController {
   private restoreLayout(layout: Layout) {
     const api = this.api;
     if (!api) return;
+    this.defaultGrid = undefined;
     api.fromJSON(layout);
     if (layout.inspectorTab === 'registers' || layout.inspectorTab === 'peripherals')
       useUiStore.setState({ inspectorTab: layout.inspectorTab });
@@ -209,6 +284,12 @@ class WorkbenchDockController {
     }
     if (unresolved.length) this.unrestored.set(this.scope, unresolved);
     else this.unrestored.delete(this.scope);
+    if (layout.responsive && !layout.parkedTabs?.length && !this.isDetached()) {
+      // Moving groups while maximized would invalidate Dockview's restore path.
+      if (maximized(layout.grid)) this.defaultGrid = layout.grid;
+      else if (api.panels.length > this.defaultTabs(layout.grid).size) this.defaultGrid = api.toJSON().grid;
+      else this.arrangeDefaults();
+    }
     for (const panel of api.panels) {
       const match = /^memory-hex-(\d+)$/.exec(panel.id);
       if (match) this.memoryInstanceCounter = Math.max(this.memoryInstanceCounter, Number(match[1]));
@@ -348,6 +429,7 @@ class WorkbenchDockController {
 
   detachApi(): void {
     this.api = null;
+    this.defaultGrid = undefined;
   }
 
   saveActiveLayout(): boolean {
@@ -413,7 +495,8 @@ class WorkbenchDockController {
         // fall back to default layout
       }
     }
-    buildDefaultPerspectiveLayout(this.api, id);
+    this.api.clear();
+    this.arrangeDefaults();
     this.unrestored.delete(this.scope);
     this.saveActiveLayout();
   }
@@ -428,19 +511,10 @@ class WorkbenchDockController {
     if (!this.api || this.isDetached(panelId)) return;
     const def = getPanelDefinition(panelId);
 
-    // If singleton or default focus requested, activate existing panel first
-    if (!def.allowMultiple) {
+    // A pinned memory view and a single-channel scope cannot follow global
+    // navigation. Reopen the main instance if only dedicated views remain.
+    if (!def.allowMultiple || !opts?.params) {
       const existing = this.api.getPanel(panelId);
-      if (existing) {
-        existing.api.setActive();
-        return;
-      }
-    } else if (!opts?.params) {
-      const existing =
-        this.api.getPanel(panelId) ??
-        (panelId === 'live-scope'
-          ? undefined
-          : this.api.panels.find((p) => p.id === panelId || p.id.startsWith(`${panelId}-`)));
       if (existing) {
         existing.api.setActive();
         return;

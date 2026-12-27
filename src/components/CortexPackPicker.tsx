@@ -226,20 +226,6 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
           <option value="secure">{en ? 'Secure state' : '安全态'}</option>
           <option value="non-secure">{en ? 'Non-secure state' : '非安全态'}</option>
         </select>
-        {!builtin && <>
-        <Button variant="ghost" disabled={busy} onClick={() => void (async () => {
-          const value = await pickCortexSupportDirectory().catch(() => null);
-          if (value) setSupportPath(value);
-        })()}>
-          {en ? 'Support files…' : '支持文件目录…'}
-        </Button>
-        <Button variant="ghost" disabled={busy} onClick={() => void (async () => {
-          const value = await pickCortexImageFile().catch(() => null);
-          if (value) setImagePath(value);
-        })()}>
-          {en ? 'Image file…' : '脚本镜像文件…'}
-        </Button>
-        </>}
         <Input
           className="h-8 w-32 font-mono"
           placeholder="TARGETSEL"
@@ -263,6 +249,20 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
             disabled={!packId}
           />
         </div>
+        {!builtin && <>
+        <Button variant="ghost" disabled={busy} onClick={() => void (async () => {
+          const value = await pickCortexSupportDirectory().catch(() => null);
+          if (value) setSupportPath(value);
+        })()}>
+          {en ? 'Support files…' : '支持文件目录…'}
+        </Button>
+        <Button variant="ghost" disabled={busy} onClick={() => void (async () => {
+          const value = await pickCortexImageFile().catch(() => null);
+          if (value) setImagePath(value);
+        })()}>
+          {en ? 'Image file…' : '脚本镜像文件…'}
+        </Button>
+        </>}
       </div>
 
       {!builtin && (supportPath || imagePath) && (
@@ -424,7 +424,7 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
           </div>
         </div>
       </div>
-      {error && <div className="text-xs text-oz-danger break-words">{error}</div>}
+      <div className="min-h-4 text-xs text-oz-danger break-words">{error}</div>
     </div>
   );
 }

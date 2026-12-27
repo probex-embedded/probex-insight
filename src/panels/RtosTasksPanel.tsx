@@ -85,7 +85,7 @@ export const RtosTasksPanel: React.FC<IDockviewPanelProps> = () => {
     <Suspense fallback={<PanelLoadingFallback />}>
       <LazyRtosSystemView
         awareness
-        halted={status === 'halted' || status === 'fault'}
+        halted={!!offlineCrashDump || status === 'halted' || status === 'fault'}
         rtos={activeRtos}
         archive={telemetryBus.traceArchive}
         revision={traceVersion}

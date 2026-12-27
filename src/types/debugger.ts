@@ -330,6 +330,7 @@ export interface SourceAnchor {
 }
 
 export interface Breakpoint {
+  sync?: 'pending' | 'unknown';
   sourceAnchor?: SourceAnchor;
   extraAddresses?: number[];
   unresolved?: boolean;
@@ -348,6 +349,7 @@ export interface Breakpoint {
 }
 
 export interface Watchpoint {
+  sync?: 'pending' | 'unknown';
   id: string;
   address: number;
   size: number;
@@ -372,7 +374,15 @@ export interface WatchChildField {
   rawValue: number;
 }
 
-export interface WatchVariable {
+/** Presentation only. Samples and symbol relocation always use the original watch. */
+export interface ScopeChannelDisplay {
+  alias?: string;
+  unit?: string;
+  yMin?: number;
+  yMax?: number;
+}
+
+export interface WatchVariable extends ScopeChannelDisplay {
   haltOnly?: boolean;
   history?: { value: number; bits?: number; bitsHigh?: number }[];
   bitsHigh?: number;
@@ -383,7 +393,6 @@ export interface WatchVariable {
   name: string;
   address: number;
   type: WatchValueType;
-  unit?: string;
   value: number;
   prevValue: number;
   plotEnabled: boolean;
@@ -427,6 +436,7 @@ export interface ProbeXUsbDeviceInfo {
   pid: number;
   serialNumber: string;
   productName: string;
+  networkAddress?: string;
   manufacturerName?: string;
 }
 
@@ -468,7 +478,7 @@ export interface WorkspaceProfile {
     enabled: boolean;
     label?: string;
   }>;
-  watchVariables: Array<{ name: string; address: number; type: WatchValueType; plotEnabled: boolean; haltOnly?: boolean; typeName?: string }>;
+  watchVariables: Array<Pick<WatchVariable, 'name' | 'address' | 'type' | 'plotEnabled' | 'haltOnly' | 'typeName' | keyof ScopeChannelDisplay>>;
   pathRules?: SourcePathRule[];
   probexWsUrl: string;
   layout?: { leftWidth: number; rightWidth: number; bottomHeight: number };
@@ -501,6 +511,7 @@ export interface CrashDumpBundle {
 export interface WaveformSample {
   timestampMs: number;
   cycle: number;
+  gapBefore?: boolean;
   values: Record<string, number>;
   irqEvent?: string;
 }

@@ -4,11 +4,12 @@ import type { IDockviewPanelProps } from 'dockview-react';
 import { Play, Square } from 'lucide-react';
 import React, { Suspense, useMemo } from 'react';
 import { inspectTask, jumpToTaskCode, togglePeriodicStream } from '../controllers';
+import { useWorkspaceText } from '../i18n';
 import { telemetryBus } from '../services/telemetryBus';
 import { dispatchPopoutRpc, getPopoutTraceArchive, isPopoutTraceRunning, isPopoutWindow } from '../services/windowSync';
 import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
 import { getThemeById } from '../theme/themes';
-import { Badge, Button } from '../ui';
+import { Badge, Button, StableLabel } from '../ui';
 
 import { dockController } from '../workbench/dockController';
 
@@ -41,14 +42,23 @@ export const TraceTimelinePanel: React.FC<IDockviewPanelProps> = () => {
   );
   const activeRtos = offlineCrashDump ? offlineCrashDump.bundle.rtos : (hardwareRtosSnapshot ?? rtos);
 
+  const tr = useWorkspaceText();
+  const title = 'Trace Timeline · ' + tr('实时任务与中断追踪（兼容 RTT / SystemView）');
+  const progress = tracing && archive ? `${tr('RTT 轮询暂停')} · ${archive.total} ${tr('条记录')}` : '';
   return (
     <div className="h-full w-full flex flex-col min-h-0">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-oz-panel border-b border-oz-border text-xs text-oz-secondary shrink-0">
-        <span className="font-medium text-oz-text">
-          Trace Timeline · 实时任务与中断追踪（兼容 RTT / SystemView）
-        </span>
+      <div className="flex items-center gap-2 px-3 py-1.5 bg-oz-panel border-b border-oz-border text-xs text-oz-secondary shrink-0">
+        <div className="flex flex-1 min-w-0 items-center justify-between gap-2">
+          <span className="font-medium text-oz-text truncate" title={title}>{title}</span>
+          {progress && (
+            <Badge tone="accent" className="max-w-full" title={progress} data-trace-count={archive?.total}>
+              <span className="truncate">{progress}</span>
+            </Badge>
+          )}
+        </div>
         <div className="flex items-center gap-2">
           <Button
+            data-testid={tracing ? 'stop-trace' : 'start-trace'}
             size="xs"
             variant={tracing ? 'warning' : 'accent'}
             disabled={!hardwareAttachedNow || (!tracing && (!canStart || status !== 'running' || probexSession?.streaming))}
@@ -57,21 +67,9 @@ export const TraceTimelinePanel: React.FC<IDockviewPanelProps> = () => {
               togglePeriodicStream(!tracing, samplePeriod, true);
             }}
           >
-            {tracing ? (
-              <>
-                <Square className="w-3 h-3 fill-current" />
-                停止采集
-              </>
-            ) : (
-              <>
-                <Play className="w-3 h-3 fill-current" />
-                开始采集
-              </>
-            )}
+            {tracing ? <Square className="w-3 h-3 fill-current" /> : <Play className="w-3 h-3 fill-current" />}
+            <StableLabel labels={[tr('开始采集'), tr('停止采集')]} index={tracing ? 1 : 0} />
           </Button>
-          {tracing && archive && (
-            <Badge tone="accent">RTT 轮询暂停 · {archive.total} 条记录</Badge>
-          )}
         </div>
       </div>
       <Suspense fallback={<PanelLoadingFallback />}>

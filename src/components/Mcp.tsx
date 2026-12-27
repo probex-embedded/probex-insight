@@ -37,6 +37,7 @@ import {
   IconButton,
   Input,
   SegmentedControl,
+  StableLabel,
   TextButton,
 } from '../ui';
 
@@ -163,15 +164,20 @@ export function McpSettings() {
     <>
       <Button
         variant={endpoint ? 'accent' : 'secondary'}
+        className="relative"
         onClick={() => setOpen(true)}
         title={zh ? 'AI 调试设置' : 'AI debugging settings'}
       >
         <PlugZap className="size-3.5" /> MCP
-        {endpoint && <span className="size-1.5 rounded-full bg-oz-success-text" />}
+        {endpoint && <span className="absolute top-1 right-1 size-1.5 rounded-full bg-oz-success-text" />}
       </Button>
       {investigate && <Investigation zh={zh} close={() => setInvestigate(false)} />}
       {open && (
-        <Dialog title={zh ? 'AI 调试 · MCP' : 'AI debugging · MCP'} onDismiss={dismiss}>
+        <Dialog
+          title={zh ? 'AI 调试 · MCP' : 'AI debugging · MCP'}
+          onDismiss={dismiss}
+          className="w-[430px] mt-[max(6vh,50vh-16rem)] max-h-[min(88vh,44vh+16rem)]!"
+        >
           <div className="space-y-3 leading-relaxed text-xs">
             <div className="flex items-center justify-between">
               <span className="font-mono text-oz-secondary">Streamable HTTP · 127.0.0.1</span>
@@ -185,7 +191,7 @@ export function McpSettings() {
                   {zh ? 'AI 调试调查' : 'AI Investigation'}
                 </TextButton>
                 <Badge tone={endpoint ? 'success' : 'neutral'}>
-                  {endpoint ? (zh ? '运行中' : 'Running') : zh ? '已关闭' : 'Off'}
+                  <StableLabel labels={zh ? ['已关闭', '运行中'] : ['Off', 'Running']} index={endpoint ? 1 : 0} />
                 </Badge>
               </div>
             </div>
@@ -378,7 +384,7 @@ export function McpSettings() {
                 disabled={configuring}
                 onClick={() => void toggle()}
               >
-                {endpoint ? (zh ? '关闭服务' : 'Stop service') : zh ? '开启本机服务' : 'Start local service'}
+                <StableLabel labels={zh ? ['开启本机服务', '关闭服务'] : ['Start local service', 'Stop service']} index={endpoint ? 1 : 0} />
               </Button>
             </div>
           </div>
@@ -410,7 +416,7 @@ export function McpActivity() {
           title={zh ? '点击即时切换「完整调试 / 只读」' : 'Click to toggle Full debug / Read only live'}
         >
           <Badge tone={control ? 'warning' : 'accent'}>
-            {control ? (zh ? 'AI · 完整调试' : 'AI · Full') : zh ? 'AI · 只读' : 'AI · Read only'}
+            <StableLabel labels={zh ? ['AI · 只读', 'AI · 完整调试'] : ['AI · Read only', 'AI · Full']} index={control ? 1 : 0} />
           </Badge>
         </button>
         {cancelRun && <TextButton onClick={cancelRun}>{zh ? '取消运行' : 'Cancel run'}</TextButton>}

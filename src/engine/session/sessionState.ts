@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { pollCortexQueries } from '../cortexEngine';
 import { WebScript, type ScriptRequest } from '../webCortex';
-import { BUILTIN_CORTEX, importedCortexTarget } from '../cortexPackRegistry';
+import { BUILTIN_CORTEX, importedCortexTarget, requiresCortexHalt } from '../cortexPackRegistry';
 import { memoryProfile } from '../targetRegions';
 import { targetProfile } from '../targetProfile';
 import { rvCapabilities } from '../rvCapabilities';
@@ -83,9 +83,7 @@ export abstract class SessionState extends RequestQueue {
     const defaultView = selected.securityState === 'disabled' && ['optional', 'yes'].includes(device.coreProfile.trustZone);
     if (!explicitView && !scripted && !defaultView) return;
     if (mode === 'passive' && (explicitView || scripted)) {
-      if (!explicitView && packId === BUILTIN_CORTEX && !supportPath && !imagePath &&
-          (!device.hasScript || device.canSkipScriptOnPassiveAttach) &&
-          !device.debugCores?.some(d => d.hasScript && !d.canSkipScriptOnPassiveAttach)) return;
+      if (!requiresCortexHalt(selected)) return;
       throw Error('Passive attach cannot guarantee the target will keep running. Use Connect and Halt for scripted setup.');
     }
     const core = ap === device.ap ? device : device.debugCores?.find(d => d.ap === ap);
@@ -137,11 +135,15 @@ export abstract class SessionState extends RequestQueue {
   protected operationId = 0;
   protected haltGeneration = 0;
 
-  protected requireReconnect(error: unknown): Error {
+  protected markReconnectRequired() {
     if (this.session && !this.session.reconnectRequired) {
       this.session = { ...this.session, reconnectRequired: true };
       this.callbacks.onSessionUpdate(this.session);
     }
+  }
+
+  protected requireReconnect(error: unknown): Error {
+    this.markReconnectRequired();
     return Error((error instanceof AggregateError ? error.message : 'Temporary breakpoint cleanup unconfirmed') + '. Disconnect and reconnect. ' + String(error));
   }
 
@@ -312,13 +314,13 @@ export abstract class SessionState extends RequestQueue {
     const limits = parseLimitsResponse(limitsFrame.payload);
 
     const fwFrame = await this.request(ProbeXTunnel.Control, ProbeXControlOp.GET_FIRMWARE_INFO);
-    const firmware = parseFirmwareInfoResponse(fwFrame.payload);
 
     const transportsFrame = await this.request(
       ProbeXTunnel.Control,
       ProbeXControlOp.ENUM_DEBUG_TRANSPORTS
     );
     const transports = parseDebugTransportsResponse(transportsFrame.payload);
+    const firmware = parseFirmwareInfoResponse(fwFrame.payload, this.transport.label, transports);
 
     let electricalCaps: ProbeXElectricalCaps | null = null;
     let electricalStatus: ProbeXElectricalStatus | null = null;

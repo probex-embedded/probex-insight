@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { doubleValue, readScalar, widthOf } from './watchTypes';
+import { channelDisplay } from './scopeDisplay';
 import type {
   ParsedElfImage,
   RegisterInfo,
   WatchValueType,
   WatchVariable,
+  WorkspaceProfile,
+  ScopeChannelDisplay,
   RtosSnapshot,
   MemoryRegionSlice,
   PeripheralDef,
@@ -112,16 +115,38 @@ export class WorkbenchSnapshot {
   getSnapshot() {
     return this.snapshot;
   }
+  // An ELF change replaces symbols, not the hardware stop or its sample counter.
+  adoptStop(previous: ReturnType<typeof blankSnapshot>) {
+    const { pc, registers, cycle, elapsedMs } = previous;
+    this.start = performance.now() - elapsedMs;
+    this.snapshot = { ...this.snapshot, pc, registers, cycle, elapsedMs };
+  }
+  invalidateStop(pc?: number) {
+    this.bytes.clear();
+    this.snapshot = {
+      ...this.snapshot, pc: pc ?? 0, registers: [], stackFrames: [], memoryRegions: [],
+      watchVariables: this.snapshot.watchVariables.map(w => ({ ...w, value: NaN, bits: undefined, bitsHigh: undefined, children: undefined })),
+    };
+    return this.snapshot;
+  }
   capture(pc: number, registers: RegisterInfo[], steps = 1) {
     this.bytes.clear();
     this.snapshot = {
       ...this.snapshot,
       pc,
       registers,
+      memoryRegions: [],
       cycle: this.snapshot.cycle + steps,
       elapsedMs: performance.now() - this.start,
     };
     return this.snapshot;
+  }
+  // Web DWARF locals use the same captured bytes as the unwinder, including
+  // in popouts that do not have a live memory cache of their own.
+  setStackRegion(baseAddr: number, data: Uint8Array) {
+    this.snapshot = { ...this.snapshot, memoryRegions: [
+      { name: 'Stack', baseAddr, data: data.slice(), writable: false },
+    ] };
   }
   readByte(a: number) {
     return this.bytes.get(a) ?? 0;
@@ -211,12 +236,15 @@ export class WorkbenchSnapshot {
     }
     return this.snapshot;
   }
-  restoreWatch(w: Pick<WatchVariable, 'name' | 'address' | 'type' | 'plotEnabled' | 'typeName' | 'haltOnly'>) {
+  restoreWatch(w: WorkspaceProfile['watchVariables'][number]) {
     const id = 'watch-' + w.address + ':' + w.name;
     this.addWatchVariable(w.name, w.address, w.type);
     if (w.typeName && this.elf.dwarfTypes?.[w.typeName]?.fields?.length)
       this.changeWatchType(id, w.type, w.typeName);
-    return this.map(item => item.id === id ? { ...item, haltOnly: w.haltOnly === true, plotEnabled: w.plotEnabled !== false } : item);
+    return this.map(item => item.id === id ? { ...item, ...channelDisplay(w), haltOnly: w.haltOnly === true, plotEnabled: w.plotEnabled !== false } : item);
+  }
+  setChannelDisplay(id: string, display: ScopeChannelDisplay) {
+    return this.map(w => w.id === id ? { ...w, ...channelDisplay(display) } : w);
   }
   toggleHaltOnly(id: string, running: boolean) {
     return this.map(w => {

@@ -3,6 +3,12 @@ export interface DiskFile { id: number; path: string; stamp: string; resolvedPat
 export type PickKind = 'elf' | 'sources' | 'folder';
 interface Host { invoke<T>(cmd: string, args: unknown): Promise<T> }
 const host = () => (globalThis as { __TAURI_INTERNALS__?: Host }).__TAURI_INTERNALS__;
+// An ELF parsed without a native index cannot authorize a desktop source
+// read. Browser directory grants are only meaningful in the web app.
+export function dwarfSourceAccess(id?: number) {
+  if (!host()) return 'browser';
+  return id && id > 0 ? 'native' : 'missing-index';
+}
 export const pickFiles = (kind: PickKind, preferred: string[]) =>
   host()?.invoke<DiskFile[]>('workspace_pick', { kind, preferred });
 export async function readDwarfSource(id: number, pc: number, paths: string[], elfFile?: number, relocate = false) {

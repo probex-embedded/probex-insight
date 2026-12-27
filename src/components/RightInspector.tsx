@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useTargetEdit } from './useTargetEdit';
+import { contextMenuPosition } from '../ui/contextMenuPosition';
 import { useWorkspaceText } from '../i18n';
 import { parseRegisterValue } from '../engine/registers';
 import React, { useMemo, useRef, useState } from 'react';
@@ -25,6 +27,7 @@ import {
 import { PeripheralDef, RadixFormat, RegisterInfo, UiDensity } from '../types/debugger';
 import { canReadSvdRegister, canWriteSvdRegister, formatFieldAccessBadge } from '../engine/svdParser';
 import { SvdRegisterDetail } from './SvdRegisterDetail';
+import { StableLabel } from '../ui';
 
 interface RightInspectorProps {
   tab: InspectorTab;
@@ -142,7 +145,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   });
   const [expandedPeriphRegs, setExpandedPeriphRegs] = useState<Record<string, boolean>>({});
   const [periphQuery, setPeriphQuery] = useState('');
-  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editingKey, setEditingKey] = useTargetEdit<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
   const [baselineSnapshot, setBaselineSnapshot] = useState<Record<string, number> | null>(null);
   const [baselineLabel, setBaselineLabel] = useState<string>('');
@@ -191,7 +194,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     const now = new Date();
     const ts = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
     setBaselineSnapshot(snap);
-    setBaselineLabel(`快照 ${ts}`);
+    setBaselineLabel(`${tr('快照')} ${ts}`);
   };
 
   const exportPeripheralSnapshot = () => {
@@ -366,6 +369,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     setEditingKey(null);
   };
 
+  const editHint = isHardwareAttached && editingKey?.startsWith('reg:')
+    ? parseRegisterValue(editDraft, radix) === undefined
+      ? tr("请输入有效的 32 位无符号值")
+      : tr("Enter 写入并回读 · Esc 或移开焦点取消")
+    : undefined;
+  const registerStatus = contextLabel ?? editHint ??
+    (!isHardwareAttached ? tr('尚未连接目标') : isHalted ? tr('目标已暂停') : tr('只读'));
+
   return (
     <aside
       style={!fillContainer && widthPx ? { width: `${widthPx}px` } : undefined}
@@ -375,7 +386,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           : `${
               widthPx ? '' : useTwoCol ? 'w-[344px]' : isCompact ? 'w-[292px]' : 'w-[310px]'
             } border-l border-oz-border shrink-0`
-      } bg-oz-panel flex flex-col min-h-0`}
+      } @container/inspector bg-oz-panel flex flex-col min-h-0 overflow-y-auto`}
     >
       {/* Hidden CMSIS-SVD & Peripheral Snapshot file pickers */}
       <input
@@ -404,9 +415,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       <div
         className={`${
           isCompact ? 'min-h-8 px-1.5 py-1' : 'min-h-9 px-2 py-1.5'
-        } border-b border-oz-border flex flex-wrap items-center justify-between gap-1.5 shrink-0`}
+        } border-b border-oz-border flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 shrink-0`}
       >
-        <div className="flex items-center gap-0.5">
+        <div className="flex h-[25px] items-center gap-0.5">
           <button
             type="button"
             onClick={() => setTab('registers')}
@@ -418,7 +429,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 : 'text-oz-muted hover:text-oz-text'
             }`}
           >
-            Registers ({registers.length})
+            Registers <span className="inline-block min-w-[4ch] tabular-nums">({registers.length})</span>
           </button>
           <button
             type="button"
@@ -431,138 +442,131 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 : 'text-oz-muted hover:text-oz-text'
             }`}
           >
-            Peripherals ({peripherals.length})
+            Peripherals <span className="inline-block min-w-[5ch] tabular-nums">({peripherals.length})</span>
           </button>
         </div>
 
         {tab === 'registers' && (
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              disabled={radix === 'bin'}
-              onClick={() => setTwoColOverride((prev) => !(prev ?? isCompact))}
-              title={useTwoCol ? tr("切换为单列寄存器视图") : tr("切换为双列高密度一屏寄存器网格")}
-              className={`p-1 rounded border border-oz-border transition-colors cursor-pointer disabled:opacity-40 ${
-                useTwoCol
-                  ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border'
-                  : 'bg-oz-canvas text-oz-muted hover:text-oz-text'
-              }`}
-            >
-              {useTwoCol ? <Columns2 className="w-3 h-3" /> : <Rows3 className="w-3 h-3" />}
-            </button>
-            <div className="flex items-center gap-0.5 bg-oz-canvas p-0.5 rounded border border-oz-border">
-              {regGroup === 'fp' ? (
-                (['float', 'hex'] as FpDisplayFormat[]).map((fmt) => (
-                  <button
-                    key={fmt}
-                    type="button"
-                    onClick={() => setFpFormat(fmt)}
-                    title={fmt === 'float' ? tr("IEEE-754 单精度浮点显示") : tr("IEEE-754 原始十六进制显示")}
-                    className={`px-1.5 py-0.5 text-[10px] font-mono uppercase rounded cursor-pointer ${
-                      fpFormat === fmt
-                        ? 'bg-oz-elevated text-oz-accent-text'
-                        : 'text-oz-faint hover:text-oz-secondary'
-                    }`}
-                  >
-                    {fmt === 'float' ? 'F32' : 'HEX'}
-                  </button>
-                ))
-              ) : (
-                (['hex', 'dec', 'bin'] as RadixFormat[]).map((fmt) => (
-                  <button
-                    key={fmt}
-                    type="button"
-                    onClick={() => setRadix(fmt)}
-                    className={`px-1 py-0.5 text-[10px] font-mono uppercase rounded cursor-pointer ${
-                      radix === fmt
-                        ? 'bg-oz-elevated text-oz-text'
-                        : 'text-oz-faint hover:text-oz-secondary'
-                    }`}
-                  >
-                    {fmt}
-                  </button>
-                ))
-              )}
+          <>
+            <div data-testid="register-context" title={registerStatus}
+              className={`order-last basis-full @min-[940px]/inspector:order-none @min-[940px]/inspector:flex-1 px-2 py-1 text-[11px] truncate ${contextLabel
+                ? 'text-oz-warning-text bg-oz-warning-soft' : editHint ? 'text-oz-accent-text' : 'text-oz-muted'}`}>
+              {registerStatus}
             </div>
-          </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                disabled={radix === 'bin'}
+                onClick={() => setTwoColOverride((prev) => !(prev ?? isCompact))}
+                title={useTwoCol ? tr("切换为单列寄存器视图") : tr("切换为双列高密度一屏寄存器网格")}
+                className={`p-1 rounded border border-oz-border transition-colors cursor-pointer disabled:opacity-40 ${
+                  useTwoCol
+                    ? 'bg-oz-accent-soft text-oz-accent-text border-oz-accent-border'
+                    : 'bg-oz-canvas text-oz-muted hover:text-oz-text'
+                }`}
+              >
+                {useTwoCol ? <Columns2 className="w-3 h-3" /> : <Rows3 className="w-3 h-3" />}
+              </button>
+              <div className="flex w-[5.5rem] items-center justify-evenly gap-0.5 bg-oz-canvas p-0.5 rounded border border-oz-border">
+                {regGroup === 'fp' ? (
+                  (['float', 'hex'] as FpDisplayFormat[]).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => setFpFormat(fmt)}
+                      title={fmt === 'float' ? tr("IEEE-754 单精度浮点显示") : tr("IEEE-754 原始十六进制显示")}
+                      className={`px-1.5 py-0.5 text-[10px] font-mono uppercase rounded cursor-pointer ${
+                        fpFormat === fmt
+                          ? 'bg-oz-elevated text-oz-accent-text'
+                          : 'text-oz-faint hover:text-oz-secondary'
+                      }`}
+                    >
+                      {fmt === 'float' ? 'F32' : 'HEX'}
+                    </button>
+                  ))
+                ) : (
+                  (['hex', 'dec', 'bin'] as RadixFormat[]).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => setRadix(fmt)}
+                      className={`px-1 py-0.5 text-[10px] font-mono uppercase rounded cursor-pointer ${
+                        radix === fmt
+                          ? 'bg-oz-elevated text-oz-text'
+                          : 'text-oz-faint hover:text-oz-secondary'
+                      }`}
+                    >
+                      {fmt}
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+            {/* Sub-group Filter Bar */}
+            <div className="flex h-[25px] items-center justify-between gap-1 basis-full @min-[940px]/inspector:basis-auto @min-[940px]/inspector:gap-3 overflow-x-auto">
+              <div className="flex items-center gap-0.5">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'core', label: 'Core' },
+                    { id: 'fp', label: 'FPU / FP' },
+                    { id: 'special', label: 'CSR' },
+                  ] as Array<{ id: RegGroupTab; label: string }>
+                ).map((g) => (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => setRegGroup(g.id)}
+                    className={`px-1.5 py-0.5 text-[10px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                      regGroup === g.id
+                        ? 'bg-oz-elevated text-oz-text'
+                        : 'text-oz-muted hover:text-oz-text'
+                    }`}
+                  >
+                    {g.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5 min-w-0 @min-[940px]/inspector:w-32 @min-[940px]/inspector:justify-end">
+                {regGroup === 'fp' ? (
+                  <span className="text-[10px] font-mono text-oz-faint truncate">
+                    {fpFormat === 'float' ? 'IEEE-754 F32' : 'IEEE-754 Hex'}
+                  </span>
+                ) : (
+                  useTwoCol && radix === 'hex' && (
+                    <span className="text-[10px] font-mono text-oz-faint truncate">32b Hex</span>
+                  )
+                )}
+                <button
+                  type="button"
+                  aria-pressed={changedOnly}
+                  onClick={() => setChangedOnly((v) => !v)}
+                  title={tr("仅显示与上次停机相比发生变化的寄存器")}
+                  className={`shrink-0 min-w-10 px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                    changedOnly
+                      ? 'bg-oz-warning-soft text-oz-warning-text border-oz-warning-border font-medium'
+                      : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text'
+                  }`}
+                >
+                  Δ {registers.filter((r) => r.changed).length}
+                </button>
+              </div>
+            </div>
+          </>
         )}
       </div>
 
       {/* Registers Tab */}
       {tab === 'registers' && (
-        <div className="flex flex-col flex-1 min-h-0">
-          {contextLabel && <div data-testid="register-context" className="px-2 py-1 text-[11px] truncate text-oz-warning-text bg-oz-warning-soft">{contextLabel}</div>}
-          {/* Sub-group Filter Bar */}
-          <div
-            className={`${
-              isCompact ? 'px-1.5 py-1' : 'px-2.5 py-1.5'
-            } border-b border-oz-border flex flex-wrap items-center justify-between gap-1 shrink-0`}
-          >
-            <div className="flex items-center gap-0.5">
-              {(
-                [
-                  { id: 'all', label: 'All' },
-                  { id: 'core', label: 'Core' },
-                  { id: 'fp', label: 'FPU / FP' },
-                  { id: 'special', label: 'CSR' },
-                ] as Array<{ id: RegGroupTab; label: string }>
-              ).map((g) => (
-                <button
-                  key={g.id}
-                  type="button"
-                  onClick={() => setRegGroup(g.id)}
-                  className={`px-1.5 py-0.5 text-[10px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                    regGroup === g.id
-                      ? 'bg-oz-elevated text-oz-text'
-                      : 'text-oz-muted hover:text-oz-text'
-                  }`}
-                >
-                  {g.label}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                aria-pressed={changedOnly}
-                onClick={() => setChangedOnly((v) => !v)}
-                title={tr("仅显示与上次停机相比发生变化的寄存器")}
-                className={`px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors cursor-pointer whitespace-nowrap ${
-                  changedOnly
-                    ? 'bg-oz-warning-soft text-oz-warning-text border-oz-warning-border font-medium'
-                    : 'bg-oz-canvas text-oz-muted border-oz-border hover:text-oz-text'
-                }`}
-              >
-                Δ {registers.filter((r) => r.changed).length}
-              </button>
-              {regGroup === 'fp' ? (
-                <span className="text-[10px] font-mono text-oz-faint pr-1">
-                  {fpFormat === 'float' ? 'IEEE-754 F32' : 'IEEE-754 Hex'}
-                </span>
-              ) : (
-                useTwoCol &&
-                radix === 'hex' && (
-                  <span className="text-[10px] font-mono text-oz-faint pr-1">32b Hex</span>
-                )
-              )}
-            </div>
-          </div>
-
-          {isHardwareAttached && editingKey && (
-            <div className="px-2 py-1 text-[11px] text-oz-accent-text">
-              {parseRegisterValue(editDraft, radix) === undefined
-                ? tr("请输入有效的 32 位无符号值")
-                : tr("Enter 写入并回读 · Esc 或移开焦点取消")}
-            </div>
-          )}
+        <div className="flex flex-col @min-[940px]/inspector:flex-row-reverse flex-1 min-h-0">
           {changedOnly && !visibleRegs.length && (
-            <div className="p-2 text-oz-muted text-[11px]">
+            <div className="p-2 text-oz-muted text-[11px] @min-[940px]/inspector:w-full">
               {tr("当前分组没有发生变化的寄存器")}
             </div>
           )}
-          {/* Compact Horizontal Inline Bitfield Strip (xPSR / mstatus / misa) */}
+          {/* Wide bottom panels show decoded flags alongside the first register rows. */}
           {useTwoCol && bitfieldRegs.length > 0 && (
-            <div className="px-2 py-1 bg-oz-surface-alt border-b border-oz-border space-y-0.5 shrink-0">
+            <div className="px-2 py-1 bg-oz-surface-alt border-b border-oz-border space-y-0.5 shrink-0 @min-[940px]/inspector:w-[32%] @min-[940px]/inspector:border-l @min-[940px]/inspector:overflow-y-auto">
               {bitfieldRegs.map((reg) => (
                 <div
                   key={`bf-${reg.name}`}
@@ -596,8 +600,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </div>
           )}
 
-          {/* Register Grid (2-Col Dense Single-Screen or 1-Col Detailed) */}
-          <div className="@container flex-1 overflow-y-auto [contain:layout_paint] transform-gpu">
+          {/* Wide bottom tabs can show more registers per row. An explicit
+              two-column selection still wins over the automatic density. */}
+          <div className="@container flex-1 min-h-24 @min-[940px]/inspector:min-h-12 min-w-0 overflow-y-auto [contain:layout_paint] transform-gpu">
             {useTwoCol ? (
               <div>
                 {groupedSections.map((sec) => (
@@ -628,10 +633,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         )}
                       </div>
                     )}
-                    <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] @max-[332px]:grid-cols-1">
-                      {sec.items.map((reg, idx) => (
+                    <div className={twoColOverride === null
+                      ? 'grid grid-cols-[repeat(auto-fill,minmax(min(100%,166px),1fr))]'
+                      : 'grid grid-cols-2 @max-[332px]:grid-cols-1'}>
+                      {sec.items.map((reg) => (
                         <RegisterCell
-                          key={reg.name} reg={reg} idx={idx} radix={radix} fpFormat={fpFormat}
+                          key={reg.name} reg={reg} radix={radix} fpFormat={fpFormat}
                           isHalted={isHalted} isHardwareAttached={isHardwareAttached}
                           editor={editingKey === `reg:${reg.name}` ? { draft: editDraft, commit: commitRegEdit } : null}
                           setEditingKey={setEditingKey} setEditDraft={setEditDraft} setRegCtxMenu={setRegCtxMenu}
@@ -694,8 +701,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       {tab === 'peripherals' && (
         <div className="flex-1 flex flex-col min-h-0">
           {/* SVD Import & Filter Strip */}
-          <div className="p-1.5 border-b border-oz-border bg-oz-surface space-y-1.5 shrink-0">
-            <div className="flex items-center gap-1.5">
+          <div className="@container/snapshot p-1.5 border-b border-oz-border bg-oz-surface flex flex-col gap-1.5 shrink-0 @min-[940px]/inspector:flex-row @min-[940px]/inspector:items-center">
+            <div className="flex items-center gap-1.5 @min-[940px]/inspector:flex-1 min-w-0">
               <div className="relative flex-1 min-w-0">
                 <Search className="w-3 h-3 text-oz-faint absolute left-2 top-1/2 -translate-y-1/2" />
                 <input
@@ -729,32 +736,36 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               )}
             </div>
             {svdDeviceName && (
-              <div className="flex items-center justify-between text-[10px] font-mono text-oz-muted px-0.5">
-                <span className="truncate text-oz-success-text">SVD: {svdDeviceName}</span>
+              <div className="flex items-center justify-between text-[10px] font-mono text-oz-muted gap-2 px-0.5 @min-[940px]/inspector:max-w-[22%]">
+                <span className="truncate text-oz-success-text" title={svdDeviceName}>SVD: {svdDeviceName}</span>
                 <span className="tabular-nums shrink-0">{peripherals.length} {tr("外设")}</span>
               </div>
             )}
 
             {/* Peripheral Snapshot Diff Toolbar */}
-            <div className="flex items-center justify-between gap-1 pt-0.5 border-t border-oz-divider">
-              <div className="flex items-center gap-1 min-w-0">
+            <div className="flex items-center justify-between gap-1 pt-0.5 border-t border-oz-divider overflow-x-auto @min-[940px]/inspector:border-t-0 @min-[940px]/inspector:pt-0">
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   onClick={capturePeripheralSnapshot}
+                  aria-label={baselineSnapshot ? tr("重拍基线") : tr("快照对比")}
                   title={tr("捕获当前外设寄存器快照作为对比基线")}
                   className="h-5 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono text-oz-secondary hover:text-oz-text bg-oz-canvas border border-oz-border rounded cursor-pointer whitespace-nowrap"
                 >
                   <Camera className="w-2.5 h-2.5 text-oz-accent-text" />
-                  {baselineSnapshot ? tr("重拍基线") : tr("快照对比")}
+                  <span className="hidden @min-[300px]/snapshot:inline">
+                    <StableLabel labels={[tr("快照对比"), tr("重拍基线")]} index={baselineSnapshot ? 1 : 0} />
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => snapshotInputRef.current?.click()}
+                  aria-label={tr("导入基线")}
                   title={tr("导入正常板卡导出的外设快照 (.json) 与当前寄存器对比")}
                   className="h-5 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono text-oz-muted hover:text-oz-text bg-oz-canvas border border-oz-border rounded cursor-pointer whitespace-nowrap"
                 >
                   <Upload className="w-2.5 h-2.5" />
-                  {tr("导入基线")}
+                  <span className="hidden @min-[420px]/snapshot:inline">{tr("导入基线")}</span>
                 </button>
                 <button
                   type="button"
@@ -767,6 +778,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowSvdComments((v) => !v)}
+                  aria-label={tr("注释")}
+                  aria-pressed={showSvdComments}
                   title={tr("显示或隐藏位域多行注释")}
                   className={`h-5 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono rounded border cursor-pointer whitespace-nowrap ${
                     showSvdComments
@@ -775,7 +788,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   }`}
                 >
                   <FileText className="w-2.5 h-2.5" />
-                  {tr("注释")}
+                  <span className="hidden @min-[420px]/snapshot:inline">{tr("注释")}</span>
                 </button>
               </div>
 
@@ -784,7 +797,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <button
                     type="button"
                     onClick={() => setOnlyShowDiffs((prev) => !prev)}
-                    title={`基线: ${baselineLabel} · 点击仅显示有差异的外设寄存器`}
+                    aria-pressed={onlyShowDiffs}
+                    aria-label={`${tr("差异")} ${periphDiffCount}`}
+                    title={`${tr('基线')}: ${baselineLabel} · ${tr('点击仅显示有差异的外设寄存器')}`}
                     className={`h-5 px-1.5 inline-flex items-center gap-1 text-[10px] font-mono rounded border cursor-pointer whitespace-nowrap tabular-nums ${
                       onlyShowDiffs
                         ? 'bg-oz-warning-soft text-oz-warning-text border-oz-warning-border font-semibold'
@@ -792,7 +807,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     }`}
                   >
                     <GitCompareArrows className="w-2.5 h-2.5" />
-                    {tr("差异")} {periphDiffCount}
+                    <span className="hidden @min-[500px]/snapshot:inline">{tr("差异")}</span> {periphDiffCount}
                   </button>
                   <button
                     type="button"
@@ -810,7 +825,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto divide-y divide-oz-border">
+          <div className="flex-1 min-h-24 @min-[940px]/inspector:min-h-8 overflow-y-auto divide-y divide-oz-border">
             {filteredPeripherals.map((periph) => {
               const isOpen =
                 periphQuery.trim().length > 0
@@ -856,7 +871,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         <button
                           type="button"
                           disabled={!periph.registers.some(canReadSvdRegister)}
-                          title={`通过 ProbeX MEM_READ 刷新 ${periph.name}`}
+                          title={`${tr('通过 ProbeX MEM_READ 刷新')} ${periph.name}`}
                           onClick={() => onRefreshPeripheralFromHardware(periph.name)}
                           className="p-0.5 text-oz-muted hover:text-oz-accent-text rounded cursor-pointer"
                         >
@@ -963,7 +978,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                               data-svd-register={snapKey}
                               title={
                                 isDiffFromBase && baseVal !== undefined
-                                  ? `${r.description}\n基线值: 0x${(baseVal >>> 0).toString(16).padStart(8, '0')}`
+                                  ? `${r.description}\n${tr('基线值')}: 0x${(baseVal >>> 0).toString(16).padStart(8, '0')}`
                                   : r.description
                               }
                               className={`${
@@ -1011,8 +1026,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                                 </button>
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   {isHardwareAttached && onRefreshPeripheralFromHardware && canReadSvdRegister(r) && (
-                                    <button type="button" title={`读取 ${snapKey} @ 0x${r.address.toString(16)}`}
-                                      aria-label={`读取 ${snapKey}`}
+                                    <button type="button" title={`${tr('读取')} ${snapKey} @ 0x${r.address.toString(16)}`}
+                                      aria-label={`${tr('读取')} ${snapKey}`}
                                       onClick={() => onRefreshPeripheralFromHardware(periph.name, r.name)}
                                       className="p-0.5 text-oz-muted hover:text-oz-accent-text cursor-pointer">
                                       <RefreshCw className="w-3 h-3" />
@@ -1020,7 +1035,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                                   )}
                                   {isDiffFromBase && baseVal !== undefined && (
                                     <span
-                                      title={`对比基线 (${baselineLabel}) 原值`}
+                                      title={`${tr('对比基线')} (${baselineLabel})`}
                                       className="text-[9px] text-oz-warning-text line-through opacity-85"
                                     >
                                       {(baseVal >>> 0).toString(16).padStart(8, '0')}
@@ -1043,7 +1058,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                                   ) : (
                                     <button
                                       type="button"
-                                      aria-label={`编辑 ${snapKey}`}
+                                      aria-label={`${tr('编辑')} ${snapKey}`}
                                       disabled={!isHalted || !canWriteSvdRegister(r)}
                                       onClick={() => {
                                         if (!isHalted || !canWriteSvdRegister(r)) return;
@@ -1116,12 +1131,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       )}
       {regCtxMenu && (
         <div
-          style={{
-            position: 'fixed',
-            left: Math.min(window.innerWidth - 230, regCtxMenu.x),
-            top: Math.min(window.innerHeight - 210, regCtxMenu.y),
-            zIndex: 75,
-          }}
+          style={{ ...contextMenuPosition(regCtxMenu), zIndex: 75 }}
           onClick={(e) => e.stopPropagation()}
           className="w-56 bg-oz-panel border border-oz-border-strong rounded shadow-2xl py-1 text-xs font-mono"
         >
@@ -1361,9 +1371,9 @@ const RegisterRow = React.memo(function RegisterRow({
 });
 
 const RegisterCell = React.memo(function RegisterCell({
-  reg, idx, radix, fpFormat, isHalted, isHardwareAttached,
+  reg, radix, fpFormat, isHalted, isHardwareAttached,
   editor, setEditingKey, setEditDraft, setRegCtxMenu,
-}: RegisterProps & { idx: number }) {
+}: RegisterProps) {
   const tr = useWorkspaceText();
   const isPc = reg.name === 'PC' || reg.name === 'pc';
   const fullHex = '0x' + (reg.value >>> 0).toString(16).padStart(8, '0');
@@ -1389,9 +1399,7 @@ const RegisterCell = React.memo(function RegisterCell({
           y: e.clientY,
         });
       }}
-      className={`h-[21px] px-1.5 flex items-center justify-between gap-1 text-[11px] font-mono tabular-nums border-b border-oz-divider ${
-        idx % 2 === 0 ? 'border-r border-oz-divider' : ''
-      } ${
+      className={`h-[21px] px-1.5 flex items-center justify-between gap-1 text-[11px] font-mono tabular-nums border-b border-r border-oz-divider ${
         reg.changed
           ? 'bg-oz-warning-soft'
           : isPc

@@ -128,7 +128,7 @@ export const RtosSystemView: React.FC<RtosSystemViewProps> = ({
   const heapPct = Math.min(100, Math.round((rtos.heapUsed / Math.max(1, rtos.heapTotal)) * 100));
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-oz-canvas">
+    <div className="flex-1 flex flex-col min-h-0 overflow-auto bg-oz-canvas">
       {awareness && (
         <>
           <div className="px-4 py-2 text-xs bg-oz-panel text-oz-secondary">
@@ -234,7 +234,7 @@ export const RtosSystemView: React.FC<RtosSystemViewProps> = ({
             </div>
           )}
           {/* Upper Half: SystemView Multi-Lane Gantt Timeline */}
-          <div className="flex-[1.15] flex flex-col min-h-[210px] border-b border-oz-border">
+          <div className="flex-[1.15] flex flex-col min-h-[145px] border-b border-oz-border">
             <SystemViewTimeline
               minUs={minUs}
               windowUs={windowUs}
@@ -253,7 +253,7 @@ export const RtosSystemView: React.FC<RtosSystemViewProps> = ({
           </div>
         </>
       )}
-      <div className="flex-1 grid grid-cols-12 min-h-[210px] overflow-hidden">
+      <div className="flex-1 grid grid-cols-12 min-h-36 overflow-hidden">
         {awareness && halted && (
           <>
             <div className="col-span-12 lg:col-span-7 border-r border-oz-border flex flex-col min-h-0 bg-oz-panel">
@@ -506,7 +506,7 @@ export const RtosSystemView: React.FC<RtosSystemViewProps> = ({
         )}
         {!awareness && (
           <div className="col-span-12 flex flex-col min-h-0 bg-oz-code-bg">
-            <div className="h-8 px-2.5 bg-oz-surface border-b border-oz-border flex items-center justify-between gap-2 shrink-0">
+            <div className="h-8 px-2.5 bg-oz-surface border-b border-oz-border flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
               <div className="flex items-center gap-0.5">
                 {(['ALL', 'ISR', 'TASK', 'SYNC'] as EventFilter[]).map((f) => (
                   <button

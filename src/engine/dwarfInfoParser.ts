@@ -629,11 +629,12 @@ function getDwarfRegisterValue(
   regIdx: number,
   registers: RegisterInfo[],
   isRiscv: boolean
-): { name: string; value: number } {
+) {
   if (isRiscv) {
     const targetName = `x${regIdx}`;
     const reg = registers.find((r) => r.name.toLowerCase() === targetName);
     return {
+      available: !!reg,
       name: reg?.alias ? `${reg.alias} (x${regIdx})` : targetName,
       value: (reg?.value ?? 0) >>> 0,
     };
@@ -644,7 +645,7 @@ function getDwarfRegisterValue(
   ];
   const name = armNames[regIdx] ?? `R${regIdx}`;
   const reg = registers.find((r) => r.name.toUpperCase() === name);
-  return { name, value: (reg?.value ?? 0) >>> 0 };
+  return { name, available: !!reg, value: (reg?.value ?? 0) >>> 0 };
 }
 
 function readU32FromCallback(readByte: (addr: number) => number, addr: number): number {
@@ -745,18 +746,22 @@ export function evaluateCurrentFrameLocals(
           typeName: v.typeName,
           isParameter: Boolean(v.isParameter),
           locationLabel: reg.name,
+          readOnly: !reg.available,
           byteSize: v.byteSize,
           ...fmt,
         };
       }
       let addr = frameBase;
+      let located = false;
       let locLabel = 'fp';
       if (v.baseRegIndex !== undefined) {
         const baseReg = getDwarfRegisterValue(v.baseRegIndex, registers, isRiscv);
+        located = baseReg.available;
         const off = v.baseRegOffset ?? 0;
         addr = (baseReg.value + off) >>> 0;
         locLabel = `${baseReg.name}${off >= 0 ? `+${off}` : off}`;
       } else if (v.frameOffset !== undefined) {
+        located = Boolean(fpReg?.value || spReg?.value);
         addr = (frameBase + v.frameOffset) >>> 0;
         locLabel = `fp${v.frameOffset >= 0 ? `+${v.frameOffset}` : v.frameOffset}`;
       }
@@ -770,6 +775,7 @@ export function evaluateCurrentFrameLocals(
         isParameter: Boolean(v.isParameter),
         locationLabel: `${locLabel} @ 0x${addr.toString(16).padStart(8, '0')}`,
         address: addr,
+        readOnly: !located,
         byteSize: v.byteSize,
         ...fmt,
       };
@@ -786,6 +792,7 @@ export function evaluateCurrentFrameLocals(
       typeName: 'uint32_t',
       isParameter: true,
       locationLabel: r.name,
+      readOnly: !r.available,
       ...formatTypedScalar(r.value, 'uint32_t', 4),
     };
   });

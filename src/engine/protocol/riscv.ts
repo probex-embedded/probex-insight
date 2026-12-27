@@ -12,8 +12,10 @@ export interface RiscvInterfaceInfo {
   generation: number;
   caps0: number;
   caps1: number;
+  caps2?: number;
   idcode: number;
   dtmcs: number;
+  dmi?: { addressBits: number; idle: number; extraIdle: number };
   busyCount: number;
 }
 
@@ -26,8 +28,11 @@ export function parseRiscvInterfaceInfoResponse(payload: Uint8Array): RiscvInter
     generation: dv.getUint32(3, true),
     caps0: dv.getUint32(7, true),
     caps1: payload.length >= 37 ? dv.getUint32(25, true) : 0,
+    caps2: payload.length >= 37 ? dv.getUint32(29, true) : 0,
     idcode: dv.getUint32(11, true),
     dtmcs: dv.getUint32(15, true),
+    dmi: payload.length >= 24
+      ? { addressBits: payload[20]!, idle: payload[21]!, extraIdle: payload[23]! } : undefined,
     busyCount: payload.byteLength >= 41 ? dv.getUint32(37, true) : 0,
   };
 }
@@ -351,7 +356,9 @@ export function parseRiscvPeriodicDumpStream(payload: Uint8Array): DecodedRiscvP
     const off = 20 + i * stride;
     if (off + stride > payload.byteLength) break;
     const timestampTicks = dv.getBigUint64(off, true);
-    const data = payload.slice(off + 8, off + stride);
+    // decodeProbeXFrame already owns this payload. Share it between all
+    // records in the frame instead of copying hundreds of tiny buffers.
+    const data = payload.subarray(off + 8, off + stride);
     records.push({ timestampTicks, data });
   }
   return { seq, nextSample, timerHz, regionCount, count, frameFlags, sampleBytes, records };

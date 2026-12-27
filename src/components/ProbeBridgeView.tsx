@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { formatScopeRate, scopePeriodsUs } from '../engine/scopeRates';
+import { importedCortexTarget, requiresCortexHalt } from '../engine/cortexPackRegistry';
+import { ScopeRateSelect, useScopeRates } from './ScopeRateSelect';
 import { asyncCallback } from '../engine/asyncCallback';
 import { TargetPicker } from './TargetPicker';
 import { supportedTarget } from '../engine/platform';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import { cortexPointFailure, cortexPointProfile, targetProfile } from '../engine/targetProfile';
 import { telemetryBus } from '../services/telemetryBus';
+import { cancelExternalDownload } from '../controllers/probeSessionController';
 import { useDebugStore } from '../stores/useDebugStore';
 import { useSessionStore } from '../stores/useSessionStore';
 import { useWorkspaceText } from '../i18n';
 import { useLinkSettings } from './ConnectionSettings';
-import { Button, Checkbox, Input, MiniSelect, Select } from '../ui';
+import { Button, Checkbox, Input, MiniSelect, Select, StableLabel } from '../ui';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Usb,
@@ -70,7 +72,7 @@ interface ProbeBridgeViewProps {
   onAttachTransport: (kind: ProbeXDebugTransportKind, clockHz: number) => void;
   onReleaseTransport: () => void;
   onSetVoltagePreset: (preset: ProbeXVoltagePreset) => void;
-  onTogglePeriodicStream: (enable: boolean, periodUs: number) => void;
+  onTogglePeriodicStream: (enable: boolean, periodUs: number, trace?: boolean) => void;
   onRunQuickAction: (action: ProbeXQuickAction) => void;
   onSendRawFrame: (tunnelId: number, opcode: number, aux: number, payloadHex: string) => void;
   onClearPackets: () => void;
@@ -82,7 +84,7 @@ interface ProbeBridgeViewProps {
   onFlashCurrentElf: (verify: boolean, resetAfter: boolean) => void;
   onFlashExternalFile: (file: File, baseAddr: number, verify: boolean, resetAfter: boolean) => void;
   selectedChipId: string;
-  onSelectChip: (chipId: string) => void;
+  onSelectChip: (chipId: string) => boolean | void;
   onConnectUnderReset: (kind: ProbeXDebugTransportKind, clockHz: number) => void;
   onExportDiagnostics: () => void;
   coreSlots: TargetCoreSlot[];
@@ -184,6 +186,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
   const halted = useDebugStore(s => s.status === 'halted');
   const debugOnly = targetProfile(selectedChipId).wch?.mode === 'debug' || engineProfile && (!engineProfile.flashAvailable || (caps.attached && activeCoreIndex !== engineProfile.ap));
   const wch = targetProfile(selectedChipId).wch;
+  const scripted = requiresCortexHalt(importedCortexTarget(selectedChipId));
   const managedDownload = !!selectedChip && !debugOnly && (!!wch || !!engineProfile || !!caps.loader || !!targetProfile(selectedChipId).memory);
   const downloadMethod = wch ? 'Code Flash' : engineProfile ? (engineProfile.builtin ? 'FLM' : 'DFP') : selectedChip?.arch === 'ARM_CORTEX_M' ? 'Flash' : caps.loader ? 'XPI' : 'RAM';
   const downloadRequirement = wch ? tr('WCH 下载需要核验身份、寄存器批量访问、Progbuf 和 FENCE.I') : engineProfile
@@ -191,7 +194,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
     : selectedChip?.arch === 'ARM_CORTEX_M'
     ? tr('请连接匹配的 Cortex-M 目标，选择核 0 并停止采样')
     : tr("下载需要复位和 FENCE.I 支持，请选择核 0 并停止采样");
-  const [streamPeriodUs, setStreamPeriodUs] = useState<number>(1000);
+  const rates = useScopeRates();
   const [templateTab, setTemplateTab] = useState<TemplateTab>('spec');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [rttAddrDraft, setRttAddrDraft] = useState<string>(
@@ -370,6 +373,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
 
   const isConnected = probexSession !== null;
   const isAttached = probexSession?.activeTransport !== null && probexSession !== null;
+  const streaming = !!probexSession?.streaming;
 
   const active = probexSession?.activeTransport;
   const [checkingSwd, setCheckingSwd] = useState(false);
@@ -392,12 +396,12 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
     }
   };
   const tunnels = probexSession?.tunnels.filter(t=>![ProbeXTunnel.ArmCoreSight,ProbeXTunnel.WchDirect].includes(t.tunnelId)) ?? [];
-  const canAttach = !isFlashing && activeTransportRecord?.available && freqChoices.includes(selectedFreqHz);
+  const canAttach = !isFlashing && !connecting && !probexSession?.reconnectRequired &&
+    activeTransportRecord?.available && freqChoices.includes(selectedFreqHz);
   const unchanged = active?.kind === selectedKind && active.clockHz === selectedFreqHz;
 
-  return (
-    <div data-hardware-panel className="h-full w-full min-h-0 overflow-auto bg-oz-canvas p-4">
-      <div className="max-w-[1000px] mx-auto space-y-3">
+  const targetSettings = (
+      <div className="min-w-0 space-y-3">
         <section className="bg-oz-panel border border-oz-border rounded px-4 py-3 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center gap-2 text-sm font-semibold text-oz-text">
@@ -422,7 +426,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               )}
             </div>
           </div>
-          <TargetPicker value={selectedChipId} disabled={isFlashing || connecting || !!probexSession} onChange={onSelectChip}/>
+          <TargetPicker value={selectedChipId} disabled={isFlashing || connecting || !!probexSession?.activeTransport || !!probexSession?.reconnectRequired} onChange={onSelectChip}/>
           <div className="flex flex-wrap items-end gap-3">
             {(probexSession || preselect) && (
               <>
@@ -484,9 +488,10 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                   <Button
                     variant="secondary"
                     disabled={!canAttach || unchanged}
+                    title={scripted ? tr('运行目标初始化流程并暂停，不下载固件') : undefined}
                     onClick={() => onAttachTransport(selectedKind, selectedFreqHz)}
                   >
-                    {active ? tr("应用设置") : wch ? tr("连接并暂停") : tr("连接目标")}
+                    <StableLabel labels={[wch || scripted ? tr("连接并暂停") : tr("连接目标"), scripted ? tr("应用并暂停") : tr("应用设置")]} index={active ? 1 : 0} />
                   </Button>
                 )}
               </>
@@ -571,7 +576,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3 min-h-8">
             <div className="flex-1 min-w-0 basis-52">
               <div className="text-xs font-mono text-oz-text truncate" title={firmwareName}>
                 {firmwareName || tr("请在顶部工具栏打开 ELF")}
@@ -582,11 +587,11 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
             </div>
             <Button
               variant="primary"
-              disabled={!caps.canDownload || !downloadReady || isFlashing}
+              disabled={!caps.canDownload || !downloadReady || isFlashing || gdbServerStatus.running}
               onClick={() => onFlashCurrentElf(verifyAfterFlash, resetAfterFlash)}
             >
               <Zap className="w-3.5 h-3.5" />
-              {isFlashing ? tr("下载中...") : tr("下载并调试")}
+              <StableLabel labels={[tr("下载并调试"), tr("下载中...")]} index={isFlashing ? 1 : 0} />
             </Button>
           </div>
           {flashProgress && flashProgress.stage !== 'idle' && (
@@ -628,8 +633,14 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
             </div>
           )}
         </div>}
+      </div>
+  );
 
-        <div className="rounded border border-oz-border bg-oz-panel divide-y divide-oz-divider">
+  return (
+    <div data-hardware-panel className="@container h-full w-full min-h-0 overflow-auto [scrollbar-gutter:stable] bg-oz-canvas p-4">
+      <div className="mx-auto grid max-w-[1000px] grid-cols-1 items-start gap-3 @[1640px]:max-w-[2012px] @[1640px]:grid-cols-2">
+        {targetSettings}
+        <div className="min-w-0 rounded border border-oz-border bg-oz-panel divide-y divide-oz-divider">
           <HardwareTools title={tr("高级设置 · 重连与调试器诊断")}>
             {() => (
               <>
@@ -642,7 +653,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                     <>
                       <Button
                         variant="secondary"
-                        disabled={!!wch || !canAttach}
+                        disabled={!!wch || !canAttach || gdbServerStatus.running}
                         onClick={() => onConnectUnderReset(selectedKind, selectedFreqHz)}
                       >
                         {tr("复位下连接")}
@@ -660,7 +671,9 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                   )}
                   {sessionId && active?.kind === ProbeXDebugTransportKind.ArmSwd && (
                     <Button variant="secondary" disabled={checkingSwd || isFlashing || !halted || gdbServerStatus.running}
-                      onClick={() => void checkSwd()}>{checkingSwd ? '…' : tr('SWD 链路检查')}</Button>
+                      onClick={() => void checkSwd()}>
+                      <StableLabel labels={[tr('SWD 链路检查'), '…']} index={checkingSwd ? 1 : 0} />
+                    </Button>
                   )}
                   <Button
                     variant="secondary"
@@ -795,8 +808,8 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={!caps.canDownload || isFlashing}
-                  onClick={() => flashFileInputRef.current?.click()}
+                  disabled={!caps.canDownload || isFlashing || gdbServerStatus.running}
+                  onClick={() => { cancelExternalDownload(); flashFileInputRef.current?.click(); }}
                   className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-oz-text bg-oz-elevated hover:bg-oz-hover border border-oz-border-strong rounded cursor-pointer disabled:opacity-45 whitespace-nowrap"
                 >
                   <FileUp className="w-3.5 h-3.5 text-oz-accent-text" />
@@ -808,7 +821,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                   <input
                     type="text"
                     value={binBaseAddrDraft}
-                    onChange={(e) => setBinBaseAddrDraft(e.target.value)}
+                    onChange={(e) => { cancelExternalDownload(); setBinBaseAddrDraft(e.target.value); }}
                     className="w-24 h-7 px-1.5 bg-oz-canvas text-oz-text border border-oz-border rounded"
                   />
                 </div>
@@ -857,7 +870,9 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                             allowGdbFlash, canFlashPoints ? pointMode : 'HW');
                         }}
                       >
-                        {gdbServerStatus.recoveryRequired ? tr("重试清理断点") : gdbServerStatus.running ? tr("停止服务") : tr("启动 GDB Server")}
+                        {gdbServerStatus.recoveryRequired ? tr("重试清理断点") : (
+                          <StableLabel labels={[tr("启动 GDB Server"), tr("停止服务")]} index={gdbServerStatus.running ? 1 : 0} />
+                        )}
                       </Button>
                     </div>
                     {!canFlashPoints && !canGdbFlash && arch === 'ARM_CORTEX_M' && !gdbServerStatus.running && (
@@ -970,7 +985,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                       onClick={asyncCallback(handleExecuteInitScript)}
                     >
                       <Play className="w-3 h-3" />
-                      {isRunningScript ? tr("执行中...") : tr("执行初始化脚本")}
+                      <StableLabel labels={[tr("执行初始化脚本"), tr("执行中...")]} index={isRunningScript ? 1 : 0} />
                     </Button>
                   </div>
 
@@ -1097,11 +1112,11 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        disabled={!isAttached}
+                        disabled={!isAttached || !halted || isFlashing || connecting || !!probexSession?.streaming || gdbServerStatus.clientConnected}
                         onClick={() => onRunQuickAction('read-mem')}
                         className="h-7 px-2 text-[11px] font-mono text-oz-text bg-oz-surface hover:bg-oz-elevated border border-oz-border rounded cursor-pointer disabled:opacity-45"
                       >
-                        {tr("读 64B SRAM (0x03 / 0x12)")}
+                        {tr("读 64B RAM（需停机）")}
                       </button>
                       <button
                         type="button"
@@ -1159,45 +1174,26 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                         {probexSession?.streamSamplesRx ?? 0} pts
                       </span>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <select
-                        value={streamPeriodUs}
-                        onChange={(e) => setStreamPeriodUs(Number(e.target.value))}
-                        aria-label={tr("采样周期")}
-                        className="h-7 px-2 text-xs font-mono bg-oz-canvas text-oz-text border border-oz-border rounded"
+                    <div className="flex flex-wrap items-center gap-2">
+                      <ScopeRateSelect rates={rates} showPeriod />
+                      <Button
+                        variant={streaming ? 'danger' : 'primary'}
+                        className="flex-1"
+                        disabled={!streaming && (!caps.periodic || isFlashing || rates.blocked)}
+                        onClick={() => onTogglePeriodicStream(!streaming, rates.period, false)}
                       >
-                        {scopePeriodsUs.map(period => (
-                          <option key={period} value={period}>
-                            {period} µs ({formatScopeRate(1_000_000 / period)})
-                          </option>
-                        ))}
-                      </select>
-                      {probexSession?.streaming ? (
-                        <button
-                          type="button"
-                          onClick={() => onTogglePeriodicStream(false, streamPeriodUs)}
-                          className="flex-1 h-7 px-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-oz-danger-text bg-oz-danger-soft border border-oz-danger-border rounded cursor-pointer whitespace-nowrap"
-                        >
-                          <Square className="w-3 h-3" />
-                          {tr("停止连续流 (0x0F空帧 / 0x16)")}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={!caps.periodic || isFlashing}
-                          onClick={() => onTogglePeriodicStream(true, streamPeriodUs)}
-                          className="flex-1 h-7 px-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-oz-on-accent bg-oz-accent hover:bg-oz-accent-hover rounded cursor-pointer disabled:opacity-45 whitespace-nowrap"
-                        >
-                          <Play className="w-3 h-3" />
-                          {tr("启动连续周期采样流")}
-                        </button>
-                      )}
+                        {streaming ? <Square className="size-3" /> : <Play className="size-3" />}
+                        <StableLabel labels={[tr("启动连续周期采样流"), tr("停止连续流 (0x0F空帧 / 0x16)")]} index={streaming ? 1 : 0} />
+                      </Button>
                     </div>
-                    <p className="text-[11px] text-oz-muted leading-relaxed">
-                      {tr("将自动采集当前 Watch 列表中的变量地址，收到的")}{' '}
-                      <code className="font-mono text-oz-secondary">STREAM|MORE (0x0B)</code>{' '}
-                      {tr("硬件时间戳帧会直接绘制到 SignalWave 实时示波器。")}
-                    </p>
+                    <div className="grid text-[11px] leading-relaxed">
+                      <p className={`col-start-1 row-start-1 text-oz-muted ${rates.warning ? 'invisible' : ''}`}>
+                        {tr("将自动采集当前 Watch 列表中的变量地址，收到的")}{' '}
+                        <code className="font-mono text-oz-secondary">STREAM|MORE (0x0B)</code>{' '}
+                        {tr("硬件时间戳帧会直接绘制到 SignalWave 实时示波器。")}
+                      </p>
+                      {rates.warning && <p role="alert" className="col-start-1 row-start-1 text-oz-warning-text">{rates.warning}</p>}
+                    </div>
                   </div>
 
                   {/* Raw 8B-Header V2.0 Frame Injector */}
@@ -1275,7 +1271,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                             : 'bg-oz-canvas text-oz-faint border-oz-border hover:text-oz-text'
                         }`}
                       >
-                        {wireCaptureEnabled ? tr("抓包: 开") : tr("抓包: 暂停")}
+                        <StableLabel labels={[tr("抓包: 暂停"), tr("抓包: 开")]} index={wireCaptureEnabled ? 1 : 0} />
                       </button>
                       <button
                         type="button"
@@ -1365,7 +1361,7 @@ export const ProbeBridgeView: React.FC<ProbeBridgeViewProps> = ({
                         ) : (
                           <Copy className="w-3.5 h-3.5" />
                         )}
-                        {copiedKey === templateTab ? tr("已复制") : tr("复制代码")}
+                        <StableLabel labels={[tr("复制代码"), tr("已复制")]} index={copiedKey === templateTab ? 1 : 0} />
                       </button>
                       <button
                         type="button"

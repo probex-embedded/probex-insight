@@ -22,6 +22,7 @@ export const ProfilingView: React.FC<Props> = ({
 }) => {
   const tr = useWorkspaceText();
   const isCompact = density === 'compact';
+  const summary = `PC Hotspot Sampling · ${profilingTotalSamples.toLocaleString()} samples`;
   return (
     <section className="w-full h-full flex-1 bg-oz-panel flex flex-col min-h-0 @container/dock">
       <div
@@ -29,10 +30,8 @@ export const ProfilingView: React.FC<Props> = ({
           isCompact ? 'h-8 px-2.5' : 'h-9 px-3'
         } bg-oz-surface border-b border-oz-border flex items-center justify-between gap-3 shrink-0`}
       >
-        <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
-          <span className="text-oz-muted whitespace-nowrap">
-            PC Hotspot Sampling · {profilingTotalSamples.toLocaleString()} samples
-          </span>
+        <div className="flex-1 min-w-0 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+          <span className="text-oz-muted truncate" title={summary}>{summary}</span>
           {onResetProfiling && (
             <TextButton
               type="button"

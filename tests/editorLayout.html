@@ -1,0 +1,258 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>ProbeX editor control layout regression</title>
+<output>Pending</output>
+<div id="memory" style="height:320px"></div>
+<div id="editor" style="display:flex;height:320px"></div>
+<div id="sidebar" style="display:flex;height:300px"></div>
+<script type="module">
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '../src/index.css';
+import { createElement as h, useState } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { CodeDisasmView } from '../src/components/CodeDisasmView';
+import { LeftSidebar } from '../src/components/LeftSidebar';
+import { MemoryViewerPanel } from '../src/panels/MemoryViewerPanel';
+import { useDebugStore, useFirmwareStore, useSessionStore } from '../src/stores';
+import { useI18nStore } from '../src/i18n';
+import { telemetryBus } from '../src/services/telemetryBus';
+
+const output = document.querySelector('output');
+const memory = document.querySelector('#memory');
+const editor = document.querySelector('#editor');
+const sidebar = document.querySelector('#sidebar');
+const pc = 0x200000;
+const sourceFiles = ['main.c', 'driver.c'].map((name, i) => ({
+  name, path: 'src/' + name, language: 'c',
+  lines: [{ file: name, text: 'return 0;', line: 1, addresses: [pc + i * 4] }],
+}));
+const mountedFiles = Array.from({ length: 134 }, (_, i) =>
+  ({ name: i + '.c', path: 'src/' + i + '.c', language: 'c', lines: [] }));
+const elf = {
+  ...useFirmwareStore.getState().elf, sourceFiles, dwarfStats: { mappedAddresses: 2 },
+  instructions: sourceFiles.map((_, i) => ({ address: pc + i * 4, mnemonic: 'nop', operands: '', bytesHex: '00000013', size: 4 })),
+  sections: ['.nor_cfg_option', '.boot_header', '.start', '.vectors', '.text'].map((name, i) =>
+    ({ name, addr: pc + i * 16, size: 16, region: 'RAM' })),
+};
+function Code({initial = 'mixed', address = pc, image = elf}) {
+  const [viewMode, setMode] = useState(initial);
+  const [autoSplitSource, setAutoSplit] = useState(true);
+  const [followPc, onFollowPc] = useState(true);
+  return h(CodeDisasmView, {
+    elf: image, sourceFiles, viewMode, autoSplitSource, onChooseSourceLayout: setAutoSplit,
+    followPc, onFollowPc, pc: address, cycle: 0, frame: null, breakpoints: [], focusAddress: null,
+    density: 'compact', riscvSubset: useFirmwareStore.getState().riscvSubset, onChangeViewMode: setMode,
+    selectedSourcePath: sourceFiles[0].path, openSourcePaths: sourceFiles.map(f => f.path),
+    onSelectSourceFile: (_, mode) => setMode(mode), onJumpToAddress: () => {},
+  });
+}
+function Sidebar() {
+  const [tab, onSelectTab] = useState('files');
+  const [hasLocalMountedFiles, mount] = useState(false);
+  return h(LeftSidebar, {
+    tab, onSelectTab, sourceFiles: hasLocalMountedFiles ? mountedFiles : sourceFiles,
+    hasLocalMountedFiles, pcFiles: new Set(), selectedSourcePath: null,
+    symbols: [], breakpoints: [], watchpoints: [], stackFrames: [], architecture: 'RISCV_RV32',
+    density: 'compact', fillContainer: true, onOpenFolder: () => mount(true), onClearLocalFolder: () => mount(false),
+  });
+}
+
+const rect = el => {
+  const { x, y, width, height } = el.getBoundingClientRect();
+  return [x, y, width, height];
+};
+const controls = node => [...node.querySelectorAll('button,input:not([type=file])')];
+const byText = (node, text) => controls(node).find(b => b.textContent.trim() === text);
+function click(button, items, label) {
+  if (!button || button.disabled) throw Error('Unavailable control ' + label);
+  const before = items.map(rect);
+  flushSync(() => button.click());
+  items.forEach((el, i) => {
+    const after = rect(el);
+    if (after.some((x, j) => x !== before[i][j]))
+      throw Error(useI18nStore.getState().locale + ' ' + label + ' control ' + i + ' moved from ' + before[i] + ' to ' + after);
+  });
+}
+function testMemory(width) {
+  memory.style.width = width + 'px';
+  const toolbar = memory.firstElementChild.firstElementChild;
+  const address = toolbar.querySelector('form input');
+  const shortcuts = toolbar.querySelector('select');
+  const narrow = width < 800;
+  if (!!shortcuts.offsetWidth !== narrow || !!byText(toolbar, '.text').offsetWidth === narrow)
+    throw Error('Incorrect ELF shortcuts at '+width);
+  if (narrow) {
+    const row = address.closest('form').parentElement;
+    if (row.scrollWidth > row.clientWidth) throw Error('Scrollbar over address field at '+width);
+    for (const input of toolbar.querySelectorAll('form input')) {
+      const [x,y,w,h] = rect(input);
+      if (document.elementFromPoint(x+w/2, y+h/2) !== input) throw Error('Blocked memory field at '+width);
+    }
+    for (const section of [elf.sections.at(-1), elf.sections[0]]) {
+      shortcuts.value = section.name;
+      flushSync(() => shortcuts.dispatchEvent(new Event('change', {bubbles:true})));
+      if (Number(address.value) !== section.addr || shortcuts.value !== '')
+        throw Error('Lost section jump to '+section.name);
+    }
+  }
+  const items = controls(toolbar);
+  const diff = byText(toolbar, 'Diff');
+  click(diff, items, width + ' capture');
+  if (!/清基准|Clear Diff/.test(diff.textContent)) throw Error('Diff capture failed');
+  click(diff, items, width + ' clear');
+  for (const format of ['16b', 'BE', 'LE', '32b', 'F32', '8b']) {
+    const endian = format === 'BE' || format === 'LE';
+    const button = byText(toolbar, endian ? (format === 'BE' ? 'LE' : 'BE') : format);
+    click(button, items, width + ' ' + format);
+  }
+  const search = toolbar.querySelectorAll('form')[1];
+  for (const q of ['5a', 'ff', '']) {
+    const input = search.querySelector('input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, q);
+    flushSync(() => input.dispatchEvent(new Event('input', { bubbles: true })));
+    click(search.querySelector('button'), items, width + ' search ' + q);
+    const result = memory.querySelector('[role=status]');
+    const expected = q === '5a' ? /Matches: 256|命中 256/ : q ? /No matches|无匹配/ : /^$/;
+    if (!expected.test(result.textContent) || result.scrollWidth > result.clientWidth)
+      throw Error('Missing or clipped search result for ' + q);
+  }
+}
+function testCode(width) {
+  editor.style.width = width + 'px';
+  const bar = editor.querySelector('[data-code-toolbar]');
+  const items = controls(bar);
+  if (bar.scrollWidth > bar.clientWidth || bar.querySelector('form').getBoundingClientRect().right > bar.getBoundingClientRect().right)
+    throw Error('Code navigation clipped at ' + width);
+  const follow = bar.querySelector('button[title="Follow PC"], button[title="跟随 PC"]');
+  for (const action of ['pin', 'follow']) click(follow, items, width + ' ' + action);
+  for (const mode of ['Split', 'Source', 'Disassembly', 'Mixed']) click(byText(bar, mode), items, width + ' ' + mode);
+  for (const token of ['Cov', 'Trace']) {
+    const button = items.find(b => b.textContent.includes(token));
+    for (let i = 0; i < 2; i++) click(button, items, width + ' ' + token);
+  }
+}
+function testRestoredScroll(root) {
+  // WebKit can reset the DOM offset without emitting scroll when a split
+  // disappears. Keep the same virtual window and simulate that reset.
+  const image = { ...elf, instructions: Array.from({length:5000}, (_, i) => ({
+    ...elf.instructions[0], address: pc + (i - 4500) * 4,
+  })) };
+  const NativeObserver = window.ResizeObserver;
+  let notify;
+  window.ResizeObserver = class extends NativeObserver {
+    constructor(callback) { super(callback); this.callback = callback; }
+    observe(node, options) {
+      if (node.matches('[data-code-viewport]')) notify = this.callback;
+      else super.observe(node, options);
+    }
+  };
+  try {
+    flushSync(() => root.render(h(Code, {key: 'snap', initial: 'disassembly', image})));
+  } finally {
+    window.ResizeObserver = NativeObserver;
+  }
+  const viewport = editor.querySelector('[data-code-viewport]');
+  if (viewport.scrollTop < 80000) throw Error('Deep disassembly fixture did not scroll');
+  for (const width of [960, 640, 1320]) {
+    editor.style.width = width+'px';
+    viewport.scrollTop = 0;
+    flushSync(() => notify());
+    const rect = viewport.getBoundingClientRect();
+    const row = viewport.querySelector('[aria-current=step]').getBoundingClientRect();
+    // The wrapped toolbar can shorten the viewport enough to recenter the PC.
+    if (viewport.scrollTop < 80000 || row.top < rect.top || row.bottom > rect.bottom)
+      throw Error('PC outside resized editor at '+width);
+  }
+  viewport.scrollTop = 0;
+  viewport.dispatchEvent(new Event('scroll'));
+  flushSync(() => notify());
+  if (viewport.scrollTop !== 0) throw Error('Interrupted manual scroll to start');
+}
+function testWideSource(root, locale) {
+  const split = () => editor.querySelector('[data-code-split]');
+  // Virtual time does not guarantee a frame between successive width changes.
+  // Deliver the resize to the actual observer after changing the real panel.
+  const NativeObserver = window.ResizeObserver;
+  let notify;
+  window.ResizeObserver = class extends NativeObserver {
+    constructor(callback) { super(callback); this.callback = callback; }
+    observe(node, options) {
+      if (node === editor.firstElementChild) notify = this.callback;
+      else super.observe(node, options);
+    }
+  };
+  const size = width => {
+    editor.style.width = width + 'px';
+    flushSync(() => notify());
+  };
+  editor.style.width = '1900px';
+  try {
+    flushSync(() => root.render(h(Code, {key: locale, initial: 'source'})));
+  } finally {
+    window.ResizeObserver = NativeObserver;
+  }
+  if (!split() || !split().firstElementChild.textContent.includes('return 0;') ||
+      !split().lastElementChild.textContent.includes('nop')) throw Error('Missing mapped source or disassembly');
+  size(980);
+  if (split()) throw Error('Narrow editor still split');
+  size(1900);
+  if (!split()) throw Error('Widening editor did not restore split');
+  flushSync(() => byText(editor, 'Source').click());
+  size(980);
+  size(1900);
+  if (split()) throw Error('Overrode explicit Source choice');
+  flushSync(() => byText(editor, 'Split').click());
+  size(980);
+  if (!split()) throw Error('Overrode explicit Split choice');
+  size(1900);
+  flushSync(() => root.render(h(Code, {key: 'missing'+locale, initial:'source', address:pc+16})));
+  if (split()) throw Error('Split without an address mapping');
+}
+function testSidebar(width) {
+  sidebar.style.width = width + 'px';
+  const tabs = [...sidebar.querySelector('aside > div').querySelectorAll('button')];
+  const files = controls(sidebar).slice(tabs.length);
+  const [, open, reset, collapse] = files;
+  click(collapse, [open, collapse], width + ' collapse');
+  click(collapse, [open, collapse], width + ' expand');
+  click(open, [...tabs, open, reset, collapse], width + ' mount');
+  click(reset, [...tabs, open, reset, collapse], width + ' reset');
+  for (const i of [1, 2, 3, 0]) {
+    click(tabs[i], tabs, width + ' tab ' + i);
+    if (i === 1) {
+      const filters = controls(sidebar).slice(tabs.length + 1, tabs.length + 4);
+      for (const filter of filters) click(filter, filters, width + ' symbol filter');
+    }
+  }
+}
+async function run() {
+  const codeRoot = createRoot(editor);
+  // A running mock makes the Read button visible without starting any hardware requests.
+  telemetryBus.probexClient = { isConnected: () => true };
+  useSessionStore.setState({ selectedChipId: 'hpm5100evk', probexSession: { activeTransport: { arch: 'RISCV_RV32' } } });
+  useFirmwareStore.setState({ elf });
+  useDebugStore.setState(s => ({ status: 'running', snapshot: { ...s.snapshot,
+    memoryRegions: [{ name: 'SRAM', baseAddr: pc, data: new Uint8Array(256).fill(0x5a) }] } }));
+  flushSync(() => {
+    createRoot(memory).render(h(MemoryViewerPanel, { initialBaseAddr: pc, followGlobalFocus: false }));
+    codeRoot.render(h(Code));
+    createRoot(sidebar).render(h(Sidebar));
+  });
+  for (const locale of ['en-US', 'zh-CN']) {
+    flushSync(() => useI18nStore.getState().setLocale(locale));
+    await document.fonts.ready;
+    for (const width of [480, 540, 640, 680, 800, 1100, 1160, 1320]) testMemory(width);
+    for (const width of [480, 640, 680, 768, 899, 900, 980, 1320]) testCode(width);
+    for (const width of [204, 226, 280]) testSidebar(width);
+  }
+  for (const locale of ['en-US', 'zh-CN']) {
+    flushSync(() => useI18nStore.getState().setLocale(locale));
+    testWideSource(codeRoot, locale);
+  }
+  testRestoredScroll(codeRoot);
+}
+run().then(() => { output.textContent = 'PASS'; }, err => { output.textContent = String(err); });
+</script>

@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useI18n, workspaceNotice } from '../i18n';
 import { returnPopoutPanel, startPopoutWindowSyncClient } from '../services/windowSync';
 import { useDebugStore, useSessionStore, useUiStore } from '../stores';
-import { getThemeById } from '../theme/themes';
+import { applyThemeToDocument, subscribeThemes } from '../theme/themes';
 import { Badge, Button } from '../ui';
 import { getPanelDefinition, PanelId } from './panelRegistry';
 
@@ -43,11 +43,9 @@ export const PopoutApp: React.FC<PopoutAppProps> = ({ panelId, title, params, de
   const PanelComponent = def.component;
 
   useEffect(() => {
-    const activeTheme = getThemeById(themeId);
-    document.documentElement.dataset.theme = activeTheme.id;
-    document.documentElement.style.colorScheme = activeTheme.isDark ? 'dark' : 'light';
-    if (activeTheme.isDark) document.documentElement.classList.add('dark');
-    else document.documentElement.classList.remove('dark');
+    const sync = () => applyThemeToDocument(themeId);
+    sync();
+    return subscribeThemes(sync);
   }, [themeId]);
 
   useEffect(() => {

@@ -3,6 +3,21 @@ import React from 'react';
 import { Input, type InputProps } from './Input';
 import { Select, type SelectProps } from './Select';
 
+// Size to the longest translation without duplicating the button's accessible
+// name or textContent. All alternatives share a single grid cell.
+export function StableLabel({ labels, index }: { labels: readonly string[]; index: number }) {
+  return (
+    <span className="inline-grid whitespace-nowrap">
+      {labels.map((label, i) => i === index ? (
+        <span key={i} className="col-start-1 row-start-1 text-center">{label}</span>
+      ) : (
+        <span key={i} aria-hidden="true" data-label={label}
+          className="col-start-1 row-start-1 invisible before:content-[attr(data-label)]" />
+      ))}
+    </span>
+  );
+}
+
 export const InlineEdit = (props: Omit<InputProps, 'size' | 'className'>) => (
   <Input {...props} size="xs" className="min-w-0 w-full max-w-32 text-right aria-invalid:border-oz-danger" />
 );

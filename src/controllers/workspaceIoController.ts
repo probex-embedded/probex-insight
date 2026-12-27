@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { hasFlashRun } from './flashPointController';
+import { channelDisplay } from '../engine/scopeDisplay';
 import { asyncCallback } from '../engine/asyncCallback';
 import { breakpointSources } from '../engine/sourceBreakpoints';
 import { sourceIndex } from '../engine/sourceIndex';
 import { sourceText } from '../engine/sourceText';
+import { targetProfile } from '../engine/targetProfile';
 import { supportedTarget, supportedImage } from '../engine/platform';
 import {
   Breakpoint,
@@ -11,6 +13,7 @@ import {
   ParsedElfImage,
   RttLogEntry,
   SourceFile,
+  WatchVariable,
   Watchpoint,
   WorkspaceProfile,
 } from '../types/debugger';
@@ -43,8 +46,8 @@ import {
 } from '../engine/crashDump';
 import { telemetryBus } from '../services/telemetryBus';
 import { computeActiveSourceFiles, useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../stores';
-import { appendRttInfo } from './debugExecutionController';
-import { updateProbexWsUrl } from './probeSessionController';
+import { appendRttInfo, cancelTaskRefresh, syncHardwareSnapshotOnHalt } from './debugExecutionController';
+import { cancelExternalDownload, probeEntryBusy, updateProbexWsUrl } from './probeSessionController';
 import { dockController } from '../workbench/dockController';
 
 const ALLOWED_SOURCE_EXT =
@@ -79,22 +82,20 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   const prevArch = fw.elf.header.architecture;
   const prevBps = dbg.breakpoints.filter(b => !b.temporary);
   const prevWps = dbg.watchpoints;
-  const prevWatchVars = dbg.snapshot.watchVariables.map((w) => ({
-    name: w.name,
-    address: w.address >>> 0,
-    type: w.type,
-    plotEnabled: w.plotEnabled, haltOnly: w.haltOnly, typeName: w.typeName,
-  }));
+  const prevWatchVars = dbg.snapshot.watchVariables.map(workspaceWatch);
   const shouldRelocateCurrent =
     Boolean(opts?.preserveSession) && prevArch === nextElf.header.architecture;
 
-  if (!telemetryBus.probexClient?.getSession()?.activeTransport) dbg.setStatus('halted');
+  const live = !!telemetryBus.probexClient?.getSession()?.activeTransport;
+  if (!live) dbg.setStatus('halted');
+  cancelTaskRefresh();
+  useDebugStore.setState({ selectedFrame: null });
   ui.setErrorBanner(null);
   dbg.setHardwareFaultReport(null);
   dbg.setHardwareCallStack(null);
   dbg.setHardwareRtosSnapshot(null);
   dbg.setHardwareMemorySlice(null);
-  fw.setOfflineCrashDump(null);
+  cancelExternalDownload();
 
   telemetryBus.pcSampleCounts.clear();
   dbg.bumpProfilingVersion();
@@ -108,6 +109,8 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
       localSourceFiles: !fw.elf.fileSize && fw.localSourceFiles.length ? fw.localSourceFiles : opts?.files ?? [],
       pathRules: [], selectedSourcePath: null, openSourcePaths: [],
       codeViewMode: 'disassembly',
+      // A saved Source view predating responsive layouts is a user choice.
+      autoSplitSource: saved?.autoSplitSource ?? (saved?.mode !== 'source'),
     });
   }
 
@@ -115,10 +118,14 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
     fw.setLocalSourceFiles(fw.localSourceFiles.filter(f => !f.fromDwarf));
   }
   const cache = telemetryBus.resetSnapshotCache(nextElf);
-  telemetryBus.waveformRing.clear();
-  telemetryBus.bpHwSlotMap.clear();
-  telemetryBus.bpExtraSlots.clear();
-  telemetryBus.bpHwSlotCounter = 1;
+  telemetryBus.resetScope();
+  if (live) {
+    cache.adoptStop(dbg.snapshot);
+  } else {
+    telemetryBus.bpHwSlotMap.clear();
+    telemetryBus.bpExtraSlots.clear();
+    telemetryBus.bpHwSlotCounter = 1;
+  }
 
   const rttDiscovery = findRttSymbolAddress(nextElf);
   sess.setRttCtrlAddr(rttDiscovery.addr, rttDiscovery.autoDiscovered);
@@ -133,11 +140,14 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   dbg.bumpTraceVersion();
   dbg.setInspectedTaskId(null);
   const main = nextElf.symbols.find(s => s.name === 'main')?.value;
-  const live = !!sess.probexSession?.activeTransport;
-  dbg.setFocusAddress(live ? nextSnap.pc : (main ?? nextSnap.pc));
+  dbg.setFocusAddress(fw.offlineCrashDump?.bundle.pc ?? (live ? nextSnap.pc : (main ?? nextSnap.pc)));
   if (!shouldRelocateCurrent) dbg.setMemoryFocusAddr(null);
 
-  if (shouldRelocateCurrent) {
+  if (live) {
+    // Keep physical points bound to their installed addresses. A symbol-only
+    // change must not reprogram the target or lose the comparator handles.
+    for (const w of prevWatchVars) nextSnap = cache.restoreWatch(w);
+  } else if (shouldRelocateCurrent) {
     const bpRes = relocateBreakpointsOnElf(prevBps, nextElf, fw.elf.workspaceKey !== nextElf.workspaceKey, opts?.pointSources);
     if (bpRes.unresolvedCount && fw.elf.workspaceKey !== nextElf.workspaceKey)
       ui.setErrorBanner(`有 ${bpRes.unresolvedCount} 个断点无法定位，已停用，请检查断点列表。`);
@@ -148,24 +158,6 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
     dbg.setWatchpoints(wpRes.watchpoints);
     for (const wv of wvRes.watchVariables) {
       nextSnap = cache.restoreWatch(wv);
-    }
-
-    const client = telemetryBus.probexClient;
-    if (client && !client.nativeSession && client.isConnected() && client.getSession()?.activeTransport) {
-      for (const bp of bpRes.breakpoints) {
-        if (!bp.enabled || bp.type !== 'HW') continue;
-        const slot = telemetryBus.bpHwSlotCounter++;
-        telemetryBus.bpHwSlotMap.set(bp.id, slot);
-        void client.installBreakpoint(bp.address, slot).catch(() => undefined);
-        const extras = bp.extraAddresses ?? [];
-        if (extras.length) {
-          const tokens = extras.map(() => telemetryBus.bpHwSlotCounter++);
-          telemetryBus.bpExtraSlots.set(bp.id, tokens);
-          extras.forEach((addr, index) => {
-            void client.installBreakpoint(addr, tokens[index]!).catch(() => undefined);
-          });
-        }
-      }
     }
 
     nextLogs.push({
@@ -235,7 +227,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   }
 
   dbg.setSnapshot(nextSnap);
-  dbg.setRttLogs(nextLogs);
+  if (!live) dbg.setRttLogs(nextLogs);
 
   if (saved) {
     const state = useFirmwareStore.getState();
@@ -509,6 +501,14 @@ export async function loadCmsisPack(file: File): Promise<void> {
   }
 }
 
+function workspaceWatch(w: WatchVariable): WorkspaceProfile['watchVariables'][number] {
+  return {
+    ...channelDisplay(w),
+    name: w.name, address: w.address >>> 0, type: w.type,
+    plotEnabled: w.plotEnabled, haltOnly: w.haltOnly, typeName: w.typeName,
+  };
+}
+
 export function buildCurrentWorkspaceProfile(): WorkspaceProfile {
   const fw = useFirmwareStore.getState();
   const sess = useSessionStore.getState();
@@ -543,12 +543,7 @@ export function buildCurrentWorkspaceProfile(): WorkspaceProfile {
       enabled: w.enabled,
       label: w.label,
     })),
-    watchVariables: dbg.snapshot.watchVariables.map((w) => ({
-      name: w.name,
-      address: w.address >>> 0,
-      type: w.type,
-      plotEnabled: w.plotEnabled, haltOnly: w.haltOnly, typeName: w.typeName,
-    })),
+    watchVariables: dbg.snapshot.watchVariables.map(workspaceWatch),
     pathRules: fw.pathRules,
     probexWsUrl: sess.probe.probexWsUrl,
     layout: ui.panelLayout,
@@ -572,7 +567,7 @@ export async function saveWorkspace() {
   const session = useSessionStore.getState();
   const profile: WorkspaceView = {
     ...buildCurrentWorkspaceProfile(), tabs: fw.openSourcePaths, selected: fw.selectedSourcePath,
-    mode: fw.codeViewMode, memory: useDebugStore.getState().memoryFocusAddr,
+    mode: fw.codeViewMode, autoSplitSource: fw.autoSplitSource, memory: useDebugStore.getState().memoryFocusAddr,
     probe: session.selectedProbeSerial, attach: session.savedAttach,
   };
   localStorage.setItem(profileKey(key), JSON.stringify(profile));
@@ -695,54 +690,35 @@ export function exportCrashDump(): void {
   const sess = useSessionStore.getState();
   const dbg = useDebugStore.getState();
 
-  const activeRtos = fw.offlineCrashDump
-    ? fw.offlineCrashDump.bundle.rtos
-    : dbg.hardwareRtosSnapshot ?? dbg.snapshot.rtos;
-  const inspectedTask = dbg.inspectedTaskId
-    ? activeRtos.tasks.find((t) => t.id === dbg.inspectedTaskId) ?? null
-    : null;
-  const displayedStackFrames = fw.offlineCrashDump
-    ? fw.offlineCrashDump.bundle.stackFrames
-    : inspectedTask
-    ? inspectedTask.stackFrames
-    : dbg.hardwareCallStack && dbg.hardwareCallStack.length > 0
-    ? dbg.hardwareCallStack
-    : dbg.snapshot.stackFrames;
-  const displayedMemoryRegions = fw.offlineCrashDump
-    ? fw.offlineCrashDump.memoryRegions
-    : dbg.hardwareMemorySlice
-    ? [dbg.hardwareMemorySlice, ...dbg.snapshot.memoryRegions]
-    : dbg.snapshot.memoryRegions;
-  const displayedPc = fw.offlineCrashDump ? fw.offlineCrashDump.bundle.pc : dbg.snapshot.pc;
-  const displayedCycle = fw.offlineCrashDump
-    ? fw.offlineCrashDump.bundle.cycle
-    : dbg.snapshot.cycle;
-  const displayedRegisters = fw.offlineCrashDump
-    ? fw.offlineCrashDump.bundle.registers
-    : dbg.status === 'running'
-    ? []
-    : dbg.snapshot.registers;
-  const displayedWatchVariables = fw.offlineCrashDump
-    ? fw.offlineCrashDump.bundle.watchVariables
-    : dbg.snapshot.watchVariables;
-  const displayedRttLogs = fw.offlineCrashDump ? fw.offlineCrashDump.bundle.rttTail : dbg.rttLogs;
-  const activeFault = fw.offlineCrashDump
-    ? fw.offlineCrashDump.bundle.fault
-    : dbg.hardwareFaultReport ?? dbg.snapshot.fault;
+  if (fw.offlineCrashDump) {
+    // This is a copy of an existing capture, including its original identity and acquisition time.
+    downloadCrashDump(fw.offlineCrashDump.bundle);
+    return;
+  }
+  if (dbg.status === 'running' || dbg.status === 'uncertain' || !dbg.snapshot.registers.length) {
+    useUiStore.getState().setErrorBanner('请先暂停目标并成功读取寄存器');
+    return;
+  }
+  const activeRtos = dbg.hardwareRtosSnapshot ?? dbg.snapshot.rtos;
+  const displayedStackFrames = dbg.hardwareCallStack?.length ? dbg.hardwareCallStack : dbg.snapshot.stackFrames;
+  const displayedMemoryRegions = dbg.hardwareMemorySlice
+    ? [dbg.hardwareMemorySlice, ...dbg.snapshot.memoryRegions] : dbg.snapshot.memoryRegions;
+  const displayedPc = dbg.snapshot.pc;
+  const activeFault = dbg.hardwareFaultReport ?? dbg.snapshot.fault;
 
   const bundle = buildCrashDumpBundle({
     elfFileName: fw.elf.fileName,
     architecture: fw.elf.header.architecture,
     chipId: sess.selectedChipId,
     pc: displayedPc,
-    cycle: displayedCycle,
-    registers: displayedRegisters,
+    cycle: dbg.snapshot.cycle,
+    registers: dbg.snapshot.registers,
     stackFrames: displayedStackFrames,
     fault: activeFault,
     rtos: activeRtos,
-    watchVariables: displayedWatchVariables,
+    watchVariables: dbg.snapshot.watchVariables,
     memoryRegions: displayedMemoryRegions,
-    rttLogs: displayedRttLogs,
+    rttLogs: dbg.rttLogs,
     notes: activeFault.hasFault
       ? `${activeFault.exceptionName}${activeFault.rootCauses[0] ? `: ${activeFault.rootCauses[0].title}` : ''}`
       : `Captured at PC=0x${(displayedPc >>> 0).toString(16).padStart(8, '0')}`,
@@ -753,13 +729,56 @@ export function exportCrashDump(): void {
   );
 }
 
+export async function exitCrashDump() {
+  const fw = useFirmwareStore.getState();
+  if (!fw.offlineCrashDump) return;
+  const client = telemetryBus.probexClient;
+  const transport = client?.getSession()?.activeTransport;
+  const dbg = useDebugStore.getState();
+  dbg.setInspectedTaskId(null);
+  dbg.setFocusAddress(dbg.snapshot.pc);
+  if (!client?.isConnected() || !transport) {
+    fw.setOfflineCrashDump(null);
+    return;
+  }
+  const epoch = ++telemetryBus.controlEpoch;
+  dbg.setStatus('uncertain');
+  fw.setOfflineCrashDump(null);
+  const current = () => client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch &&
+    client.getSession()?.activeTransport === transport && !useFirmwareStore.getState().offlineCrashDump &&
+    !useSessionStore.getState().gdbServerStatus.clientConnected;
+  if (!current()) return;
+  telemetryBus.controlPending++;
+  try {
+    const stop = await client.pollTargetHalted();
+    if (!current()) return;
+    if (stop.halted && !await syncHardwareSnapshotOnHalt(client, stop.pc)) return;
+    if (current()) dbg.setStatus(stop.halted ? 'halted' : 'running');
+  } catch (err) {
+    if (current()) useUiStore.getState().setErrorBanner(String(err));
+  } finally {
+    telemetryBus.controlPending--;
+  }
+}
+
 export async function importCrashDump(file: File): Promise<void> {
   try {
     const decoded = parseCrashDumpJson(await file.text());
-    if (decoded.bundle.architecture !== 'RISCV_RV32' || (decoded.bundle.chipId && !supportedTarget(decoded.bundle.chipId)))
+    const chip = decoded.bundle.chipId;
+    const target = supportedTarget(chip);
+    if (decoded.bundle.architecture !== 'RISCV_RV32' || (chip && (!target || !targetProfile(target.id).memory)))
       throw Error('当前版本仅支持 HPMicro RV32 快照');
+    const session = useSessionStore.getState();
+    if (session.isFlashing || session.gdbServerStatus.running || session.probexSession?.streaming ||
+        telemetryBus.executingStep || telemetryBus.controlPending || probeEntryBusy.getState() ||
+        hasFlashRun(telemetryBus.probexClient) || useFirmwareStore.getState().isParsingElf)
+      throw Error('请先结束调试操作、采样或 GDB 服务，再进入离线复盘');
+    cancelExternalDownload();
+    telemetryBus.controlEpoch++;
+    cancelTaskRefresh();
+    useUiStore.getState().setConfirmDownload(null);
     useFirmwareStore.getState().setOfflineCrashDump(decoded);
-    useDebugStore.getState().setStatus(decoded.bundle.fault.hasFault ? 'fault' : 'halted');
+    useDebugStore.getState().setInspectedTaskId(null);
     useDebugStore.getState().setFocusAddress(decoded.bundle.pc >>> 0);
 
     if (decoded.bundle.fault.hasFault) {

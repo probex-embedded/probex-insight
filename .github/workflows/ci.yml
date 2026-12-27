@@ -39,6 +39,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - run: npm run test:web
       - run: npm run build:web
+      - run: npm run test:layout
       - run: cargo fmt --manifest-path web-cortex/Cargo.toml -- --check
       - run: cargo clippy --manifest-path web-cortex/Cargo.toml --locked --target wasm32-unknown-unknown -- -D warnings
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check

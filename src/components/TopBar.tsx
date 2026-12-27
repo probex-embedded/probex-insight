@@ -3,7 +3,11 @@ import { version } from '../../src-tauri/tauri.conf.json';
 import { useDesktopUpdates } from './DesktopUpdates';
 import { McpSettings } from './Mcp';
 import {
+    Activity,
+    AlertCircle,
+    Bug,
     ChevronDown,
+    Cpu,
     ExternalLink,
     LayoutPanelLeft,
     Plus,
@@ -32,6 +36,13 @@ const CATEGORY_ORDER: Array<'Core' | 'Inspect' | 'Trace' | 'Hardware'> = [
   'Trace',
   'Hardware',
 ];
+
+const PERSPECTIVE_ICONS: Record<PerspectiveId, React.ComponentType<{ className?: string }>> = {
+  debug: Bug,
+  'scope-trace': Activity,
+  'post-mortem': AlertCircle,
+  hardware: Cpu,
+};
 
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -85,7 +96,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     <header
       className={`${
         isCompact ? 'h-10 px-4' : 'h-12 px-5'
-      } bg-oz-panel border-b border-oz-border flex items-center justify-between gap-6 shrink-0 relative z-40`}
+      } bg-oz-panel border-b border-oz-border flex items-center justify-between gap-3 xl:gap-6 shrink-0 relative z-40`}
     >
       {/* Zone 1: Brand Icon + Wordmark + Runtime Edition */}
       <div className="inline-flex items-center gap-2 shrink-0">
@@ -93,7 +104,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={() => setAboutOpen(true)}
           title={tr("关于 ProbeX Insight")}
-          className="inline-flex items-center justify-center rounded-md focus:outline-none focus:ring-1 focus:ring-oz-accent transition-transform hover:scale-105 cursor-pointer shrink-0"
+          className="inline-flex items-center justify-center rounded-md focus:outline-none focus:ring-1 focus:ring-oz-accent hover:ring-1 hover:ring-oz-border-strong cursor-pointer shrink-0"
         >
           <img
             src="/icon.png?v=8"
@@ -105,7 +116,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={() => dockController.switchPerspective('debug')}
           title={runtimeTitle}
-          className="inline-flex items-baseline gap-1.5 font-display text-base font-semibold tracking-tight text-oz-text hover:text-oz-accent-text transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="hidden min-[800px]:inline-flex items-baseline gap-1.5 font-display text-base font-semibold tracking-tight text-oz-text hover:text-oz-accent-text transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <span>ProbeX Insight</span>
           <span
@@ -117,7 +128,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </span>
         </TextButton>
         {isTauriDesktop && updateVersion && (
-          <Button size="xs" variant="accent" onClick={() => setAboutOpen(true)}>
+          <Button size="xs" variant="accent" className="max-[720px]:hidden" onClick={() => setAboutOpen(true)}>
             {tr("新版本")} v{updateVersion}
           </Button>
         )}
@@ -147,37 +158,35 @@ export const TopBar: React.FC<TopBarProps> = ({
         </Dialog>
       )}
 
-      {/* Zone 2: Ozone-style Perspective Switcher + Dynamic Panel Launcher */}
-      <nav className="flex items-center gap-5 h-full overflow-x-auto">
-        {PERSPECTIVES.map((persp) => {
-          const isActive = activePerspective === persp.id;
-          const isFaultAlert = persp.id === 'post-mortem' && hasActiveFault;
-          return (
-            <TextButton
-              key={persp.id}
-              type="button"
-              title={persp.description}
-              onClick={() => dockController.switchPerspective(persp.id as PerspectiveId)}
-              className={`relative h-full inline-flex items-center gap-1 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                isFaultAlert
-                  ? 'text-oz-danger-text font-semibold'
-                  : isActive
-                  ? 'text-oz-text'
-                  : 'text-oz-muted hover:text-oz-text'
-              }`}
-            >
-              <span>{persp.label}</span>
-              {isFaultAlert && <span className="font-mono text-[11px]">[!]</span>}
-              {isActive && (
-                <span
-                  className={`absolute bottom-0 left-0 right-0 h-[2px] ${
-                    isFaultAlert ? 'bg-oz-danger' : 'bg-oz-accent'
-                  }`}
-                />
-              )}
-            </TextButton>
-          );
-        })}
+      {/* Zone 2: Prominent Segmented Perspective Switcher */}
+      <nav className="@container/views flex-1 min-w-0 flex justify-center">
+        <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-oz-canvas border border-oz-border-strong">
+          {PERSPECTIVES.map((persp) => {
+            const isActive = activePerspective === persp.id;
+            const isFaultAlert = persp.id === 'post-mortem' && hasActiveFault;
+            const Icon = PERSPECTIVE_ICONS[persp.id];
+            return (
+              <TextButton
+                key={persp.id}
+                type="button"
+                title={persp.label + ' · ' + tr(persp.description)}
+                aria-pressed={isActive}
+                onClick={() => dockController.switchPerspective(persp.id)}
+                className={`h-6 px-1 @min-[500px]/views:px-2.5 rounded-md border inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isFaultAlert
+                    ? 'bg-oz-danger-soft border-oz-danger-border text-oz-danger-text'
+                    : isActive
+                    ? 'bg-oz-accent-soft border-oz-accent-border text-oz-accent-text shadow-xs'
+                    : 'border-transparent text-oz-secondary hover:text-oz-text hover:bg-oz-surface'
+                }`}
+              >
+                <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive || isFaultAlert ? 'opacity-100' : 'opacity-75'}`} />
+                <span className="@max-[435px]/views:sr-only">{persp.label}</span>
+                {isFaultAlert && <span className="sr-only">[!]</span>}
+              </TextButton>
+            );
+          })}
+        </div>
       </nav>
 
       {/* Zone 3: Window/Panel Menu + Command Palette (Ctrl+K) */}
@@ -201,7 +210,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             <div
               role="menu"
               aria-label={t('nav.panels')}
-              className="absolute right-0 mt-1.5 w-72 max-h-[75vh] overflow-y-auto bg-oz-panel border border-oz-border-strong rounded-lg shadow-2xl py-1.5 z-50"
+              className="absolute right-0 mt-1.5 w-72 max-h-[calc(100dvh-4rem)] overflow-y-auto scroll-safe-end bg-oz-panel border border-oz-border-strong rounded-lg shadow-2xl py-1.5 z-50"
             >
               <div className="px-2.5 pb-1.5 mb-1 border-b border-oz-divider flex items-center gap-1.5">
                 <Button
@@ -304,7 +313,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             className="text-oz-muted hover:text-oz-text border-oz-border"
           >
             <Search className="w-3.5 h-3.5 text-oz-faint" />
-            <span className="hidden md:inline font-sans">{t('nav.cmdPalette')}</span>
+            <span className="hidden min-[960px]:inline font-sans">{t('nav.cmdPalette')}</span>
             <kbd className="text-[10px] text-oz-faint">Ctrl+K</kbd>
           </Button>
         )}

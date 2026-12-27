@@ -253,19 +253,11 @@ export function buildArmStrictDumpPayload(params: {
   regions: ArmStrictDumpRegion[];
 }): Uint8Array {
   const { regions, periodUs, samples, samplesPerFrame } = params;
-  if (!regions.length || regions.length > 16 || !Number.isInteger(periodUs) || periodUs < 1 || periodUs > 250000 ||
+  if (!Number.isInteger(periodUs) || periodUs < 1 || periodUs > 250000 ||
       ![samples, samplesPerFrame].every(n => Number.isInteger(n) && n >= 0 && n <= 0xffff)) {
     throw Error('Invalid ARM sampling configuration');
   }
-  // A firmware slot holds one or more records with an eight-byte timestamp.
-  let stride = 8;
-  for (const { addr, bytes } of regions) {
-    stride += bytes;
-    if (!Number.isInteger(addr) || !Number.isInteger(bytes) || addr < 0 || bytes <= 0 ||
-        ((addr | bytes) & 3) || addr + bytes > 0x100000000 || stride > 4096) {
-      throw Error('Invalid ARM sampling region');
-    }
-  }
+  validateArmRegions(regions);
   const buf = new Uint8Array(13 + regions.length * 6);
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, params.clockHz >>> 0, true);
@@ -279,6 +271,20 @@ export function buildArmStrictDumpPayload(params: {
     dv.setUint16(off + 4, regions[i]!.bytes & 0xffff, true);
   }
   return buf;
+}
+
+export function validateArmRegions(regions: ArmStrictDumpRegion[]) {
+  if (!regions.length || regions.length > 16) throw Error('Invalid ARM sampling configuration');
+  // A firmware slot holds one or more records with an eight-byte timestamp.
+  let stride = 8;
+  for (const { addr, bytes } of regions) {
+    stride += bytes;
+    if (!Number.isInteger(addr) || !Number.isInteger(bytes) || addr < 0 || bytes <= 0 ||
+        ((addr | bytes) & 3) || addr + bytes > 0x100000000 || stride > 4096) {
+      throw Error('Invalid ARM sampling region');
+    }
+  }
+  return stride - 8;
 }
 
 export interface DecodedArmStrictDumpFrame {

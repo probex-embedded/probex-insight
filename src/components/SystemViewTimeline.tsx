@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { observeDisplaySize } from '../ui/observeDisplaySize';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, Download, Trash2 } from 'lucide-react';
 import { useWorkspaceText } from '../i18n';
+import { StableLabel } from '../ui';
 import { SystemViewEvent, SystemViewLane, SystemViewSegment } from '../types/debugger';
 import { getThemeChannelColor, ThemeDefinition } from '../theme/themes';
 
@@ -88,16 +90,13 @@ export const SystemViewTimeline: React.FC<SystemViewTimelineProps> = ({
       if (w <= 0 || h <= 0) return;
       const prev = sizeRef.current;
       if (prev.width !== w || prev.height !== h || prev.dpr !== dpr) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
         sizeRef.current = { width: w, height: h, dpr };
         setSizeVersion((v) => v + 1);
       }
     };
-    syncSize();
-    const ro = new ResizeObserver(syncSize);
-    ro.observe(container);
-    return () => ro.disconnect();
+    return observeDisplaySize(container, syncSize);
   }, []);
 
   useEffect(() => {
@@ -355,7 +354,7 @@ export const SystemViewTimeline: React.FC<SystemViewTimelineProps> = ({
     <div className="flex flex-col flex-1 min-h-0 bg-oz-code-bg">
       {/* Timeline Control Header */}
       <div className="h-8 px-3 bg-oz-panel border-b border-oz-border flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
-        <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums min-w-0">
+        <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums min-w-0 overflow-x-auto">
           <span className="font-semibold text-oz-text whitespace-nowrap">{tr('SystemView 多轨调度时间轴')}</span>
           {hoveredSeg ? (
             <span className="text-oz-accent-text whitespace-nowrap">
@@ -399,7 +398,7 @@ export const SystemViewTimeline: React.FC<SystemViewTimelineProps> = ({
             }`}
           >
             {paused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
-            {paused ? 'Frozen' : 'Live'}
+            <StableLabel labels={['Live', 'Frozen']} index={paused ? 1 : 0} />
           </button>
           <button
             type="button"
@@ -425,7 +424,7 @@ export const SystemViewTimeline: React.FC<SystemViewTimelineProps> = ({
       </div>
 
       {/* High-DPI Timeline Canvas */}
-      <div ref={containerRef} className="flex-1 min-h-[180px] relative">
+      <div ref={containerRef} className="flex-1 min-h-28 relative">
         <canvas
           ref={canvasRef}
           onMouseMove={handleMouseMove}

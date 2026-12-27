@@ -126,6 +126,7 @@ interface FirmwareState {
   importFailed: boolean;
   localSourceFiles: SourceFile[];
   codeViewMode: CodeViewMode;
+  autoSplitSource: boolean;
   selectedSourcePath: string | null;
   openSourcePaths: string[];
   pathRules: SourcePathRule[];
@@ -170,6 +171,7 @@ export const useFirmwareStore = create<FirmwareState>((set) => ({
   importFailed: false,
   localSourceFiles: [],
   codeViewMode: 'disassembly',
+  autoSplitSource: true,
   selectedSourcePath: null,
   openSourcePaths: [],
   pathRules: [],

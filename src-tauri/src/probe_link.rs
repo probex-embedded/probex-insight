@@ -21,7 +21,7 @@ pub enum Receiver {
     Tcp(OwnedReadHalf),
 }
 
-// Only the endpoint supplied to the desktop process is selectable via IPC.
+// Explicitly configured endpoints retain the original connection path.
 pub fn endpoint() -> Option<String> {
     let addr = std::env::var("PROBEX_TCP")
         .ok()?
@@ -34,19 +34,22 @@ pub async fn open(
     vid: u16,
     pid: u16,
     serial: Option<String>,
+    lan: &crate::lan_discovery::LanDiscoveryState,
 ) -> Result<(String, Sender, Receiver), String> {
-    if let Some(addr) = serial.as_deref().and_then(|s| s.strip_prefix("tcp://")) {
-        if endpoint() != serial {
-            return Err("ProbeX TCP endpoint is not configured".into());
-        }
-        let stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr))
-            .await
-            .map_err(|_| format!("ProbeX TCP timeout ({addr})"))?
-            .map_err(|e| format!("ProbeX TCP {addr}: {e}"))?;
+    if let Some(key) = serial.as_deref().filter(|s| s.starts_with("tcp://")) {
+        let stream = if endpoint().as_deref() == Some(key) {
+            let addr = &key["tcp://".len()..];
+            tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr))
+                .await
+                .map_err(|_| format!("ProbeX TCP timeout ({addr})"))?
+                .map_err(|e| format!("ProbeX TCP {addr}: {e}"))?
+        } else {
+            lan.open_registered(key).await?
+        };
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
         let (rx, tx) = stream.into_split();
         return Ok((
-            format!("ProbeX Ethernet tcp://{addr}"),
+            format!("ProbeX Ethernet {key}"),
             Sender::Tcp(Arc::new(Mutex::new(Some(tx)))),
             Receiver::Tcp(rx),
         ));

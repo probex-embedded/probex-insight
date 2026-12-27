@@ -1,0 +1,120 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>Workbench control and replay regression</title>
+<output hidden>Pending</output>
+<div id="root"></div>
+<script type="module">
+import '../src/main';
+import { useDebugStore, useFirmwareStore, useSessionStore, useUiStore } from '../src/stores';
+import { useI18nStore } from '../src/i18n';
+import { buildCrashDumpBundle } from '../src/engine/crashDump';
+import { blankSnapshot, emptyElf } from '../src/engine/workbenchSnapshot';
+import { telemetryBus } from '../src/services/telemetryBus';
+import { dockController } from '../src/workbench/dockController';
+
+const output = document.querySelector('output');
+const assert = (ok, msg) => { if (!ok) throw Error(msg); };
+const find = selector => document.querySelector(selector);
+const button = text => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === text);
+const wait = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
+async function until(condition, msg) {
+  for (let i = 0; i < 40; i++) {
+    if (condition()) return;
+    await wait();
+  }
+  throw Error(msg + ' ' + (useUiStore.getState().errorBanner ?? ''));
+}
+function pick(input, file) {
+  const selection = new DataTransfer();
+  selection.items.add(file);
+  input.files = selection.files;
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+function key(key, target = document.body, ctrlKey = false) {
+  target.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey, cancelable: true, bubbles: true }));
+}
+try {
+  await until(() => find('[data-debug-start]'), 'Missing first-run actions');
+  for (const [locale, heading] of [['en-US', 'Start debugging'], ['zh-CN', '开始调试']]) {
+    useI18nStore.getState().setLocale(locale);
+    await wait();
+    const start = find('[data-debug-start]');
+    assert(start.textContent.includes(heading) && start.querySelectorAll('button').length === 3, 'First-run actions ' + locale);
+    assert(!start.textContent.includes('SHF_EXECINSTR') && !find('footer').textContent.includes('#0'), 'Empty workspace has false diagnostics');
+    assert(document.title.includes(locale === 'en-US' ? 'Embedded ELF Debugger' : '嵌入式 ELF 调试工作台'), 'Missing localized title');
+    assert(find('button[aria-label*="WebUSB"]'), 'Missing WebUSB accessible name');
+  }
+  const targetId = 'hpm5100evk';
+  const link = { link: 'webusb', streaming: false, deviceLabel: 'PX-SIM', tunnels: [],
+    transports: [{ name: 'JTAG', kind: 1, available: true, supportedFrequenciesHz: [10000000] }],
+    firmware: { profileId: 99, version: '0.5.1', profileName: 'Simulated' },
+    activeTransport: { arch: 'RISCV_RV32', kind: 1, clockHz: 10000000, idcodeOrDpidr: 0x1000563d,
+      name: 'JTAG', rv: { step: true, registers: true, periodic: true, resetTransaction: true, fenceI: true, sba: true, progbuf: true } } };
+  let resumes = 0, leases = 0;
+  telemetryBus.probexClient = { targetId, isConnected: () => true, getSession: () => link,
+    getActiveCoreIndex: () => 0, getDesktopSessionId: () => undefined, getLinkKind: () => link.link,
+    engineState: async () => undefined, supportsCapture: () => false, takeStop: () => undefined, cancelMonitor() {},
+    pollTargetHalted: async () => ({ halted: false }), close: async () => {},
+    resumeMonitored: async () => { resumes++; throw Error('Simulated resume'); },
+    programming: async () => { leases++; throw Error('Unexpected programming'); } };
+  useSessionStore.setState({ selectedChipId: targetId, probexSession: link, selectedProbeSerial: 'PX-SIM',
+    probe: { ...useSessionStore.getState().probe, status: 'connected' } });
+  useDebugStore.setState({ status: 'halted' });
+  await wait();
+  key('k', document.body, true);
+  await until(() => useUiStore.getState().commandPaletteOpen, 'Ctrl+K did not open the palette');
+  await wait();
+  for (const name of ['F5', 'F6', 'F10', 'F11']) key(name);
+  key('F5', document.activeElement, true);
+  await wait();
+  assert(resumes === 0 && leases === 0, 'Command search leaked a hardware action');
+  useUiStore.getState().setCommandPaletteOpen(false);
+  dockController.switchPerspective('hardware');
+  await until(() => find('input[accept=".hex,.bin"]'), 'Missing HEX / BIN picker');
+  const summary = [...document.querySelectorAll('summary')].find(s => s.textContent.includes('HEX'));
+  summary.click();
+  await until(() => button('写入 HEX / BIN'), 'Missing BIN controls');
+  const base = summary.parentElement.querySelector('input[type=text]');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(base, '0x80003000');
+  base.dispatchEvent(new Event('input', { bubbles: true }));
+  key('F5', base);
+  await wait();
+  assert(!button('写入 HEX / BIN').disabled, 'Expected an attached HPM target');
+  pick(find('input[accept=".hex,.bin"]'), new File([Uint8Array.of(85, 34, 0, 1)], 'build.bin'));
+  await until(() => find('[role=alertdialog]'), 'No confirmation for BIN');
+  const banner = find('[role=alertdialog]');
+  for (const text of ['build.bin', '80003000', '80003003', 'Hart 0', 'XPI0 0xfcf9', 'PX-SIM']) assert(banner.textContent.includes(text), 'Missing preview field ' + text);
+  key('F5');
+  await wait();
+  banner.querySelector('button').click();
+  await wait();
+  assert(!useUiStore.getState().confirmDownload && leases === 0 && resumes === 0, 'Cancel or keyboard bypassed preview');
+  const dump = buildCrashDumpBundle({ ...blankSnapshot(emptyElf), architecture: 'RISCV_RV32',
+    chipId: targetId, elfFileName: 'motor.elf', pc: 0x80003000, rttLogs: [] });
+  const replay = contents => pick(find('input[accept*="probex-dump"]'), new File([JSON.stringify(contents)], 'motor.probex-dump'));
+  replay({ ...dump, capturedAt: undefined });
+  await until(() => useUiStore.getState().errorBanner?.includes('capturedAt'), 'Missing validation error');
+  assert(find('footer') && !useFirmwareStore.getState().offlineCrashDump, 'Malformed dump damaged the workbench');
+  replay(dump);
+  await until(() => button('退出离线复盘'), 'Missing replay exit');
+  assert(!find('input[accept=".hex,.bin"]') && document.body.textContent.includes('离线复盘期间已禁用硬件操作'), 'Hardware still enabled during replay');
+  key('F5');
+  key('F5', document.body, true);
+  await wait();
+  assert(leases === 0 && resumes === 0, 'Hardware action during replay');
+  button('退出离线复盘').click();
+  await until(() => useDebugStore.getState().status === 'running', 'Exit did not check the actual target state');
+  useDebugStore.setState({ status: 'halted' });
+  await wait();
+  key('F5');
+  await until(() => resumes === 1, 'F5 did not recover after leaving replay');
+  assert(leases === 0, 'Unexpected programming');
+  output.hidden = false;
+  output.textContent = 'PASS';
+} catch (error) {
+  output.hidden = false;
+  output.textContent = String(error);
+  console.error(error.stack);
+}
+</script>

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useTargetEdit } from './useTargetEdit';
 import { asyncCallback } from '../engine/asyncCallback';
 import { ArrowUpRight, ChevronDown, ChevronRight } from 'lucide-react';
 import React, { useState } from 'react';
@@ -166,7 +167,7 @@ export function FieldValue({
   edit?: (text: string) => void;
 }) {
   const tr = useWorkspaceText();
-  const [draft, setDraft] = useState<string>();
+  const [draft, setDraft] = useTargetEdit<string | undefined>(undefined);
   const type = scalarType(field.kind, field.byteSize);
   const value = type
     ? displayValue(field.rawValue, type, format, field.valueText, field.bits, field.bitsHigh)

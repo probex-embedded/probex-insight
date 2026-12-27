@@ -11,7 +11,8 @@ import {
 } from '../engine/browserSourceFs';
 import { sourceCandidates, sourcePath } from '../engine/sourcePaths';
 import { sourceIndex } from '../engine/sourceIndex';
-import { pickSourceDirectory, readDwarfSource } from '../engine/workspaceFiles';
+import { dwarfSourceAccess, pickSourceDirectory, readDwarfSource } from '../engine/workspaceFiles';
+import { useWorkspaceText } from '../i18n';
 import { sourceText } from '../engine/sourceText';
 import { useFirmwareStore } from '../stores/useFirmwareStore';
 import type { CodeViewMode, ParsedElfImage, SourceFile } from '../types/debugger';
@@ -45,6 +46,8 @@ export function useDwarfSource(
 ) {
   const rules = useFirmwareStore(s => s.pathRules);
   const parsing = useFirmwareStore(s => s.isParsingElf);
+  const access = dwarfSourceAccess(elf.nativeImageId);
+  const tr = useWorkspaceText();
   const browserSourceRev = useSyncExternalStore(
     subscribeBrowserSourceRoots,
     getBrowserSourceRevision,
@@ -79,18 +82,19 @@ export function useDwarfSource(
     const current = original && resolve(original);
     const selected = useFirmwareStore.getState().selectedSourcePath;
     let cancelled = false;
-    const hasNative = Boolean(elf.nativeImageId);
-    const hasBrowserRoots = !hasNative && hasBrowserSourceRoots();
+    const hasBrowserRoots = access === 'browser' && hasBrowserSourceRoots();
     for (const [path, pc] of wanted) {
       if (files.some(f => f.path === path)) {
         if (path === current) setFailure({ path, reason: '源码行号超出文件范围，请检查源码版本' });
         continue;
       }
-      if (!hasNative && !hasBrowserRoots) {
+      if (access === 'missing-index' || (access === 'browser' && !hasBrowserRoots)) {
         if (path === current) {
           setFailure({
             path,
-            reason: '浏览器需先授权本地源码目录，点击「定位源码目录」挂载一次即可按需自动加载源码',
+            reason: access === 'missing-index'
+              ? tr('桌面调试索引未加载，请重新打开 ELF 文件。')
+              : tr('请点击「定位源码目录」授权浏览器读取本地源码。'),
           });
         }
         continue;
@@ -100,7 +104,7 @@ export function useDwarfSource(
         const raw = index.get(pc)!;
         const unique = counts.get(path.split('/').pop()!) === 1;
         const candidates = sourceCandidates(raw, path, rules, unique);
-        if (hasNative && elf.nativeImageId) {
+        if (access === 'native' && elf.nativeImageId) {
           job = readDwarfSource(
             elf.nativeImageId,
             pc,
@@ -147,16 +151,16 @@ export function useDwarfSource(
       });
     }
     return () => { cancelled = true; };
-  }, [elf, mode, address, index, counts, files, mapped, pending, rows, start, end, rules, resolve, parsing, revision, browserSourceRev]);
+  }, [elf, mode, address, index, counts, files, mapped, pending, rows, start, end, rules, resolve, parsing, revision, browserSourceRev, access, tr]);
   useEffect(() => {
-    if (!missing || !elf.nativeImageId) return;
+    if (!missing || access !== 'native') return;
     const timer = window.setTimeout(retry, 4000);
     return () => window.clearTimeout(timer);
-  }, [missing, elf, revision]);
+  }, [missing, access, revision]);
   const original = index.get(address);
   const locate = async () => {
     if (!original) return;
-    if (elf.nativeImageId) {
+    if (access === 'native') {
       const dir = await pickSourceDirectory();
       const fw = useFirmwareStore.getState();
       if (!dir || fw.elf !== elf) return;
@@ -172,5 +176,5 @@ export function useDwarfSource(
     useFirmwareStore.setState({ missingPaths: new Set() });
     retry();
   };
-  return { missing, reason: failure?.reason, original, retry, locate: original ? locate : undefined };
+  return { missing, reason: failure?.reason, original, retry, locate: original && access !== 'missing-index' ? locate : undefined };
 }

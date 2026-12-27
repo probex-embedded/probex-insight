@@ -1,0 +1,209 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>Scope channel display</title>
+<output>Pending</output>
+<div id="panel" style="width:100%;height:780px;display:flex"></div>
+<script type="module">
+import '../src/index.css';
+import { createElement as h } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import { LiveGraphView } from '../src/components/LiveGraphView';
+import { getThemeById } from '../src/theme/themes';
+import { useI18nStore } from '../src/i18n';
+import { useDebugStore, useUiStore } from '../src/stores';
+import { telemetryBus } from '../src/services/telemetryBus';
+
+const panel = document.querySelector('#panel');
+const root = createRoot(panel);
+const output = document.querySelector('output');
+const assert = (ok, message) => { if (!ok) throw Error(message); };
+const click = button => flushSync(() => button.click());
+const button = text => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === text);
+const change = (input, value) => flushSync(() => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+});
+const cache = telemetryBus.snapshotCache;
+const ring = telemetryBus.waveformRing;
+const theme = getThemeById('obsidian');
+const watches = () => useDebugStore.getState().snapshot.watchVariables;
+const refresh = () => flushSync(() => useDebugStore.getState().setSnapshot(cache.getSnapshot()));
+const samples = [];
+function Scope() {
+  const watchVariables = useDebugStore(s => s.snapshot.watchVariables);
+  return h(LiveGraphView, { activeTheme: theme, watchVariables, ringBuffer: ring, samples, onDockChannelScope() {} });
+}
+
+let next;
+window.requestAnimationFrame = callback => { next = callback; return 1; };
+let now = 1000;
+const text = [];
+const tick = () => {
+  text.length = 0;
+  flushSync(() => next(now += 100));
+};
+try {
+  cache.addWatchVariable('adc_raw', 16, 'i32', 0);
+  cache.addWatchVariable('rpm', 20, 'i32', 30);
+  refresh();
+  const [a, b] = watches();
+  const fill = () => {
+    for (let i = 0; i < 800; i++) {
+      const n = ring.getTotalWritten();
+      ring.push(n, n, { [a.id]: n % 40 < 20 ? -1 : 1, [b.id]: 30 });
+    }
+  };
+  cache.setChannelDisplay(b.id, { unit: 'rpm', yMin: 10, yMax: 40 });
+  refresh();
+  useUiStore.setState({ scopeTrackMode: 'overlay' });
+  fill();
+  flushSync(() => root.render(h(Scope)));
+  const canvas = panel.querySelector('canvas');
+  const ctx = canvas.getContext('2d');
+  const draw = ctx.fillText.bind(ctx);
+  ctx.fillText = (s, ...args) => { text.push(s); draw(s, ...args); };
+  tick();
+  const legend = panel.querySelector('[data-scope-legend]');
+  const edit = () => legend.querySelector('[aria-haspopup=dialog]');
+  const pause = panel.querySelector('button[title="冻结波形"]');
+  click(pause);
+  tick();
+  const before = JSON.stringify(canvas.getBoundingClientRect());
+  const geometry = () => JSON.stringify([...panel.querySelectorAll(
+    '[data-scope-legend] button, tbody tr:first-child td, tbody [data-dock-channel]'
+  )].map(node => node.getBoundingClientRect()));
+  for (const zh of [true, false]) {
+    flushSync(() => useI18nStore.getState().setLocale(zh ? 'zh-CN' : 'en-US'));
+    const initial = geometry();
+    click(edit());
+    const dialog = document.querySelector('dialog[open]');
+    assert(dialog.getAttribute('aria-label') === (zh ? '通道显示设置' : 'Channel display'), 'incorrect dialog language');
+    assert(dialog.scrollWidth === dialog.clientWidth && dialog.getBoundingClientRect().right <= innerWidth, 'dialog overflow');
+    const [alias, unit, min, max] = dialog.querySelectorAll('input');
+    const apply = dialog.querySelector('[type=submit]');
+    const name = zh ? '电流' : 'Current';
+    change(alias, name);
+    change(unit, ' A ');
+    change(min, '2');
+    change(max, '2');
+    assert(apply.disabled && dialog.querySelector('[role=alert]').textContent, 'equal bounds allowed');
+    change(min, '1e999');
+    assert(apply.disabled, 'non-finite bound allowed');
+    change(min, '0');
+    change(max, '2e0');
+    cache.setChannelDisplay(b.id, watches()[1]);
+    refresh();
+    assert(alias.value === name && !apply.disabled, 'a watch update replaced the draft');
+    click(apply);
+    tick();
+    assert(text.includes('0') && text.includes('2') && text.includes('A'), 'frozen axis did not update ' + text);
+    assert(edit().textContent === name && edit().title.includes('adc_raw') && legend.textContent.includes(' A'), 'identity or unit lost');
+    assert(panel.querySelector('table').textContent.includes(name), 'table missing alias');
+    assert(before === JSON.stringify(canvas.getBoundingClientRect()), 'editing moved the plot');
+    assert(initial === geometry(), 'editing moved the legend, statistics or Dock controls');
+    click(panel.querySelector('table [aria-haspopup=dialog]'));
+    click(button(zh ? '重置' : 'Reset'));
+    click(button(zh ? '取消' : 'Cancel'));
+    assert(watches()[0].alias === name, 'cancel changed the display');
+  }
+  click(legend.querySelectorAll('[aria-current]')[1]);
+  tick();
+  assert(text.includes('10') && text.includes('40') && text.includes('rpm'), 'wrong reference channel');
+  const shared = [...panel.querySelectorAll('button')].find(b => b.textContent.startsWith('Y-Axis'));
+  click(shared);
+  tick();
+  assert(text.includes('0') && text.includes('40') && !text.includes('rpm'), 'mixed units on shared axis');
+  const urls = [];
+  URL.createObjectURL = blob => { urls.push(blob); return 'blob:test'; };
+  URL.revokeObjectURL = () => {};
+  HTMLAnchorElement.prototype.click = () => {};
+  click(button('CSV'));
+  click(button('VCD'));
+  for (const url of urls) {
+    const data = await url.text();
+    assert(data.includes('adc_raw') && !data.includes('Current') && data.includes('-1'), 'renamed or clipped exported samples');
+  }
+  assert(urls.length === 2, 'missing export');
+  click(pause);
+  flushSync(() => useUiStore.setState({ scopeTrackMode: 'split' }));
+  click(button('Scope'));
+  tick();
+  assert(text.includes('0') && text.includes('2') && text.includes('10') && text.includes('40'), 'split bounds missing');
+  // The first channel dips a half-lane below its lower bound. Its afterglow
+  // must never reach the second, constant channel.
+  const bottom = () => ctx.getImageData(60, canvas.height * 0.69, canvas.width - 80, canvas.height * 0.1).data;
+  const first = bottom();
+  fill();
+  tick();
+  const second = bottom();
+  assert(first.every((v, i) => Math.abs(v - second[i]) <= 1), 'persistence escaped the first lane');
+  click(edit());
+  click(button('Reset'));
+  click(button('Apply settings'));
+  tick();
+  assert(edit().textContent === 'adc_raw' && !watches()[0].unit && watches()[0].yMin === undefined &&
+    watches()[0].yMax === undefined, 'reset failed');
+  // A peak outside the last 400 rows must survive in every measurement of the 1k sweep.
+  click(button('Scope'));
+  click(button('1k'));
+  ring.clear(1000);
+  for (let i = 0; i < 1000; i++) ring.push(i, i, { [a.id]: i === 125 ? 777 : 10, [b.id]: 30 });
+  tick();
+  click(pause);
+  tick();
+  const mark = x => flushSync(() => canvas.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: x })));
+  mark(0);
+  mark(innerWidth);
+  tick();
+  const readings = () => [...panel.querySelector('tbody tr').cells].slice(3, 10).map(cell => cell.textContent.trim());
+  const expected = ['10.000', '10.00', '777.00', '10.77', '10.000', '10.000', '+0.000'];
+  assert(String(readings()) === String(expected), 'incorrect frozen measurements ' + readings());
+  for (let i = 1000; i < 2000; i++) ring.push(i, i, { [a.id]: 20, [b.id]: 0 });
+  tick();
+  assert(String(readings()) === String(expected), 'live samples changed frozen measurements ' + readings());
+  click(button('CSV'));
+  const rows = (await urls.at(-1).text()).trim().split('\n');
+  assert(rows.length === 1001 && rows[0].startsWith('timestamp_ms,sample_index,irq_event,') &&
+    rows[126] === '125,125,,777,30' && rows.at(-1) === '999,999,,10,30', 'CSV window differs from frozen measurements');
+  click(pause);
+  ring.clear(1000);
+  for (let i = 0; i < 16000; i++) ring.push(i, i, { [a.id]: i, [b.id]: 0 });
+  for (const [label, size] of [['150pt', 150], ['400pt', 400], ['1k', 1000], ['4k', 4000], ['16k', 16000]]) {
+    click(button(label));
+    tick();
+    click(button('CSV'));
+    const samples = (await urls.at(-1).text()).trim().split('\n').slice(1).map(row => Number(row.split(',')[3]));
+    const mean = samples.reduce((x, y) => x + y, 0) / samples.length;
+    const expected = [samples.at(-1).toFixed(3), Math.min(...samples).toFixed(2), Math.max(...samples).toFixed(2), mean.toFixed(2)];
+    assert(samples.length === size && String(readings().slice(0, 4)) === String(expected), 'stats differ from CSV at ' + label);
+  }
+  // Acquisition may wrap the ring between the last animation frame and a download click.
+  ring.clear(1000);
+  click(button('400pt'));
+  for (let i = 0; i < ring.capacity; i++) ring.push(i, i, { [a.id]: i });
+  tick();
+  ring.push(ring.capacity, ring.capacity, { [a.id]: 123 });
+  click(button('CSV'));
+  const tail = (await urls.at(-1).text()).trim().split('\n').at(-1);
+  assert(tail.startsWith('65535,65535,,65535,'), 'export shifted after ring wrap ' + tail);
+  // Send several sweeps and overwrite the ring before allowing a single animation tick.
+  ring.clear(10);
+  click(button('400pt'));
+  click(button('single'));
+  flushSync(() => {
+    for (let i = 0; i < 67000; i++)
+      ring.push(i * 0.01, i, { [a.id]: i === 200 || i === 475 ? 1 : -1, [b.id]: i });
+  });
+  tick();
+  click(button('CSV'));
+  const shot = (await urls.at(-1).text()).trim().split('\n').slice(1);
+  assert(shot.length === 400 && shot[140].endsWith(',200,,1,200') && shot.at(-1).endsWith(',459,,-1,459'),
+    'single-shot missed first edge ' + shot[140]);
+  output.textContent = 'PASS';
+} catch (error) {
+  output.textContent = String(error);
+  console.error(error.stack);
+}
+</script>

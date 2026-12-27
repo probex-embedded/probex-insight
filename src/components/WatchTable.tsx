@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { useTargetEdit } from './useTargetEdit';
 import { Activity, ChevronDown, ChevronRight, CornerDownRight, History, PanelBottomOpen, Pencil, Trash2 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import {
@@ -18,6 +19,7 @@ import type { WatchChildField } from '../types/debugger';
 import { CpuArchitecture, UiDensity, WatchValueType, WatchVariable } from '../types/debugger';
 import { Checkbox, InlineEdit, MiniSelect, TextButton } from '../ui';
 import { ArrayPreview, FieldValue } from './WatchDetails';
+import { ScopeChannelLabel } from './ScopeChannelLabel';
 
 export interface WatchTableProps {
   activeTheme: ThemeDefinition;
@@ -114,7 +116,7 @@ export function WatchTable({
     [types]
   );
   const chip = useSessionStore((s) => s.selectedChipId);
-  const [editing, setEditing] = useState<{
+  const [editing, setEditing] = useTargetEdit<{
     watch: WatchVariable;
     live?: (value: number) => Promise<void>;
   } | null>(null);
@@ -143,7 +145,7 @@ export function WatchTable({
             {tr('类型')}
           </th>
           {showAccess && <th className="w-16 font-medium">{tr('读取')}</th>}
-          <th className="w-6" />
+          <th className="w-[30px]" />
         </tr>
       </thead>
       <tbody className="divide-y divide-oz-divider">
@@ -225,12 +227,16 @@ export function WatchTable({
                         )}
                       </TextButton>
                     )}
-                    <span
-                      onClick={hasChildren ? () => toggleWatchExpand(w.id) : undefined}
-                      className={`text-oz-text truncate ${hasChildren ? 'cursor-pointer font-medium' : ''}`}
-                    >
-                      {w.name}
-                    </span>
+                    {!haltOnly && !array && !layout && !hasChildren ? (
+                      <ScopeChannelLabel watch={w} showSymbol />
+                    ) : (
+                      <span
+                        onClick={hasChildren ? () => toggleWatchExpand(w.id) : undefined}
+                        className={`text-oz-text truncate ${hasChildren ? 'cursor-pointer font-medium' : ''}`}
+                      >
+                        {w.name}
+                      </span>
+                    )}
                     {w.typeName && (
                       <span className="text-[10px] text-oz-accent-text truncate @max-[500px]/vars:hidden">
                         {w.typeName}
@@ -410,7 +416,7 @@ export function WatchTable({
                     type="button"
                     aria-label={tr('移除观察') + ' ' + w.name}
                     onClick={() => onRemoveWatch(w.id)}
-                    className="text-oz-faint hover:text-oz-danger-text cursor-pointer"
+                    className="size-6 inline-flex items-center justify-center text-oz-faint hover:text-oz-danger-text hover:bg-oz-elevated cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
                   </TextButton>

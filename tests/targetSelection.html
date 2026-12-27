@@ -1,0 +1,86 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<meta charset="utf-8">
+<title>Detected target selection</title>
+<output>Pending</output>
+<div id="root"></div>
+<script type="module">
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { TargetSelect } from '../src/components/TargetPicker';
+import { telemetryBus } from '../src/services/telemetryBus';
+import { useSessionStore } from '../src/stores';
+import { useI18nStore } from '../src/i18n';
+import { supportedTarget } from '../src/engine/platform';
+import { decodeTapOrDpIdentity } from '../src/engine/targetDetection';
+import { ProbeXDebugTransportKind as Link } from '../src/engine/protocol/frame';
+import '../src/index.css';
+
+const output = document.querySelector('output');
+const assert = (ok, why) => { if (!ok) throw Error(why); };
+const find = selector => document.querySelector(selector);
+const tick = () => new Promise(resolve => setTimeout(resolve, 40));
+const model = 'STM32F407VG';
+const device = {
+  vendor: 'STMicroelectronics', family: 'STM32F407', name: model, core: 'Cortex-M4', ap: 0,
+  coreProfile: { trustZone: 'no' }, jtagDebug: true,
+  banks: [{ name: 'Main', start: 0x08000000, size: 1024 * 1024, securityStates: ['disabled'], default: true }],
+};
+const hpm = decodeTapOrDpIdentity('RISCV_RV32', Link.RiscvJtag, 0x1000563d);
+const m4 = decodeTapOrDpIdentity('ARM_CORTEX_M', Link.ArmSwd, 0x2ba01477, 0x410fc241);
+const session = { activeTransport: null, transports: [] };
+let identity = hpm;
+const state = useSessionStore.getState;
+function Picker() {
+  const value = useSessionStore(s => s.selectedChipId);
+  return createElement(TargetSelect, { value, disabled: false, onChange: state().setSelectedChipId });
+}
+async function detect() {
+  find('[data-target-model]').click();
+  await tick();
+  find('[data-target-detect]').click();
+  await tick();
+  assert(find('[data-target-recommendations]'), 'Missing suggestions');
+}
+try {
+  useI18nStore.getState().setLocale('zh-CN');
+  useSessionStore.setState({ selectedChipId: 'hpm6750evk2', probexSession: session });
+  telemetryBus.probexClient = { isConnected: () => true, getSession: () => session,
+    probeTargetIdentity: async () => identity };
+  // The installed catalog has its own processor/AP keys, unlike the short list.
+  window.__TAURI_INTERNALS__ = { invoke: async cmd => {
+    assert(cmd === 'cortex_bundled_targets', cmd);
+    return [device];
+  } };
+  createRoot(find('#root')).render(createElement(Picker));
+  await tick();
+  await detect();
+  assert(find('[data-target-board][aria-pressed="true"]')?.textContent.includes('HPM6750EVK2'),
+    'A shared TAP ID changed the selected board');
+  identity = m4;
+  for (const doubleClick of [false, true]) {
+    if (doubleClick) {
+      state().setSelectedChipId('stm32f103zet6');
+      await tick();
+      await detect();
+    } else {
+      find('[data-target-detect]').click();
+      await tick();
+    }
+    const confirm = () => [...document.querySelectorAll('button')].find(b => b.textContent === '确认选择');
+    assert(confirm()?.disabled, 'A core match must not select an arbitrary device');
+    const candidate = [...document.querySelectorAll('[data-target-recommendations] button')]
+      .find(b => b.textContent === model);
+    candidate.click();
+    await tick();
+    assert(find('[data-target-col="model"] [aria-pressed="true"]')?.textContent.startsWith(model),
+      'Recommendation highlighted a different row');
+    if (doubleClick) candidate.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    else confirm().click();
+    await tick();
+    assert(!find('[data-target-dialog]') && supportedTarget(state().selectedChipId)?.name === model,
+      'Selection did not persist ' + (find('[role=alert]')?.textContent ?? state().selectedChipId));
+  }
+  output.textContent = 'PASS';
+} catch (error) { output.textContent = String(error); }
+</script>
