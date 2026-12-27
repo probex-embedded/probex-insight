@@ -38,3 +38,6 @@ test('Scope exports stored pages, exact probe ticks and a stable snapshot while 
     },
   }] });
 });
+
+test('SWO recorder follows probe limits and ignores stale capability replies', t =>
+  checkInChromium(t, 'swoRecorder.html'));

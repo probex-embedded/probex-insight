@@ -10,7 +10,7 @@ async function check({js}) {
   const before = await wait('target selector', model);
   await js('document.querySelector("[data-target-model]").click()');
   await wait('complete picker', () => js(`const chip = [...document.querySelectorAll('[data-target-dialog] button')]
-    .find(b => /^(芯片|Chip).*7376/.test(b.innerText)); chip?.click(); return !!chip;`));
+    .find(b => /^(芯片|Chip).*7377/.test(b.innerText)); chip?.click(); return !!chip;`));
   async function search(query) {
     await js(`const input=document.querySelector('[data-target-search]');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,arguments[0]);

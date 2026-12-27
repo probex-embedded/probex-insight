@@ -34,8 +34,8 @@ async function check({js, reload}) {
     await wait('open primary picker', () => js(`const b=document.querySelector('[data-target-model]');
       if (!b || b.disabled) return false; b.click();return true`));
     await wait('chip tab', () => js(`const b=[...document.querySelectorAll('[data-target-dialog] button')]
-      .find(b=>/^(芯片|Chip).*7376/.test(b.innerText)); b?.click(); return !!b;`));
-    await wait('22 vendors',()=>js(`return document.querySelectorAll('[data-target-col=vendor] button').length===22`));
+      .find(b=>/^(芯片|Chip).*7377/.test(b.innerText)); b?.click(); return !!b;`));
+    await wait('23 vendors',()=>js(`return document.querySelectorAll('[data-target-col=vendor] button').length===23`));
     await js(`const el=document.querySelector('[data-target-search]');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,arguments[0]);
       el.dispatchEvent(new Event('input',{bubbles:true}));`, query);
@@ -53,7 +53,7 @@ async function check({js, reload}) {
       window.firstTargetList = JSON.stringify({
         ms: Math.round(performance.now() - start), vendors: vendors.length,
         st: dialog.querySelector('button[title="STMicroelectronics"] span:last-child')?.textContent,
-        totals: dialog.textContent.includes('7376') && dialog.textContent.includes('585'),
+        totals: dialog.textContent.includes('7377') && dialog.textContent.includes('585'),
       });
     });
     observer.observe(document.body, {childList: true, subtree: true});
@@ -61,7 +61,7 @@ async function check({js, reload}) {
   const first = JSON.parse(await wait('initial vendor list', () =>
     js('return window.firstTargetList')));
   assert.ok(first.totals);
-  assert.ok((first.vendors === 22 && first.st === '3607') || (first.vendors === 14 && first.st === '242'));
+  assert.ok((first.vendors === 23 && first.st === '3607') || (first.vendors === 14 && first.st === '242'));
   console.log('PASS first vendor list', first);
   await js('document.querySelector("[data-target-dialog] header button").click()');
   await primary('STM32H747XIHx CM4');
@@ -71,7 +71,7 @@ async function check({js, reload}) {
   await wait('primary automatic Flash routing',async()=>await click('Auto by address') || await click('按地址自动选择'));
   const fromNxp = await selected('MKE14Z128VLH7');
   assert.match(fromNxp,/:flash-auto$/);
-  console.log('PASS primary selector 22 vendors, 7376 chip entries, CM4 AP3 and NXP automatic Flash');
+  console.log('PASS primary selector 23 vendors, 7377 chip entries, CM4 AP3 and NXP automatic Flash');
   await open();
   await search('STM32H7P4IGK6');
   await wait('H7P4 1 MiB', () => click('STM32H7P4IGK6'));

@@ -755,3 +755,122 @@ test('WebUI routes XPI spans through the shipped planner without accessing USB',
   await assert.rejects(planFlash([windows[0]!, [0x90000000, 0x2000000, 0x80000000]], spans), /aliases/);
   assert.equal(requests, 2);
 });
+
+test('SWO plans use the shipped Cortex module without opening a probe', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(readFileSync('public/probex-cortex.wasm')));
+  const { planSwo } = await import('../src/engine/swoPlan');
+  const passive = { requested_baud: 8_000_000, max_baud: 8_000_000 };
+  const target = { ...passive, trace_clock_hz: 120_000_000, max_divisor: 8192 };
+  const [preview, listening] = await Promise.all([
+    planSwo(target), planSwo({ ...passive, actual_baud: 8_160_000 }),
+  ]);
+  assert.deepEqual(preview, { requested_baud: 8_000_000, divisor: 15, target_baud: 8_000_000, actual_baud: null });
+  assert.deepEqual(listening, { requested_baud: 8_000_000, divisor: null, target_baud: null, actual_baud: 8_160_000 });
+  await assert.rejects(planSwo({ ...passive, actual_baud: 8_160_001 }), /2%/);
+  await assert.rejects(planSwo({ ...target, trace_clock_hz: 100_000_000 }), /divisor/);
+  await assert.rejects(planSwo({ ...target, max_divisor: 14 }), /divisor/);
+  // Each end is within 2% of 8 Mbaud, but their mutual error exceeds 2%.
+  await assert.rejects(planSwo({ ...target, trace_clock_hz: 118_200_000, actual_baud: 8_120_000 }), /divisor/);
+});
+
+test('SWO plans gate START and release a capture with excessive receiver error', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(readFileSync('public/probex-cortex.wasm')));
+  const { captureSwo } = await import('../src/engine/protocol/swo');
+  const ops: number[] = [];
+  const exchange = async (request: Uint8Array) => {
+    const op = request[0]!;
+    ops.push(op);
+    const reply = new Uint8Array(24);
+    reply.set([1, op, 0, op === 1 ? 1 : 0]);
+    const view = new DataView(reply.buffer);
+    view.setUint32(4, 7, true);
+    view.setUint32(8, op === 0 ? 8_000_000 : 7_839_999, true);
+    view.setUint32(20, 8192, true);
+    return reply;
+  };
+  await assert.rejects(captureSwo(exchange, 8_000_001, 1, () => false), /maximum/);
+  assert.deepEqual(ops.splice(0), [0]);
+  await assert.rejects(captureSwo(exchange, 8_000_000, 1, () => false), /2%/);
+  assert.deepEqual(ops, [0, 1, 5]);
+});
+
+function capsWithRates(max: number) {
+  const caps = new Uint8Array(24);
+  caps.set([1, 0, 0x80, 0]);
+  const view = new DataView(caps.buffer);
+  view.setUint32(8, max, true);
+  view.setUint32(20, 8192, true);
+  return caps;
+}
+
+function rateTable(min: number, max: number, continuous: number, ...discrete: number[]) {
+  const body = new Uint8Array(16 + 4 * discrete.length);
+  body.set([1, 6, 1, discrete.length]);
+  const view = new DataView(body.buffer);
+  [min, max, continuous, ...discrete].forEach((baud, i) => view.setUint32(4 + i * 4, baud, true));
+  return body;
+}
+
+test('SWO RATES uses the shipped decoder for ranges, gaps and discrete-only receivers', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(readFileSync('public/probex-cortex.wasm')));
+  const { readSwoCapabilities, swoBaudPresets, swoBaudSupported } = await import('../src/engine/protocol/swo');
+  const max = 50_000_000;
+  const caps = capsWithRates(max);
+  const query = (body: Uint8Array) => readSwoCapabilities(async request => {
+    if (request[0] === 0) return caps;
+    assert.deepEqual([...request], [6, 0, 0, 0, 0]);
+    return body;
+  });
+  const [range, mixed, discrete] = await Promise.all([
+    query(rateTable(10_000, max, max)),
+    query(rateTable(230_400, max, 7_500_000, 10_000_000, max)),
+    query(rateTable(2_000_000, max, 0, 2_000_000, max)),
+  ]);
+  assert.equal(swoBaudSupported(range, 20_123_456), true);
+  assert.deepEqual(mixed.rates, {
+    min_baud: 230_400, max_baud: max, continuous_max_baud: 7_500_000,
+    discrete_bauds: [10_000_000, max],
+  });
+  assert.deepEqual(swoBaudPresets(mixed),
+    [230_400, 500_000, 1_000_000, 2_000_000, 4_000_000, 7_500_000, 10_000_000, max]);
+  for (const baud of [230_399, 230_400.5, 7_500_001, 20_000_000, max + 1])
+    assert.equal(swoBaudSupported(mixed, baud), false);
+  assert.deepEqual(swoBaudPresets(discrete), [2_000_000, max]);
+  assert.equal(swoBaudSupported(discrete, 2_000_001), false);
+  const list = Array.from({ length: 32 }, (_, i) => max - 31 + i);
+  assert.deepEqual(swoBaudPresets(await query(rateTable(list[0]!, max, 0, ...list))), list);
+});
+
+test('SWO never sends START when advertised RATES is invalid or excludes the request', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(readFileSync('public/probex-cortex.wasm')));
+  const { captureSwo } = await import('../src/engine/protocol/swo');
+  const max = 50_000_000;
+  const caps = capsWithRates(max);
+  const overLimit: number[] = [];
+  await assert.rejects(captureSwo(async request => {
+    overLimit.push(request[0]!);
+    return caps;
+  }, max + 1, 1, () => false), /maximum/);
+  assert.deepEqual(overLimit, [0]);
+  const good = rateTable(10_000, max, 8_000_000, max);
+  const reject = async (body: Uint8Array, error: RegExp) => {
+    const ops: number[] = [];
+    await assert.rejects(captureSwo(async request => {
+      ops.push(request[0]!);
+      return request[0] === 0 ? caps : body;
+    }, 20_000_000, 1, () => false), error);
+    assert.deepEqual(ops, [0, 6]);
+  };
+  await reject(good, /not supported/);
+  for (const i of [0, 1, 2, 3]) {
+    const invalid = good.slice();
+    invalid[i] = 2;
+    await reject(invalid, /RATES/);
+  }
+  for (const invalid of [
+    good.subarray(0, 15), good.subarray(0, 19), Uint8Array.of(...good, 0),
+    rateTable(10_000, max - 1, max - 1), rateTable(10_000, max, 8_000_000),
+    rateTable(10_000, max, 0, 20_000, max), rateTable(10_000, max, 10_000, 10_000, max),
+    rateTable(10_000, max, 0, ...Array.from({ length: 33 }, (_, i) => i === 32 ? max : 10_000 + i)),
+  ]) await reject(invalid, /RATES/);
+});

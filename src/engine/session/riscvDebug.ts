@@ -68,6 +68,10 @@ export abstract class RiscvDebug extends SessionState {
   private readonly fpbOwned = new Set<number>();
   private readonly watchTraceEnabled = new Set<number>();
 
+  protected watchTraceInUse() {
+    return this.armWatches.size !== 0 || this.nativeWatches.size !== 0 || this.watchTraceEnabled.has(this.armAp());
+  }
+
   protected forgetCortexPoints() {
     this.thumbUncertain = false;
     this.webBreakpoints.clear();
@@ -182,6 +186,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async clearCortexDebugPoints(): Promise<void> {
+    this.assertSwoTargetIdle();
     if (this.session?.activeTransport?.arch !== 'ARM_CORTEX_M') return;
     await this.clearArmWatches();
     const engine = this.desktopCortexDebug<Record<string, unknown>>('clear_breakpoints');
@@ -202,6 +207,7 @@ export abstract class RiscvDebug extends SessionState {
   /** ADIv6 component base is independent of the APSEL used by legacy commands. */
   async armApv2(base: number, operation: 'status' | 'halt' | 'resume' | 'step' | 'registers' | 'step_registers'
     | { wait: { after: number; wait_ms: number } }) {
+    this.assertSwoTargetIdle();
     if (!Number.isSafeInteger(base) || base < 0 || base >= 2 ** 52 || base % 4096 !== 0) {
       throw Error('Invalid ADIv6 MEM-AP component base');
     }
@@ -217,6 +223,7 @@ export abstract class RiscvDebug extends SessionState {
 
   /** The native bridge preserves the complete APv2 address and shares mutation tokens with run control. */
   async armRegisterBatch(registerOps: RegisterOp[], apv2Base?: number) {
+    if (registerOps.some(op => 'Write' in op)) this.assertSwoTargetIdle();
     const request = this.desktopCortexDebug<{
       cleanup_status: string | null;
       items: Array<{ selector: number; write: boolean; status: string | null; value: number }>;
@@ -226,6 +233,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   async armNativePoint(pointOp: NativePointOp, apv2Base?: number) {
+    if (pointOp !== 'Inventory') this.assertSwoTargetIdle();
     const request = this.desktopCortexDebug<NativePointReply>('native_point', { pointOp, apv2Base });
     if (!request) throw Error('Native points require a desktop Cortex-M USB session');
     return request;
@@ -263,6 +271,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   async thumbStore(part: number, address: number, bytes: Uint8Array) {
+    this.assertSwoTargetIdle();
     const active = this.session?.activeTransport;
     if (active?.arch !== 'ARM_CORTEX_M') throw Error('Expected Cortex-M target');
     const data = Array.from(bytes);
@@ -278,6 +287,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   async debugPatch(patch: import('../webCortex').PatchRequest) {
+    this.assertSwoTargetIdle();
     const active = this.session?.activeTransport;
     if (active?.arch !== 'ARM_CORTEX_M') throw Error('Expected Cortex-M target');
     const native = this.desktopCortexDebug<void>('debug_patch', { patch });
@@ -299,6 +309,7 @@ export abstract class RiscvDebug extends SessionState {
     }
   }
   public async halt(readPc = true): Promise<{ pc?: number }> {
+    this.assertSwoTargetIdle();
     this.haltGeneration++;
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道（SWD / JTAG / cJTAG / WCH）。');
@@ -471,6 +482,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async resume(current: () => boolean = () => true): Promise<void> {
+    this.assertSwoTargetIdle();
     if (!current()) return;
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
@@ -498,6 +510,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async step(stop?: RvStop, readPc = true): Promise<{ pc?: number }> {
+    this.assertSwoTargetIdle();
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
@@ -542,6 +555,7 @@ export abstract class RiscvDebug extends SessionState {
   protected abstract reconnectPsoc6(): Promise<void>;
 
   public async resetHalt(): Promise<{ pc?: number }> {
+    this.assertSwoTargetIdle();
     if (targetProfile(this.targetId).wch) throw Error('WCH reset unsupported');
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
@@ -841,6 +855,7 @@ export abstract class RiscvDebug extends SessionState {
 
   // Keep writes and their verification in separate ordered batches.
   public async thumbRegisterBatch(reads: number[], writes: [number, number][] = []): Promise<number[]> {
+    if (writes.length) this.assertSwoTargetIdle();
     if (!!reads.length === !!writes.length) throw Error('Expected one register batch direction');
     const active = this.session?.activeTransport;
     if (active?.arch !== 'ARM_CORTEX_M') throw Error('No active Cortex-M session');
@@ -889,6 +904,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async writeCoreRegister(regName: string, value: number): Promise<void> {
+    this.assertSwoTargetIdle();
     const active = this.session?.activeTransport;
     if (!active) return;
     const cleanVal = value >>> 0;
@@ -1260,6 +1276,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async writePeripheralRegister(address: number, value: Uint8Array): Promise<void> {
+    this.assertSwoTargetIdle();
     if (value.length !== 4) throw Error('Expected 32-bit peripheral register');
     if (this.useExactPeripheral(address)) await this.exactPeripheral(address, 1, value);
     else await this.writeMemory(address, value);
@@ -1457,6 +1474,17 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async writeMemory(addr: number, data: Uint8Array): Promise<void> {
+    this.assertSwoTargetIdle();
+    return this.writeTargetMemory(addr, data);
+  }
+
+  protected async writeSwoWord(address: number, value: number) {
+    const data = new Uint8Array(4);
+    new DataView(data.buffer).setUint32(0, value, true);
+    return this.writeTargetMemory(address, data);
+  }
+
+  private async writeTargetMemory(addr: number, data: Uint8Array): Promise<void> {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
@@ -1580,6 +1608,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async installBreakpoint(addr: number, id = 1): Promise<void> {
+    this.assertSwoTargetIdle();
     const active = this.session?.activeTransport;
     if (!active) return;
     if (active.arch === 'ARM_CORTEX_M') {
@@ -1659,6 +1688,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async removeBreakpoint(id = 1): Promise<void> {
+    this.assertSwoTargetIdle();
     const active = this.session?.activeTransport;
     if (!active) return;
     if (active.arch === 'ARM_CORTEX_M') {
@@ -1694,6 +1724,7 @@ export abstract class RiscvDebug extends SessionState {
     access: 'write' | 'read' | 'rw',
     slot = 0
   ): Promise<void> {
+    this.assertSwoTargetIdle();
     const active = this.session?.activeTransport;
     if (!active) return;
     if (active.arch === 'ARM_CORTEX_M') {
@@ -1784,6 +1815,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   public async removeWatchpoint(slot = 0): Promise<void> {
+    this.assertSwoTargetIdle();
     const active = this.session?.activeTransport;
     if (!active) return;
     if (active.arch === 'ARM_CORTEX_M') {

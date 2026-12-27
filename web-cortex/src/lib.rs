@@ -108,6 +108,72 @@ pub extern "C" fn plan_flash() {
     emit(&result);
 }
 
+#[no_mangle]
+pub extern "C" fn plan_swo() {
+    let result = serde_json::from_slice::<probex_core::swo_baud::Request>(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(probex_core::swo_baud::plan);
+    emit(&result);
+}
+
+#[no_mangle]
+pub extern "C" fn plan_swo_target_baud() {
+    let result = serde_json::from_slice::<probex_core::swo_baud::Request>(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(probex_core::swo_target::plan_baud);
+    emit(&result);
+}
+
+#[no_mangle]
+pub extern "C" fn swo_trace_gate() {
+    let result = serde_json::from_slice::<u32>(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(probex_core::swo_target::trace_gate);
+    emit(&result);
+}
+
+#[no_mangle]
+pub extern "C" fn plan_swo_target() {
+    #[derive(serde::Deserialize)]
+    struct Input {
+        request: probex_core::swo_baud::Request,
+        snapshot: probex_core::swo_target::Snapshot,
+    }
+    let result = serde_json::from_slice::<Input>(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(|input| probex_core::swo_target::plan(input.request, input.snapshot));
+    emit(&result);
+}
+
+#[no_mangle]
+pub extern "C" fn restore_swo_field() {
+    #[derive(serde::Deserialize)]
+    struct Input {
+        edit: probex_core::swo_target::Edit,
+        current: u32,
+        retain_trace: bool,
+    }
+    let result = serde_json::from_slice::<Input>(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(|input| {
+            probex_core::swo_target::restore(&input.edit, input.current, input.retain_trace)
+        });
+    emit(&result);
+}
+
+#[no_mangle]
+pub extern "C" fn parse_swo_rates() {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        body: Vec<u8>,
+        max_baud: u32,
+    }
+    let result = serde_json::from_slice::<Request>(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(|req| probex_core::swo_baud::parse_rates(&req.body, req.max_baud));
+    emit(&result);
+}
+
 fn ask(q: probex_cortex::programmer::DfpQuery) {
     let mut value = match q.kind {
         QueryKind::Choices(options) => json!({"kind":"choices","choices":options}),
