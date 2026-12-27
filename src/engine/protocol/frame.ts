@@ -235,6 +235,7 @@ export enum ProbeXArmOp {
   NATIVE_DEBUG = 0x0e,
   STRICT_DUMP = 0x0f,
   SAMPLE_STREAM = 0x10,
+  SWO = 0x11,
 }
 
 export enum ProbeXWchOp {

@@ -860,3 +860,101 @@ test('RISC-V stop includes in-flight frames, checks the 64-bit receipt and prese
     clearTimeout(telemetryBus.sampleMetrics.syncTimer);
   }
 });
+
+function swoProbe(fault = '', kind = Link.ArmSwd) {
+  const commands: number[] = [];
+  const controller = new AbortController();
+  class Session extends ProbeXSessionClient {
+    attach() {
+      this.session = {
+        streaming: false, link: 'webusb',
+        activeTransport: { kind, clockHz: 1000000, arch: 'ARM_CORTEX_M', idcodeOrDpidr: 1 },
+      } as ProbeXDiscoveredSession;
+    }
+    receive(frame: ProbeXFrame) { this.handleIncomingBytes(encodeProbeXFrame(frame)); }
+  }
+  let frozen = false;
+  const client: Session = new Session({
+    label: 'SWO', linkKind: 'webusb', isOpen: () => true, async open() {}, async close() {},
+    async sendFrame(bytes) {
+      const req = decodeProbeXFrame(bytes)!;
+      assert.equal(req.tunnelId, 3);
+      assert.equal(req.opcode, 0x11);
+      const [op] = req.payload;
+      commands.push(op!);
+      const arg = new DataView(req.payload.buffer, req.payload.byteOffset).getUint32(1, true);
+      assert.equal(arg, op === 0 ? 0 : op === 1 ? 2000000 : 42);
+      const status = fault === 'legacy' ? ProbeXStatus.UNSUPPORTED_OPCODE :
+        fault === 'busy' ? ProbeXStatus.BUSY : ProbeXStatus.OK;
+      if (op === 4) frozen = true;
+      const read = op === 2;
+      const payload = new Uint8Array(read ? 25 : 24);
+      payload.set([1, op!, read && fault === 'gap' ? 1 : 0, op === 0 || op === 5 ? 0 : frozen ? 2 : 1]);
+      const view = new DataView(payload.buffer);
+      [read && fault === 'stale' ? 43 : 42, 2000000, frozen ? 1 : 0, op === 4 ? 1 : 0, 8192]
+        .forEach((v, i) => view.setUint32(4 + i * 4, v, true));
+      if (read) {
+        payload[24] = frozen ? 65 : 1;
+        controller.abort();
+      }
+      client.receive({ ...req, flags: status ? ProbeXFlags.RESP_ERROR : ProbeXFlags.RESP, aux: status, payload });
+    },
+  }, {
+    targetChipId: () => 'stm32f103zet6', onPeriodicBatch() {}, onSessionUpdate() {}, onWireLog() {}, onDisconnected() {}, onMetricsDelta() {},
+  });
+  client.attach();
+  return { client, commands, start: () => client.recordSwo(2000000, 1000, controller.signal) };
+}
+
+test('SWO stop keeps the last ITM byte and releases the probe', async () => {
+  const { commands, client, start } = swoProbe();
+  const pending = start();
+  assert.equal(client.getSession()?.streaming, true);
+  await assert.rejects(start(), /idle SWD/);
+  const trace = await pending;
+  assert.deepEqual([...trace.data], [1, 65]);
+  assert.deepEqual(commands, [0, 1, 2, 4, 2, 5]);
+  assert.equal(client.getSession()?.streaming, false);
+});
+
+test('SWO rejects JTAG without I/O, preserves BUSY and never starts on legacy firmware', async () => {
+  for (const fault of ['legacy', 'busy', 'jtag']) {
+    const { commands, client, start } = swoProbe(fault, fault === 'jtag' ? Link.ArmJtag : Link.ArmSwd);
+    await assert.rejects(start(), fault === 'legacy' ? /不支持 SWO/ : fault === 'busy' ? /BUSY/ : /idle SWD/);
+    assert.deepEqual(commands, fault === 'jtag' ? [] : [0]);
+    assert.equal(client.getSession()?.streaming, false);
+  }
+});
+
+test('SWO discards bad data and releases only its own capture ID', async () => {
+  for (const fault of ['gap', 'stale']) {
+    const { commands, client, start } = swoProbe(fault);
+    await assert.rejects(start(), /SWO/);
+    assert.deepEqual(commands, [0, 1, 2, 5]);
+    assert.equal(client.getSession()?.streaming, false);
+  }
+});
+
+test('continuous SWO streams past one MiB and retains a chronological raw tail', async () => {
+  const { captureSwo } = await import('../src/engine/protocol/swo');
+  let sent = 0, received = 0, released = false;
+  const trace = await captureSwo(async request => {
+    const op = request[0];
+    const n = op === 2 ? 4095 : 0;
+    const frame = new Uint8Array(24 + n);
+    frame.set([1, op!, 0, op === 4 ? 2 : op === 0 || op === 5 ? 0 : 1]);
+    const view = new DataView(frame.buffer);
+    [42, 2000000, sent, 0, 8192].forEach((v, i) => view.setUint32(4 + i * 4, v, true));
+    for (let i = 24; i < frame.length; i++) frame[i] = sent++ % 251;
+    if (op === 5) released = true;
+    return frame;
+  }, 2000000, 0, () => received > 1100000, (chunk, total) => {
+    assert.equal(released, false);
+    received += chunk.length;
+    assert.equal(total, received);
+  });
+  assert.ok(released);
+  assert.equal(trace.total, received);
+  assert.equal(trace.data.length, 1048576);
+  assert.ok(trace.data.every((v, i) => v === (received - trace.data.length + i) % 251));
+});

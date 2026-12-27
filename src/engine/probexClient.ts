@@ -38,6 +38,7 @@ import type { ProbeXDiscoveredSession, StepResult } from './probeTypes';
 import { ProbeXTauriUsbTransport } from './transport/tauriUsb';
 import { RiscvDebug } from './session/riscvDebug';
 import { ProbeDiscoveryError, ProbeXResponseError } from './session/requestQueue';
+import { captureSwo, type SwoRecording, type SwoSink } from './protocol/swo';
 import { PeriodicCapture } from './session/capture';
 import { RttChannel } from './session/rtt';
 import { stepSourceOver, stepSourceOut } from './session/targetControl';
@@ -650,6 +651,39 @@ export class ProbeXSessionClient extends RiscvDebug {
     }
   }
 
+  private swoRun?: { stop: boolean; done: Promise<SwoRecording> };
+
+  public async recordSwo(baud: number, ms: number, signal: AbortSignal, receive?: SwoSink) {
+    const active = this.session?.activeTransport;
+    if (!this.session || active?.kind !== ProbeXDebugTransportKind.ArmSwd ||
+        active.arch !== 'ARM_CORTEX_M' || this.session.streaming || this.swoRun)
+      throw Error('SWO requires an idle SWD link on a supported target');
+    this.cancelMonitor();
+    const run = {
+      stop: false,
+      done: captureSwo(async payload => {
+        try {
+          return (await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.SWO, payload)).payload;
+        } catch (e) {
+          if (payload[0] === 0 && e instanceof ProbeXResponseError &&
+              [ProbeXStatus.UNSUPPORTED_OPCODE, ProbeXStatus.UNAVAILABLE].includes(e.frame.aux))
+            throw Error('当前探针或固件不支持 SWO', { cause: e });
+          throw e;
+        }
+      }, baud, ms, (): boolean => signal.aborted || run.stop || this.session?.activeTransport !== active, receive),
+    };
+    this.swoRun = run;
+    this.session = { ...this.session, streaming: true };
+    this.callbacks.onSessionUpdate(this.session);
+    try {
+      return await run.done;
+    } finally {
+      this.swoRun = undefined;
+      if (this.session) this.session = { ...this.session, streaming: false };
+      this.callbacks.onSessionUpdate(this.session);
+    }
+  }
+
   private systemView?: { stop: boolean; done: Promise<void> };
 
   public startSystemView(ctrl: number, receive: (data: Uint8Array, channel:number)=>void) {
@@ -688,6 +722,11 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   public async stopPeriodicSampling(): Promise<void> {
+    if (this.swoRun) {
+      this.swoRun.stop = true;
+      await this.swoRun.done;
+      return;
+    }
     if (this.systemView) {
       this.systemView.stop = true;
       return this.systemView.done;

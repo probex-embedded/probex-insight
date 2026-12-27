@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { ProbeXDebugTransportKind } from '../engine/probexProtocol';
+import { telemetryBus } from '../services/telemetryBus';
+import { SwoItmStreamDecoder } from '../engine/swoCapture';
 import { deviceCapabilities } from '../engine/deviceCapabilities';
 import type { IDockviewPanelProps } from 'dockview-react';
 import React from 'react';
@@ -22,6 +25,8 @@ export const RttTerminalPanel: React.FC<IDockviewPanelProps> = () => {
   const hardwareAttachedNow = !offlineCrashDump && isHardwareAttachedNow();
 
   const caps = deviceCapabilities(chip, probexSession);
+  // Receiving the probe pin is independent of permission to configure target registers.
+  const receiver = !offlineCrashDump && probexSession?.activeTransport?.kind === ProbeXDebugTransportKind.ArmSwd;
   const displayedRttLogs = offlineCrashDump ? offlineCrashDump.bundle.rttTail : rttLogs;
   return (
     <RttTerminalView
@@ -30,9 +35,35 @@ export const RttTerminalPanel: React.FC<IDockviewPanelProps> = () => {
       isHardwareAttached={hardwareAttachedNow}
       rttAutoPoll={rttAutoPoll}
       onToggleRttAutoPoll={caps.rttRead ? () => setRttPolling({ enabled: !rttAutoPoll }) : undefined}
-      showSwo={caps.swo}
+      showSwo={caps.swo || receiver}
       swoPackets={swoPackets}
       onClearSwo={() => clearTerminalLogs('SWO')}
+      recordSwo={receiver ? async (baud, ms, signal, receive) => {
+        const client = telemetryBus.probexClient;
+        if (!client || useSessionStore.getState().isFlashing) throw Error('SWO unavailable');
+        const active = client.getSession()?.activeTransport;
+        const decoder = new SwoItmStreamDecoder();
+        let pending: ReturnType<typeof decoder.push> = [];
+        let refreshed = performance.now();
+        const flush = () => {
+          if (client !== telemetryBus.probexClient || client.getSession()?.activeTransport !== active)
+            throw Error('SWO session changed');
+          if (pending.length) {
+            const batch = pending;
+            pending = [];
+            useDebugStore.getState().setSwoPackets(prev => [...prev, ...batch].slice(-500));
+          }
+          refreshed = performance.now();
+        };
+        const trace = await client.recordSwo(baud, ms, signal, (chunk, total) => {
+          const packets = decoder.push(chunk);
+          if (packets.length) pending = pending.concat(packets).slice(-500);
+          if (performance.now() - refreshed >= 100) flush();
+          return receive(chunk, total);
+        });
+        flush();
+        return trace;
+      } : undefined}
       onSwoBytes={caps.swo ? feedSwoTrace : undefined}
       onSendRttCommand={caps.rttWrite && !offlineCrashDump ? sendTerminal : undefined}
       onClearRttLogs={() => clearTerminalLogs('RTT')}
