@@ -1504,13 +1504,13 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
   try {
     const arm = client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M';
     const dbg = useDebugStore.getState();
-    if (arm && (dbg.status === 'running' || dbg.status === 'uncertain')) {
+    if (arm && dbg.status === 'uncertain') {
       await client.halt(false);
     }
     let state: { halted: boolean } | undefined;
     if (arm) {
       try {
-        await client.selectTargetCore(index);
+        await client.selectTargetCore(index, dbg.status === 'running');
       } catch (error) {
         if (client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch) {
           dbg.setStatus('uncertain');

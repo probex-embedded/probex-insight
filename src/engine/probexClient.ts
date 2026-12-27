@@ -891,7 +891,7 @@ export class ProbeXSessionClient extends RiscvDebug {
    * Switches active CoreSight MEM-AP index (ARM dual-core e.g. AP0 M7 / AP3 M4)
    * or RISC-V Debug Module Hart index (dmcontrol.hartsel).
    */
-  public async selectTargetCore(apOrHartIndex: number) {
+  public async selectTargetCore(apOrHartIndex: number, preserveRunning = false) {
     this.assertSwoTargetIdle();
     this.assertScriptIdle();
     const active = this.session?.activeTransport;
@@ -908,7 +908,13 @@ export class ProbeXSessionClient extends RiscvDebug {
     if (active.arch === 'ARM_CORTEX_M') {
       if (this.session?.streaming) throw Error('切换内核前请先停止周期采样');
       const previous = this.armAp();
-      if (idx !== previous) await this.clearCortexDebugPoints();
+      if (idx !== previous) {
+        // A breakpoint can have stopped the outgoing core since the last UI poll.
+        const temporaryHalt = preserveRunning && !(await this.pollTargetHalted()).halted;
+        if (temporaryHalt) await this.halt(false);
+        await this.clearCortexDebugPoints();
+        if (temporaryHalt) await this.resume();
+      }
       if (this.scriptTarget) {
         if (idx === previous) return;
         if (this.scriptTarget !== this.targetId) throw Error('Cortex-M target changed. Reattach first.');
