@@ -15,6 +15,12 @@ export class WaveformRingBuffer {
   private totalWritten = 0;
   private lastClear = 0;
   private version = 0;
+  private gapMs = Infinity;
+  private readonly gaps = new Set<number>();
+  private readonly observers = new Set<() => void>();
+  private remoteGeneration?: number;
+  private remoteCycle?: number;
+  private wrapped = false;
 
   constructor(capacity = 65536) {
     this.capacity = capacity;
@@ -51,15 +57,59 @@ export class WaveformRingBuffer {
 
   public clear(periodUs?: number): void {
     this.history.clear(periodUs);
+    this.gapMs = periodUs ? periodUs * 3 / 1000 : Infinity;
+    this.remoteCycle = undefined;
     this.clearRecent();
   }
 
-  // The short raw snapshot is replaced on every publication, the time
-  // overview is incremental and must survive those replacements.
-  replaceSnapshot(samples: WaveformSample[], update?: HistoryUpdate) {
-    this.clearRecent();
-    for (const s of samples) this.write(s.timestampMs, s.cycle, s.values, s.irqEvent);
-    if (update) this.history.apply(update);
+  // Popout publications overlap. cycle is the host's monotonic sample index,
+  // so a UI update (or a retransmitted page) must never count as new evidence.
+  replaceSnapshot(samples: WaveformSample[], update?: HistoryUpdate, generation?: number, periodUs?: number) {
+    if (generation !== undefined && this.remoteGeneration !== undefined && generation < this.remoteGeneration) return;
+    if (generation !== this.remoteGeneration || (!samples.length && !update?.pages.length && this.count)) {
+      this.clear(periodUs);
+      this.remoteGeneration = generation;
+    }
+    if (periodUs) this.gapMs = periodUs * 3 / 1000;
+    if (update) {
+      this.history.apply(update);
+      this.version++;
+      // A single-shot popout subscribes to incremental history while armed.
+      // Feed the missing samples between snapshots through the same detector.
+      if (this.observers.size && this.remoteCycle !== undefined) {
+        const values: Record<string, number> = {};
+        for (const page of update.pages) {
+          if (page.cycles[page.count - 1]! <= this.remoteCycle) continue;
+          const channels = Array.from(page.channels);
+          for (let i = 0; i < page.count; i++) {
+            const cycle = page.cycles[i]!;
+            if (cycle <= this.remoteCycle) continue;
+            for (const [id, column] of channels) values[id] = column[i]!;
+            this.write(page.times[i]!, cycle, values, page.irqs.get(i), page.gaps?.has(i) || cycle !== this.remoteCycle + 1);
+            this.remoteCycle = cycle;
+          }
+          for (const [id] of channels) delete values[id];
+        }
+      }
+    }
+    for (const s of samples) {
+      if (this.remoteCycle !== undefined && s.cycle <= this.remoteCycle) continue;
+      this.write(s.timestampMs, s.cycle, s.values, s.irqEvent,
+        s.gapBefore || (this.remoteCycle !== undefined && s.cycle !== this.remoteCycle + 1));
+      this.remoteCycle = s.cycle;
+    }
+    this.count = Math.min(this.count, 400);
+  }
+
+  observeSamples(listener: () => void) {
+    this.observers.add(listener);
+    return () => { this.observers.delete(listener); };
+  }
+
+  continuous(index: number) {
+    if (index <= 0 || this.gaps.has(this.slotAt(index))) return false;
+    const elapsed = this.getTimestampAt(index) - this.getTimestampAt(index - 1);
+    return elapsed >= 0 && elapsed <= this.gapMs;
   }
 
   private clearRecent(): void {
@@ -67,24 +117,27 @@ export class WaveformRingBuffer {
     this.writeHead = 0;
     this.count = 0;
     this.irqEvents.clear();
-    for (const arr of this.channels.values()) {
-      arr.fill(Number.NaN);
-    }
+    this.gaps.clear();
+    this.channels.clear();
+    this.wrapped = false;
     this.version++;
   }
 
   public push(timestampMs: number, cycle: number, values: Record<string, number>, irqEvent?: string, gap = false) {
     this.history.push(timestampMs, cycle, values, irqEvent, gap);
-    this.write(timestampMs, cycle, values, irqEvent);
+    this.write(timestampMs, cycle, values, irqEvent, gap);
   }
 
   private write(
     timestampMs: number,
     cycle: number,
     values: Record<string, number>,
-    irqEvent?: string
+    irqEvent?: string,
+    gap = false
   ): void {
     const slot = this.writeHead;
+    if (gap) this.gaps.add(slot);
+    else if (this.gaps.size) this.gaps.delete(slot);
     this.timestampsMs[slot] = timestampMs;
     this.cycles[slot] = cycle;
     if (irqEvent) {
@@ -94,7 +147,7 @@ export class WaveformRingBuffer {
     }
 
     // A missing lane is a gap, even when its previous sample occupied this slot.
-    if (this.count === this.capacity) {
+    if (this.wrapped) {
       for (const lane of this.channels.values()) lane[slot] = Number.NaN;
     }
     for (const key in values) {
@@ -103,13 +156,15 @@ export class WaveformRingBuffer {
     }
 
     this.writeHead = (slot + 1) % this.capacity;
+    if (!this.writeHead) this.wrapped = true;
     if (this.count < this.capacity) this.count++;
     this.totalWritten++;
     this.version++;
+    if (this.observers.size) for (const observer of this.observers) observer();
   }
 
   public pushSample(sample: WaveformSample): void {
-    this.push(sample.timestampMs, sample.cycle, sample.values, sample.irqEvent);
+    this.push(sample.timestampMs, sample.cycle, sample.values, sample.irqEvent, sample.gapBefore);
   }
 
   public pushBatch(samples: WaveformSample[]): void {
@@ -164,6 +219,7 @@ export class WaveformRingBuffer {
       timestampMs: this.timestampsMs[slot]!,
       cycle: this.cycles[slot]!,
       values,
+      ...(this.gaps.has(slot) && { gapBefore: true }),
       irqEvent: this.irqEvents.get(slot),
     };
   }

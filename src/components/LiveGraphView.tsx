@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ExternalLink,
   Layers,
@@ -19,9 +19,8 @@ import {
   WaveformSample,
 } from '../types/debugger';
 import { getThemeChannelColor, ThemeDefinition } from '../theme/themes';
-import type { HistoryWindow } from '../engine/scopeHistory';
 import { WaveformRingBuffer } from '../engine/waveformRingBuffer';
-import { CursorMeasurement, OscilloscopeCanvas } from './OscilloscopeCanvas';
+import { CursorMeasurement, OscilloscopeCanvas, type WindowStats } from './OscilloscopeCanvas';
 import { ScopeChannelLabel, ScopeReadout } from './ScopeChannelLabel';
 import { StableLabel } from '../ui';
 
@@ -71,7 +70,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
   const [trigLevelDraft, setTrigLevelDraft] = useState(String(defaultTrigLevel));
   const [rearmNonce, setRearmNonce] = useState(0);
   const [trigStatus, setTrigStatus] = useState<'free' | 'armed' | 'triggered'>('free');
-  const [history, setHistory] = useState<HistoryWindow>();
+  const [channelStats, setChannelStats] = useState<WindowStats>({});
   const [sharedScale, setSharedScale] = useState(false);
   const [cursors, setCursors] = useState<CursorMeasurement>({
     sampleA: null,
@@ -89,36 +88,6 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
       setTrigLevelDraft(String(lvl));
     }
   }, [watchVariables, trigger.channelId]);
-
-  const channelStats = useMemo(() => {
-    const stats: Record<string, { min: number; max: number; avg: number }> = {};
-    for (const w of watchVariables) {
-      if (history) {
-        stats[w.id] = history.stats(w.id) ?? { min: NaN, max: NaN, avg: NaN };
-        continue;
-      }
-      let min = Infinity;
-      let max = -Infinity;
-      let sum = 0;
-      let count = 0;
-      for (const s of samples) {
-        const v = s.values[w.id];
-        if (typeof v === 'number' && Number.isFinite(v)) {
-          if (v < min) min = v;
-          if (v > max) max = v;
-          sum += v;
-          count++;
-        }
-      }
-      stats[w.id] = {
-        min: count > 0 ? min : w.value,
-        max: count > 0 ? max : w.value,
-        avg: count > 0 ? sum / count : w.value,
-      };
-    }
-    return stats;
-  }, [watchVariables, samples, history]);
-  const latest = history?.length ? history.at(history.length - 1) : samples.at(-1);
 
   const commitTriggerLevel = () => {
     const parsed = parseFloat(trigLevelDraft);
@@ -309,7 +278,7 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
           expanded
           trigger={trigger}
           rearmNonce={rearmNonce}
-          onHistoryWindow={setHistory}
+          onWindowStats={setChannelStats}
           onRollingMode={() => setTrigger(prev => ({ ...prev, mode: 'off' }))}
           sharedScale={!splitMode && sharedScale}
           splitChannels={splitMode}
@@ -325,9 +294,9 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
       {singleChannel && watchVariables[0] ? (
         (() => {
           const w = watchVariables[0]!;
-          const st = channelStats[w.id]!;
+          const st = channelStats[w.id] ?? { min: NaN, max: NaN, avg: NaN, last: NaN };
           const channelColor = getThemeChannelColor(activeTheme, colorIndices?.[w.id] ?? 0);
-          const curVal = latest?.values[w.id] ?? w.value;
+          const curVal = st.last;
           const yA = cursors.sampleA?.values[w.id];
           const yB = cursors.sampleB?.values[w.id];
           const dy = typeof yA === 'number' && typeof yB === 'number' ? yB - yA : null;
@@ -379,8 +348,8 @@ export const LiveGraphView: React.FC<LiveGraphViewProps> = ({
             </thead>
             <tbody className="divide-y divide-oz-divider [&_td]:py-0.5">
               {watchVariables.map((w, idx) => {
-                const st = channelStats[w.id]!;
-                const curVal = latest?.values[w.id] ?? w.value;
+                const st = channelStats[w.id] ?? { min: NaN, max: NaN, avg: NaN, last: NaN };
+                const curVal = st.last;
                 const channelColor = getThemeChannelColor(activeTheme, colorIndices?.[w.id] ?? idx);
                 const yA = cursors.sampleA?.values[w.id];
                 const yB = cursors.sampleB?.values[w.id];

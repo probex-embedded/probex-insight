@@ -34,6 +34,29 @@ function crossing(read: ReadValue, first: number, last: number, level: number, f
   return -1;
 }
 
+function matchesEdge(before: number, after: number, trigger: SignalWaveTriggerConfig) {
+  return Number.isFinite(before) && Number.isFinite(after) && (trigger.edge === 'falling'
+    ? before > trigger.level && after <= trigger.level : before < trigger.level && after >= trigger.level);
+}
+
+// Inspect each candidate exactly once, as soon as its post-trigger tail arrives.
+// The caller copies the window synchronously before the next sample can overwrite it.
+export function armSingleShot(ring: WaveformRingBuffer, size: number, trigger: SignalWaveTriggerConfig,
+  capture: (window: ReturnType<typeof resolveSweep>) => void) {
+  const baseline = ring.getTotalWritten();
+  const pre = Math.floor(size * 0.35);
+  const stop = ring.observeSamples(() => {
+    const edge = ring.getLength() - size + pre;
+    const sequence = ring.getTotalWritten() - size + pre;
+    if (ring.getLength() < size || sequence < baseline || !ring.continuous(edge)) return;
+    if (!matchesEdge(ring.getValueAt(edge - 1, trigger.channelId), ring.getValueAt(edge, trigger.channelId), trigger)) return;
+    const win = resolveSweep(ring, [], size, trigger, [{ id: trigger.channelId }], undefined, sequence);
+    stop();
+    capture(win);
+  });
+  return stop;
+}
+
 export function resolveSweep(
   ring: WaveformRingBuffer | undefined,
   samples: WaveformSample[],
@@ -53,8 +76,22 @@ export function resolveSweep(
   let sync: SyncLevel | undefined;
   if (first <= last && manual) {
     const base = (ring?.getTotalWritten() ?? count) - count;
-    const min = trigger.mode === 'single' ? Math.max(first, armedAt - base) : first;
-    edge = crossing(reader(ring, samples, trigger.channelId), min, last, trigger.level, trigger.edge === 'falling');
+    const read = reader(ring, samples, trigger.channelId);
+    if (trigger.mode === 'single') {
+      for (let i = Math.max(1, pre, armedAt - base); i <= last; i++) {
+        if (matchesEdge(read(i - 1), read(i), trigger) && (ring ? ring.continuous(i) : !samples[i]?.gapBefore)) {
+          edge = i;
+          break;
+        }
+      }
+    } else {
+      for (let i = last; i >= first; i--) {
+        if (matchesEdge(read(i - 1), read(i), trigger) && (ring ? ring.continuous(i) : !samples[i]?.gapBefore)) {
+          edge = i;
+          break;
+        }
+      }
+    }
   } else if (first <= last) {
     for (const { id } of autoChannels) {
       const read = reader(ring, samples, id);

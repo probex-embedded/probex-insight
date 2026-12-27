@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { channelDisplay, displayRange, resolveSweep, scopeRange, validScopeBounds } from '../src/engine/scopeDisplay';
+import { armSingleShot, channelDisplay, displayRange, resolveSweep, scopeRange, validScopeBounds } from '../src/engine/scopeDisplay';
 import { WorkbenchSnapshot, emptyElf } from '../src/engine/workbenchSnapshot';
 import { parseProjectWorkspaceJson, relocateWatchVariablesOnElf } from '../src/engine/projectWorkspace';
 import { WaveformRingBuffer } from '../src/engine/waveformRingBuffer';
@@ -231,4 +231,84 @@ test('missing values and time gaps break the live trace even inside a pixel or a
   }
   const points = ring.history.window().trace('x', 20).flat();
   assert.deepEqual(points.filter(p => p.breakBefore).map(p => p.value), [4096, 4522, 6500]);
+});
+
+const single = { ...trigger, mode: 'single' } as const;
+
+test('single shot latches the first complete edge before a long burst overwrites the ring', () => {
+  const ring = new WaveformRingBuffer(512);
+  ring.clear(10);
+  const captures: number[] = [];
+  armSingleShot(ring, 400, single, win => {
+    assert.equal(win.trigState, 'triggered');
+    assert.equal(win.length, 400);
+    captures.push(ring.getCycleAt(win.startLogical + win.triggerIdxInWindow));
+  });
+  for (let i = 0; i < 3333; i++) ring.pushSample(sample(i, i === 200 || i === 475 ? 1 : -1));
+  assert.deepEqual(captures, [200]);
+  const retained = new WaveformRingBuffer();
+  for (let i = 0; i < 3333; i++) retained.pushSample(sample(i, i === 200 || i === 475 ? 1 : -1));
+  const sweep = resolveSweep(retained, [], 400, single, channels);
+  assert.equal(sweep.startLogical + sweep.triggerIdxInWindow, 200);
+});
+
+test('single shot rejects discontinuous edges and can be rearmed after a full capture', () => {
+  const ring = new WaveformRingBuffer(512);
+  ring.clear(10);
+  const captures: number[] = [];
+  const arm = () => armSingleShot(ring, 400, single, win => {
+    captures.push(ring.getCycleAt(win.startLogical + win.triggerIdxInWindow));
+  });
+  arm();
+  for (let i = 0; i < 1100; i++) {
+    const v = [200, 400, 600].includes(i) ? 1 : -1;
+    ring.push(i * 0.01 + (i >= 200 ? 100 : 0), i, { signal: v }, undefined, i === 400);
+  }
+  assert.deepEqual(captures, [600]);
+  arm();
+  for (let i = 1100; i < 1500; i++) ring.push(i * 0.01 + 100, i, { signal: i === 1150 ? 1 : -1 });
+  assert.deepEqual(captures, [600, 1150]);
+});
+
+test('popout ignores duplicate or stale snapshots but catches edges between publications', () => {
+  const host = new WaveformRingBuffer(), remote = new WaveformRingBuffer();
+  host.clear(10);
+  const rows = () => host.exportWindowSlice(host.getLength() - 400, host.getLength(), ['signal']);
+  for (let i = 0; i < 400; i++) host.pushSample(sample(i, i === 140 ? 1 : -1));
+  const first = rows();
+  remote.replaceSnapshot(first, undefined, 1, 10);
+  const baseline = remote.getTotalWritten();
+  const captures: number[] = [];
+  armSingleShot(remote, 400, single, win => {
+    captures.push(remote.getCycleAt(win.startLogical + win.triggerIdxInWindow));
+  });
+  remote.replaceSnapshot(first, undefined, 1, 10);
+  assert.equal(remote.getTotalWritten(), baseline);
+  assert.equal(resolveSweep(remote, [], 400, single, channels, undefined, baseline).trigState, 'armed');
+  for (let i = 400; i < 3600; i++)
+    host.pushSample({ ...sample(i, [480, 540, 805].includes(i) ? 1 : -1), gapBefore: i === 480 });
+  const pages = host.history.update();
+  remote.replaceSnapshot(rows(), pages, 1, 10);
+  remote.replaceSnapshot(rows(), pages, 1, 10);
+  assert.deepEqual(captures, [540]);
+  assert.equal(remote.getTotalWritten(), 3600);
+  assert.equal(remote.getLength(), 400);
+  remote.replaceSnapshot([sample(0, 0)], undefined, 2, 10);
+  remote.replaceSnapshot(first, undefined, 1, 10);
+  assert.equal(remote.getLength(), 1);
+  assert.equal(remote.getCycleAt(0), 0);
+});
+
+test('clearing a capture releases old channel arrays and starts with clean gap markers', () => {
+  const ring = new WaveformRingBuffer(16);
+  for (let i = 0; i < 500; i++) {
+    const id = 'sensor' + i;
+    ring.push(0, i, { [id]: i });
+    ring.push(1, i + 1, { [id]: i }, undefined, true);
+    ring.clear(1000);
+    assert.equal(ring.getChannelArray(id), undefined);
+  }
+  ring.push(0, 0, { current: 0 });
+  ring.push(1, 1, { current: 1 });
+  assert.ok(ring.continuous(1));
 });

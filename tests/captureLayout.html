@@ -155,7 +155,7 @@ async function check(locale) {
     for (const value of [8038999, 4294967295, NaN]) {
       await stable(locale + ' waveform ' + width, () => graph(value), ...controls);
       if (Number.isFinite(value) && !panel.querySelector('tbody').textContent.includes(String(value)))
-        throw Error('Missing live sample');
+        throw Error('Missing live sample ' + value + ' in ' + panel.querySelector('tbody').textContent);
     }
   }
 

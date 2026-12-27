@@ -959,7 +959,7 @@ export function startPopoutWindowSyncClient(): () => void {
       }
     }
     view.scopeGeneration = msg.scopeGeneration;
-    telemetryBus.waveformRing.replaceSnapshot(msg.debug.samples, view.history ? msg.scopeHistory : undefined);
+    telemetryBus.waveformRing.replaceSnapshot(msg.debug.samples, view.history ? msg.scopeHistory : undefined, msg.scopeGeneration, msg.samplePeriod);
     useDebugStore.setState({ ...msg.debug, popoutEditVersion: msg.editVersion });
     if (detachId && !acknowledgedSnapshot) {
       acknowledgedSnapshot = true;

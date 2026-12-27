@@ -145,6 +145,62 @@ try {
   tick();
   assert(edit().textContent === 'adc_raw' && !watches()[0].unit && watches()[0].yMin === undefined &&
     watches()[0].yMax === undefined, 'reset failed');
+  // A peak outside the last 400 rows must survive in every measurement of the 1k sweep.
+  click(button('Scope'));
+  click(button('1k'));
+  ring.clear(1000);
+  for (let i = 0; i < 1000; i++) ring.push(i, i, { [a.id]: i === 125 ? 777 : 10, [b.id]: 30 });
+  tick();
+  click(pause);
+  tick();
+  const mark = x => flushSync(() => canvas.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: x })));
+  mark(0);
+  mark(innerWidth);
+  tick();
+  const readings = () => [...panel.querySelector('tbody tr').cells].slice(3, 10).map(cell => cell.textContent.trim());
+  const expected = ['10.000', '10.00', '777.00', '10.77', '10.000', '10.000', '+0.000'];
+  assert(String(readings()) === String(expected), 'incorrect frozen measurements ' + readings());
+  for (let i = 1000; i < 2000; i++) ring.push(i, i, { [a.id]: 20, [b.id]: 0 });
+  tick();
+  assert(String(readings()) === String(expected), 'live samples changed frozen measurements ' + readings());
+  click(button('CSV'));
+  const rows = (await urls.at(-1).text()).trim().split('\n');
+  assert(rows.length === 1001 && rows[0].startsWith('timestamp_ms,sample_index,irq_event,') &&
+    rows[126] === '125,125,,777,30' && rows.at(-1) === '999,999,,10,30', 'CSV window differs from frozen measurements');
+  click(pause);
+  ring.clear(1000);
+  for (let i = 0; i < 16000; i++) ring.push(i, i, { [a.id]: i, [b.id]: 0 });
+  for (const [label, size] of [['150pt', 150], ['400pt', 400], ['1k', 1000], ['4k', 4000], ['16k', 16000]]) {
+    click(button(label));
+    tick();
+    click(button('CSV'));
+    const samples = (await urls.at(-1).text()).trim().split('\n').slice(1).map(row => Number(row.split(',')[3]));
+    const mean = samples.reduce((x, y) => x + y, 0) / samples.length;
+    const expected = [samples.at(-1).toFixed(3), Math.min(...samples).toFixed(2), Math.max(...samples).toFixed(2), mean.toFixed(2)];
+    assert(samples.length === size && String(readings().slice(0, 4)) === String(expected), 'stats differ from CSV at ' + label);
+  }
+  // Acquisition may wrap the ring between the last animation frame and a download click.
+  ring.clear(1000);
+  click(button('400pt'));
+  for (let i = 0; i < ring.capacity; i++) ring.push(i, i, { [a.id]: i });
+  tick();
+  ring.push(ring.capacity, ring.capacity, { [a.id]: 123 });
+  click(button('CSV'));
+  const tail = (await urls.at(-1).text()).trim().split('\n').at(-1);
+  assert(tail.startsWith('65535,65535,,65535,'), 'export shifted after ring wrap ' + tail);
+  // Send several sweeps and overwrite the ring before allowing a single animation tick.
+  ring.clear(10);
+  click(button('400pt'));
+  click(button('single'));
+  flushSync(() => {
+    for (let i = 0; i < 67000; i++)
+      ring.push(i * 0.01, i, { [a.id]: i === 200 || i === 475 ? 1 : -1, [b.id]: i });
+  });
+  tick();
+  click(button('CSV'));
+  const shot = (await urls.at(-1).text()).trim().split('\n').slice(1);
+  assert(shot.length === 400 && shot[140].endsWith(',200,,1,200') && shot.at(-1).endsWith(',459,,-1,459'),
+    'single-shot missed first edge ' + shot[140]);
   output.textContent = 'PASS';
 } catch (error) {
   output.textContent = String(error);

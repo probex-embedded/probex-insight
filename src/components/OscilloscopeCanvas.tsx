@@ -12,7 +12,7 @@ import {
   WatchVariable,
   WaveformSample,
 } from '../types/debugger';
-import { displayRange, resolveSweep, scopeRange, type ScopeRange } from '../engine/scopeDisplay';
+import { armSingleShot, displayRange, resolveSweep, scopeRange, type ScopeRange } from '../engine/scopeDisplay';
 import { ScopeChannelLabel, ScopeReadout } from './ScopeChannelLabel';
 import { ScopePersistence, type ScopeTraces } from './scopePersistence';
 import { ScopeHistory, type HistoryWindow, type TraceCache } from '../engine/scopeHistory';
@@ -34,7 +34,7 @@ interface OscilloscopeCanvasProps {
   trigger?: SignalWaveTriggerConfig;
   rearmNonce?: number;
   onRollingMode?: () => void;
-  onHistoryWindow?: (window: HistoryWindow | undefined) => void;
+  onWindowStats?: (stats: WindowStats) => void;
   sharedScale?: boolean;
   splitChannels?: boolean;
   showYAxisLabels?: boolean;
@@ -57,8 +57,38 @@ const WINDOW_PRESETS: Array<{ size: WindowSizeOption; label: string }> = [
 ];
 
 interface ResolvedWindow extends ReturnType<typeof resolveSweep> {
+  firstSequence?: number;
   frozenSlice: WaveformSample[] | null;
   history?: HistoryWindow;
+}
+
+export type WindowStats = Record<string, { min: number; max: number; avg: number; last: number }>;
+
+// Read the exact sweep drawn on this frame, including trigger alignment and freeze.
+// Raw windows stay column-oriented. The ten-second history caches per-page totals.
+function measureWindow(win: ResolvedWindow, ring: WaveformRingBuffer | undefined, ids: string[]): WindowStats {
+  const stats: WindowStats = {};
+  if (!win.length) return stats;
+  const historyTail = win.history?.at(win.length - 1);
+  for (const id of ids) {
+    if (win.history) {
+      const summary = win.history.stats(id);
+      if (summary) stats[id] = { ...summary, last: historyTail?.values[id] ?? NaN };
+      continue;
+    }
+    let min = Infinity, max = -Infinity, sum = 0, n = 0, last = NaN;
+    for (let i = 0; i < win.length; i++) {
+      last = win.frozenSlice ? win.frozenSlice[i]!.values[id] ?? NaN
+        : ring!.getValueAt(win.startLogical + i, id);
+      if (!Number.isFinite(last)) continue;
+      min = Math.min(min, last);
+      max = Math.max(max, last);
+      sum += last;
+      n++;
+    }
+    if (n) stats[id] = { min, max, avg: sum / n, last };
+  }
+  return stats;
 }
 
 interface LaneRect {
@@ -327,7 +357,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
   trigger,
   rearmNonce = 0,
   onRollingMode,
-  onHistoryWindow,
+  onWindowStats,
   sharedScale = false,
   splitChannels = false,
   showYAxisLabels = false,
@@ -417,7 +447,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
     hoverIdx,
     markerA,
     markerB,
-    onHistoryWindow,
+    onWindowStats,
     onTriggerStatusChange,
     onCursorsChange,
   });
@@ -445,14 +475,14 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
     hoverIdx,
     markerA,
     markerB,
-    onHistoryWindow,
+    onWindowStats,
     onTriggerStatusChange,
     onCursorsChange,
   };
 
   useEffect(() => {
-    if (timeMode && snapshotOnly) return subscribeScopeHistory();
-  }, [timeMode, snapshotOnly]);
+    if (snapshotOnly && (timeMode || (trigger?.mode === 'single' && !paused))) return subscribeScopeHistory();
+  }, [timeMode, snapshotOnly, trigger?.mode, paused]);
 
   // Reset single-shot capture whenever rearmNonce or trigger config changes
   useEffect(() => {
@@ -510,33 +540,27 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
     return arr[start + relIdx] ?? null;
   };
 
-  // Emit cursor measurements whenever A/B cursors or samples update
-  const deltaTimeMs = useMemo(() => {
-    const win = lastResolvedWindowRef.current;
-    if (markerA === null || markerB === null) return null;
-    const sA = materializeWindowSample(win, markerA);
-    const sB = materializeWindowSample(win, markerB);
-    if (!sA || !sB) return null;
-    return Math.abs(sB.timestampMs - sA.timestampMs);
-  }, [markerA, markerB, samples.length, paused, windowSize]);
-
-  useEffect(() => {
-    if (!onCursorsChange) return;
-    const win = lastResolvedWindowRef.current;
-    onCursorsChange({
-      sampleA: markerA !== null ? materializeWindowSample(win, markerA) : null,
-      sampleB: markerB !== null ? materializeWindowSample(win, markerB) : null,
-      deltaMs: deltaTimeMs,
-    });
-  }, [markerA, markerB, deltaTimeMs, onCursorsChange, samples.length, paused, windowSize]);
+  const [deltaTimeMs, setDeltaTimeMs] = useState<number | null>(null);
 
   const freezeWindow = (win: ResolvedWindow) => {
     const { ringBuffer, allChannelIds } = renderInputsRef.current;
     const frozenSlice = win.history ? null : win.frozenSlice ??
       ringBuffer?.exportWindowSlice(win.startLogical, win.startLogical + win.length, allChannelIds) ?? [];
     frozenWindowRef.current = { ...win, frozenSlice, startLogical: 0 };
+    lastResolvedWindowRef.current = frozenWindowRef.current;
     setPaused(true);
   };
+
+  useEffect(() => {
+    if (!ringBuffer || paused || timeMode || trigger?.mode !== 'single') return;
+    singleShotCapturedRef.current = false;
+    return armSingleShot(ringBuffer, windowSize, trigger, sweep => {
+      singleShotCapturedRef.current = true;
+      freezeWindow({ ...sweep, frozenSlice: null });
+    });
+  }, [ringBuffer, windowSize, paused, timeMode, rearmNonce, trigger?.mode, trigger?.edge, trigger?.channelId, trigger?.level]);
+
+  const refreshSnapshot = useRef<() => void>(() => {});
 
   // Decoupled 60 FPS requestAnimationFrame renderer with dirty-fingerprint skip & min/max decimation
   useEffect(() => {
@@ -582,15 +606,19 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       }
       const sweep = resolveSweep(
         rb, inp.samples, inp.windowSize, inp.trigger, inp.scopeMode ? inp.plottedVars : [],
-        reset ? undefined : lastResolvedWindowRef.current.sync, singleShotBaselineWrittenRef.current
+        reset ? undefined : lastResolvedWindowRef.current.sync,
+        rb && inp.trigger?.mode === 'single' ? Infinity : singleShotBaselineWrittenRef.current
       );
       const start = sweep.startLogical;
-      return { ...sweep, frozenSlice: rb ? null : inp.samples.slice(start, start + sweep.length) };
+      return { ...sweep, firstSequence: rb && rb.getTotalWritten() - rb.getLength() + start,
+        frozenSlice: rb ? null : inp.samples.slice(start, start + sweep.length) };
     };
 
     const drawFrame = (nowMs: number) => {
       rafId = requestAnimationFrame(drawFrame);
-
+      draw(nowMs);
+    };
+    const draw = (nowMs: number) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       // Panels can mount hidden (inactive dock tab / just-opened perspective)
@@ -603,9 +631,11 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       const inp = renderInputsRef.current;
       const ring = inp.ringBuffer?.getLength() ? inp.ringBuffer : undefined;
       const tail = inp.samples.at(-1);
-      const dataVer = (inp.timeMode ? inp.ringBuffer : ring)?.getVersion() ?? `${inp.samples.length}:${tail?.cycle}:${tail?.timestampMs}`;
+      // An array snapshot may be replaced in place at the same timestamp (e.g. halted reads).
+      const dataVer = inp.paused ? 'frozen' : (inp.timeMode ? inp.ringBuffer : ring)?.getVersion()
+        ?? [inp.samples.length, tail?.cycle, tail?.timestampMs, ...inp.allChannelIds.map(id => tail?.values[id])].join(':');
       const view = [
-        sizeVer, inp.activeTheme.id, inp.expanded, inp.sharedScale, inp.splitChannels, inp.showYAxisLabels,
+        sizeVer, inp.activeTheme.id, inp.allChannelIds.join(','), inp.expanded, inp.sharedScale, inp.splitChannels, inp.showYAxisLabels,
         inp.windowSize, inp.timeMode, inp.scopeMode, inp.rearmNonce,
         ring && !snapshotOnly ? ring.getTotalWritten() - ring.getCaptureCount() : 0,
         inp.plottedVars.map(w => `${w.id}:${w.address}:${w.type}:${w.traceColor}:${w.yMin}:${w.yMax}`).join(','),
@@ -620,7 +650,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
 
       const changed = reset || fp !== lastFingerprint;
       const fading = !inp.paused && persistence?.needsRedraw(nowMs);
-      const syncReadout = nowMs - lastReadoutSyncMs >= 100 || inp.hoverIdx !== null;
+      const syncReadout = !ring || nowMs - lastReadoutSyncMs >= 100 || inp.hoverIdx !== null || reset || inp.paused;
       // A burst may finish inside the throttle window. Update its readout
       // on the next eligible frame even if the canvas is already current.
       if (!changed && !fading && !(readoutPending && syncReadout)) return;
@@ -665,7 +695,12 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
         lastReadoutSyncMs = nowMs;
         const depth = win.history?.length ?? inp.ringBuffer?.getLength() ?? inp.samples.length;
         setBufferDepth(depth);
-        inp.onHistoryWindow?.(win.history);
+        inp.onWindowStats?.(measureWindow(win, inp.ringBuffer, inp.allChannelIds));
+        const sampleA = inp.markerA === null ? null : materializeWindowSample(win, inp.markerA);
+        const sampleB = inp.markerB === null ? null : materializeWindowSample(win, inp.markerB);
+        const deltaMs = sampleA && sampleB ? Math.abs(sampleB.timestampMs - sampleA.timestampMs) : null;
+        setDeltaTimeMs(deltaMs);
+        inp.onCursorsChange?.({ sampleA, sampleB, deltaMs });
         if (win.length > 0) {
           const targetIdx =
             inp.hoverIdx !== null && inp.hoverIdx < win.length ? inp.hoverIdx : win.length - 1;
@@ -1036,13 +1071,30 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       }
     };
 
+    refreshSnapshot.current = () => draw(performance.now());
     rafId = requestAnimationFrame(drawFrame);
     return () => cancelAnimationFrame(rafId);
   }, []);
 
+  // Halted reads can arrive without a running acquisition or an animation tick.
+  useEffect(() => {
+    if (!ringBuffer) refreshSnapshot.current();
+  }, [samples, ringBuffer]);
+
+  // The ring can advance after painting and before a click. Translate the
+  // original sequence to its new logical position, or redraw if it was evicted.
+  const displayedWindow = () => {
+    const win = lastResolvedWindowRef.current;
+    if (!ringBuffer || win.firstSequence === undefined || win.frozenSlice || win.history) return win;
+    const startLogical = win.firstSequence - (ringBuffer.getTotalWritten() - ringBuffer.getLength());
+    if (startLogical >= 0) return { ...win, startLogical };
+    refreshSnapshot.current();
+    return lastResolvedWindowRef.current;
+  };
+
   const togglePause = () => {
     if (!paused) {
-      freezeWindow(lastResolvedWindowRef.current);
+      freezeWindow(displayedWindow());
     } else {
       singleShotCapturedRef.current = false;
       singleShotBaselineWrittenRef.current = ringBuffer?.getLength() ? ringBuffer.getTotalWritten() : samples.length;
@@ -1069,9 +1121,9 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
   };
 
   const handleExportCsv = async () => {
-    const rows = exportRows(lastResolvedWindowRef.current);
+    const rows = exportRows(displayedWindow());
     const parts: BlobPart[] = [];
-    const lines = [['timestamp_ms', 'cycle', 'irq_event', ...plottedVars.map(w => w.name)].join(',')];
+    const lines = [['timestamp_ms', 'sample_index', 'irq_event', ...plottedVars.map(w => w.name)].join(',')];
     for (const s of rows) {
       lines.push([s.timestampMs, s.cycle, s.irqEvent ?? '', ...plottedVars.map(w => s.values[w.id] ?? '')].join(','));
       if (lines.length >= 16384) {
@@ -1085,7 +1137,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
   };
 
   const handleExportVcd = async () => {
-    const win = lastResolvedWindowRef.current;
+    const win = displayedWindow();
     if (!win.length || !plottedVars.length) return;
     const parts: BlobPart[] = [];
     const rowsSource = exportRows(win);
@@ -1132,9 +1184,9 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
     download(parts, 'vcd');
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const sampleAtPointer = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const win = lastResolvedWindowRef.current;
-    if (win.length < 2) return;
+    if (win.length < 2) return null;
     const rect = e.currentTarget.getBoundingClientRect();
     const layout = computeCanvasLayout(
       rect.width,
@@ -1150,7 +1202,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       Math.min(1, (e.clientX - rect.left - layout.padLeft) / Math.max(1, layout.plotW))
     );
     const idx = win.history?.nearest(relX) ?? Math.max(0, Math.round(relX * (win.displayLength - 1) - win.sampleOffset));
-    setHoverIdx(idx < win.length ? idx : null);
+    return idx < win.length ? idx : null;
   };
 
   const selectTimeMode = (enabled: boolean) => {
@@ -1165,13 +1217,14 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
     setHoverIdx(null);
   };
 
-  const handleCanvasClick = () => {
-    if (!expanded || hoverIdx === null) return;
+  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const index = sampleAtPointer(e);
+    if (!expanded || index === null) return;
     if (markerA === null || (markerA !== null && markerB !== null)) {
-      setMarkerA(hoverIdx);
+      setMarkerA(index);
       setMarkerB(null);
     } else {
-      setMarkerB(hoverIdx);
+      setMarkerB(index);
     }
   };
 
@@ -1261,9 +1314,10 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
             <button
               key={p.size}
               type="button"
-              disabled={timeMode && paused}
+              disabled={(timeMode && paused) || (snapshotOnly && p.size > 400)}
+              title={snapshotOnly && p.size > 400 ? tr('独立窗口最多显示最近 400 个原始采样点') : undefined}
               onClick={() => { selectTimeMode(false); setWindowSize(p.size); }}
-              className={`px-1.5 py-0.5 text-[10px] font-mono rounded cursor-pointer whitespace-nowrap ${
+              className={`px-1.5 py-0.5 text-[10px] font-mono rounded cursor-pointer whitespace-nowrap disabled:opacity-40 ${
                 !timeMode && windowSize === p.size
                   ? 'bg-oz-elevated text-oz-accent-text'
                   : 'text-oz-faint hover:text-oz-secondary'
@@ -1307,6 +1361,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
           </button>
           <button
             type="button"
+            disabled={!samples.length}
             onClick={asyncCallback(exportScopeRecording)}
             title={tr('导出本次全部采样和原始字节 (CSV)')}
             className="px-1.5 py-0.5 text-[10px] font-mono text-oz-muted hover:text-oz-accent-text hover:bg-oz-elevated rounded cursor-pointer whitespace-nowrap"
@@ -1343,7 +1398,7 @@ export const OscilloscopeCanvas: React.FC<OscilloscopeCanvasProps> = ({
       <div ref={containerRef} className="flex-auto min-h-[120px] relative">
         <canvas
           ref={canvasRef}
-          onMouseMove={handleMouseMove}
+          onMouseMove={e => setHoverIdx(sampleAtPointer(e))}
           onMouseLeave={() => setHoverIdx(null)}
           onClick={handleCanvasClick}
           className="absolute inset-0 w-full h-full block cursor-crosshair"
