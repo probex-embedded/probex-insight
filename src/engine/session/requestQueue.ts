@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import { DapFault, DapRestoreError, discoverAdiV6 } from './adiV6Discovery';
 import { supportsFrame } from '../platform';
 import { targetProfile } from '../targetProfile';
 import {
@@ -51,7 +52,7 @@ interface PendingReq {
 export class ProbeDiscoveryError extends Error {}
 
 type IdentityCommand =
-  | ['swd' | 'armSnapshot' | 'cpuid', number]
+  | ['swd' | 'jtagDpidr' | 'armSnapshot' | 'cpuid', number]
   | ['armJtag', number, 0 | 5]
   | ['dp', number, 0 | 4 | 8, number | undefined]
   | ['configure', number, Link.RiscvJtag | Link.RiscvCjtag]
@@ -175,12 +176,40 @@ export abstract class RequestQueue {
       throw new ProbeDiscoveryError('当前连接状态不允许探测，请重新连接调试器');
   }
 
+  // Only discovery can issue these unbound transfers. Never accept an AP
+  // address or target memory address from a caller.
+  protected async readAdiV6Cpuid(clockHz: number, jtag = false) {
+    try {
+      return await discoverAdiV6(async (flags, value) => {
+        this.assertCanIdentify();
+        const body = buildArmDpTransfer(clockHz, 0, value);
+        body[4] = flags;
+        const { payload } = await this.sendRequest(
+          ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD, body, 0, 3500, true
+        ).catch(error => {
+          if (error instanceof ProbeXResponseError && error.frame.aux === ProbeXStatus.IO_FAULT)
+            throw new DapFault();
+          throw error;
+        });
+        const read = value === undefined;
+        if (payload[0] === 4) throw new DapFault();
+        if (payload[0] !== 1 || payload.length !== (read ? 8 : 4)) throw Error('Invalid DAP response');
+        return read ? new DataView(payload.buffer, payload.byteOffset).getUint32(4, true) : 0;
+      }, jtag);
+    } catch (error) {
+      if (error instanceof DapRestoreError)
+        throw new ProbeDiscoveryError('无法恢复调试端口状态，请重新连接调试器');
+      throw error;
+    }
+  }
+
   protected async identityRequest(...cmd: IdentityCommand): Promise<ProbeXFrame> {
     this.assertCanIdentify();
     const send = (tunnel: number, op: number, payload: Uint8Array) =>
       this.sendRequest(tunnel, op, payload, 0, 3500, true);
     const arm = (op: ProbeXArmOp, payload: Uint8Array) => send(ProbeXTunnel.ArmCoreSight, op, payload);
     switch (cmd[0]) {
+      case 'jtagDpidr': return arm(ProbeXArmOp.TRANSFER_SWD, buildArmDpTransfer(cmd[1], 0));
       case 'swd': return arm(ProbeXArmOp.PROBE_SWD, buildArmProbeSwdPayload(cmd[1]));
       case 'armJtag': return arm(ProbeXArmOp.ATTACH_JTAG, buildArmAttachJtagPayload(cmd[1], cmd[2]));
       case 'dp': return arm(ProbeXArmOp.TRANSFER_SWD, buildArmDpTransfer(cmd[1], cmd[2], cmd[3]));

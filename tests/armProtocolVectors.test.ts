@@ -133,6 +133,9 @@ test('discovery sends only identification commands independently of the previous
         } else {
           assert.equal(first.opcode, ProbeXArmOp.ATTACH_JTAG);
           reply(first, Buffer.from('7724a02b', 'hex'));
+          const dp = await next();
+          assert.equal(dp.opcode, ProbeXArmOp.TRANSFER_SWD);
+          reply(dp, Buffer.from('010000007724a02b', 'hex'));
         }
         const snapshot = await next();
         assert.equal(snapshot.opcode, ProbeXArmOp.NATIVE_DEBUG);
@@ -174,6 +177,152 @@ test('discovery sends only identification commands independently of the previous
   client.getSession()!.transports = [];
   await assert.rejects(client.probeTargetIdentity(), /没有可用/);
   assert.equal(sent.length, 0);
+});
+
+test('DPv3 discovery follows ROM entries, verifies MEM-APs and restores the DAP', async t => {
+  for (const scenario of [
+    'RP2350', 'direct AP', 'nested', 'wide JTAG', 'invalid root', 'unknown component',
+    'unterminated', 'wrong class', 'disabled', 'invalid CPUID', 'read fault', 'restore fault',
+  ]) {
+    await t.test(scenario, async () => {
+      const wide = scenario === 'wide JTAG';
+      const { client, sent, reply } = mockCortexSession(wide ? Link.ArmJtag : Link.ArmSwd);
+      client.setDetached();
+      client.selectChip('hpm5100evk');
+      const probe = client.probeTargetIdentity();
+      const failed = scenario === 'restore fault' ? assert.rejects(probe, /无法恢复调试端口/) : undefined;
+      let count = 0;
+      const next = async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(sent[count], 'missing request');
+        return sent[count++]!;
+      };
+      const dp = scenario === 'RP2350' ? 0x4c013477 : 0x6ba03477;
+      const receipt = (data: number) => {
+        const result = Buffer.alloc(8);
+        result[0] = 1;
+        result.writeUInt32LE(data >>> 0, 4);
+        return result;
+      };
+      if (wide) {
+        reply(await next(), Buffer.from('7724a02b', 'hex'));
+        reply(await next(), receipt(dp));
+      } else {
+        reply(await next(), receipt(dp));
+        for (let i = 0; i < 3; i++) reply(await next(), Uint8Array.of(1));
+        reply(await next(), receipt(0xf0000040));
+      }
+
+      const root = wide ? 0x1_0000_8000 : scenario === 'RP2350' ? 0 : 0x8000;
+      const base = scenario === 'direct AP' ? root : wide ? 0x2_0000_9000 : root ? 0x3000 : 0x2000;
+      const regs = new Map<number, number>();
+      const component = (address: number, arch: number) => {
+        [13, arch ? 0x90 : 0x10, 5, 0xb1].forEach((v, i) => regs.set(address + 0xff0 + 4 * i, v));
+        regs.set(address + 0xfbc, 0x47700000 | arch);
+      };
+      const mem = (address: number, id: number) => {
+        component(address, 0xa17);
+        regs.set(address + 0xdfc, id);
+        regs.set(address + 0xd00, 0x3800052);
+        regs.set(address + 0xd04, 0xe000edf0);
+        regs.set(address + 0xdf4, wide ? 2 : 0);
+        regs.set(address + 0xd08, wide ? 1 : 0);
+      };
+      component(root, 0xaf7);
+      if (wide) {
+        regs.set(root + 0xfc8, 1);
+        regs.set(root, 0x1003);
+        regs.set(root + 4, 1);
+      } else if (!root) {
+        regs.set(root, 0x2003);
+      } else {
+        regs.set(root, 0x1002); // Absent
+        regs.set(root + 4, 0x2003);
+        component(0xa000, 0); // Class 1 with signed offsets and a cycle
+        regs.set(0xa000, 0xffffe003);
+        regs.set(0xa004, 0x1003);
+        mem(0xb000, 0x34770002); // APB, not system memory
+        regs.set(0xa008, 0xffff9003);
+        regs.set(0xa00c, 0x2003);
+        mem(0xc000, 0x24770001);
+      }
+      mem(base, scenario === 'wrong class' ? 0x123 : 0x34770008);
+      if (scenario === 'disabled') regs.set(base + 0xd00, 0x3800012);
+      if (scenario === 'unknown component') regs.set(root + 0xfbc, 0x12300af7);
+      if (scenario === 'unterminated') {
+        for (let i = 0; i < 512; i++) regs.set(root + 4 * i, 0x1002);
+      }
+      const reads: number[] = [];
+      let select = 0, high = 0, posted = 0, cleared = false;
+      for (;;) {
+        const f = await next();
+        if (f.opcode === ProbeXControlOp.RELEASE) {
+          reply(f);
+          break;
+        }
+        assert.equal(f.opcode, ProbeXArmOp.TRANSFER_SWD);
+        const flags = f.payload[4]!;
+        const value = f.payload.length === 12 ? Buffer.from(f.payload).readUInt32LE(8) : 0;
+        const address = high * 2 ** 32 + select + (flags & 12);
+        if (flags === 8) select = value;
+        else if (flags === 4 && select === 5) high = value;
+        else if (flags === 0 && value === 30) cleared = true;
+        else if (flags === 2) {
+          assert.ok([1, 2, 3].includes(select));
+          reply(f, receipt(select === 1 ? (wide ? 40 : 32) :
+            select === 3 ? 1 : scenario === 'invalid root' ? 0 : root + 1));
+          continue;
+        } else if (flags === 14) {
+          assert.ok(!wide);
+          reply(f, receipt(posted));
+          continue;
+        } else if ((flags & 3) === 3) {
+          if (scenario === 'unterminated') assert.ok(address < root + 1024 || address >= root + 0xf00);
+          posted = regs.get(address) ?? 0;
+          if ((address & 4095) === 0xd0c) {
+            reads.push(address);
+            assert.equal(regs.get(address - 8), 0xe000ed00);
+            assert.equal(regs.get(address - 12), 0x3800042);
+            assert.equal(regs.get(address - 4), 0);
+            if (scenario === 'read fault' && reads.length === 1) {
+              reply(f, Uint8Array.of(4));
+              continue;
+            }
+            posted = address !== base + 0xd0c ? 0x410fc241 : scenario === 'invalid CPUID' ? 0xffffffff : 0x411fd210;
+          }
+          reply(f, receipt(wide ? posted : 0));
+          continue;
+        } else {
+          assert.ok([1, 5, 9].includes(flags), 'no target data writes');
+          assert.ok([base, 0xc000].includes(address - (address % 4096)));
+          if (scenario !== 'restore fault' || value !== 0xe000edf0) regs.set(address, value);
+        }
+        reply(f, Uint8Array.of(1, 0, 0, 0));
+      }
+      assert.equal(select, 0);
+      assert.equal(high, 0);
+      assert.equal(regs.get(base + 0xd00), scenario === 'disabled' ? 0x3800012 : 0x3800052);
+      assert.equal(regs.get(base + 0xd08), wide ? 1 : 0);
+      if (failed) {
+        await failed;
+        assert.equal(client.getSession()?.reconnectRequired, true);
+      } else {
+        const identity = await probe;
+        assert.equal(regs.get(base + 0xd04), 0xe000edf0);
+        assert.equal(cleared, scenario === 'read fault');
+        if (['invalid root', 'unknown component', 'unterminated'].includes(scenario)) {
+          assert.deepEqual(reads, []);
+          assert.equal(identity?.cpuid, undefined);
+        } else if (['read fault', 'wrong class', 'disabled', 'invalid CPUID'].includes(scenario)) {
+          assert.equal(identity?.coreName, 'Cortex-M4');
+          assert.equal(reads.at(-1), 0xcd0c);
+        } else {
+          assert.deepEqual(reads, [base + 0xd0c]);
+          assert.equal(identity?.coreName, 'Cortex-M33');
+        }
+      }
+    });
+  }
 });
 
 test('discovery rejects unconfirmed release and never probes the next transport', async t => {

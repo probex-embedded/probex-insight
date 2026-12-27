@@ -279,7 +279,10 @@ export class ProbeXSessionClient extends RiscvDebug {
           found && formatHardwareSummary(found), reason,
         ].filter(Boolean).join(' · '));
       }
-      if (blocked) throw blocked;
+      if (blocked) {
+        this.markReconnectRequired();
+        throw blocked;
+      }
       return found;
     };
     const readArmCpuid = async (clockHz: number): Promise<number | undefined> => {
@@ -317,7 +320,9 @@ export class ProbeXSessionClient extends RiscvDebug {
           let cpuid: number | undefined;
           try {
             await this.powerUpSwd(swdClock, true);
-            cpuid = await readArmCpuid(swdClock);
+            cpuid = ((parsed.dpidr >>> 12) & 15) === 3
+              ? await this.readAdiV6Cpuid(swdClock)
+              : await readArmCpuid(swdClock);
           } catch (error) {
             if (error instanceof ProbeDiscoveryError) throw error;
             // Keep DPIDR even if debug power-up is gated.
@@ -373,7 +378,22 @@ export class ProbeXSessionClient extends RiscvDebug {
           const res = await this.identityRequest('armJtag', armJtagClock, bypass);
           const { idcode } = parseArmAttachJtagResponse(res.payload);
           if (idcode !== 0x1000_563d) {
-            const cpuid = await readArmCpuid(armJtagClock);
+            // The TAP IDCODE does not identify the DP version. Older probes
+            // may only support the legacy snapshot command on JTAG.
+            let dpv3 = false;
+            try {
+              const { payload } = await this.identityRequest('jtagDpidr', armJtagClock);
+              dpv3 = payload.length === 8 && payload[0] === 1 && (payload[4]! & 1) === 1 &&
+                (payload[5]! >>> 4) === 3;
+            } catch (error) {
+              if (error instanceof ProbeDiscoveryError) throw error;
+            }
+            let cpuid: number | undefined;
+            try {
+              cpuid = dpv3 ? await this.readAdiV6Cpuid(armJtagClock, true) : await readArmCpuid(armJtagClock);
+            } catch (error) {
+              if (error instanceof ProbeDiscoveryError) throw error;
+            }
             return decodeTapOrDpIdentity(
               'ARM_CORTEX_M',
               ProbeXDebugTransportKind.ArmJtag,
