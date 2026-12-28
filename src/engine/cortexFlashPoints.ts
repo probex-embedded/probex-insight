@@ -288,7 +288,12 @@ export class CortexFlashRun {
     if (!result || 'Err' in result) throw Error(result?.Err ?? 'Missing Cortex Flash planner');
     const { patched, actions, flm } = result.Ok;
     const text = await backup(journal);
-    if (native !== undefined && text !== native) throw Error('Invalid native Cortex Flash backup checksum');
+    if (native !== undefined) {
+      // The digest covers the journal, not the whitespace or key order of its JSON envelope.
+      const { checksum, pending } = JSON.parse(native);
+      if (pending || JSON.stringify({ journal, checksum }) !== text)
+        throw Error('Invalid native Cortex Flash backup checksum');
+    }
     const { device } = this.guard();
     if (device ? Object.keys(actions).length : flm.length) throw Error('Unexpected Flash backend');
     if (device && flm.length) {

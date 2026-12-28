@@ -899,7 +899,14 @@ test('Cortex-M0, M0+, M3, M4, M7 and M23 FLM transactions share sector checks an
       await assert.rejects(recovery.restore(true), /Flash changed/);
       (dual ? bank1 : page)[33] = 1;
       regs.set(0xe000edf0, 0x01030001);
-      await recovery.restore(true);
+      if (name === 'STM32F407VG') {
+        saved.delete(link);
+        const { checksum, journal } = JSON.parse(native);
+        await assert.rejects(recovery.restore(true, JSON.stringify({ checksum: [], journal })), /checksum/);
+        await recovery.restore(true, JSON.stringify({ checksum, journal }, null, 2));
+      } else {
+        await recovery.restore(true);
+      }
       assert.ok(bank1.every((b) => b === 1));
       assert.ok(page.every((b) => b === 1));
       assert.deepEqual(calls, ['check', 'patch', 'check', 'restore']);

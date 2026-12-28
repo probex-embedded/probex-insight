@@ -249,7 +249,7 @@ export function loadElfImage(nextElf: ParsedElfImage, opts?: { pointSources?: Ma
   }
 }
 
-export async function loadElfFile(file: File & {disk?: DiskFile}, expectedKey?: string, rebuild = false,
+export async function loadElfFile(file: File & {disk?: DiskFile}, restore?: { pinnedKey?: string }, rebuild = false,
   verifyAttachedSwitch?: () => Promise<void>): Promise<void> {
   if (useSessionStore.getState().isFlashing) return;
   // Flush edits before switching images, even inside the debounce window.
@@ -266,19 +266,19 @@ export async function loadElfFile(file: File & {disk?: DiskFile}, expectedKey?: 
     const buffer = await file.arrayBuffer();
     const bytes = new Uint8Array(buffer);
     const key = await workspaceKey(file.name, bytes).catch(() => undefined);
-    if (expectedKey && key !== expectedKey) throw Error('ELF 缓存校验失败，请重新打开文件');
+    if (restore?.pinnedKey && key !== restore.pinnedKey) throw Error('RAM 镜像已改变');
     const parsed = await parseElfAsync(bytes, file.name);
     if (!supportedImage(parsed)) {
       await finishElf(parsed.nativeImageId ?? parsed.wasmImageId, false);
       throw Error('当前版本不支持此 ELF 架构或格式');
     }
     parsed.disk = file.disk;
-    if (!expectedKey) parsed.modified = file.lastModified;
+    if (!restore) parsed.modified = file.lastModified;
     if (rebuild && ((!verifyAttachedSwitch && busyTarget()) || parsed.header.architecture !== useFirmwareStore.getState().elf.header.architecture)) {
       await finishElf(parsed.nativeImageId ?? parsed.wasmImageId, false);
       throw Error('目标状态或 ELF 架构改变，请重新打开 ELF');
     }
-    parsed.restoredFromCache = !!expectedKey;
+    parsed.restoredFromCache = !!restore;
     parsed.workspaceKey = key;
     const stored = key && import.meta.env?.VITE_NO_WORKSPACE !== '1' ? readProfile(key, parsed) : undefined;
     const saved = stored?.selectedChipId && !supportedTarget(stored.selectedChipId) ? undefined : stored;
@@ -348,11 +348,9 @@ export async function mountLocalFolder(fileList: FileList | File[], mode: CodeVi
     .filter((f) => {
       const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
       if (IGNORED_PATH_SEGMENTS.test(rel)) return false;
-      if (f.size > 512 * 1024) return false;
       return ALLOWED_SOURCE_EXT.test(f.name) || f.name === 'Makefile' || f.name === 'CMakeLists.txt';
     })
-    .sort((a, b) => Number(names.has(b.name)) - Number(names.has(a.name)))
-    .slice(0, 300);
+    .sort((a, b) => Number(names.has(b.name)) - Number(names.has(a.name)));
 
   if (candidates.length === 0) {
     useUiStore
@@ -554,9 +552,9 @@ export async function restoreLastWorkspace() {
   try {
     const image = await lastImage();
     if (!image || telemetryBus.importSeq) return;
-    if (!(image.bytes instanceof Uint8Array) || !image.key || typeof image.name !== 'string')
-      throw Error('ELF 缓存校验失败，请重新打开文件');
-    if (!telemetryBus.importSeq) await loadElfFile(new File([image.bytes as Uint8Array<ArrayBuffer>], image.name), image.key);
+    if (!(image.bytes instanceof Uint8Array) || typeof image.name !== 'string')
+      throw Error('缓存的 ELF 格式无效，请重新打开文件');
+    if (!telemetryBus.importSeq) await loadElfFile(new File([image.bytes as Uint8Array<ArrayBuffer>], image.name), {});
   } catch (err) { useUiStore.getState().setErrorBanner(String(err)); }
 }
 
@@ -853,7 +851,7 @@ async function activateBrowserDirectoryRoot(rootId: string, rootName: string, mo
     return;
   }
 
-  const sampled = await collectSampleFilesFromDirectory(rootId, 200);
+  const sampled = await collectSampleFilesFromDirectory(rootId);
   if (sampled.length > 0) {
     await mountLocalFolder(sampled, mode);
   } else {

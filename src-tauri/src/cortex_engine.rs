@@ -381,6 +381,9 @@ pub async fn cortex_debug_arm(
     if let Some(selected) = route {
         selected.check(ap, matches!(link, ArmLink::Swd), apv2_base)?;
     }
+    if action == "snapshot_base" {
+        return Ok(serde_json::json!(route.map(|selected| selected.port.base)));
+    }
     let control_state =
         if (route.is_some() || extension || matches!(action.as_str(), "resume" | "step"))
             && !programming
@@ -766,8 +769,6 @@ fn report_progress(app: &AppHandle, progress: Progress) {
     let _ = app.emit("cortex://progress", payload);
 }
 
-const MAX_PACK_BYTES: u64 = 256 * 1024 * 1024;
-
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CortexPackRecord {
@@ -801,19 +802,12 @@ fn valid_pack_id(id: &str) -> bool {
 fn read_pack_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let metadata =
         fs::metadata(path).map_err(|error| format!("Unable to inspect DFP pack: {error}"))?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_PACK_BYTES {
-        return Err(format!(
-            "DFP pack must be a nonempty file no larger than {} MiB",
-            MAX_PACK_BYTES >> 20
-        ));
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err("DFP pack must be a nonempty file".into());
     }
-    let file = File::open(path).map_err(|error| format!("Unable to open DFP pack: {error}"))?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_PACK_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Unable to read DFP pack: {error}"))?;
-    if bytes.len() as u64 > MAX_PACK_BYTES {
-        return Err("DFP pack grew while it was being imported".into());
+    let bytes = fs::read(path).map_err(|error| format!("Unable to read DFP pack: {error}"))?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err("DFP pack changed while it was being imported".into());
     }
     Ok(bytes)
 }
@@ -922,8 +916,8 @@ fn installed_pack_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
     }
     let metadata = fs::metadata(&path)
         .map_err(|error| format!("Unable to inspect installed DFP pack: {error}"))?;
-    if metadata.len() == 0 || metadata.len() > MAX_PACK_BYTES {
-        return Err("Installed DFP pack is outside the accepted size limits".into());
+    if metadata.len() == 0 {
+        return Err("Installed DFP pack is empty".into());
     }
     let mut file =
         File::open(&path).map_err(|error| format!("Unable to open installed DFP pack: {error}"))?;

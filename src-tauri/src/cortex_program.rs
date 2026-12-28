@@ -79,6 +79,9 @@ pub struct CortexCatalogDevice {
     banks: Vec<CortexCatalogBank>,
     has_script: bool,
     can_skip_script_on_passive_attach: bool,
+    has_swo_sequence: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swo_clock_input: Option<&'static str>,
     has_dfp_flash: bool,
     flash_regions: Vec<CortexCatalogRange>,
     ram_regions: Vec<CortexCatalogRange>,
@@ -333,6 +336,7 @@ pub(crate) fn catalog_devices_response(
             }
         }
     }
+    let mut swo = probex_cortex::swo::Availability::default();
     catalog
         .devices
         .iter()
@@ -450,6 +454,12 @@ pub(crate) fn catalog_devices_response(
                 })
                 .collect(),
             has_script: device.script.is_some(),
+            has_swo_sequence: pack_id.is_none() && swo.supports(device),
+            swo_clock_input: if pack_id.is_none() && swo.supports(device) {
+                probex_cortex::swo::clock_label(device)
+            } else {
+                None
+            },
             can_skip_script_on_passive_attach: pack_id.is_none() && permits_passive_attach(device),
             // flashinfo describes geometry. Only an executable erase/program
             // sequence also qualifies as a DFP programming method.

@@ -26,14 +26,10 @@ pub struct Threads {
 impl Threads {
     pub fn validate(&self) -> Result<(), String> {
         let mut ids = std::collections::HashSet::new();
-        if self.tasks.len() > 4096
-            || self.tasks.iter().any(|t| {
-                t.id <= 1
-                    || t.id == u32::MAX
-                    || !ids.insert(t.id)
-                    || t.name.len() > 512
-                    || t.state.len() > 32
-            })
+        if self
+            .tasks
+            .iter()
+            .any(|t| t.id <= 1 || t.id == u32::MAX || !ids.insert(t.id))
             || self.tasks.iter().filter(|t| t.state == "Running").count() > 1
         {
             return Err("Invalid RTOS task snapshot".into());
@@ -101,6 +97,9 @@ impl Threads {
                 None if id == active => format!("Hart {}", self.hart),
                 None => return error(),
             };
+            if desc.len() > rsp::LIMIT / 2 {
+                return error();
+            }
             return Some(bytes_to_hex(desc.as_bytes()));
         }
         if let Some(s) = cmd.strip_prefix("Hg").or_else(|| cmd.strip_prefix("Hc")) {

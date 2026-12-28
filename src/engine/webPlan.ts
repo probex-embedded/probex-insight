@@ -3,7 +3,7 @@ import { prepareWebCortex } from './webCortex';
 
 export type SwoPlanner = 'plan_swo' | 'parse_swo_rates' | 'plan_swo_target_baud' |
   'swo_trace_gate' | 'plan_swo_target' | 'restore_swo_field';
-type Planner = 'plan_flash' | SwoPlanner;
+type Planner = 'plan_flash' | 'describe_ap_fault' | SwoPlanner;
 type Exports = Record<Planner, () => void> & {
   memory: WebAssembly.Memory;
   reserve_input(length: number): number;

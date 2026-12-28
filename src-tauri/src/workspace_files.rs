@@ -4,7 +4,6 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     fs,
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::UNIX_EPOCH,
@@ -12,16 +11,31 @@ use std::{
 use tauri::{ipc::Response, State};
 
 #[derive(Default, Clone)]
-pub struct Files(Arc<Mutex<Vec<(PathBuf, u64)>>>);
+pub struct Files(Arc<Mutex<FileRegistry>>);
+
+#[derive(Default)]
+struct FileRegistry {
+    entries: Vec<(PathBuf, bool)>,
+    ids: HashMap<(PathBuf, bool), usize>,
+}
+
+impl FileRegistry {
+    fn register(&mut self, path: PathBuf, elf: bool) -> usize {
+        let record = (path, elf);
+        *self.ids.entry(record).or_insert_with_key(|key| {
+            let id = self.entries.len();
+            self.entries.push(key.clone());
+            id
+        })
+    }
+}
+
 #[derive(Serialize)]
 pub struct Selection {
     id: usize,
     path: String,
     stamp: String,
 }
-const SOURCE_LIMIT: u64 = 512 * 1024;
-const ELF_LIMIT: u64 = 256 * 1024 * 1024;
-
 fn stamp(path: &Path) -> Option<String> {
     let m = fs::symlink_metadata(path).ok()?;
     if !m.is_file() {
@@ -38,31 +52,28 @@ fn stamp(path: &Path) -> Option<String> {
     ))
 }
 
-fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) -> Result<(), String> {
-    if depth > 32 {
-        return Ok(());
-    }
-    for item in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
-        if out.len() >= 10000 {
-            return Err("目录过大，请选择更小的源码目录".into());
-        }
-        let Ok(ty) = item.file_type() else { continue };
-        if ty.is_dir()
-            && !matches!(
-                item.file_name().to_string_lossy().as_ref(),
-                ".git"
-                    | "node_modules"
-                    | "target"
-                    | "__pycache__"
-                    | ".vscode"
-                    | ".idea"
-                    | "dist"
-                    | "out"
-            )
-        {
-            collect(&item.path(), out, depth + 1)?;
-        } else if ty.is_file() && item.metadata().is_ok_and(|m| m.len() <= SOURCE_LIMIT) {
-            out.push(item.path());
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut pending = vec![dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for item in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+            let Ok(ty) = item.file_type() else { continue };
+            if ty.is_dir()
+                && !matches!(
+                    item.file_name().to_string_lossy().as_ref(),
+                    ".git"
+                        | "node_modules"
+                        | "target"
+                        | "__pycache__"
+                        | ".vscode"
+                        | ".idea"
+                        | "dist"
+                        | "out"
+                )
+            {
+                pending.push(item.path());
+            } else if ty.is_file() {
+                out.push(item.path());
+            }
         }
     }
     Ok(())
@@ -100,8 +111,8 @@ impl Files {
 
     fn elf_directory(&self, id: Option<usize>) -> Result<PathBuf, String> {
         let list = self.0.lock().map_err(|_| "文件列表不可用")?;
-        id.and_then(|id| list.get(id))
-            .filter(|(_, limit)| *limit == ELF_LIMIT)
+        id.and_then(|id| list.entries.get(id))
+            .filter(|(_, elf)| *elf)
             .and_then(|(file, _)| file.parent())
             .map(Path::to_owned)
             .ok_or_else(|| "缺少 ELF 目录".into())
@@ -171,9 +182,7 @@ impl Files {
         ) || file
             .components()
             .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-            || !file
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() <= SOURCE_LIMIT)
+            || !file.metadata().is_ok_and(|m| m.is_file())
         {
             return Err("不支持自动加载该源码".into());
         }
@@ -192,7 +201,7 @@ impl Files {
     ) -> Result<Vec<Selection>, String> {
         let mut paths = paths;
         if let Some(root) = &folder {
-            collect(root, &mut paths, 0)?;
+            collect(root, &mut paths)?;
         }
         if !elf {
             let names: std::collections::HashSet<_> = preferred.into_iter().collect();
@@ -235,7 +244,6 @@ impl Files {
             paths.sort_by_key(|p| {
                 !names.contains(p.file_name().unwrap_or_default().to_string_lossy().as_ref())
             });
-            paths.truncate(300);
         }
         let mut selected = vec![];
         for file in paths {
@@ -248,11 +256,7 @@ impl Files {
             let file = file.canonicalize().map_err(|e| e.to_string())?;
             let stamp = stamp(&file).ok_or("无法读取所选文件")?;
             let mut files = self.0.lock().map_err(|_| "文件列表不可用")?;
-            let record = (file, if elf { ELF_LIMIT } else { SOURCE_LIMIT });
-            let id = files.iter().position(|f| *f == record).unwrap_or_else(|| {
-                files.push(record);
-                files.len() - 1
-            });
+            let id = files.register(file, elf);
             selected.push(Selection { id, path, stamp });
         }
         if selected.is_empty() {
@@ -310,7 +314,7 @@ pub async fn workspace_stamps(
     let paths: Vec<_> = {
         let list = files.0.lock().map_err(|_| "文件列表不可用")?;
         ids.into_iter()
-            .filter_map(|id| list.get(id).map(|f| (id, f.0.clone())))
+            .filter_map(|id| list.entries.get(id).map(|f| (id, f.0.clone())))
             .collect()
     };
     tokio::task::spawn_blocking(move || paths.into_iter().map(|(id, p)| (id, stamp(&p))).collect())
@@ -318,7 +322,7 @@ pub async fn workspace_stamps(
         .map_err(|e| e.to_string())
 }
 
-fn stable_read(path: &Path, version: &str, limit: u64) -> Result<Vec<u8>, String> {
+fn stable_read(path: &Path, version: &str) -> Result<Vec<u8>, String> {
     let check = || {
         if stamp(path).as_deref() == Some(version) {
             Ok(())
@@ -327,13 +331,7 @@ fn stable_read(path: &Path, version: &str, limit: u64) -> Result<Vec<u8>, String
         }
     };
     check()?;
-    let mut bytes = vec![];
-    fs::File::open(path)
-        .and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > limit {
-        return Err("文件超过大小限制".into());
-    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
     check()?;
     Ok(bytes)
 }
@@ -344,14 +342,15 @@ pub async fn workspace_read(
     version: String,
     files: State<'_, Files>,
 ) -> Result<Response, String> {
-    let (file, limit) = files
+    let (file, _) = files
         .0
         .lock()
         .map_err(|_| "文件列表不可用")?
+        .entries
         .get(id)
         .cloned()
         .ok_or("文件未授权")?;
-    tokio::task::spawn_blocking(move || stable_read(&file, &version, limit).map(Response::new))
+    tokio::task::spawn_blocking(move || stable_read(&file, &version).map(Response::new))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -366,14 +365,14 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let source = dir.join("main.c");
         let other = dir.join("config.json");
-        fs::write(&source, "int main() {}").unwrap();
+        fs::write(&source, vec![b' '; 512 * 1024 + 1]).unwrap();
         fs::write(&other, "{}").unwrap();
         let selected = files.dwarf_source(source.to_str().unwrap()).unwrap();
         assert_eq!(selected.path, source.to_str().unwrap());
         assert!(files.dwarf_source("main.c").is_err());
         assert!(files.dwarf_source(other.to_str().unwrap()).is_err());
         assert!(files.dwarf_source("//host/share/main.c").is_err());
-        assert_eq!(files.0.lock().unwrap().len(), 1);
+        assert_eq!(files.0.lock().unwrap().entries.len(), 1);
         let elf = dir.join("demo.elf");
         fs::write(&elf, "fixture").unwrap();
         let id = files
@@ -410,6 +409,16 @@ mod tests {
     }
 
     #[test]
+    fn large_source_sets_keep_stable_handles_distinct_from_elf_handles() {
+        let mut files = FileRegistry::default();
+        for id in 0..10_001 {
+            assert_eq!(files.register(format!("{id}.c").into(), false), id);
+        }
+        assert_eq!(files.register("300.c".into(), false), 300);
+        assert_ne!(files.register("300.c".into(), true), 300);
+    }
+
+    #[test]
     fn file_changed_during_read_is_not_committed() {
         let path =
             std::env::temp_dir().join(format!("probex-test-{}-workspace", std::process::id()));
@@ -417,11 +426,10 @@ mod tests {
         use std::io::Write;
         file.write_all(b"first").unwrap();
         let stamp = stamp(&path).unwrap();
-        assert!(stable_read(&path, &stamp, 4).is_err());
-        assert_eq!(stable_read(&path, &stamp, 5).unwrap(), b"first");
+        assert_eq!(stable_read(&path, &stamp).unwrap(), b"first");
         file.write_all(b"-second").unwrap();
         drop(file);
-        assert!(stable_read(&path, &stamp, 20).is_err());
+        assert!(stable_read(&path, &stamp).is_err());
         fs::remove_file(path).unwrap();
     }
 }

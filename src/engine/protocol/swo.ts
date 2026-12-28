@@ -8,6 +8,7 @@ export interface SwoRecording {
   baud: number;
   total: number;
   data: Uint8Array<ArrayBuffer>;
+  swd?: { bytes: number; mbps: number; address: number; snapshot: Uint8Array<ArrayBuffer> };
   targetRestored?: boolean;
   traceRetained?: boolean;
 }

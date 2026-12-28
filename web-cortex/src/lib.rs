@@ -166,6 +166,14 @@ pub extern "C" fn restore_swo_field() {
 }
 
 #[no_mangle]
+pub extern "C" fn describe_ap_fault() {
+    let result = serde_json::from_slice::<cortex_bridge::ApSnapshotFault>(&INPUT.take())
+        .map_err(|e| e.to_string())
+        .and_then(cortex_bridge::ApSnapshotFault::describe);
+    emit(&result);
+}
+
+#[no_mangle]
 pub extern "C" fn parse_swo_rates() {
     #[derive(serde::Deserialize)]
     struct Request {
@@ -274,7 +282,10 @@ pub extern "C" fn lifecycle() {
     let port = DEBUG.with_borrow(|s| {
         s.as_ref().map(|session| {
             let (ap, _) = session.debug_port();
-            json!({"ap":ap, "kind":if session.route.is_some() { "apv2" } else { "apv1" }})
+            match session.route {
+                Some(route) => json!({"ap":ap,"kind":"apv2","base":route.port.base}),
+                None => json!({"ap":ap,"kind":"apv1"}),
+            }
         })
     });
     emit(

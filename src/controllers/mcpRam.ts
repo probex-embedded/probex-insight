@@ -33,8 +33,7 @@ function checkedRam(target: string) {
     plan?.kind !== 'ram' ||
     !plan.segments ||
     (!loadOnly && plan.main === undefined) ||
-    !fw.elf.nativeImageId ||
-    !fingerprint(fw.elf)
+    !fw.elf.nativeImageId
   )
     throw Error(loadOnly ? 'Open a supported Cortex-M RAM ELF first' : 'Open a supported RAM ELF with main first');
   return fw;
@@ -42,9 +41,9 @@ function checkedRam(target: string) {
 export function pinRam() {
   const target = useSessionStore.getState().selectedChipId;
   const { elf, localSourceFiles, pathRules } = checkedRam(target);
-  const image = fingerprint(elf)!;
-  const images = useRamImages.getState().images.filter((i) => i.image !== image);
-  if (images.length >= 4) throw Error('Maximum 4 RAM images');
+  const image = fingerprint(elf);
+  if (!image) throw Error('Cannot identify the RAM image for pinning');
+  const images = useRamImages.getState().images.filter((i) => i.target !== target || i.image !== image);
   useRamImages.setState({
     images: [
       ...images,
@@ -70,13 +69,13 @@ export async function restoreRam(
   stopId: string,
   image: string | undefined,
   active: () => boolean,
-  allowCurrent = false,
 ) {
   const client = telemetryBus.probexClient;
+  image = image?.toLowerCase();
   const pinned = useRamImages.getState().images.find((i) => i.target === target && i.image === image);
   const current = useFirmwareStore.getState().elf;
   const currentFp = fingerprint(current);
-  const useCurrent = !pinned && allowCurrent && (!image || image === currentFp);
+  const useCurrent = image === undefined || image === currentFp;
   if ((!pinned && !useCurrent) || !client)
     throw Error('Select an approved RAM fingerprint from insight_capabilities or open a RAM ELF');
   const [session, hart, revision] = stopId.split('/').map(Number);
@@ -104,7 +103,7 @@ export async function restoreRam(
     if (key.split('.').pop() !== image || current !== useFirmwareStore.getState().elf)
       throw Error('Image changed');
     if (current.workspaceKey !== key) {
-      await loadElfFile(new File([pinned.bytes], pinned.name), key, true, check);
+      await loadElfFile(new File([pinned.bytes], pinned.name), { pinnedKey: key }, true, check);
     }
     await check();
     const fw = checkedRam(target);
@@ -116,6 +115,7 @@ export async function restoreRam(
       openSourcePaths: [],
     });
   } else {
+    if (current !== useFirmwareStore.getState().elf) throw Error('Image changed');
     checkedRam(target);
   }
   const fw = useFirmwareStore.getState();

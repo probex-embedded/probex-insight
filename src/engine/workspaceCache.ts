@@ -50,7 +50,7 @@ export function sameBuildFamily(a: ParsedElfImage, b: ParsedElfImage) {
 }
 
 type CachedSource = Pick<SourceFile, 'name' | 'path' | 'language' | 'digest' | 'byteLength' | 'modified'> & { text: string };
-type LastImage = { key: string; name: string; bytes: Uint8Array };
+type LastImage = { name: string; bytes: Uint8Array };
 let db: Promise<IDBDatabase> | undefined;
 function openCache() {
   return db ??= new Promise<IDBDatabase>((resolve, reject) => {
@@ -98,7 +98,7 @@ export function saveFiles(key: string, elf: ParsedElfImage, sources: SourceFile[
     if (!cacheEnabled()) return;
     const rows = sources.filter(f => !f.fromDwarf).map(f => ({ name:f.name, path:f.path, language:f.language, digest:f.digest, byteLength:f.byteLength, modified:f.modified, text:f.lines.map(l => l.text).join('\n') }));
     await files('readwrite', store => {
-      if (imageChanged) store.put({key, name:elf.fileName, bytes:elf.rawBytes}, 'last');
+      if (imageChanged) store.put({name:elf.fileName, bytes:elf.rawBytes}, 'last');
       return store.put(rows, key);
     });
   }).catch(error => {

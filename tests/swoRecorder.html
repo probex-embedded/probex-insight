@@ -284,6 +284,7 @@ try {
   window.showSaveFilePicker = () => picker();
   telemetryBus.probexClient = {
     targetId, isConnected: () => true, getSession: () => link, getActiveCoreIndex: () => 0,
+    getDesktopSessionId: () => undefined,
     swoCapabilities: readCapabilities,
     async previewSwoTarget(baud, hz, signal) {
       approval = signal;

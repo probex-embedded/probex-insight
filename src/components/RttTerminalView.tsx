@@ -45,6 +45,8 @@ interface Props {
   recordSwo?: RecordSwo;
   readSwoCapabilities?: () => Promise<SwoCapabilities>;
   swoDisabled?: boolean;
+  setup?: import('../engine/swoTarget').NativeSwoProfile;
+  ramStart?: number;
   previewTarget?: PreviewSwoTarget;
   onSwoBytes?: (bytes: Uint8Array) => void;
 }
@@ -67,6 +69,7 @@ export const RttTerminalView: React.FC<Props> = ({
   recordSwo,
   readSwoCapabilities,
   swoDisabled = false,
+  setup, ramStart,
   previewTarget,
   onSwoBytes,
 }) => {
@@ -557,7 +560,7 @@ export const RttTerminalView: React.FC<Props> = ({
         </div>
       </div>
       {rttChannel === 'SWO' && recordSwo && readSwoCapabilities && (
-        <SwoRecorder readCapabilities={readSwoCapabilities} record={recordSwo} previewTarget={previewTarget}
+        <SwoRecorder setup={setup} ramStart={ramStart} readCapabilities={readSwoCapabilities} record={recordSwo} previewTarget={previewTarget}
           disabled={!isHardwareAttached || serialConnected || swoDisabled} />
       )}
       {rttChannel === 'SERIAL' && supportsTermios && (

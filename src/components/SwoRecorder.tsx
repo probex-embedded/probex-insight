@@ -4,17 +4,20 @@ import {
   MIN_SWO_BAUD, swoBaudPresets, swoBaudSupported,
   type SwoCapabilities, type SwoRecording, type SwoSink,
 } from '../engine/protocol/swo';
+import type { SramWindow } from '../engine/nativeSwo';
 import { planSwo, type SwoPlan } from '../engine/swoPlan';
-import { MAX_SWO_TRACE_CLOCK_HZ, type SwoTargetPreview } from '../engine/swoTarget';
+import { legacySwoSetup, type NativeSwoProfile, type SwoTargetPreview } from '../engine/swoTarget';
 import { useWorkspaceText } from '../i18n';
 import { Input, Select, TextButton } from '../ui';
 
 export type RecordSwo = (
-  baud: number, ms: number, signal: AbortSignal, receive: SwoSink, target?: SwoTargetPreview,
+  baud: number, ms: number, signal: AbortSignal, receive: SwoSink, target?: SwoTargetPreview, memory?: SramWindow,
 ) => Promise<SwoRecording>;
-export type PreviewSwoTarget = (baud: number, traceClockHz: number, signal: AbortSignal) => Promise<SwoTargetPreview>;
+export type PreviewSwoTarget = (baud: number, traceClockHz: number, signal: AbortSignal, memory?: SramWindow) => Promise<SwoTargetPreview>;
 
 interface Props {
+  setup?: NativeSwoProfile;
+  ramStart?: number;
   record: RecordSwo;
   readCapabilities: () => Promise<SwoCapabilities>;
   previewTarget?: PreviewSwoTarget;
@@ -84,7 +87,15 @@ function TargetChanges({ preview }: { preview: SwoTargetPreview }) {
   return <div data-swo-changes className="min-w-0 space-y-1">
     <p>{tr('请求速率')} {baud.requested_baud} baud · {tr('预计目标输出')} {baud.target_baud} baud ·{' '}
       {tr('分频系数')} {baud.divisor} · {tr('预计误差')} {error.toFixed(3)}%</p>
+    {preview.clockInput && <p>{preview.clockInput[0]} {preview.traceClockHz} Hz ÷ {preview.clockInput[1]} →{' '}
+      TPIU {preview.traceClockHz / preview.clockInput[1]} Hz ÷ {baud.divisor! / preview.clockInput[1]}</p>}
     <dl className="max-h-36 overflow-auto rounded border border-oz-border bg-oz-canvas font-mono">
+      {preview.route?.map(field => (
+        <div key={field.address} className="flex flex-wrap justify-between gap-x-3 px-2 py-1">
+          <dt>DFP · AP{field.ap} · {field.width} bit · {hex(field.address)}</dt>
+          <dd>{tr('掩码')} {hex(field.mask)} → {hex(field.value)}</dd>
+        </div>
+      ))}
       {edits.map(edit => (
         <div key={edit.address} className="flex flex-wrap justify-between gap-x-3 px-2 py-1">
           <dt>{edit.name} · {hex(edit.address)}</dt>
@@ -92,13 +103,16 @@ function TargetChanges({ preview }: { preview: SwoTargetPreview }) {
         </div>
       ))}
     </dl>
-    {preview.gated && <p className="text-oz-warning-text">
+    {preview.setupNote && <p>{tr(preview.setupNote)}</p>}
+    {preview.gated && !preview.setupNote && <p className="text-oz-warning-text">
       {tr('TRCENA 关闭，ITM/TPIU 原值未知。确认后先开启 TRCENA，再读取并保存 ACPR、SPPR、FFCR、ITM_TER 和 ITM_TCR 的原值，配置 NRZ 与 ITM0。若已占用则退出。')}
     </p>}
   </div>;
 }
 
-function TargetSetup({ baud, caps, previewTarget, start }: {
+function TargetSetup({ baud, caps, previewTarget, start, setup, memory }: {
+  setup?: NativeSwoProfile;
+  memory?: SramWindow;
   baud: number;
   caps?: SwoCapabilities;
   previewTarget?: PreviewSwoTarget;
@@ -106,6 +120,8 @@ function TargetSetup({ baud, caps, previewTarget, start }: {
 }) {
   const tr = useWorkspaceText();
   const [clock, setClock] = useState('');
+  const labels = setup ?? legacySwoSetup;
+  const { maxClock } = labels;
   const [preview, setPreview] = useState<SwoTargetPreview>();
   const [confirmed, setConfirmed] = useState(false);
   const [pending, setPending] = useState(false);
@@ -120,10 +136,10 @@ function TargetSetup({ baud, caps, previewTarget, start }: {
       approval.current?.abort();
       approval.current = null;
     };
-  }, [baud, clock, caps, previewTarget]);
+  }, [baud, clock, caps, previewTarget, setup, memory?.address, memory?.words]);
 
   const hz = Number(clock);
-  const validClock = Number.isInteger(hz) && hz > 0 && hz <= MAX_SWO_TRACE_CLOCK_HZ;
+  const validClock = Number.isInteger(hz) && hz > 0 && hz <= maxClock;
   const ready = !!caps && !!previewTarget && validClock;
   const inspect = async () => {
     if (!ready || !previewTarget || pending) return;
@@ -135,7 +151,7 @@ function TargetSetup({ baud, caps, previewTarget, start }: {
     setConfirmed(false);
     setError('');
     try {
-      const next = await previewTarget(baud, hz, controller.signal);
+      const next = await previewTarget(baud, hz, controller.signal, memory);
       if (next.traceClockHz !== hz || next.plan.baud.requested_baud !== baud ||
           !next.plan.baud.divisor || !next.plan.baud.target_baud) throw Error(tr('预检结果与请求不符'));
       if (!controller.signal.aborted) setPreview(next);
@@ -148,12 +164,12 @@ function TargetSetup({ baud, caps, previewTarget, start }: {
   };
 
   return <div className="min-w-0 basis-full space-y-1.5 border-t border-oz-border py-1">
-    <p>STM32F103ZE · AP0 · NRZ · ITM0 · PB3/SWO</p>
+    <p>{labels.title}</p>
     <p className="text-oz-muted">{tr('填写实际跟踪时钟（非 SWCLK）。操作不停核。运行时换频会影响解码，断连或寄存器被改写可能导致恢复失败。')}</p>
     <div className="flex flex-wrap items-center gap-2">
-      <label>Trace Clock (HCLK) <Input data-swo-clock type="number" min={1} max={MAX_SWO_TRACE_CLOCK_HZ}
+      <label>{labels.clockLabel} <Input data-swo-clock type="number" min={1} max={maxClock}
         aria-invalid={!!clock && !validClock} className="w-32" value={clock} onChange={e => setClock(e.currentTarget.value)} /> Hz</label>
-      {clock && !validClock && <span className="text-oz-danger-text">1–{MAX_SWO_TRACE_CLOCK_HZ} Hz</span>}
+      {clock && !validClock && <span className="text-oz-danger-text">1–{maxClock} Hz</span>}
       <TextButton data-swo-inspect type="button" disabled={!ready || pending}
         onClick={() => void inspect()}>{tr('只读预检')}</TextButton>
       {!previewTarget && <span>{tr('当前无法配置目标。请检查 SWD 连接和占用情况。')}</span>}
@@ -163,7 +179,7 @@ function TargetSetup({ baud, caps, previewTarget, start }: {
       <TargetChanges preview={preview} />
       <label className="flex items-start gap-1.5">
         <input data-swo-authorize type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
-        {tr('我确认目标为 STM32F103ZE，所填数值为实际 HCLK，PB3 空闲且跟踪资源由我独占，允许本次写入目标寄存器。')}
+        {tr(labels.consent)}
       </label>
     </>}
     <TextButton data-swo-capture type="button" className="text-oz-accent-text"
@@ -182,7 +198,7 @@ function TargetSetup({ baud, caps, previewTarget, start }: {
   </div>;
 }
 
-export function SwoRecorder({ record, readCapabilities, previewTarget, disabled, plan = planSwo }: Props) {
+export function SwoRecorder({ setup, ramStart, record, readCapabilities, previewTarget, disabled, plan = planSwo }: Props) {
   const tr = useWorkspaceText();
   const [baud, setBaud] = useState(2000000);
   const listId = useId();
@@ -196,6 +212,12 @@ export function SwoRecorder({ record, readCapabilities, previewTarget, disabled,
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [configure, setConfigure] = useState(false);
+  const [concurrent, setConcurrent] = useState(false);
+  const [address, setAddress] = useState('');
+  const [words, setWords] = useState(1);
+  const canRead = ramStart !== undefined && (!configure || !!setup);
+  const defaultAddress = ramStart === undefined ? '' : '0x' + ramStart.toString(16);
+  const memory = canRead && concurrent ? { address: Number(address || defaultAddress), words } : undefined;
   const current = useRef<AbortController | null>(null);
   useEffect(() => {
     let cancelled = false;
@@ -248,7 +270,7 @@ export function SwoRecorder({ record, readCapabilities, previewTarget, disabled,
           refreshed = performance.now();
         }
         if (file && chunk.length) return file.write(chunk.slice());
-      }, target);
+      }, target, target ? undefined : memory);
       setTrace(recording);
       await file?.close();
     } catch (e) {
@@ -263,12 +285,11 @@ export function SwoRecorder({ record, readCapabilities, previewTarget, disabled,
     }
   };
 
-  const save = () => {
-    if (!trace) return;
-    const url = URL.createObjectURL(new Blob([trace.data], { type: 'application/octet-stream' }));
+  const save = (data: Uint8Array<ArrayBuffer>, extension: string) => {
+    const url = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'probex-' + Date.now() + '.swo';
+    link.download = 'probex-' + Date.now() + extension;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -281,6 +302,13 @@ export function SwoRecorder({ record, readCapabilities, previewTarget, disabled,
         {tr('配置目标并采集')}
       </label>
     ) : null}
+    {canRead && <div className="flex flex-wrap items-center gap-2">
+      <label><input disabled={busy} type="checkbox" checked={concurrent} onChange={e => setConcurrent(e.target.checked)} /> {tr('SWD 并发循环读 RAM')}</label>
+      {concurrent && <>
+        <label>{tr('采样地址')} <Input disabled={busy} placeholder={defaultAddress} value={address} className="w-32" onChange={e => setAddress(e.target.value)} /></label>
+        <label>{tr('最大字数')} <Input disabled={busy} type="number" min={1} value={words} className="w-20" onChange={e => setWords(e.target.valueAsNumber || 0)} /></label>
+      </>}
+    </div>}
     {!configure && <span>{tr('被动监听')}</span>}
     <label>NRZ {tr('请求速率')} <Input type="number" min={rates?.min_baud ?? MIN_SWO_BAUD}
       max={caps?.max_baud} list={listId} value={baud} disabled={busy || !caps} aria-invalid={!!invalidRate}
@@ -312,18 +340,23 @@ export function SwoRecorder({ record, readCapabilities, previewTarget, disabled,
       onChange={e => setSaveAll(e.currentTarget.checked)} /> {tr('全程写入文件')}</label>}
     {busy && <span>{total} B</span>}
     {configure && !busy ? (
-      <TargetSetup key={refresh} baud={baud} caps={valid && !disabled ? caps : undefined} previewTarget={previewTarget} start={start} />
+      <TargetSetup setup={setup} memory={memory} key={refresh} baud={baud} caps={valid && !disabled ? caps : undefined} previewTarget={previewTarget} start={start} />
     ) : <TextButton data-swo-capture type="button" disabled={!busy && (disabled || !valid)} className="text-oz-accent-text disabled:opacity-40"
       onClick={() => { if (busy) current.current?.abort(); else void start(); }}>
       {busy ? tr('停止采集') : tr('采集 SWO')}
     </TextButton>}
     {trace && <>
       <span>{tr('接收器已释放')}</span>
+      {trace.swd && <span>SWD {trace.swd.bytes} B · {trace.swd.mbps.toFixed(3)} MB/s
+        {trace.swd.snapshot.length > 0 && <TextButton type="button" onClick={() => save(trace.swd!.snapshot, '.bin')}>
+          {tr('导出最后一次 RAM 读取')} · 0x{trace.swd.address.toString(16)} · {trace.swd.snapshot.length} B
+        </TextButton>}
+      </span>}
       {trace.targetRestored === true && <span>{trace.traceRetained
         ? tr('已恢复本次改动，保留共享的 TRCENA') : tr('目标寄存器已恢复')}</span>}
       {trace.targetRestored === false && <span className="text-oz-danger-text">{tr('目标恢复未确认')}</span>}
       <span>{tr('上次采集接收器回报')} {trace.baud} baud</span>
-      <TextButton type="button" onClick={save}>{trace.total > trace.data.length ? tr('导出最近 1 MiB') : tr('导出原始数据')} · {trace.total} B</TextButton>
+      <TextButton type="button" onClick={() => save(trace.data, '.swo')}>{trace.total > trace.data.length ? tr('导出最近 1 MiB') : tr('导出原始数据')} · {trace.total} B</TextButton>
     </>}
     <span role="status" className={error || invalidRate ? 'text-oz-danger-text' : 'text-oz-muted'}>
       {error || invalidRate || (trace && !trace.data.length ? tr('未收到数据，请检查 SWO 接线和时钟') :

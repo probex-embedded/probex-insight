@@ -79,6 +79,7 @@ function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = 
     setStreaming(value) { streamDepth.push(value); },
   };
   class TestSession extends ProbeXSessionClient {
+    snapshot() { return this.armApSnapshot(); }
     bindWebPort(kind: 'apv1' | 'apv2', calls: string[]) {
       this.scriptTarget = this.targetId;
       Object.assign(this.webScript, {
@@ -1195,12 +1196,51 @@ test('Desktop and WebUSB use the same Cortex script transitions and roll back a 
   }
 });
 
+test('slow SWD snapshots negotiate once per session and leave unresolved DPv3 untouched', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const data = new Uint8Array(32);
+  data.set([2, 0, 255, 255]);
+  data[8] = data[20] = 1;
+  for (const high of [0xfb, 0xff]) {
+    client.setAttachedArm();
+    for (let n = 0; n < 2; n++) {
+      const snapshot = client.snapshot();
+      await tick();
+      if (!n) {
+        const caps = sent.shift()!;
+        assert.equal(caps.opcode, ProbeXArmOp.GET_DFP_CAPS);
+        reply(caps, Uint8Array.of(1, 16, 0, 0, 0xfb, high, 0, 0, 32, 78, 0, 0));
+        await tick();
+      }
+      const packet = sent.shift()!;
+      assert.equal(packet.opcode, ProbeXArmOp.EXECUTE_DAP_BATCH);
+      assert.equal(packet.payload[5], high === 0xff ? 0xc0 : 0x80);
+      reply(packet, data);
+      await snapshot;
+    }
+  }
+  client.getSession()!.activeTransport!.idcodeOrDpidr = 0x3001;
+  await assert.rejects(client.snapshot(), /No APv2 route/);
+  assert.equal(sent.length, 0);
+});
+
 test('MEM-AP snapshot reads IDR and CSW on the same AP and checks both receipts', async () => {
   const { buildArmApSnapshot, parseArmApSnapshot } = await import('../src/engine/protocol/arm');
   for (const link of [Link.ArmSwd, Link.ArmJtag]) {
     const body = buildArmApSnapshot(1000000, link, 3);
+    assert.equal(buildArmApSnapshot(1000000, link, 3, true)[5], link === Link.ArmSwd ? 128 : 0);
     assert.deepEqual([...body.slice(4)], [link,0,2,0,6,8,3,3,0xfc,0,0,0,0,0,6,8,3,3,0,0,0,0,0,0]);
   }
+  const base = 0x1_0000_4000;
+  for (const clock of [100000, 1000000, 20000000]) {
+    const packet = buildArmApSnapshot(clock, Link.ArmSwd, 3, true, base, true);
+    assert.deepEqual([...packet.slice(4, 11)], [3, 0xc0, 2, 0, 8, 16, 1]);
+    assert.equal(new DataView(packet.buffer).getBigUint64(14, true), BigInt(base + 0xdfc));
+    assert.equal(new DataView(packet.buffer).getBigUint64(32, true), BigInt(base + 0xd00));
+  }
+  for (const invalid of [1, -4096, 2 ** 52])
+    assert.throws(() => buildArmApSnapshot(1000000, Link.ArmSwd, 3, true, invalid));
   assert.throws(() => buildArmApSnapshot(1000000, Link.ArmSwd, 256));
   const data = new Uint8Array(32);
   data.set([2, 0, 255, 255]);
@@ -1208,7 +1248,7 @@ test('MEM-AP snapshot reads IDR and CSW on the same AP and checks both receipts'
   new DataView(data.buffer).setUint32(12, 0x24770011, true);
   new DataView(data.buffer).setUint32(24, 0x40800042, true);
   assert.deepEqual(parseArmApSnapshot(data), [0x24770011, 0x40800042]);
-  for (const offset of [0, 2, 8, 9, 16, 20, 21, 28]) {
+  for (const offset of [0, 2, 4, 5, 8, 9, 16, 20, 21, 28]) {
     const bad = data.slice();
     bad[offset] = bad[offset]! ^ 1;
     assert.throws(() => parseArmApSnapshot(bad));

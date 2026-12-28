@@ -21,7 +21,6 @@ use uuid::Uuid;
 const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const DEFAULT_PORT: u16 = 17419;
 const MAX_CLIENTS: usize = 32;
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
 type Reply = Full<Bytes>;
@@ -110,14 +109,6 @@ fn is_loopback_origin(origin: &str) -> bool {
     host.is_some_and(|h| h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost") || h == "::1")
 }
 
-fn serialize_response(id: &Value, response: Value, limit: usize) -> String {
-    let body = response.to_string();
-    if body.len() <= limit {
-        return body;
-    }
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Response exceeds size limit"}})
-        .to_string()
-}
 struct Running {
     endpoint: Arc<Endpoint>,
     task: tauri::async_runtime::JoinHandle<()>,
@@ -345,15 +336,13 @@ fn endpoint_tools(control: bool, hardware: bool, ram: bool) -> Vec<Value> {
     if control && ram {
         for (name,description) in [
             ("insight_restart","Reload the current RAM ELF image, verify and stop at main (Cortex-M images stay halted without starting)."),
-            ("insight_download","Load a RAM image (by current or pinned SHA-256 fingerprint from insight_capabilities) and verify. Imported Cortex-M images stay halted without starting.")
+            ("insight_download","Load and verify the current RAM ELF. Optionally select a pinned image by fingerprint from insight_capabilities. Imported Cortex-M images stay halted without starting.")
         ] {
-            let mut required: Vec<&str> = vec![];
             let mut props = json!({"purpose":{"type":"string","maxLength":240},"stopId":{"type":"string","maxLength":120}});
             if name == "insight_download" {
-                required.push("image");
                 props["image"] = json!({"type":"string","maxLength":64});
             }
-            catalog.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":required}}));
+            catalog.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":[]}}));
         }
     }
     catalog
@@ -871,11 +860,10 @@ impl Endpoint {
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
             .to_bytes();
         let request: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let id = request["id"].clone();
         let Some(response) = dispatch(request, self, peer).await else {
             return Err(StatusCode::ACCEPTED);
         };
-        let payload = serialize_response(&id, response, MAX_RESPONSE_BYTES);
+        let payload = response.to_string();
         Ok(Response::builder()
             .header("content-type", "application/json")
             .header("cache-control", "no-store")
@@ -1169,6 +1157,8 @@ mod tests {
                 for r in [true, false] {
                     let catalog = endpoint_tools(c, h, r);
                     assert_eq!(validated(&dl, &catalog).is_some(), c && r);
+                    let current = json!({"name":"insight_download","arguments":{}});
+                    assert_eq!(validated(&current, &catalog).is_some(), c && r);
                     assert_eq!(validated(&run, &catalog).is_some(), c && h);
                 }
             }
@@ -1510,21 +1500,6 @@ mod tests {
             assert!(reply.get("error").is_some(), "{reply}");
         }
         assert!(ep.pending.lock().unwrap().is_none());
-    }
-
-    #[test]
-    fn oversized_responses_become_jsonrpc_errors() {
-        let id = json!(7);
-        let small = serialize_response(&id, json!({"jsonrpc":"2.0","id":7,"result":{}}), 1024);
-        assert!(small.contains("\"result\""));
-        let large = serialize_response(
-            &id,
-            json!({"jsonrpc":"2.0","id":7,"result":{"text":"x".repeat(200)}}),
-            64,
-        );
-        let parsed: Value = serde_json::from_str(&large).unwrap();
-        assert_eq!(parsed["id"], 7);
-        assert_eq!(parsed["error"]["code"], -32000);
     }
 
     #[tokio::test]

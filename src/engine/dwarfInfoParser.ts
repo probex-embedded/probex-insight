@@ -105,7 +105,7 @@ interface RawDie {
 function readCStringAt(buf: Uint8Array | undefined, off: number): string {
   if (!buf || off < 0 || off >= buf.byteLength) return '';
   let end = off;
-  while (end < buf.byteLength && buf[end] !== 0 && end - off < 256) end++;
+  while (end < buf.byteLength && buf[end] !== 0) end++;
   let out = '';
   for (let i = off; i < end; i++) out += String.fromCharCode(buf[i]!);
   return out;
@@ -283,10 +283,8 @@ export function parseDwarfInfoSection(
   const r = new DwarfReader(debugInfo, littleEndian);
   const dies = new Map<number, RawDie>();
   const childrenByParent = new Map<number, RawDie[]>();
-  const maxDies = 80_000;
-  let dieCount = 0;
 
-  while (r.offset + 11 <= r.length && dieCount < maxDies) {
+  while (r.offset + 11 <= r.length) {
     const cuStart = r.offset;
     let unitLen = r.u32();
     let is64 = false;
@@ -320,7 +318,7 @@ export function parseDwarfInfoSection(
     const abbrevTable = parseAbbrevTable(debugAbbrev, abbrevOffset);
     const parentStack: number[] = [];
 
-    while (r.offset < cuEnd && dieCount < maxDies) {
+    while (r.offset < cuEnd) {
       const dieOffset = r.offset;
       const abbrevCode = r.uleb();
       if (abbrevCode === 0) {
@@ -350,7 +348,6 @@ export function parseDwarfInfoSection(
         }
         list.push(die);
       }
-      dieCount++;
 
       if (decl.hasChildren) {
         parentStack.push(dieOffset);

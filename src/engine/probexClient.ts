@@ -42,7 +42,8 @@ import { ProbeDiscoveryError, ProbeXResponseError } from './session/requestQueue
 import {
   captureSwo, readSwoCapabilities, SwoOwnershipError, SwoRestoreError, type SwoRecording, type SwoSink,
 } from './protocol/swo';
-import { canConfigureSwoTarget, SwoTarget, type SwoTargetPreview } from './swoTarget';
+import { captureNativeSwo, resolveSwoMemory, type NativeCapture, type SramWindow } from './nativeSwo';
+import { canConfigureSwoTarget, nativeSwoProfile, SwoTarget, type SwoTargetPreview } from './swoTarget';
 import { PeriodicCapture } from './session/capture';
 import { RttChannel } from './session/rtt';
 import { stepSourceOver, stepSourceOut } from './session/targetControl';
@@ -436,13 +437,17 @@ export class ProbeXSessionClient extends RiscvDebug {
     this.rvCaps = { caps0: 0, caps1: 0 };
     let jtagFlags: number | undefined;
     let swdFlags: number | undefined;
+    let swdDfpCaps: number[] | undefined;
     if (clockHz > 1_000_000 && (kind === ProbeXDebugTransportKind.ArmJtag || kind === ProbeXDebugTransportKind.ArmSwd)) {
       try {
         const { payload } = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.GET_DFP_CAPS);
         if (payload.length === 12 && payload[0] === 1 && !payload[2] && !payload[3]) {
           const caps = new DataView(payload.buffer, payload.byteOffset);
-          if (kind === ProbeXDebugTransportKind.ArmSwd) swdFlags = caps.getUint16(4, true);
-          else jtagFlags = caps.getUint16(6, true);
+          if (kind === ProbeXDebugTransportKind.ArmSwd) {
+            swdFlags = caps.getUint16(4, true);
+            if ((swdFlags & 0x20) !== 0 && payload[1]! >= 2 && caps.getUint32(8, true))
+              swdDfpCaps = Array.from(payload);
+          } else jtagFlags = caps.getUint16(6, true);
         }
       } catch (error) {
         if (!(error instanceof ProbeXResponseError && error.frame.aux === ProbeXStatus.UNSUPPORTED_OPCODE)) throw error;
@@ -514,6 +519,7 @@ export class ProbeXSessionClient extends RiscvDebug {
       idcodeOrDpidr,
       jtagFlags,
       swdFlags,
+      swdDfpCaps,
       ...(wchTargetId && {wchTargetId}),
       rv: meta.arch === 'RISCV_RV32' ? this.features : undefined,
     };
@@ -688,7 +694,7 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   private swoRun?: { stop: boolean; done: Promise<SwoRecording> };
-  private swoPreview?: { target: SwoTarget; display?: SwoTargetPreview };
+  private swoPreview?: { target: SwoTarget | NativeCapture; display?: SwoTargetPreview };
 
   public async sendRawRequest(
     tunnelId: number,
@@ -736,14 +742,47 @@ export class ProbeXSessionClient extends RiscvDebug {
     return caps;
   }
 
-  public async previewSwoTarget(baud: number, traceClockHz: number, signal?: AbortSignal) {
+  public async previewSwoTarget(baud: number, traceClockHz: number, signal?: AbortSignal, memory?: SramWindow) {
     signal?.throwIfAborted();
     this.swoPreview = undefined;
     const active = this.idleSwoSession().activeTransport;
     const chip = this.targetId;
+    const profile = nativeSwoProfile(chip);
     const current = () => this.session?.activeTransport === active && !this.session?.reconnectRequired &&
-      !this.session?.targetLost && this.targetId === chip && this.armAp() === 0 && !this.programmingLoader;
-    if (!current() || !canConfigureSwoTarget(chip)) throw Error('SWO target setup requires STM32F103ZE on SWD AP0');
+      !this.session?.targetLost && this.targetId === chip && this.armAp() === (profile?.ap ?? 0) && !this.programmingLoader;
+    if (!current() || !canConfigureSwoTarget(chip)) throw Error('Unsupported SWO target or AP');
+    if (profile) {
+      const usb = this.transport;
+      const sessionId = this.getDesktopSessionId();
+      if (!active || !sessionId || !(usb instanceof ProbeXTauriUsbTransport)) throw Error('SWO setup requires desktop USB');
+      const window = resolveSwoMemory(chip, this.armAp(), memory);
+      const verify = () => {
+        signal?.throwIfAborted();
+        if (!current() || this.getDesktopSessionId() !== sessionId || this.watchTraceInUse())
+          throw Error('SWO trace unavailable or session changed');
+      };
+      const target: NativeCapture = async (ms, stop, receive) => {
+        verify();
+        return captureNativeSwo(usb, baud, profile.source(traceClockHz), active.clockHz, window, ms, stop, receive);
+      };
+      this.swoPreview = { target };
+      signal?.addEventListener('abort', () => {
+        if (this.swoPreview?.target === target) this.swoPreview = undefined;
+      }, { once: true });
+      verify();
+      const caps = await readSwoCapabilities(payload => this.exchangeSwo(active, payload));
+      const display = await profile.preview(baud, traceClockHz, caps, address => {
+        verify();
+        return this.armWord(address);
+      }, selection => {
+        verify();
+        return usb.sessionCommand('swo_dfp_preview', { selection, baud, hz: active.clockHz });
+      });
+      verify();
+      if (this.swoPreview?.target !== target || this.session?.streaming) throw Error('SWO preview expired');
+      this.swoPreview.display = display;
+      return display;
+    }
     const target = new SwoTarget({
       current,
       traceInUse: () => this.watchTraceInUse(),
@@ -764,7 +803,7 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   public async recordSwo(
-    baud: number, ms: number, signal: AbortSignal, receive?: SwoSink, preview?: SwoTargetPreview,
+    baud: number, ms: number, signal: AbortSignal, receive?: SwoSink, preview?: SwoTargetPreview, memory?: SramWindow,
   ) {
     const approval = this.swoPreview;
     if (!preview || approval?.display === preview) this.swoPreview = undefined;
@@ -773,12 +812,22 @@ export class ProbeXSessionClient extends RiscvDebug {
     const target = preview && approval?.display === preview ? approval.target : undefined;
     if (preview && (!target || preview.plan.baud.requested_baud !== baud))
       throw Error('SWO preview expired. Preview and confirm again.');
+    let passive: NativeCapture | undefined;
+    if (memory) {
+      const usb = this.transport;
+      if (preview || !active || !(usb instanceof ProbeXTauriUsbTransport) || !this.getDesktopSessionId() ||
+          session.targetLost || this.programmingLoader) throw Error('SWO memory capture unavailable');
+      const window = resolveSwoMemory(this.targetId, this.armAp(), memory);
+      passive = (duration, cancel, sink) => captureNativeSwo(usb, baud, { kind: 'passive' }, active.clockHz,
+        window, duration, cancel, sink);
+    }
     this.cancelMonitor();
-    this.swoTargetActive = !!target;
+    this.swoTargetActive = !!target || !!passive;
+    const stop = (): boolean => signal.aborted || !!this.swoRun?.stop || this.session?.activeTransport !== active;
     const run = {
       stop: false,
-      done: captureSwo(payload => this.exchangeSwo(active, payload), baud, ms,
-        (): boolean => signal.aborted || run.stop || this.session?.activeTransport !== active, receive, target),
+      done: passive ? passive(ms, stop, receive) : typeof target === 'function' ? target(ms, stop, receive)
+        : captureSwo(payload => this.exchangeSwo(active, payload), baud, ms, stop, receive, target),
     };
     this.swoRun = run;
     this.session = { ...session, streaming: true };

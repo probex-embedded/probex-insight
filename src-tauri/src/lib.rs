@@ -157,6 +157,11 @@ fn restore_swo_field(
 }
 
 #[tauri::command]
+fn describe_ap_fault(input: cortex_bridge::ApSnapshotFault) -> Result<String, String> {
+    input.describe()
+}
+
+#[tauri::command]
 fn parse_swo_rates(body: Vec<u8>, max_baud: u32) -> Result<probex_core::swo_baud::Rates, String> {
     probex_core::swo_baud::parse_rates(&body, max_baud)
 }
@@ -531,6 +536,9 @@ pub fn run() {
             probex_usb::trace_rtt,
             probex_usb::probex_ob_capture,
             probex_usb::swd_check::probex_swd_check,
+            probex_usb::swo_stream::swo_dfp_preview,
+            probex_usb::swo_stream::swo_stream_start,
+            probex_usb::swo_stream::swo_stream_poll,
             probex_usb::probex_debug_state,
             probex_usb::probex_native_snapshot,
             probex_usb::probex_programming,
@@ -540,6 +548,7 @@ pub fn run() {
             swo_trace_gate,
             plan_swo_target,
             restore_swo_field,
+            describe_ap_fault,
             parse_swo_rates,
             cortex_engine::cortex_program,
             cortex_engine::cortex_program_progress,

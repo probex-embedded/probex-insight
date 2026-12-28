@@ -35,13 +35,13 @@ Insight 的 MCP 服务使用当前主窗口的调试会话。AI 客户端无需�
 
 ## 自主复现、持续监测和调查记录
 
-在正式应用打开 RAM ELF 和配套源码，在 MCP 设置中选择「添加当前 RAM 镜像」。可依次添加最多四份，在开启服务前核对目标、文件名、指纹和源码数量。连接调试器并暂停。勾选本机单步、运行至硬件目标、重新下载和所需的记录选项；服务固定只监听 `127.0.0.1`，界面不提供局域网选项。关闭服务会清空镜像授权。磁盘重建不继承旧指纹的授权。
+打开 RAM ELF 和配套源码即可使用当前镜像。需要切换多个版本时，在 MCP 设置中逐个选择「固定当前 RAM 镜像」。开启服务前核对目标、文件名和源码数量。连接调试器并暂停。勾选本机单步、运行至硬件目标、重新下载和所需的记录选项；服务固定只监听 `127.0.0.1`，界面不提供局域网选项。关闭服务会清空镜像授权。磁盘重建不继承旧指纹的授权。
 
 | 工具 | 使用约束 |
 | --- | --- |
 | `insight_capabilities` / `insight_session` | 查询已连接的调试器、固件、实际接口时钟、设备能力、当前镜像指纹和权限。仅获得本机 RAM 权限的客户端可见 approvedImages |
-| `insight_download` | 提交当前 stopId、purpose 和已授权的 image（完整 SHA-256）。使用 GUI 的 RAM 下载与校验流程，拒绝 Flash、任意路径和其他目标。RV32 完成后运行到 `main`；导入的 Cortex-M 镜像不要求含 `main` 并保持暂停（返回 `started: false`） |
-| `insight_restart` | 在当前已授权镜像上重新执行上述流程，重新初始化 RAM。返回新 stopId（导入的 Cortex-M 镜像同样保持暂停）。不会断电恢复外设 |
+| `insight_download` | 省略 `image` 即可下载当前 RAM ELF。切换到已固定的镜像时，传入 `approvedImages` 中对应的 `image`。下载沿用 GUI 的目标和回读校验，拒绝 Flash、任意路径和其他目标。RV32 完成后运行到 `main`，导入的 Cortex-M 镜像保持暂停。 |
+| `insight_restart` | 重新加载当前 RAM ELF，返回新的 stopId。导入的 Cortex-M 镜像请用 `insight_download`。 |
 | `insight_monitor` | 需要硬件运行权限。提交 stopId、purpose、kind、target 和 timeoutMs（1–30000）。function、line、exception 接受与 run_until 相同的目标，write 直接使用稳定的 RAM 标量路径或 0xADDRESS:SIZE |
 | `insight_report` | finding 最多 1024 字符。category 可选 observation、hypothesis、verification、limitation 和 conclusion。客户端报告与实际停机证据分开记录 |
 
