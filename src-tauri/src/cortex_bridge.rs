@@ -125,12 +125,21 @@ impl<E: ArmExchange> CortexWireBridge<E> {
     fn arm(&mut self, opcode: u8, body: &[u8], timeout_ms: u64) -> Result<Vec<u8>, ProberError> {
         let reply = self.raw_arm(opcode, body, timeout_ms)?;
         if reply.status != 0 {
-            let status = FirmwareStatus::from_u8(reply.status)
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| format!("0x{:02x}", reply.status));
-            return Err(protocol(format!(
-                "ARM operation 0x{opcode:02x} failed with firmware status {status}"
-            )));
+            // A decoded target fault is distinct from a lost or malformed receipt.
+            let status = FirmwareStatus::from_u8(reply.status).ok_or_else(|| {
+                protocol(format!(
+                    "Unknown ARM response status 0x{:02x}",
+                    reply.status
+                ))
+            })?;
+            return Err(ProberError::FirmwareError {
+                tunnel: TUNNEL_ARM,
+                opcode,
+                status,
+                message: format!(
+                    "ARM operation 0x{opcode:02x} failed with firmware status {status:?}"
+                ),
+            });
         }
         Ok(reply.body)
     }
@@ -855,6 +864,36 @@ mod tests {
             self.seen.push((tunnel, opcode, body.to_vec()));
             Ok(self.replies.remove(0))
         }
+    }
+
+    #[test]
+    fn decoded_fault_and_invalid_receipt_have_distinct_recovery_rules() {
+        let mut bridge = CortexWireBridge::borrowed(Fake {
+            seen: vec![],
+            replies: vec![
+                ExchangeReply {
+                    status: FirmwareStatus::IoFault as u8,
+                    body: vec![],
+                },
+                ExchangeReply {
+                    status: 0xff,
+                    body: vec![],
+                },
+            ],
+        });
+        assert!(matches!(
+            bridge.arm(4, &[], 100),
+            Err(ProberError::FirmwareError {
+                status: FirmwareStatus::IoFault,
+                tunnel: TUNNEL_ARM,
+                opcode: 4,
+                ..
+            })
+        ));
+        assert!(matches!(
+            bridge.arm(4, &[], 100),
+            Err(ProberError::Protocol(_))
+        ));
     }
 
     #[test]
