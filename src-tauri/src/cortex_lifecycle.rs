@@ -248,6 +248,7 @@ pub(crate) struct Lifecycle {
     settings: Settings,
     globals: Option<BTreeMap<String, i64>>,
     halt_reported: bool,
+    view_request: probex_cortex::debug_view::Request,
 }
 
 impl Lifecycle {
@@ -305,6 +306,14 @@ impl Lifecycle {
             };
             // A responsive debug port alone is insufficient. Verify the MEM-AP
             // after SetupTarget and before publishing a new core to either UI.
+            use probex_cortex::debug_view::Request;
+            let view_request = match settings.security_state {
+                Some(_) if implicit_view => Request::PreferredSecure,
+                Some(s) if s.security_view_for_core(&settings.core).is_some() => {
+                    Request::Explicit(s)
+                }
+                _ => Request::Preserve,
+            };
             let select = if let Some(route) = route {
                 route
                     .port
@@ -313,13 +322,7 @@ impl Lifecycle {
                 Ok(())
             };
             if let Err(error) = select
-                .and_then(|()| {
-                    if implicit_view {
-                        settings.security_state =
-                            arm.default_debug_view(settings.security_state)?;
-                    }
-                    arm.configure_debug_view(settings.security_state, &settings.core)
-                })
+                .and_then(|()| arm.configure_debug_request(view_request))
                 .and_then(|_| arm.check_core(&settings.core))
             {
                 return arm
@@ -332,6 +335,7 @@ impl Lifecycle {
                 settings,
                 globals,
                 halt_reported: false,
+                view_request,
             });
             return Ok(id);
         }
@@ -358,16 +362,14 @@ impl Lifecycle {
                     arm_reset_halt(&mut s.arm, std::time::Duration::from_secs(3))?;
                     s.hook("AfterResetTarget", report)?;
                 }
-                s.arm
-                    .configure_debug_view(s.settings.security_state, &s.settings.core)?;
+                s.arm.configure_debug_request(s.view_request)?;
                 s.hook("AfterHalt", report)?;
                 let pc = confirmed_halt_pc(&mut s.arm)?;
                 s.halt_reported = true;
                 return Ok(pc);
             }
             Command::BeforeGo => {
-                s.arm
-                    .configure_debug_view(s.settings.security_state, &s.settings.core)?;
+                s.arm.configure_debug_request(s.view_request)?;
                 s.hook("BeforeGo", report)?;
                 s.halt_reported = false;
             }
