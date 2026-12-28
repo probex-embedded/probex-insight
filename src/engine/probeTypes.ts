@@ -23,6 +23,7 @@ export type ProbeXConnectionLink = 'virtual-v2' | 'webusb' | 'ws-usb-daemon' | '
 
 export interface ProbeXDiscoveredSession {
   reconnectRequired?: boolean;
+  reconnectReason?: string;
   link: ProbeXConnectionLink;
   deviceLabel: string;
   hello: ProbeXHelloInfo;

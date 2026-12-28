@@ -102,15 +102,44 @@ export abstract class SessionState extends RequestQueue {
     }, error => { this.webScript.close(); throw error; });
   }
 
+  // The transport can be logically lost while its script still owns the AP
+  // view. Finish on the original USB session, never after HELLO or a reopen.
+  protected lostCleanup?: Promise<Error | undefined>;
+
+  protected retireLostScript() {
+    if (!this.scriptTarget || this.lostCleanup || this.session?.reconnectRequired) return;
+    if (this.scriptTarget !== this.targetId || this.swoTargetActive || this.session?.streaming) {
+      this.markReconnectRequired('Cortex-M ownership changed. AP view restoration unconfirmed.');
+      return;
+    }
+    const original = this.session;
+    this.lostCleanup = this.scriptDisconnect().then(() => undefined, error => {
+      if (original === this.session) this.markReconnectRequired(String(error));
+      return error instanceof Error ? error : Error(String(error));
+    });
+  }
+
+  protected async drainLostScript() {
+    const cleanup = this.lostCleanup;
+    const error = await cleanup;
+    if (cleanup !== this.lostCleanup) throw Error('Probe connection changed');
+    if (error) throw error;
+    this.lostCleanup = undefined;
+  }
+
   protected async scriptDisconnect() {
     this.assertScriptIdle();
+    const original = this.session;
     try {
-      await this.scriptCommand({ action: 'disconnect' });
+      await this.scriptCommand({ action: 'disconnect' }).finally(() => {
+        if (original === this.session) {
+          this.scriptTarget = undefined;
+          this.webScript.close();
+        }
+      });
     } catch (error) {
-      throw this.requireReconnect(new AggregateError([error], 'Cortex-M disconnect failed: ' + String(error)));
-    } finally {
-      this.scriptTarget = undefined;
-      this.webScript.close();
+      if (original !== this.session) throw error;
+      throw this.requireReconnect(new AggregateError([error], 'Cortex-M disconnect failed'));
     }
   }
 
@@ -135,16 +164,19 @@ export abstract class SessionState extends RequestQueue {
   protected operationId = 0;
   protected haltGeneration = 0;
 
-  protected markReconnectRequired() {
+  protected markReconnectRequired(reconnectReason?: string) {
     if (this.session && !this.session.reconnectRequired) {
-      this.session = { ...this.session, reconnectRequired: true };
+      this.session = { ...this.session, reconnectRequired: true, reconnectReason };
       this.callbacks.onSessionUpdate(this.session);
     }
   }
 
   protected requireReconnect(error: unknown): Error {
-    this.markReconnectRequired();
-    return Error((error instanceof AggregateError ? error.message : 'Temporary breakpoint cleanup unconfirmed') + '. Disconnect and reconnect. ' + String(error));
+    const reason = error instanceof AggregateError
+      ? [error.message, ...error.errors.map(String)].join(' · ')
+      : 'Temporary breakpoint cleanup unconfirmed. ' + String(error);
+    this.markReconnectRequired(reason);
+    return Error(reason + '. Disconnect and reconnect.');
   }
 
   protected configPending?: Promise<void>;
@@ -288,6 +320,8 @@ export abstract class SessionState extends RequestQueue {
   // HELLO releases the previous debug transport. Never issue it on a live target.
   protected async renewTargetSession() {
     const previous = this.session;
+    if (this.lostCleanup) await this.drainLostScript();
+    if (previous !== this.session) throw Error('Probe connection changed');
     if (!previous?.targetLost || previous.activeTransport || previous.streaming || previous.reconnectRequired)
       throw Error('Cannot renew this probe session');
     const hello = await this.negotiateHello();
@@ -302,6 +336,7 @@ export abstract class SessionState extends RequestQueue {
         this.rejectAllPending(new Error(reason || 'Transport disconnected'));
         this.resetPeriodicStream();
         this.forgetCortexPoints();
+        this.lostCleanup = undefined;
         this.scriptTarget = undefined;
         this.webScript.close();
         this.session = null;
@@ -384,10 +419,12 @@ export abstract class SessionState extends RequestQueue {
   public async close(): Promise<void> {
     this.haltGeneration++;
     try {
+      if (this.lostCleanup) await this.drainLostScript();
       if (this.session?.activeTransport && !this.session.reconnectRequired) await this.releaseTransport();
     } finally {
       this.scriptTarget = undefined;
       this.webScript.close();
+      this.lostCleanup = undefined;
       this.rejectAllPending(new Error('Client closed'));
       this.resetPeriodicStream();
       this.session = null;

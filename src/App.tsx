@@ -462,7 +462,10 @@ export default function App() {
       {sess.probexSession?.reconnectRequired && (
         <Banner tone="danger" role="alert" icon={<AlertTriangle className="w-4 h-4" />}
           actions={<Button variant="warning" onClick={asyncCallback(() => disconnectProbeX())}>{t('toolbar.disconnect')}</Button>}>
-          <span>{tr('无法确认临时断点已清除。请断开调试器，重新连接后再继续。')}</span>
+          <span className="break-words">
+            {sess.probexSession.reconnectReason && <>{sess.probexSession.reconnectReason} · </>}
+            {tr('请断开调试器，重新连接后再继续。')}
+          </span>
         </Banner>
       )}
       {ui.errorBanner && !sess.probexSession?.reconnectRequired && (
