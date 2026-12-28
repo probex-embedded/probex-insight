@@ -62,6 +62,43 @@ export abstract class RiscvDebug extends SessionState {
     return cortexTargetAp(targetProfile(this.targetId), this.activeCoreIndex);
   }
 
+  // This lease is local to one observed running core, never a blanket
+  // resume-on-detach policy. Explicit run control supersedes it.
+  private inspectionHalt?: () => boolean;
+
+  public async haltForInspection() {
+    const active = this.session?.activeTransport;
+    if (!active || active.arch !== 'ARM_CORTEX_M') throw Error('Expected Cortex-M target');
+    const chip = this.targetId;
+    const ap = this.armAp();
+    const current = () => this.session?.activeTransport === active && !this.session.reconnectRequired &&
+      !this.session.targetLost && this.targetId === chip && this.armAp() === ap && this.isConnected();
+    const before = await this.pollTargetHalted();
+    if (!current()) throw Error('Cortex-M session changed');
+    if (before.halted) return before;
+    await this.halt(false);
+    if (!current()) throw Error('Cortex-M session changed');
+    const stopped = await this.pollTargetHalted();
+    if (!current() || !stopped.halted) throw Error('Cortex-M halt unconfirmed');
+    // BKPT, DWT, vector catch and external halt belong to the target/user.
+    if (stopped.dfsr !== undefined && !(stopped.dfsr & ~1)) this.inspectionHalt = current;
+    return stopped;
+  }
+
+  protected async restoreInspectionHalt() {
+    const current = this.inspectionHalt;
+    if (!current) return;
+    if (!current()) throw Error('Cortex-M session changed before release');
+    const stop = await this.pollTargetHalted();
+    if (!current()) throw Error('Cortex-M session changed before resume');
+    if (this.inspectionHalt !== current) return;
+    this.inspectionHalt = undefined;
+    if (!stop.halted || stop.dfsr === undefined || (stop.dfsr & ~1)) return;
+    await this.resume(current);
+    if (!current() || (await this.pollTargetHalted()).halted || !current())
+      throw Error('Cortex-M resume unconfirmed');
+  }
+
   private thumbUncertain = false;
   private readonly webBreakpoints = new Map<number, Map<number, { token:number; address:number; slot?:number }>>();
   private readonly pendingArmRemovals = new Map<number, number>();
@@ -73,6 +110,7 @@ export abstract class RiscvDebug extends SessionState {
   }
 
   protected forgetCortexPoints() {
+    this.inspectionHalt = undefined;
     this.thumbUncertain = false;
     this.webBreakpoints.clear();
     this.fpbOwned.clear();
@@ -317,6 +355,7 @@ export abstract class RiscvDebug extends SessionState {
   }
   public async halt(readPc = true): Promise<{ pc?: number }> {
     this.assertSwoTargetIdle();
+    this.inspectionHalt = undefined;
     this.haltGeneration++;
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道（SWD / JTAG / cJTAG / WCH）。');
@@ -490,6 +529,7 @@ export abstract class RiscvDebug extends SessionState {
 
   public async resume(current: () => boolean = () => true): Promise<void> {
     this.assertSwoTargetIdle();
+    this.inspectionHalt = undefined;
     if (!current()) return;
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
@@ -518,6 +558,7 @@ export abstract class RiscvDebug extends SessionState {
 
   public async step(stop?: RvStop, readPc = true): Promise<{ pc?: number }> {
     this.assertSwoTargetIdle();
+    this.inspectionHalt = undefined;
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
@@ -563,6 +604,7 @@ export abstract class RiscvDebug extends SessionState {
 
   public async resetHalt(): Promise<{ pc?: number }> {
     this.assertSwoTargetIdle();
+    this.inspectionHalt = undefined;
     if (targetProfile(this.targetId).wch) throw Error('WCH reset unsupported');
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
@@ -1017,10 +1059,12 @@ export abstract class RiscvDebug extends SessionState {
       const engine = this.desktopCortexDebug<{ halted: boolean; pc: number; dfsr: number }>('status');
       if (engine) {
         const status = await engine;
+        if (!status.halted || (status.dfsr & ~1)) this.inspectionHalt = undefined;
         return this.observeArmStop({ halted: status.halted, pc: status.pc, dfsr: status.dfsr });
       }
       const receipt = await this.webArmCommand(1);
       const halted = (receipt.dhcsr & (1 << 17)) !== 0; // DHCSR.S_HALT
+      if (!halted || (receipt.dfsr & ~1)) this.inspectionHalt = undefined;
       return this.observeArmStop({ halted, pc: receipt.pc, dfsr: receipt.dfsr });
     }
 

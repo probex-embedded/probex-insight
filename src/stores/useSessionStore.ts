@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { supportedTarget } from '../engine/platform';
-import { targetProfile } from '../engine/targetProfile';
+import { cortexTargetAp, targetProfile } from '../engine/targetProfile';
 import { rememberLink, persistentSerial, preferredLink } from '../engine/attachPreference';
 import { create } from 'zustand';
 import {
@@ -134,6 +134,7 @@ interface SessionState {
   probexSession: ProbeXDiscoveredSession | null;
   wireCaptureEnabled: boolean;
   selectedChipId: string;
+  targetRevision: number;
   discoveredProbes: ProbeXUsbDeviceInfo[];
   probeTransportsBySerial: Record<string, ProbeXDebugTransportRecord[]>;
   selectedProbeSerial: string;
@@ -190,6 +191,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   probexSession: null,
   wireCaptureEnabled: false,
   selectedChipId: initialTarget,
+  targetRevision: 0,
   discoveredProbes: [],
   probeTransportsBySerial: {},
   selectedProbeSerial: initialSerial,
@@ -249,7 +251,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       if (selectedChipId && !supportedTarget(selectedChipId)) return s;
       accepted = true;
       persistSelection(targetKey, selectedChipId);
-      return {selectedChipId, activeCoreIndex: selectedChipId === s.selectedChipId ? s.activeCoreIndex : 0};
+      const profile = targetProfile(selectedChipId);
+      const previous = selectedChipId === s.selectedChipId ? s.activeCoreIndex : undefined;
+      const activeCoreIndex = profile.cortexEngine ? cortexTargetAp(profile, previous) : previous ?? 0;
+      return { selectedChipId, activeCoreIndex, targetRevision: s.targetRevision + 1 };
     });
     return accepted;
   },

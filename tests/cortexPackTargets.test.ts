@@ -416,3 +416,41 @@ test('automatic Flash routing persists independently and accepts sparse writes b
     assert.equal(inspectSegments([segment(low.start), segment(high.start + 16)], sparse.id).kind, 'flash');
   }
 });
+
+test('debug-only views survive refresh without borrowing an incompatible Flash bank', () => {
+  const device: CortexCatalogDevice = {
+    vendor: 'Example', family: 'Mixed', name: 'Mixed33', core: 'Cortex-M33', processor: 'CM33', ap: 2,
+    jtagDebug: false, hasScript: false, hasDfpFlash: true,
+    banks: [{ name: 'Main', start: 0x08000000, size: 512, default: true, securityStates: ['disabled'] }],
+    coreProfile: { name: 'Cortex-M33', architecture: 'armv8-m', trustZone: 'optional', fpu: 'optional',
+      dsp: 'optional', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xd21 },
+  };
+  const select = (aps: number[]) => registerImportedCortexTarget(BUILTIN_CORTEX, device, 'secure',
+    { debugOnly: true }, manualImportedCores(device, aps));
+  const { id } = select([2, 4]);
+  assert.notEqual(id, registerImportedCortexTarget(BUILTIN_CORTEX, device, 'disabled').id);
+  assert.throws(() => registerImportedCortexTarget(BUILTIN_CORTEX, device, 'secure'), /compatible/);
+  assert.throws(() => registerImportedCortexTarget(BUILTIN_CORTEX, device, 'secure',
+    { debugOnly: true, flashBank: device.banks[0] }), /debug-only/);
+  refreshCortexTransport(id, [device]);
+  const engine = targetProfile(id).cortexEngine!;
+  assert.equal(engine.securityState, 'secure');
+  assert.equal(engine.flashAvailable, false);
+  assert.equal(supportedTarget(id)?.flashSizeKB, 0);
+  assert.equal(cortexGdbFlashProfile(engine, undefined), undefined);
+  assert.throws(() => inspectSegments([{ address: 0x08000000, data: Uint8Array.of(1), name: 'x' }], id));
+  const old = useSessionStore.getState();
+  try {
+    assert.ok(old.setSelectedChipId(id));
+    assert.equal(useSessionStore.getState().activeCoreIndex, 2);
+    old.setActiveCoreIndex(4);
+    const revision = useSessionStore.getState().targetRevision;
+    assert.equal(select([2, 7]).id, id);
+    assert.ok(old.setSelectedChipId(id));
+    assert.equal(useSessionStore.getState().activeCoreIndex, 2);
+    assert.ok(useSessionStore.getState().targetRevision > revision);
+    assert.deepEqual(targetProfile(id).cores?.map(([ap]) => ap), [2, 7]);
+  } finally {
+    useSessionStore.setState(old);
+  }
+});

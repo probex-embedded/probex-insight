@@ -12,6 +12,7 @@ export interface ImportedCortexTarget {
   packId: string;
   device: CortexCatalogDevice;
   autoFlash?: boolean;
+  debugOnly?: boolean;
   flashBank?: CortexCatalogBank;
   cores?: readonly [number, string][];
   securityState?: CortexSecurityState;
@@ -137,7 +138,7 @@ export function registerImportedCortexTarget(
   packId: string,
   device: CortexCatalogDevice,
   securityState?: CortexSecurityState,
-  paths: { autoFlash?: boolean; flashBank?: CortexCatalogBank; supportPath?: string; imagePath?: string; swdTargetSel?: number } = {},
+  paths: { debugOnly?: boolean; autoFlash?: boolean; flashBank?: CortexCatalogBank; supportPath?: string; imagePath?: string; swdTargetSel?: number } = {},
   cores?: readonly [number, string][],
 ) {
   load();
@@ -151,7 +152,12 @@ export function registerImportedCortexTarget(
     base += ':board-' + encodeURIComponent(name) + ':' + encodeURIComponent(part);
   }
   let flashBank: CortexCatalogBank | undefined;
-  if (paths.autoFlash) {
+  if (paths.debugOnly) {
+    if (paths.flashBank || paths.autoFlash || !securityState ||
+        (securityState !== 'disabled' && device.coreProfile.trustZone !== 'optional'))
+      throw Error('Invalid debug-only security or Flash selection');
+    base += ':debug';
+  } else if (paths.autoFlash) {
     if (paths.flashBank || !automaticBanks(device, securityState).length)
       throw Error('Automatic Flash routing requires distinct compatible banks');
     base += ':flash-auto';
@@ -164,7 +170,7 @@ export function registerImportedCortexTarget(
   }
   const id = paths.swdTargetSel === undefined ? base : base + ':swd-' + paths.swdTargetSel.toString(16);
   const target: ImportedCortexTarget = {
-    id, packId, device: { ...device, packId }, cores, securityState, flashBank, autoFlash: paths.autoFlash,
+    id, packId, device: { ...device, packId }, cores, securityState, flashBank, autoFlash: paths.autoFlash, debugOnly: paths.debugOnly,
     supportPath: paths.supportPath, imagePath: paths.imagePath, swdTargetSel: paths.swdTargetSel,
   };
   // Re-selecting an older target must keep it in the persisted recent list.
@@ -213,7 +219,10 @@ export function refreshCortexTransport(id: string, rows: CortexCatalogDevice[]) 
   const sameBank = (a: CortexCatalogBank, b: CortexCatalogBank) => a.name === b.name && a.start === b.start;
   const state = target.securityState;
   const bank = target.flashBank && banks.find(b => sameBank(b, target.flashBank!));
-  if (target.autoFlash) {
+  if (target.debugOnly) {
+    if (target.flashBank || target.autoFlash || !state || (board && !banks.length) ||
+        (state !== 'disabled' && device.coreProfile.trustZone !== 'optional')) return invalidate();
+  } else if (target.autoFlash) {
     const before = automaticBanks(saved, state);
     const after = automaticBanks(device, state);
     if (!after.length || before.length !== after.length ||

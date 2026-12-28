@@ -97,9 +97,9 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
       });
   }, [packId, query, focused]);
 
-  const choose = async (device: CortexCatalogDevice, bank?: CortexCatalogBank, autoFlash = false) => {
+  const choose = async (device: CortexCatalogDevice, bank?: CortexCatalogBank, autoFlash = false, debugOnly = false) => {
     const targetPackId = builtin ? BUILTIN_CORTEX : device.packId;
-    if (builtin && (!device.banks.length || device.packId)) return;
+    if (builtin && device.packId) return;
     if (!targetPackId || (packId !== '*' && targetPackId !== packId)) return;
     const sequence = requestSequence.current;
     if (device.coreProfile.trustZone === 'optional' && !security) {
@@ -122,7 +122,9 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
     const state = device.coreProfile.trustZone === 'optional'
       ? security || undefined
       : 'disabled';
-    if (!autoFlash && !bank && (device.banks.length > 1 || device.banks[0]?.autoSelect === false)) {
+    const single = device.banks[0];
+    if (!debugOnly && !autoFlash && !bank && (device.banks.length > 1 || single?.autoSelect === false ||
+        (builtin && (!single?.size || !bankMatchesSecurity(device, single, state))))) {
       setBankDevice(device);
       setError(null);
       return;
@@ -156,7 +158,7 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
       }
       if (sequence !== requestSequence.current) return;
       const target = registerImportedCortexTarget(targetPackId, device, state, {
-        autoFlash,
+        autoFlash, debugOnly,
         flashBank: bank,
         supportPath: builtin ? undefined : supportPath || undefined,
         imagePath: builtin ? undefined : imagePath || undefined,
@@ -353,6 +355,10 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
                     : '仅可使用与当前安全状态兼容的窗口。同一物理 Flash 区域的多个别名每次只能使用一个。'}
                 </div>
               )}
+              {builtin && <Button variant="ghost" size="xs" disabled={busy}
+                onClick={() => void choose(bankDevice, undefined, false, true)}>
+                {en ? 'Debug only (no Flash algorithm)' : '仅调试（不启用 Flash 烧录）'}
+              </Button>}
               {auto.length > 0 && <button type="button" disabled={busy}
                 onClick={() => void choose(bankDevice, undefined, true)}
                 className="block w-full rounded px-2 py-1.5 text-left text-xs hover:bg-oz-hover">

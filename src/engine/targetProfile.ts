@@ -165,7 +165,7 @@ export function targetProfile(chip = ''): TargetProfile {
         packId,
         builtin: packId === BUILTIN_CORTEX,
         hasScript: device.hasScript,
-        flashAvailable: device.hasDfpFlash || device.banks.some(bank => bank.size && bank.size > 0),
+        flashAvailable: !imported.debugOnly && (device.hasDfpFlash || device.banks.some(bank => bank.size && bank.size > 0)),
         flashBank: imported.flashBank,
         autoBanks: imported.autoFlash ? automaticBanks(device, imported.securityState) : undefined,
         deviceName: device.name,

@@ -612,12 +612,26 @@ export class ProbeXSessionClient extends RiscvDebug {
     }
     await this.clearCortexDebugPoints();
     for (const key of this.rvTriggers.keys()) await this.removeRvTrigger(key);
-    if (this.scriptTarget) await this.scriptDisconnect();
-    else await this.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
+    const active = this.session?.activeTransport;
+    let restoreError: Error | undefined;
+    if (active?.arch === 'ARM_CORTEX_M') {
+      try { await this.restoreInspectionHalt(); }
+      catch (error) { restoreError = Error('Restoring core execution failed. ' + String(error), { cause: error }); }
+    }
+    if (this.session?.activeTransport !== active || this.session?.reconnectRequired)
+      throw restoreError ?? Error('Debug session changed during release');
+    try {
+      if (this.scriptTarget) await this.scriptDisconnect();
+      else await this.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
+    } catch (error) {
+      if (restoreError) throw new AggregateError([restoreError, error], restoreError.message + ' · ' + String(error), { cause: error });
+      throw error;
+    }
     if (this.session) {
       this.session = { ...this.session, activeTransport: null, streaming: false };
       this.callbacks.onSessionUpdate(this.session);
     }
+    if (restoreError) throw restoreError;
   }
 
   public stepSourceOver(elf: ParsedElfImage, currentPc: number, native = false, into = false) {
@@ -912,10 +926,9 @@ export class ProbeXSessionClient extends RiscvDebug {
       const previous = this.armAp();
       if (idx !== previous) {
         // A breakpoint can have stopped the outgoing core since the last UI poll.
-        const temporaryHalt = preserveRunning && !(await this.pollTargetHalted()).halted;
-        if (temporaryHalt) await this.halt(false);
+        if (preserveRunning) await this.haltForInspection();
         await this.clearCortexDebugPoints();
-        if (temporaryHalt) await this.resume();
+        await this.restoreInspectionHalt();
       }
       if (this.scriptTarget) {
         if (idx === previous) return;

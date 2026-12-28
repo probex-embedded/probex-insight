@@ -365,9 +365,10 @@ async function attachEntry(client: ProbeXSessionClient, mode: 'debug' | 'passive
     if (core !== client.getActiveCoreIndex()) await client.selectTargetCore(core);
     if (!current()) return;
     state.setActiveCoreIndex(client.getActiveCoreIndex());
-    let stop = await client.pollTargetHalted();
+    const inspect = mode === 'halt' && client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M';
+    let stop = inspect ? await client.haltForInspection() : await client.pollTargetHalted();
     if (!current()) return;
-    if (mode === 'halt' && !stop.halted) {
+    if (!inspect && mode === 'halt' && !stop.halted) {
       await client.halt(false);
       if (!current()) return;
       stop = await client.pollTargetHalted();
@@ -1490,6 +1491,18 @@ export function unlockChipRdp(): void {
   }, false);
 }
 
+function resetCoreSnapshot(status: 'running' | 'halted' | 'uncertain') {
+  const dbg = useDebugStore.getState();
+  const cache = telemetryBus.resetSnapshotCache(useFirmwareStore.getState().elf);
+  for (const watch of dbg.snapshot.watchVariables) cache.restoreWatch(watch);
+  useDebugStore.setState({
+    status, snapshot: cache.getSnapshot(),
+    selectedFrame: null, stopLabel: null, hardwareCallStack: null, hardwareMemorySlice: null, memoryRequest: null,
+    hardwareRtosSnapshot: null, rtosIssue: null, hardwareFaultReport: null, disconnectedSnapshot: null,
+    inspectedTaskId: null, samples: [], traceHistory: [], focusAddress: null,
+  });
+}
+
 async function switchCore(client: ProbeXSessionClient, index: number) {
   const session = useSessionStore.getState();
   if (client.getSession()?.streaming) throw Error('切换内核前请先停止周期采样');
@@ -1513,10 +1526,11 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
         await client.selectTargetCore(index, dbg.status === 'running');
       } catch (error) {
         if (client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch) {
-          dbg.setStatus('uncertain');
+          telemetryBus.resetScope();
+          resetCoreSnapshot('uncertain');
           if (!client.getSession()?.reconnectRequired && client.getSession()?.activeTransport) {
             // A rollback reattaches the previous AP, which can be running.
-            await client.halt(false);
+            await client.haltForInspection();
             if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
             dbg.setStatus('halted');
             await restoreHardwareDebugResources(client);
@@ -1528,30 +1542,20 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
       // Switching AP already succeeded even if the following halt fails.
       telemetryBus.resetScope();
-      dbg.setSamples([]);
+      resetCoreSnapshot('uncertain');
       session.setActiveCoreIndex(client.getActiveCoreIndex());
-      dbg.setStatus('uncertain');
-      state = await client.halt(false).then(
-        () => ({ halted: true }),
-        async () => ({ halted: (await client.pollTargetHalted()).halted }),
-      );
+      state = await client.haltForInspection();
       if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
       if (state.halted) await restoreHardwareDebugResources(client);
+      if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
+      dbg.setStatus(state.halted ? 'halted' : 'running');
     } else {
       state = await client.selectTargetCore(index);
     }
     if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
-    if (state) {
-      // The same local address can refer to entirely different bytes on another hart.
-      const cache = telemetryBus.resetSnapshotCache(useFirmwareStore.getState().elf);
-      for (const watch of dbg.snapshot.watchVariables) cache.restoreWatch(watch);
-      if (!arm) telemetryBus.resetScope();
-      useDebugStore.setState({
-        status: state.halted ? 'halted' : 'running', snapshot: cache.getSnapshot(),
-        selectedFrame: null, stopLabel: null, hardwareCallStack: null, hardwareMemorySlice: null, memoryRequest: null,
-        hardwareRtosSnapshot: null, rtosIssue: null, hardwareFaultReport: null, disconnectedSnapshot: null,
-        inspectedTaskId: null, samples: [], traceHistory: [], focusAddress: null,
-      });
+    if (!arm && state) {
+      telemetryBus.resetScope();
+      resetCoreSnapshot(state.halted ? 'halted' : 'running');
     }
     session.setActiveCoreIndex(client.getActiveCoreIndex());
     appendRttInfo(`已切换至 AP/Hart #${index}`);

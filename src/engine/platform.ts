@@ -41,7 +41,7 @@ export function supportedTarget(chip: string | undefined) {
   const imported = importedCortexTarget(chip);
   if (imported) {
     const device = imported.device;
-    const banks = imported.autoFlash ? automaticBanks(device, imported.securityState) : device.banks;
+    const banks = imported.debugOnly ? [] : imported.autoFlash ? automaticBanks(device, imported.securityState) : device.banks;
     const bank = imported.flashBank ?? banks.find((item) => item.default) ?? banks[0];
     return {
       id: imported.id,
