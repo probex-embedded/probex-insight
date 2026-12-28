@@ -701,19 +701,20 @@ function decodeRiscv32(
         return { ...nds(name, `${RV_REGS[rs1]}, ${constant}, ${dest}`), branchTarget: target };
       }
     }
+    // Match rv32-breakpoint-step's gp_effect: for opcode 0x0b bit 14 is
+    // imm[0] in all four operations, including addigp. 0x2b uses all of funct3.
     const gp = opcode === 0x0b
-      ? ['lbgp', 'addigp', 'lbugp', 'sbgp', 'lbgp', '', 'lbugp', 'sbgp'][funct3]
+      ? ['lbgp', 'addigp', 'lbugp', 'sbgp'][funct3 & 3]
       : opcode === 0x2b ? ['shgp', 'lhgp', 'lwgp', '', 'swgp', 'lhugp'][funct3] : '';
     if (gp) {
       const store = gp.startsWith('s');
-      const byte = opcode === 0x0b && gp !== 'addigp';
       // GP-relative offsets reuse the S/I fields with rotated upper bits.
       const low = store ? rd : rs2;
       const high = ((rs1 & 3) << 15) | ((rs1 >>> 2) << 12) | ((low & 1) << 11)
         | ((funct7 & 63) << 5);
       const offset = gp === 'lwgp' || gp === 'swgp'
         ? signExtend(high | (low & 28) | ((low & 2) << 16) | ((word >>> 31) << 18), 19)
-        : signExtend(high | (low & 30) | (byte ? funct3 >>> 2 : 0) | ((word >>> 31) << 17), 18);
+        : signExtend(high | (low & 30) | (opcode === 0x0b ? funct3 >>> 2 : 0) | ((word >>> 31) << 17), 18);
       return nds(gp, `${RV_REGS[store ? rs2 : rd]}, ${offset}`);
     }
   }

@@ -780,6 +780,16 @@ test('Andes RV32 encodings match GNU disassembly and stay vendor scoped', () => 
   const cases: [number, string, string][] = [
     [0x0400928b, 'nds.addigp', 't0, 32832'],
     [0xeb1f970b, 'nds.addigp', 'a4, -336'],
+    // Andes GNU as and objdump. Bit 14 carries offset bit 0 for opcode 0x0b.
+    [0x8000150b, 'nds.addigp', 'a0, -131072'],
+    [0x8000550b, 'nds.addigp', 'a0, -131071'],
+    [0xffffd50b, 'nds.addigp', 'a0, -1'],
+    [0x0000150b, 'nds.addigp', 'a0, 0'],
+    [0x0000550b, 'nds.addigp', 'a0, 1'],
+    [0x7fffd50b, 'nds.addigp', 'a0, 131071'],
+    [0x0000450b, 'nds.lbgp', 'a0, 1'],
+    [0x0000650b, 'nds.lbugp', 'a0, 1'],
+    [0x00a0700b, 'nds.sbgp', 'a0, 1'],
     [0x2b53278b, 'nds.lbugp', 'a5, 72372'],
     [0x2ae33a8b, 'nds.sbgp', 'a4, 72372'],
     [0x2c0304ab, 'nds.shgp', 'zero, 72392'],
