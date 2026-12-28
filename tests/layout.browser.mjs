@@ -4,7 +4,7 @@ import { checkInChromium } from './chromium.mjs';
 
 for (const panel of ['inspector', 'editor', 'capture', 'connection']) {
   test(`Chinese and English ${panel} controls stay in place`, t =>
-    checkInChromium(t, panel + 'Layout.html', { virtualMs: panel === 'capture' ? 9000 : 6000 }));
+    checkInChromium(t, panel + 'Layout.html'));
 }
 
 test('Workbench defaults fit the dock and preserve edited layouts across resizes and reloads', t =>
@@ -25,19 +25,8 @@ test('Full workbench gates shortcuts, preview and offline replay with a simulate
 test('Target recommendations preserve ambiguous selections and commit the highlighted model', t =>
   checkInChromium(t, 'targetSelection.html'));
 
-test('Scope exports stored pages, exact probe ticks and a stable snapshot while recording continues', async t => {
-  // IndexedDB completes in real time. Hold the load event until its transactions
-  // finish so --dump-dom cannot outrun them by advancing the virtual clock.
-  let finish;
-  const done = new Promise(resolve => { finish = resolve; });
-  await checkInChromium(t, 'scopeRecording.html', { virtualMs: 0, plugins: [{
-    name: 'scope-recording-test',
-    configureServer(server) {
-      server.middlewares.use('/scope-wait', (_, res) => void done.then(() => res.end()));
-      server.middlewares.use('/scope-done', (_, res) => { finish(); res.end(); });
-    },
-  }] });
-});
+test('Scope exports stored pages, exact probe ticks and a stable snapshot while recording continues', t =>
+  checkInChromium(t, 'scopeRecording.html'));
 
 test('SWO recorder follows probe limits and ignores stale capability replies', t =>
   checkInChromium(t, 'swoRecorder.html'));
