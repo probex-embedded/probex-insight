@@ -1666,3 +1666,22 @@ test('Only explicit unsupported opcode before any samples retries Pico at the sa
   assert.equal(sent.length, 3);
   assert.equal(errors.length, 2);
 });
+
+test('Cortex core switch resumes only a temporarily halted outgoing core', async () => {
+  for (const halted of [false, true]) {
+    const { client, sent, reply } = mockCortexSession();
+    const calls: string[] = [];
+    Object.assign(client, {
+      pollTargetHalted: async () => ({ halted }),
+      halt: async () => calls.push('halt'),
+      clearCortexDebugPoints: async () => calls.push('clear'),
+      resume: async () => calls.push('resume'),
+    });
+    const selecting = client.selectTargetCore(3, true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(calls, halted ? ['clear'] : ['halt', 'clear', 'resume']);
+    reply(sent[0]!, Uint8Array.of(1, 0, 0, 0));
+    await selecting;
+    assert.equal(client.getActiveCoreIndex(), 3);
+  }
+});
