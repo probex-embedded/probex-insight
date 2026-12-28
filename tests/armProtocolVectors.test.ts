@@ -1093,6 +1093,7 @@ test('Desktop and WebUSB use the same Cortex script transitions and roll back a 
   };
   const log: string[] = [];
   let denied = true;
+  let rollbackFails = false;
   type Request = import('../src/engine/webCortex').ScriptRequest;
   function execute(request: Request) {
     if (request.action === 'attach') {
@@ -1100,6 +1101,7 @@ test('Desktop and WebUSB use the same Cortex script transitions and roll back a 
       assert.equal(request.target.securityState, request.target.ap === 0 ? 'disabled' : undefined);
       assert.equal(request.target.processor, 'cm33_core' + request.target.ap);
       if (denied && request.target.ap) throw Error('CPU1 closed');
+      if (rollbackFails && !request.target.ap) throw Error('AP0 WAIT');
       return 0x2ba01477;
     }
     log.push(request.action);
@@ -1182,6 +1184,13 @@ test('Desktop and WebUSB use the same Cortex script transitions and roll back a 
     assert.deepEqual(log, ['cm33_core0', 'afterHalt', 'beforeGo', 'afterHalt', 'beforeGo', 'afterHalt',
       'resetHalt', 'disconnect', 'cm33_core1', 'cm33_core0', 'disconnect', 'cm33_core1', 'disconnect',
       'cm33_core0', 'disconnect']);
+    await client.attachTransport(Link.ArmSwd, 1_000_000);
+    denied = rollbackFails = true;
+    await assert.rejects(client.selectTargetCore(1), /CPU1 closed.*AP0 WAIT.*reconnect/);
+    assert.equal(client.getSession()?.reconnectRequired, true);
+    assert.match(client.getSession()?.reconnectReason ?? '', /CPU1 closed.*AP0 WAIT/);
+    assert.deepEqual(log.slice(-3), ['disconnect', 'cm33_core1', 'cm33_core0']);
+    rollbackFails = false;
   }
 });
 

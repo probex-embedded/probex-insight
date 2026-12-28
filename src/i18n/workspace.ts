@@ -409,7 +409,7 @@ export const workspaceEnglish = {
   协议参考与开发模板: 'Protocol and templates',
   'ProbeX V2.0 帧格式与命令映射': 'ProbeX V2.0 frames and commands',
   'C 头文件 · probex_v2_wire.h': 'C header · probex_v2_wire.h',
-  '无法确认临时断点已清除。请断开调试器，重新连接后再继续。': 'Temporary breakpoint removal is unconfirmed. Disconnect the debugger and reconnect before continuing.',
+  '请断开调试器，重新连接后再继续。': 'Disconnect the debugger and reconnect before continuing.',
   '兼容 · GDB-RSP 桥接': 'Compatibility · GDB-RSP bridge',
   已复制: 'Copied',
   复制代码: 'Copy code',

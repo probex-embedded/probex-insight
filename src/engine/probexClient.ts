@@ -422,6 +422,7 @@ export class ProbeXSessionClient extends RiscvDebug {
     mode: 'debug' | 'passive' = 'debug'
   ): Promise<NonNullable<ProbeXDiscoveredSession['activeTransport']>> {
     this.assertSwoTargetIdle();
+    if (this.lostCleanup) await this.drainLostScript();
     this.assertScriptIdle();
     this.validateLink(kind, clockHz);
     const wchTargetId = targetProfile(this.targetId).wch ? this.targetId : undefined;
@@ -585,11 +586,12 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   markTargetLost() {
-    if (!this.session) return;
+    if (!this.session || this.session.targetLost) return;
     this.cancelMonitor();
     this.forgetCortexPoints();
     if (this.swoRun) this.session = { ...this.session, reconnectRequired: true, streaming: false };
     this.session = { ...this.session, activeTransport: null, targetLost: true };
+    this.retireLostScript();
     this.callbacks.onSessionUpdate(this.session);
   }
 

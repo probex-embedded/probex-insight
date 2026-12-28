@@ -1369,3 +1369,90 @@ test('Reserved outer SWO flags cannot confirm START, RELEASE or an unsupported c
   assert.deepEqual(legacy.commands, [0]);
   assert.ok(!legacy.client.getSession()?.reconnectRequired);
 });
+
+function lostCortex(fail = false) {
+  const events: string[] = [];
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  class Session extends ProbeXSessionClient {
+    attach() {
+      this.scriptTarget = this.targetId;
+      this.session = {
+        activeTransport: { kind: Link.ArmSwd, arch: 'ARM_CORTEX_M', clockHz: 1000000 },
+        streaming: false,
+      } as ProbeXDiscoveredSession;
+      this.webScript.run = async request => {
+        events.push(request.action);
+        await gate;
+        if (fail) throw Error('CSW restore failed');
+        events.push('restored');
+        return 0;
+      };
+    }
+    renew() { return this.renewTargetSession(); }
+  }
+  const client = new Session({
+    label: 'mock', linkKind: 'webusb', isOpen: () => true, async open() {},
+    async close() { events.push('closed'); },
+    async sendFrame() { events.push('hello'); throw Error('stop at HELLO'); },
+  }, {
+    targetChipId: () => 'arm', onSessionUpdate() {}, onWireLog() {}, onDisconnected() {},
+    onMetricsDelta() {}, onSamplingError() {}, onPeriodicBatch: handlePeriodicProbeBatch,
+  });
+  client.attach();
+  return { client, events, finish };
+}
+
+test('lost Cortex poll drains the original script exactly once before USB close', async () => {
+  const { client, events, finish } = lostCortex();
+  client.markTargetLost();
+  client.markTargetLost();
+  const closing = client.close();
+  assert.deepEqual(events, ['disconnect']);
+  finish();
+  await closing;
+  assert.deepEqual(events, ['disconnect', 'restored', 'closed']);
+});
+
+test('lost Cortex poll restores before HELLO and blocks renewal on cleanup failure', async () => {
+  for (const fail of [false, true]) {
+    const { client, events, finish } = lostCortex(fail);
+    client.markTargetLost();
+    const renewing = client.renew();
+    assert.deepEqual(events, ['disconnect']);
+    finish();
+    await assert.rejects(renewing, fail ? /CSW restore failed/ : /stop at HELLO/);
+    if (fail) {
+      assert.equal(client.getSession()?.reconnectRequired, true);
+      await assert.rejects(client.close(), /CSW restore failed/);
+    } else await client.close();
+    assert.deepEqual(events, fail ? ['disconnect', 'closed'] : ['disconnect', 'restored', 'hello', 'closed']);
+  }
+});
+
+test('desktop poll loss disconnects the owning Tauri session before close', async t => {
+  const { client, events } = lostCortex();
+  const transport = new ProbeXTauriUsbTransport();
+  Object.assign(transport, { sessionId: 37, openFlag: true, close: async () => { events.push('closed'); } });
+  Reflect.set(client, 'transport', transport);
+  replaceGlobal(t, '__TAURI_INTERNALS__', {
+    invoke: async (command: string, args: { sessionId: number; request: { action: string } }) => {
+      assert.equal(command, 'cortex_lifecycle');
+      assert.equal(args.sessionId, 37);
+      events.push(args.request.action);
+      return 0;
+    },
+  });
+  client.markTargetLost();
+  await client.close();
+  assert.deepEqual(events, ['disconnect', 'closed']);
+});
+
+test('Cortex loss never sends a stale disconnect to a different target', async () => {
+  const { client, events } = lostCortex();
+  Reflect.set(client, 'scriptTarget', 'previous');
+  client.markTargetLost();
+  assert.equal(client.getSession()?.reconnectRequired, true);
+  await client.close();
+  assert.deepEqual(events, ['closed']);
+});
