@@ -63,18 +63,26 @@ impl Sender {
     pub async fn send(&self, frame: Vec<u8>, deadline: Instant) -> Result<(), String> {
         match self {
             Self::Usb(usb) => usb.send(frame).await,
-            Self::Tcp(tx) => timeout_at(deadline, async {
-                let mut slot = tx.lock().await;
-                // A cancelled or failed partial write must close the stream for all senders.
-                let mut writer = slot.take().ok_or("ProbeX TCP connection closed")?;
-                writer.write_all(&frame).await.map_err(|e| e.to_string())?;
-                *slot = Some(writer);
-                Ok(())
-            })
-            .await
-            .map_err(|_| "ProbeX TCP send timeout".to_string())?,
+            Self::Tcp(tx) => send_tcp(tx, &frame, deadline).await,
         }
     }
+}
+
+async fn send_tcp<W: tokio::io::AsyncWrite + Unpin>(
+    tx: &Mutex<Option<W>>,
+    frame: &[u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    timeout_at(deadline, async {
+        let mut slot = tx.lock().await;
+        // A cancelled or failed partial write must close the stream for all senders.
+        let mut writer = slot.take().ok_or("ProbeX TCP connection closed")?;
+        writer.write_all(frame).await.map_err(|e| e.to_string())?;
+        *slot = Some(writer);
+        Ok(())
+    })
+    .await
+    .map_err(|_| "ProbeX TCP send timeout".to_string())?
 }
 
 impl Receiver {
@@ -132,7 +140,7 @@ async fn tcp_reassembles_fragments_and_preserves_the_next_frame() {
 }
 
 #[tokio::test]
-async fn tcp_timeout_keeps_queued_writer_but_discards_partial_frame() {
+async fn tcp_timeout_keeps_queued_writer() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap())
         .await
@@ -150,15 +158,28 @@ async fn tcp_timeout_keeps_queued_writer_but_discards_partial_frame() {
     drop(lock);
     link.send(vec![0; 8], deadline()).await.unwrap();
 
-    // The peer never drains its socket.
+    assert!(slot.lock().await.is_some());
+}
+
+#[tokio::test]
+async fn tcp_timeout_discards_partial_frame() {
+    // Force a partial write independently of the OS loopback send buffer.
+    let (writer, mut reader) = tokio::io::duplex(4);
+    let slot = Arc::new(Mutex::new(Some(writer)));
+    let other = slot.clone();
+    let deadline = || Instant::now() + Duration::from_millis(50);
     assert_eq!(
-        link.send(vec![0; 16 * 1024 * 1024], deadline())
-            .await
-            .unwrap_err(),
+        send_tcp(&slot, b"abcdefgh", deadline()).await.unwrap_err(),
         "ProbeX TCP send timeout"
     );
     assert_eq!(
-        link.clone().send(vec![0; 8], deadline()).await.unwrap_err(),
+        send_tcp(&other, b"ijkl", deadline()).await.unwrap_err(),
         "ProbeX TCP connection closed"
     );
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), reader.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, b"abcd");
 }

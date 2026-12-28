@@ -388,11 +388,11 @@ mod tests {
         fs::create_dir(&moved).unwrap();
         fs::write(moved.join("main.c"), "int main() {}").unwrap();
         let original = "D:/old/project/src/main.c";
-        assert!(files
-            .relocated_source(original, id, &[])
-            .unwrap()
-            .path
-            .ends_with("/src/main.c"));
+        let relocated = files.relocated_source(original, id, &[]).unwrap();
+        assert_eq!(
+            Path::new(&relocated.path).canonicalize().unwrap(),
+            moved.join("main.c").canonicalize().unwrap()
+        );
         assert!(files
             .relocated_source(original, id, &["/other/src/main.c".into()])
             .err()
