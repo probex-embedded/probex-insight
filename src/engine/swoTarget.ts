@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import type { DfpSelection } from './nativeSwo';
 import capabilities from '../../src-tauri/vendor/probex-backend/crates/probex-cortex/debug-capabilities.json';
 import { swoBaudSupported, swoErrorText, type SwoCapabilities } from './protocol/swo';
 import {
@@ -8,9 +9,75 @@ import {
 import { decodeArmCpuid } from './targetDetection';
 import { targetProfile } from './targetProfile';
 
-// Explicitly scoped to the STM32F103ZE SWD AP0 profile. Script support alone
-// does not authorize the recorder to take over a trace port.
+type Label = keyof typeof import('../i18n/workspace').workspaceEnglish;
+
+const mcx = {
+  ap: 0,
+  title: 'MCXN947 · AP0 · NRZ · ITM0 · P0_2/SWO · ALT1',
+  clockLabel: 'MAIN_CLK (TRACECLKDIV 前)',
+  maxClock: 150_000_000,
+  setupNote: '确认后启用 PORT0 时钟，检查 P0_2 ALT1，配置 DEMCR、TPIU NRZ、Funnel 输入 0 和 ITM0。跟踪资源已占用时退出。',
+  consent: '我确认目标为 MCXN947，已填写实际主时钟，P0_2 已设为 ALT1，允许独占跟踪资源并临时写入跟踪寄存器。',
+} as const;
+
+export interface NativeSwoProfile {
+  ap: number;
+  title: string;
+  clockLabel: string;
+  maxClock: number;
+  setupNote: Label;
+  consent: Label;
+  source(main: number): import('./nativeSwo').TraceSource;
+  preview(baud: number, main: number, caps: SwoCapabilities,
+    read: (address: number) => Promise<number>,
+    route: (selection: DfpSelection) => Promise<RoutePreview>): Promise<SwoTargetPreview>;
+}
+type RoutePreview = { clockInput?: [string, number] | null; fields: RouteField[]; checks: [number, number, number, number][]; apv2: boolean };
+type RouteField = { ap: number; width: number; address: number; mask: number; value: number };
+export function nativeSwoProfile(chip: string): NativeSwoProfile | undefined {
+  const e = targetProfile(chip).cortexEngine;
+  if (!e?.builtin || !e.hasSwoSequence || e.securityState === 'non-secure' ||
+      (e.vendor === 'STMicroelectronics' && e.deviceName === 'STM32F103ZE')) return;
+  const part = new Map([['Cortex-M3', 0xc23], ['Cortex-M4', 0xc24], ['Cortex-M7', 0xc27], ['Cortex-M33', 0xd21]]).get(e.core);
+  if (!part) return;
+  const mainClock = e.vendor === 'NXP' && e.deviceName.startsWith('MCXN947');
+  const selection = (clock: number) => ({
+    vendor: e.vendor, device: e.deviceName, processor: e.processor ?? null, ap: e.ap, clock,
+  });
+  const setupNote = '将执行内置 DFP 的 SWO 路由并配置 DEMCR、TPIU 和 ITM0。掩码仅显示路由字段，内核标识不能验证具体型号。';
+  return {
+    ap: e.ap, title: e.deviceName + ' · AP' + e.ap + ' · DFP · NRZ · ITM0',
+    clockLabel: e.swoClockInput ?? 'TPIU TRACECLKIN', maxClock: 0xffffffff,
+    setupNote, consent: e.swoClockInput ? '我已核对芯片、AP 和分频前的输入时钟，允许临时配置时钟和路由，并独占相关资源。' : '我确认芯片型号、调试端口和 TPIU 输入时钟正确，允许临时更改引脚复用并独占跟踪资源。',
+    ...(mainClock ? mcx : {}),
+    source: clock => ({ dfp: selection(clock) }),
+    async preview(baud, clock, caps, read, route) {
+      const divisor = clock / baud;
+      if (!swoBaudSupported(caps, baud) || !Number.isInteger(divisor) || divisor < 1 || divisor > (mainClock || e.swoClockInput ? 256 * 8192 : 8192))
+        throw Error('Need an exact TPIU divisor');
+      const { fields, checks, apv2, clockInput } = await route(selection(clock));
+      if (clockInput?.[0] !== e.swoClockInput) throw Error('Trace clock input changed. Refresh the device profile.');
+      if (clockInput && (!Number.isInteger(clockInput[1]) || clockInput[1] < 1 ||
+          divisor % clockInput[1] || divisor / clockInput[1] > 8192)) throw Error('Invalid trace prescaler');
+      if (!fields.length && !apv2) throw Error('No SWO route');
+      if (((await read(0xe000ed00) & 0xff0ffff0) >>> 0) !== 0x410f0000 + part * 16)
+        throw Error('Unexpected Cortex-M core on selected AP');
+      for (const [address, mask, low, high] of checks) {
+        const word = (await read(address)) >>> 0;
+        const value = (word & mask) >>> 0;
+        if (word === 0xffffffff || value < low || value > high)
+          throw Error('Trace precondition failed at 0x' + address.toString(16));
+      }
+      return { traceClockHz: clock, gated: true,
+        clockInput: clockInput ?? undefined,
+        setupNote: clockInput ? (clockInput[0] === 'MCK' ? '将临时解除 PMC 写保护，选择 MCK 并启用 PCK3，完成时钟配置后立即恢复原保护状态。' : clockInput[0] === 'PERI_PCLK GR7' ? '将临时使用 GR7 的 16.5 位分频器 0。预览显示逻辑地址，启动和恢复时会检查 PPC 权限并选择实际地址。请确认独占分频器并核对 SWO 接线。' : '将临时使用 GR0 的 24.5 位分频器 0。请确认此分频器没有其他使用者，并核对 SWO 接线和引脚复用。') : !fields.length ? '此 APv2 目标仅配置标准 CoreSight。请确认引脚、时钟和跟踪路由均已配置，且硬件支持异步 NRZ。' : mainClock ? mcx.setupNote : setupNote, route: fields,
+        plan: { baud: { requested_baud: baud, divisor, target_baud: baud, actual_baud: null }, edits: [] } };
+    },
+  };
+}
+
 export function canConfigureSwoTarget(chip: string) {
+  if (nativeSwoProfile(chip)) return true;
   const profile = targetProfile(chip);
   if (profile.cortexM) return chip.toLowerCase() === 'stm32f103zet6';
   const engine = profile.cortexEngine;
@@ -19,6 +86,9 @@ export function canConfigureSwoTarget(chip: string) {
 }
 
 export interface SwoTargetPreview {
+  route?: RouteField[];
+  clockInput?: [string, number];
+  setupNote?: Label;
   traceClockHz: number;
   gated: boolean;
   plan: SwoTargetPlan;
@@ -33,6 +103,12 @@ interface TargetIo {
 
 const st = capabilities.identities.find(row => row.name === 'st-main')!;
 export const MAX_SWO_TRACE_CLOCK_HZ = 72_000_000;
+export const legacySwoSetup = {
+  title: 'STM32F103ZE · AP0 · NRZ · ITM0 · PB3/SWO',
+  clockLabel: 'Trace Clock (HCLK)',
+  maxClock: MAX_SWO_TRACE_CLOCK_HZ,
+  consent: '我确认目标为 STM32F103ZE，所填数值为实际 HCLK，PB3 空闲且跟踪资源由我独占，允许本次写入目标寄存器。',
+} as const;
 const DEMCR = 0xe000_edfc, TRCENA = 1 << 24;
 const DBG_CR = 0xe004_2004, RCC_CFGR = 0x4002_1004;
 const ITM_TER = 0xe000_0e00, ITM_TCR = 0xe000_0e80, BUSY = 1 << 23;

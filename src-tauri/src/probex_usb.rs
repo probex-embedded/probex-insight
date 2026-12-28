@@ -17,6 +17,7 @@ use tauri::{Manager, State};
 use tokio::sync::{broadcast, Mutex};
 
 pub mod swd_check;
+pub mod swo_stream;
 
 const RPC_TIMEOUT: &str = "ProbeX V2.0 RPC 超时";
 
@@ -94,6 +95,7 @@ fn trigger_order_survives_client_and_hart_handoffs() {
 }
 
 struct ActiveUsbHandle {
+    swo_hello: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     arm_native: crate::cortex_bridge::SharedNative,
     script: Option<std::sync::mpsc::Sender<crate::cortex_engine::ScriptJob>>,
     script_route: Option<crate::cortex_lifecycle::DebugRoute>,
@@ -123,6 +125,7 @@ impl ActiveUsbHandle {
         rx_broadcast: broadcast::Sender<Vec<u8>>,
     ) -> Self {
         Self {
+            swo_hello: Default::default(),
             arm_native: Default::default(),
             script: None,
             script_route: None,
@@ -211,6 +214,7 @@ mod worker;
 type DebugWorker = tokio::sync::mpsc::Sender<worker::Job>;
 
 pub struct ProbeXUsbState {
+    swo: swo_stream::Recorder,
     pub(crate) images: crate::debug_image::Images,
     progress: tokio::sync::Notify,
     step_slots: tokio::sync::Semaphore,
@@ -224,6 +228,7 @@ pub struct ProbeXUsbState {
 impl Default for ProbeXUsbState {
     fn default() -> Self {
         Self {
+            swo: Default::default(),
             progress: Default::default(),
             images: Default::default(),
             step_slots: tokio::sync::Semaphore::new(16),
@@ -1400,11 +1405,17 @@ pub async fn probex_v2_open(
             }
         }
     });
+    let hello = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let cached = hello.clone();
     let reader = tauri::async_runtime::spawn(async move {
         let mut webview = Some(frames);
         while let Ok(data) = rx_queue.next().await {
             if data.is_empty() {
                 continue;
+            }
+            if data.len() >= 8 && data[0] == 0 && data[6] == 1 {
+                *cached.lock().unwrap() =
+                    (data[1] == 1 && data[7] == 0).then(|| data[6..].to_vec());
             }
             if reader_tx.receiver_count() != 0 {
                 let _ = reader_tx.send(data.clone());
@@ -1436,6 +1447,7 @@ pub async fn probex_v2_open(
         tx
     });
     let mut handle = ActiveUsbHandle::new(bulk, reader, rx_broadcast);
+    handle.swo_hello = hello;
     handle.external = external;
     *guard = Some(handle);
     Ok((product_label, session_id))

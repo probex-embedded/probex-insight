@@ -16,6 +16,7 @@ export type XpiBankConfig = {
   readonly opt1: number;
 };
 export type CortexMProfile = {
+  catalogDevice?: { vendor: string; device: string };
   core: 'armv7-m';
   jtagBypassIrBits?: number;
   flash: { base: number; size: number; pageSize: number };
@@ -31,6 +32,8 @@ export type CortexEngineProfile = {
   packId: string;
   builtin: boolean;
   hasScript?: boolean;
+  hasSwoSequence?: boolean;
+  swoClockInput?: string;
   flashAvailable: boolean;
   autoBanks?: ReturnType<typeof automaticBanks>;
   flashBank?: { name: string; start: number; size: number | null; jtagBypassIrBits?: number };
@@ -83,6 +86,7 @@ const profiles: Record<string, TargetProfile> = {
   // 0x414, 512 KiB Flash, 2 KiB erase pages and 64 KiB SRAM.
   stm32f103zet6: {
     cortexM: {
+      catalogDevice: { vendor: 'STMicroelectronics', device: 'STM32F103ZE' },
       core: 'armv7-m',
       jtagBypassIrBits: 5,
       flash: { base: 0x0800_0000, size: 512 * 1024, pageSize: 2048 },
@@ -165,6 +169,8 @@ export function targetProfile(chip = ''): TargetProfile {
         packId,
         builtin: packId === BUILTIN_CORTEX,
         hasScript: device.hasScript,
+        hasSwoSequence: device.hasSwoSequence,
+        swoClockInput: device.swoClockInput,
         flashAvailable: !imported.debugOnly && (device.hasDfpFlash || device.banks.some(bank => bank.size && bank.size > 0)),
         flashBank: imported.flashBank,
         autoBanks: imported.autoFlash ? automaticBanks(device, imported.securityState) : undefined,

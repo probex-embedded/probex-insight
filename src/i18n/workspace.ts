@@ -597,6 +597,27 @@ export const workspaceEnglish = {
     'Enter the actual trace clock, distinct from SWCLK. The core stays running. Clock changes affect decoding. Disconnects or concurrent writes can prevent restoration.',
   'TRCENA 关闭，ITM/TPIU 原值未知。确认后先开启 TRCENA，再读取并保存 ACPR、SPPR、FFCR、ITM_TER 和 ITM_TCR 的原值，配置 NRZ 与 ITM0。若已占用则退出。':
     'TRCENA is off. ITM/TPIU values are unknown. After confirmation, Insight enables TRCENA, then reads and saves ACPR, SPPR, FFCR, ITM_TER and ITM_TCR before configuring NRZ and ITM0. Setup stops if trace is in use.',
+  'SWD 并发循环读 RAM': 'Repeat SWD RAM reads during capture',
+  '最大字数': 'Max words',
+  '导出最后一次 RAM 读取': 'Export last RAM read',
+  '此 APv2 目标仅配置标准 CoreSight。请确认引脚、时钟和跟踪路由均已配置，且硬件支持异步 NRZ。':
+    'Only standard CoreSight will be configured on this APv2 target. Confirm pins, clocks and routing are already configured and hardware supports asynchronous NRZ.',
+  '将临时解除 PMC 写保护，选择 MCK 并启用 PCK3，完成时钟配置后立即恢复原保护状态。':
+    'Temporarily unlock PMC if protected, select MCK and enable PCK3. Restore protection immediately after the clock update.',
+  '将临时使用 GR7 的 16.5 位分频器 0。预览显示逻辑地址，启动和恢复时会检查 PPC 权限并选择实际地址。请确认独占分频器并核对 SWO 接线。':
+    'Temporarily use GR7 fractional divider 0 (16.5 bit). Preview shows logical addresses. Setup and restoration check PPC permissions and resolve aliases. Verify exclusive use and SWO wiring.',
+  '将临时使用 GR0 的 24.5 位分频器 0。请确认此分频器没有其他使用者，并核对 SWO 接线和引脚复用。':
+    'Temporarily use GR0 fractional divider 0 (24.5 bit). Confirm exclusive use and verify SWO wiring and pin routing.',
+  '我已核对芯片、AP 和分频前的输入时钟，允许临时配置时钟和路由，并独占相关资源。':
+    'I verified the device, AP and input clock before division. I authorize temporary clock and routing changes and exclusive use.',
+  '将执行内置 DFP 的 SWO 路由并配置 DEMCR、TPIU 和 ITM0。掩码仅显示路由字段，内核标识不能验证具体型号。':
+    'The bundled DFP routes SWO. Setup also configures DEMCR, TPIU and ITM0. Masks show routing fields only. CPUID cannot verify the exact device.',
+  '我确认芯片型号、调试端口和 TPIU 输入时钟正确，允许临时更改引脚复用并独占跟踪资源。':
+    'I confirm the exact device, AP and TPIU input clock. I authorize temporary pin changes and exclusive trace access.',
+  '确认后启用 PORT0 时钟，检查 P0_2 ALT1，配置 DEMCR、TPIU NRZ、Funnel 输入 0 和 ITM0。跟踪资源已占用时退出。':
+    'Enable the PORT0 clock, verify P0_2 ALT1 and configure DEMCR, TPIU NRZ, funnel input 0 and ITM0. Setup stops if trace is in use.',
+  '我确认目标为 MCXN947，已填写实际主时钟，P0_2 已设为 ALT1，允许独占跟踪资源并临时写入跟踪寄存器。':
+    'I confirm MCXN947, the actual main clock and P0_2 ALT1. I authorize exclusive trace access and temporary trace register writes.',
   '我确认目标为 STM32F103ZE，所填数值为实际 HCLK，PB3 空闲且跟踪资源由我独占，允许本次写入目标寄存器。':
     'I confirm the STM32F103ZE target and actual HCLK, PB3 is free, and I have exclusive use of trace. I authorize target register writes for this capture.',
   '掩码': 'Mask',

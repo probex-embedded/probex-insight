@@ -66,6 +66,8 @@ export interface CortexCatalogDevice {
   flashRegions?: Array<{ start: number; size: number }>;
   ramRegions?: Array<{ start: number; size: number }>;
   hasScript: boolean;
+  hasSwoSequence?: boolean;
+  swoClockInput?: string;
   /** Built-in setup can be skipped when only polling a running core. */
   canSkipScriptOnPassiveAttach?: boolean;
   hasDfpFlash: boolean;
