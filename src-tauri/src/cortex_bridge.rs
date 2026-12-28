@@ -54,6 +54,7 @@ const FRAME_TIMEOUT_MS: u64 = 3000;
 pub struct ApSnapshotFault {
     caps: Vec<u8>,
     ap: u8,
+    base: Option<u64>,
     receipt: Vec<u8>,
 }
 
@@ -62,13 +63,12 @@ impl ApSnapshotFault {
         let caps = ArmDfpCapabilities::decode_body(&self.caps)
             .map_err(|e| e.to_string())?
             .ok_or("Unsupported DFP capabilities")?;
-        let ops = [0xfc, 0].map(|offset| ArmDapBatchOp::Register {
-            ap: Some(self.ap),
-            read: true,
-            offset,
-            value: 0,
-            ignore_fault: false,
-        });
+        use probex_cortex::debug_view::MemAp;
+        let port = self.base.map_or(MemAp::V1(self.ap), MemAp::V2);
+        let ops = [port.idr()?, port.csw(None)?];
+        if !caps.supports(ArmDapBatchTransport::Swd, ops[0]) {
+            return Err("Unsupported snapshot route".into());
+        }
         let report = caps
             .decode_batch_report(ArmDapBatchTransport::Swd, &self.receipt, &ops)
             .map_err(|e| e.to_string())?;
@@ -1039,6 +1039,69 @@ mod tests {
             .unwrap();
         assert!(result.failure.is_none());
         assert_eq!(result.completed[0].value, 0x1234_5678);
+    }
+
+    #[test]
+    fn security_snapshot_restores_only_after_confirmed_recovery() {
+        use crate::cortex_security::{read_security_views, ApPort};
+        fn item(value: u32) -> ExchangeReply {
+            let mut body = vec![1, 0, 255, 255, 0, 0, 0, 0, 1, 0, 0, 0];
+            body.extend(u64::from(value).to_le_bytes());
+            ok(body)
+        }
+        for port in [ApPort::AdiV5(4), ApPort::AdiV6(0x1_0000_4000)] {
+            for confirmed in [true, false] {
+                let original = 0x6300_0052;
+                let mut replies = vec![
+                    ok(vec![1, 16, 0, 0, 0xfb, 0xff, 0, 0, 32, 78, 0, 0]),
+                    item(0x0477_0035),
+                    item(original),
+                    item(original),
+                    item(0),
+                    ExchangeReply {
+                        status: 4,
+                        body: vec![
+                            0,
+                            0,
+                            0,
+                            0,
+                            2,
+                            1,
+                            0,
+                            0,
+                            2,
+                            0x7b,
+                            14,
+                            2,
+                            7,
+                            4,
+                            if confirmed { 0 } else { 4 },
+                            if confirmed { 1 } else { 2 },
+                            255,
+                            0,
+                            0,
+                            0,
+                        ],
+                    },
+                ];
+                if confirmed {
+                    replies.extend([item(0x2300_0052), item(0), item(original)]);
+                }
+                let mut bridge = CortexWireBridge::borrowed(Fake {
+                    seen: vec![],
+                    replies,
+                });
+                let err =
+                    read_security_views(&mut bridge, ArmDapBatchTransport::Swd, 1_000_000, port)
+                        .unwrap_err();
+                assert!(err.contains("RDBUFF after CSW"), "{err}");
+                assert_eq!(err.contains("restoration skipped"), !confirmed);
+                assert!(bridge.exchange.replies.is_empty());
+                assert!(bridge.exchange.seen[1..]
+                    .iter()
+                    .all(|(_, op, b)| *op == 11 && b[5] == 0xc0));
+            }
+        }
     }
 
     #[test]

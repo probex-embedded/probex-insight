@@ -444,7 +444,7 @@ export class ProbeXSessionClient extends RiscvDebug {
           const caps = new DataView(payload.buffer, payload.byteOffset);
           if (kind === ProbeXDebugTransportKind.ArmSwd) {
             swdFlags = caps.getUint16(4, true);
-            if ((swdFlags & 0x60) === 0x60 && payload[1]! >= 2 && caps.getUint32(8, true))
+            if ((swdFlags & 0x20) !== 0 && payload[1]! >= 2 && caps.getUint32(8, true))
               swdDfpCaps = Array.from(payload);
           } else jtagFlags = caps.getUint16(6, true);
         }

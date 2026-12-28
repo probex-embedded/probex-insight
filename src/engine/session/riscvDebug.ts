@@ -878,31 +878,59 @@ export abstract class RiscvDebug extends SessionState {
     const check = this.pinArmTarget();
     const engine = targetProfile(this.targetId).cortexEngine;
     const flash = engine?.ap === check() ? engine.flashWindows ?? [] : [];
-    return collectArmContext(flash, reg => reg < 64 ? this.armContextRegister(reg) : this.armWord(reg), check, async () => {
-      const active = this.session?.activeTransport;
-      if (!active || active.arch !== 'ARM_CORTEX_M') throw Error('No active ARM session');
-      const ap = check();
-      const caps = active.swdDfpCaps;
-      const request = buildArmApSnapshot(active.clockHz, active.kind, ap, !!caps);
+    return collectArmContext(flash, reg => reg < 64 ? this.armContextRegister(reg) : this.armWord(reg), check,
+      () => this.armApSnapshot(check));
+  }
+
+  protected async armApSnapshot(check = this.pinArmTarget()) {
+    const active = this.session?.activeTransport;
+    if (!active || active.arch !== 'ARM_CORTEX_M') throw Error('No active ARM session');
+    const ap = check();
+    const swd = active.kind === ProbeXDebugTransportKind.ArmSwd;
+    const base = this.webScript.requiresExtendedAddress ? this.webScript.snapshotBase(ap)
+      : (await this.desktopCortexDebug<number | null>('snapshot_base')) ?? undefined;
+    check();
+    if (swd && ((active.idcodeOrDpidr >>> 12) & 15) === 3 && base === undefined)
+      throw Error('No APv2 route for the selected component');
+    // Low clocks do not need fast-path negotiation at attach. Resolve
+    // snapshot capabilities on first use and keep them on this session.
+    if (swd && active.swdFlags === undefined) {
       try {
-        const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.EXECUTE_DAP_BATCH, request);
-        return parseArmApSnapshot(reply.payload);
+        const { payload } = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.GET_DFP_CAPS);
+        check();
+        if (payload.length !== 12 || payload[0] !== 1 || payload[2] || payload[3] || payload[1]! < 2 ||
+            !new DataView(payload.buffer, payload.byteOffset).getUint32(8, true)) throw Error('Invalid DFP capabilities');
+        active.swdFlags = payload[4]! | (payload[5]! << 8);
+        if (active.swdFlags & 0x20) active.swdDfpCaps = Array.from(payload);
       } catch (error) {
-        // The planner treats a missing snapshot as unknown. Keep the wire evidence
-        // without replaying the access or making this optional read mandatory.
-        if (caps && request[5] && error instanceof ProbeXResponseError && error.frame.payload[5] === 1) {
-          const input = { caps, ap, receipt: [ProbeXArmOp.EXECUTE_DAP_BATCH, error.frame.aux, ...error.frame.payload] };
-          const native = (globalThis as { __TAURI_INTERNALS__?: TauriInternalsLike }).__TAURI_INTERNALS__;
-          const detail = native?.invoke
-            ? native.invoke<string>('describe_ap_fault', { input })
-            : runWebPlan<string>('describe_ap_fault', input);
-          const summary = await detail.catch(e => String(e));
-          check();
-          this.callbacks.onWireLog({ direction: 'SYS', raw: 'DFP', summary });
-        }
-        throw error;
+        if (!(error instanceof ProbeXResponseError && error.frame.aux === ProbeXStatus.UNSUPPORTED_OPCODE)) throw error;
+        check();
+        active.swdFlags = 0;
       }
-    });
+    }
+    const flags = (swd ? active.swdFlags : active.jtagFlags) ?? 0;
+    if (base !== undefined && !(flags & 0x200)) throw Error('APv2 register access unavailable');
+    const caps = active.swdDfpCaps;
+    const request = buildArmApSnapshot(active.clockHz, active.kind, ap, !!caps, base, !!(flags & 0x400));
+    try {
+      const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.EXECUTE_DAP_BATCH, request);
+      check();
+      return parseArmApSnapshot(reply.payload);
+    } catch (error) {
+      // The planner treats a missing snapshot as unknown. Keep the wire evidence
+      // without replaying the access or making this optional read mandatory.
+      if (caps && request[5] && error instanceof ProbeXResponseError && error.frame.payload[5] === 1) {
+        const input = { caps, ap, base, receipt: [ProbeXArmOp.EXECUTE_DAP_BATCH, error.frame.aux, ...error.frame.payload] };
+        const native = (globalThis as { __TAURI_INTERNALS__?: TauriInternalsLike }).__TAURI_INTERNALS__;
+        const detail = native?.invoke
+          ? native.invoke<string>('describe_ap_fault', { input })
+          : runWebPlan<string>('describe_ap_fault', input);
+        const summary = await detail.catch(e => String(e));
+        check();
+        this.callbacks.onWireLog({ direction: 'SYS', raw: 'DFP', summary });
+      }
+      throw error;
+    }
   }
 
   /** Read CONTROL and, for a stack update, the currently selected bank limit. */

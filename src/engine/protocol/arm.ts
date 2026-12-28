@@ -38,14 +38,24 @@ export function parseSwdTargetSelect(payload: Uint8Array, target: number) {
   return view.getUint32(12, true);
 }
 
-// Read only the selected ADIv5 MEM-AP IDR and CSW. The AP number is
-// explicit in both operations, with no CSW writes or security view changes.
-export function buildArmApSnapshot(clock: number, transport: number, ap: number, diagnostics = false) {
+// Both reads belong to the same descriptor-resolved MEM-AP. Never
+// truncate a component base to APSEL or infer a base from the core index.
+export function buildArmApSnapshot(clock: number, transport: number, ap: number, diagnostics = false, base?: number, recovery = false) {
   if ((transport !== 3 && transport !== 4) || !Number.isInteger(ap) || ap < 0 || ap > 255)
     throw Error('Invalid MEM-AP selection');
-  const body = new Uint8Array(28);
-  new DataView(body.buffer).setUint32(0, clock, true);
-  body.set([transport, transport === 3 && diagnostics ? 0x80 : 0, 2, 0], 4);
+  const body = new Uint8Array(base === undefined ? 28 : 44);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, clock, true);
+  body.set([transport, transport === 3 && diagnostics ? (recovery ? 0xc0 : 0x80) : 0, 2, 0], 4);
+  if (base !== undefined) {
+    if (!Number.isSafeInteger(base) || base < 0 || base >= 2 ** 52 || base % 4096)
+      throw Error('Invalid APv2 component base');
+    for (const [at, offset] of [[8, 0xdfc], [26, 0xd00]] as const) {
+      body.set([8, 16, 1], at);
+      view.setBigUint64(at + 6, BigInt(base + offset), true);
+    }
+    return body;
+  }
   body.set([6, 8, 3, ap, 0xfc], 8);
   body.set([6, 8, 3, ap, 0], 18);
   return body;

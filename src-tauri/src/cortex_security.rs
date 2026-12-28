@@ -4,20 +4,21 @@
 //! Selecting a view changes the MEM-AP CSW security attribute. The field that
 //! selects the Non-secure view depends on the AP type reported by the AP IDR,
 //! so the AP type is decoded before the CSW is modified. This is a stateful
-//! mutation of the debug port, so the original value is restored even when one
-//! of the view reads fails and a restore failure is always reported.
-
+//! mutation. Restore only while the same AP remains usable.
 use probex_core::{
     ArmCoreRegOp, ArmDapBatchOp, ArmDapBatchTransport, ArmDfpCapabilities, CortexWire, ProberError,
 };
-use probex_cortex::{ApViewControl, SecurityView};
+use probex_cortex::debug_view::{MemAp, SavedView};
+#[cfg(test)]
+use probex_cortex::ApViewControl;
+use probex_cortex::SecurityView;
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 const ADIV5_CSW: u8 = 0x00;
+#[cfg(test)]
 const ADIV5_IDR: u8 = 0xfc;
-const ADIV6_CSW: u64 = 0xd00;
-const ADIV6_IDR: u64 = 0xdfc;
 const MSP_NS: u8 = 0x18;
 const PSP_NS: u8 = 0x19;
 const MSP_S: u8 = 0x1a;
@@ -86,40 +87,15 @@ fn protocol(message: impl Into<String>) -> ProberError {
     ProberError::Protocol(message.into())
 }
 
-fn ap_register_op(
-    port: ApPort,
-    offset_v1: u8,
-    offset_v2: u64,
-    write: Option<u32>,
-) -> Result<ArmDapBatchOp, ProberError> {
-    let read = write.is_none();
-    let value = write.unwrap_or(0);
-    match port {
-        ApPort::AdiV5(ap) => Ok(ArmDapBatchOp::Register {
-            ap: Some(ap),
-            read,
-            offset: offset_v1,
-            value,
-            ignore_fault: false,
-        }),
-        ApPort::AdiV6(base) => {
-            if base & 0xfff != 0 {
-                return Err(protocol("APv2 base address must be 4 KiB aligned"));
-            }
-            let address = base
-                .checked_add(offset_v2)
-                .ok_or_else(|| protocol("APv2 register address overflow"))?;
-            Ok(ArmDapBatchOp::AccessPortV2 {
-                read,
-                address,
-                value,
-            })
-        }
-    }
+// A wire error leaves the outcome unknown until a validated receipt
+// or a successful legacy abort proves that cleanup can be attempted.
+struct SnapshotIo<'a> {
+    wire: &'a mut dyn CortexWire,
+    ready: bool,
 }
 
 fn execute_batch(
-    wire: &mut dyn CortexWire,
+    wire: &mut SnapshotIo<'_>,
     capabilities: ArmDfpCapabilities,
     transport: ArmDapBatchTransport,
     clock: u32,
@@ -130,42 +106,43 @@ fn execute_batch(
             "debugger cannot execute AP batch operation {op:?}"
         )));
     }
-    let report = wire.arm_execute_dap_batch_report(capabilities, transport, clock, &[op])?;
+    wire.ready = false;
+    let report = wire
+        .wire
+        .arm_execute_dap_batch_report(capabilities, transport, clock, &[op])?;
     let result = report.result;
     if let Some(failure) = result.failure {
         let mut message = format!(
             "AP register access failed at operation {} ({:?}, ACK {:#04x}, {clock} Hz)",
             failure.index, failure.status, failure.ack
         );
+        match failure
+            .recovery(transport, &[op], report.diagnostic.as_ref())
+            .finish(|value| {
+                wire.wire
+                    .arm_dap_transfer(clock, false, false, 0, false, false, value)
+                    .map(|r| r.ack)
+            }) {
+            Ok(ready) => wire.ready = ready,
+            Err(e) => message.push_str(&format!(". DAPABORT failed: {e}")),
+        }
         if let Some(diag) = report.diagnostic {
             message.push_str(&format!(". {diag}"));
         }
         return Err(protocol(message));
     }
-    result
-        .completed
-        .first()
-        .map(|item| item.value)
-        .ok_or_else(|| protocol("Missing AP batch result"))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ap_register(
-    wire: &mut dyn CortexWire,
-    capabilities: ArmDfpCapabilities,
-    transport: ArmDapBatchTransport,
-    clock: u32,
-    port: ApPort,
-    offset_v1: u8,
-    offset_v2: u64,
-    write: Option<u32>,
-) -> Result<u32, ProberError> {
-    let op = ap_register_op(port, offset_v1, offset_v2, write)?;
-    execute_batch(wire, capabilities, transport, clock, op).map(|value| value as u32)
+    let [item] = result.completed.as_slice() else {
+        return Err(protocol("Missing AP batch result"));
+    };
+    if item.status != probex_core::FirmwareStatus::Ok {
+        return Err(protocol("Invalid AP result"));
+    }
+    wire.ready = true;
+    Ok(item.value)
 }
 
 fn extended_mem_read(
-    wire: &mut dyn CortexWire,
+    wire: &mut SnapshotIo<'_>,
     capabilities: ArmDfpCapabilities,
     transport: ArmDapBatchTransport,
     clock: u32,
@@ -193,7 +170,7 @@ fn extended_mem_read(
 }
 
 fn extended_mem_write(
-    wire: &mut dyn CortexWire,
+    wire: &mut SnapshotIo<'_>,
     capabilities: ArmDfpCapabilities,
     transport: ArmDapBatchTransport,
     clock: u32,
@@ -222,7 +199,7 @@ fn extended_mem_write(
 }
 
 fn read_core_register_v2(
-    wire: &mut dyn CortexWire,
+    wire: &mut SnapshotIo<'_>,
     capabilities: ArmDfpCapabilities,
     transport: ArmDapBatchTransport,
     clock: u32,
@@ -254,7 +231,7 @@ fn read_core_register_v2(
 }
 
 fn read_word(
-    wire: &mut dyn CortexWire,
+    wire: &mut SnapshotIo<'_>,
     capabilities: ArmDfpCapabilities,
     transport: ArmDapBatchTransport,
     clock: u32,
@@ -263,12 +240,14 @@ fn read_word(
 ) -> Result<u32, ProberError> {
     match port {
         ApPort::AdiV5(ap) => {
-            let bytes = wire.arm_mem_read(clock, ap, address, 1)?;
+            wire.ready = false;
+            let bytes = wire.wire.arm_mem_read(clock, ap, address, 1)?;
             if bytes.len() != 4 {
                 return Err(protocol(format!(
                     "short memory read at {address:#010x} for the selected AP view"
                 )));
             }
+            wire.ready = true;
             Ok(u32::from_le_bytes(
                 bytes[..4].try_into().expect("four bytes"),
             ))
@@ -280,7 +259,7 @@ fn read_word(
 type FaultWords = [u32; 7];
 
 fn read_fault_registers(
-    wire: &mut dyn CortexWire,
+    wire: &mut SnapshotIo<'_>,
     capabilities: ArmDfpCapabilities,
     transport: ArmDapBatchTransport,
     clock: u32,
@@ -319,7 +298,7 @@ fn read_fault_registers(
 }
 
 fn read_view(
-    wire: &mut dyn CortexWire,
+    wire: &mut SnapshotIo<'_>,
     capabilities: ArmDfpCapabilities,
     transport: ArmDapBatchTransport,
     clock: u32,
@@ -336,10 +315,11 @@ fn read_view(
     let (msp, psp) = match port {
         ApPort::AdiV5(ap) => {
             let ops = [ArmCoreRegOp::Read(msp_sel), ArmCoreRegOp::Read(psp_sel)];
-            let limit = transport.core_register_limit(clock, &ops, wire)?;
+            let limit = transport.core_register_limit(clock, &ops, wire.wire)?;
             let mut values = [0; 2];
             for (chunk, dest) in ops.chunks(limit).zip(values.chunks_mut(limit)) {
-                let registers = wire.arm_core_registers_batch(clock, ap, chunk)?;
+                wire.ready = false;
+                let registers = wire.wire.arm_core_registers_batch(clock, ap, chunk)?;
                 if registers.cleanup_status.is_some()
                     || registers.items.len() != chunk.len()
                     || registers.items.iter().any(|item| item.status.is_some())
@@ -348,6 +328,7 @@ fn read_view(
                         "failed to read banked MSP/PSP for the selected AP view",
                     ));
                 }
+                wire.ready = true;
                 for (out, item) in dest.iter_mut().zip(registers.items) {
                     *out = item.value;
                 }
@@ -388,94 +369,43 @@ pub fn read_security_views(
         .arm_dfp_capabilities()
         .map_err(|error| error.to_string())?
         .ok_or("debugger firmware lacks native DFP batch support")?;
-    let idr = ap_register(
-        wire,
-        capabilities,
-        transport,
-        clock,
-        port,
-        ADIV5_IDR,
-        ADIV6_IDR,
-        None,
-    )
-    .map_err(|error| format!("Cannot read AP IDR for security view mapping: {error}"))?;
-    let control = ApViewControl::from_idr(idr)
-        .map_err(|error| format!("Cannot map AP security view: {error}"))?;
-    let csw = ap_register(
-        wire,
-        capabilities,
-        transport,
-        clock,
-        port,
-        ADIV5_CSW,
-        ADIV6_CSW,
-        None,
-    )
-    .map_err(|error| format!("Cannot read AP CSW: {error}"))?;
+    let mut io = SnapshotIo { wire, ready: true };
+    let selected = match port {
+        ApPort::AdiV5(ap) => MemAp::V1(ap),
+        ApPort::AdiV6(base) => MemAp::V2(base),
+    };
+    let register = |io: &mut SnapshotIo<'_>, op| {
+        execute_batch(io, capabilities, transport, clock, op)
+            .map(|value| value as u32)
+            .map_err(|e| e.to_string())
+    };
+    let mut saved = SavedView::capture(selected, &mut |op| register(&mut io, op))?;
     let result = (|| -> Result<SecurityViewSnapshot, String> {
-        ap_register(
-            wire,
-            capabilities,
-            transport,
-            clock,
-            port,
-            ADIV5_CSW,
-            ADIV6_CSW,
-            Some(control.select(csw, SecurityView::Secure)),
-        )
-        .map_err(|error| format!("Cannot switch AP to the secure view: {error}"))?;
-        let secure = read_view(
-            wire,
-            capabilities,
-            transport,
-            clock,
-            port,
-            SecurityView::Secure,
-        )
-        .map_err(|error| format!("Cannot read secure view registers: {error}"))?;
-        ap_register(
-            wire,
-            capabilities,
-            transport,
-            clock,
-            port,
-            ADIV5_CSW,
-            ADIV6_CSW,
-            Some(control.select(csw, SecurityView::NonSecure)),
-        )
-        .map_err(|error| format!("Cannot switch AP to the non-secure view: {error}"))?;
-        let non_secure = read_view(
-            wire,
-            capabilities,
-            transport,
-            clock,
-            port,
-            SecurityView::NonSecure,
-        )
-        .map_err(|error| format!("Cannot read non-secure view registers: {error}"))?;
+        let mut sample = |view| {
+            saved.refresh(view, &mut |op| register(&mut io, op))?;
+            read_view(&mut io, capabilities, transport, clock, port, view)
+                .map_err(|e| format!("Cannot read {view:?} view registers: {e}"))
+        };
+        let secure = sample(SecurityView::Secure)?;
+        let non_secure = sample(SecurityView::NonSecure)?;
         Ok(SecurityViewSnapshot {
-            csw_before: csw,
+            csw_before: saved.original_csw(),
             secure,
             non_secure,
             current_security: None,
         })
     })();
-    let restore = ap_register(
-        wire,
-        capabilities,
-        transport,
-        clock,
-        port,
-        ADIV5_CSW,
-        ADIV6_CSW,
-        Some(csw),
-    )
-    .map(|_| ())
-    .map_err(|error| format!("Cannot restore AP CSW after security snapshot: {error}"));
+    let restore = if io.ready {
+        saved
+            .restore(&mut |op| register(&mut io, op))
+            .map_err(|e| format!("Cannot restore AP CSW after security snapshot: {e}"))
+    } else {
+        Err("AP state unknown, CSW restoration skipped. Reattach before further access".to_owned())
+    };
     match (result, restore) {
         (Ok(mut snapshot), Ok(())) => {
             snapshot.current_security =
-                read_word(wire, capabilities, transport, clock, port, DSCSR)
+                read_word(&mut io, capabilities, transport, clock, port, DSCSR)
                     .ok()
                     .map(|dscsr| {
                         if dscsr & DSCSR_CDS != 0 {
@@ -889,10 +819,10 @@ mod tests {
     }
 
     #[test]
-    fn restores_csw_when_a_view_read_fails() {
+    fn no_csw_write_after_uncertain_view_read() {
         let mut ap = FakeAp {
             caps: caps(),
-            csw: 0x2300_0052,
+            csw: 0x6300_0052,
             idr: AHB5_IDR,
             fail_secure: true,
             extended: false,
@@ -906,7 +836,7 @@ mod tests {
             ApPort::AdiV5(0),
         )
         .unwrap_err();
-        assert!(error.contains("secure view"), "{error}");
+        assert!(error.contains("CSW restoration skipped"), "{error}");
         assert_eq!(ap.csw, 0x2300_0052);
     }
 }

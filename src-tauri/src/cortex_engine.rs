@@ -381,6 +381,9 @@ pub async fn cortex_debug_arm(
     if let Some(selected) = route {
         selected.check(ap, matches!(link, ArmLink::Swd), apv2_base)?;
     }
+    if action == "snapshot_base" {
+        return Ok(serde_json::json!(route.map(|selected| selected.port.base)));
+    }
     let control_state =
         if (route.is_some() || extension || matches!(action.as_str(), "resume" | "step"))
             && !programming

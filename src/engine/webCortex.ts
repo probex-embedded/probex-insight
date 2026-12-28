@@ -3,7 +3,7 @@ import type { CortexCatalogDevice, CortexPendingQuery, CortexProgramProgress, Co
 
 export interface WireRequest { tunnel: number; opcode: number; body: Uint8Array; timeout: number }
 export type WebCortexExchange = (frame: WireRequest) => Promise<{ status: number; body: Uint8Array }>;
-type DebugPort = { ap: number; kind: 'apv1' | 'apv2' };
+type DebugPort = { ap: number; kind: 'apv1' | 'apv2'; base?: number };
 export type WorkerEvent =
   | { kind: 'catalog'; devices: CortexCatalogDevice[] }
   | { kind: 'progress'; value: CortexProgramProgress }
@@ -69,6 +69,12 @@ export class WebScript {
   private worker?: Worker;
   private port?: DebugPort;
 
+  snapshotBase(ap: number) {
+    if (this.port && this.port.ap !== ap) throw Error('Cortex-M port changed');
+    if (this.requiresExtendedAddress && this.port?.base === undefined) throw Error('Missing APv2 component base');
+    return this.port?.base;
+  }
+
   get requiresExtendedAddress() { return this.port?.kind === 'apv2'; }
 
   // The worker that owns the Arm must also own displaced execution and cleanup.
@@ -112,7 +118,7 @@ export class WebScript {
         this.port = reported;
       } else if (request.action === 'disconnect') {
         this.port = undefined;
-      } else if (this.port && (reported?.ap !== this.port.ap || reported.kind !== this.port.kind)) {
+      } else if (this.port && (reported?.ap !== this.port.ap || reported.kind !== this.port.kind || reported.base !== this.port.base)) {
         throw Error('Cortex-M port changed. Reattach first.');
       }
       return result;

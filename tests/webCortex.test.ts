@@ -834,6 +834,12 @@ test('MEM-AP snapshot failures use the negotiated decoder without target I/O', a
     1, 0x7b, 14, 2, 7, 4, 0, 1, 255, 0, 0, 0];
   const describe = () => runWebPlan<string>('describe_ap_fault', { caps, ap: 2, receipt });
   assert.match(await describe(), /AP 2 CSW.*RDBUFF after CSW.*WAIT retries 7/);
+  caps[5] = 0xff;
+  receipt[22] = 2;
+  const v2 = () => runWebPlan<string>('describe_ap_fault', { caps, ap: 2, base: 0x100004000, receipt });
+  assert.match(await v2(), /RDBUFF after CSW/);
+  receipt[23] = 0xab;
+  await assert.rejects(v2, /invalid SWD diagnostic/);
   caps[4] = 0xdb;
   await assert.rejects(describe, /invalid SWD diagnostic/);
 });
@@ -1039,12 +1045,20 @@ for (const device of [
   }
   const debug = (operation: string, args = {}) => call('debug', { operation, ap, token: 7, address: code, ...args });
   const attach = () => call('lifecycle', { action: 'attach', target });
-  assert.deepEqual(attach().port, { ap, kind: base ? 'apv2' : 'apv1' });
+  assert.deepEqual(attach().port, base ? { ap, kind: 'apv2', base: Number(base) } : { ap, kind: 'apv1' });
   if (base) {
     failStatus = true;
     assert.match(debug('status').error ?? '', /RDBUFF after DRW.*ACK 0x07/);
+    assert.match(debug('install_breakpoint').error ?? '', /reattach/);
+    assert.match(call('lifecycle', { action: 'disconnect' }).error ?? '', /CSW not restored/);
     assert.equal(failedReads, 1);
+    assert.deepEqual(views, [0x03800042]);
     failStatus = false;
+    // Model a fresh target after operator recovery, not a successful
+    // restoration by the disconnected session.
+    csw = 0x43800042;
+    views.length = 0;
+    assert.deepEqual(attach().port, { ap, kind: 'apv2', base: Number(base) });
   }
   const before = writes.length;
   assert.match(debug('install_breakpoint', { ap: 1 - ap }).error ?? '', /selector/);
@@ -1097,7 +1111,7 @@ for (const device of [
   assert.equal(views.length, 2);
   // Extended memory was available before direct AP register operations.
   registers = false;
-  assert.deepEqual(attach().port, { ap, kind: 'apv2' });
+  assert.deepEqual(attach().port, { ap, kind: 'apv2', base: Number(base) });
   assert.equal(call('lifecycle', { action: 'disconnect' }).error, null);
   assert.equal(views.length, 2);
   caps = false;

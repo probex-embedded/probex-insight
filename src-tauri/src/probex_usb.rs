@@ -706,7 +706,11 @@ impl ProbeXUsbState {
         }
         let arm_read = tunnel_id == 3
             && (opcode == 3
-                || (opcode == 0x0b && ap_snapshot_request(payload))
+                || (opcode == 0x0b
+                    && ap_snapshot_request(
+                        payload,
+                        handle.script_route.map(|route| route.port.base),
+                    ))
                 || (opcode == 9
                     && payload.len() >= 6
                     && payload[6..].chunks(6).all(|item| item[0] == 0)));
@@ -1484,9 +1488,49 @@ fn arm_state_is_observed_from_s_halt_not_control_bits() {
 
 // Only the two fixed IDR/CSW reads are passive. An arbitrary DAP batch
 // can change target state. This does not relax the external USB lease.
-fn ap_snapshot_request(payload: &[u8]) -> bool {
-    matches!(payload, [_,_,_,_,link,flags,2,0,6,8,3,ap,0xfc,0,0,0,0,0,6,8,3,other,0,0,0,0,0,0]
-        if ap == other && matches!((*link, *flags), (3, 0 | 0x80) | (4, 0)))
+fn ap_snapshot_request(payload: &[u8], base: Option<u64>) -> bool {
+    let [_, _, _, _, link, flags, 2, 0, ops @ ..] = payload else {
+        return false;
+    };
+    if !matches!((*link, *flags), (3, 0 | 0x80 | 0xc0) | (4, 0)) {
+        return false;
+    }
+    match base {
+        None => matches!(ops, [6,8,3,ap,0xfc,0,0,0,0,0,6,8,3,other,0,0,0,0,0,0] if ap==other),
+        Some(base) => {
+            *link == 3
+                && base & 4095 == 0
+                && base >> 52 == 0
+                && ops.len() == 36
+                && ops
+                    .chunks_exact(18)
+                    .zip([0xdfc, 0xd00])
+                    .all(|(item, offset)| {
+                        item[..6] == [8, 16, 1, 0, 0, 0]
+                            && item[6..14] == (base + offset).to_le_bytes()
+                            && item[14..] == [0; 4]
+                    })
+        }
+    }
+}
+
+#[test]
+fn ap_snapshot_requires_both_reads_on_the_bound_component() {
+    let base = 0x1_0000_4000u64;
+    let mut body = vec![64, 66, 15, 0, 3, 0xc0, 2, 0];
+    for offset in [0xdfc, 0xd00] {
+        body.extend([8, 16, 1, 0, 0, 0]);
+        body.extend((base + offset).to_le_bytes());
+        body.extend([0; 4]);
+    }
+    assert!(ap_snapshot_request(&body, Some(base)));
+    assert!(!ap_snapshot_request(&body, None));
+    assert!(!ap_snapshot_request(&body, Some(0x4000)));
+    for i in 6..body.len() {
+        body[i] ^= 1;
+        assert!(!ap_snapshot_request(&body, Some(base)));
+        body[i] ^= 1;
+    }
 }
 
 #[test]
@@ -1494,16 +1538,16 @@ fn ap_snapshot_is_not_a_generic_dap_write_permission() {
     let body = [
         64, 66, 15, 0, 3, 0, 2, 0, 6, 8, 3, 3, 0xfc, 0, 0, 0, 0, 0, 6, 8, 3, 3, 0, 0, 0, 0, 0, 0,
     ];
-    assert!(ap_snapshot_request(&body));
+    assert!(ap_snapshot_request(&body, None));
     let mut diagnostic = body;
     diagnostic[5] = 0x80;
-    assert!(ap_snapshot_request(&diagnostic));
+    assert!(ap_snapshot_request(&diagnostic, None));
     diagnostic[4] = 4;
-    assert!(!ap_snapshot_request(&diagnostic));
+    assert!(!ap_snapshot_request(&diagnostic, None));
     for index in [6, 10, 11, 12, 20, 21, 22, 24] {
         let mut changed = body;
         changed[index] ^= 2;
-        assert!(!ap_snapshot_request(&changed));
+        assert!(!ap_snapshot_request(&changed, None));
     }
     assert!(!observer(3, 0x0b));
 }
