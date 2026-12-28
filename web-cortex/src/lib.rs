@@ -12,6 +12,10 @@ pub(crate) use probex_cortex::cortex_patch;
 mod cortex_lifecycle;
 #[path = "../../src-tauri/src/cortex_program.rs"]
 mod cortex_program;
+pub(crate) use probex_step::thumb_step;
+#[path = "../../src-tauri/src/cortex_engine/breakpoints.rs"]
+mod breakpoints;
+mod debug;
 
 use cortex_bridge::{ArmExchange, ExchangeReply};
 use probex_cortex::{
@@ -252,10 +256,30 @@ pub extern "C" fn lifecycle() {
         .map_err(|e| e.to_string())
         .and_then(|command| {
             DEBUG.with_borrow_mut(|state| {
-                cortex_lifecycle::Lifecycle::execute(state, command, None, || WebUsb, ask)
+                use cortex_lifecycle::Command;
+                let disconnect = matches!(command, Command::Disconnect);
+                if (disconnect || matches!(command, Command::ResetHalt))
+                    && !breakpoints::arm_points(debug::SESSION).is_empty()
+                {
+                    return Err("Clear breakpoints before disconnect or reset".into());
+                }
+                let value =
+                    cortex_lifecycle::Lifecycle::execute(state, command, None, || WebUsb, ask)?;
+                if disconnect {
+                    breakpoints::forget_thumb_steps(debug::SESSION);
+                }
+                Ok(value)
             })
         });
-    emit(&json!({"complete":true,"value":result.as_ref().ok(),"error":result.as_ref().err()}));
+    let port = DEBUG.with_borrow(|s| {
+        s.as_ref().map(|session| {
+            let (ap, _) = session.debug_port();
+            json!({"ap":ap, "kind":if session.route.is_some() { "apv2" } else { "apv1" }})
+        })
+    });
+    emit(
+        &json!({"complete":true,"value":result.as_ref().ok(),"port":port,"error":result.as_ref().err()}),
+    );
 }
 
 #[no_mangle]

@@ -45,18 +45,20 @@ async function start(module: WebAssembly.Module, request?: Extract<WorkerCommand
     notify(p: number, n: number) {
       const value = read(p, n);
       if (!request) post({kind: 'catalog', devices: value});
-      else if (value.complete) post({kind: 'done', error: value.error, value: value.value});
+      else if (value.complete) post({kind: 'done', error: value.error, value: value.value, port: value.port ?? undefined});
       else post({kind: 'progress', value});
     },
   }});
   const wasm = instance.exports as unknown as {
-    memory: WebAssembly.Memory; reserve_input(n: number): number; program(): void; patch(): void; lifecycle(): void; catalog(): void;
+    memory: WebAssembly.Memory; reserve_input(n: number): number; program(): void; patch(): void; lifecycle(): void; debug(): void; catalog(): void;
   };
   memory = wasm.memory;
   if (!request) return wasm.catalog();
   const input = new TextEncoder().encode(JSON.stringify(request));
   bytes(wasm.reserve_input(input.length), input.length).set(input);
-  await jsp.promising('patch' in request ? wasm.patch : 'action' in request ? wasm.lifecycle : wasm.program)();
+  const entry = 'action' in request && request.action === 'debug' ? wasm.debug
+    : 'patch' in request ? wasm.patch : 'action' in request ? wasm.lifecycle : wasm.program;
+  await jsp.promising(entry)();
 }
 
 self.onmessage = ({data}: MessageEvent<WorkerCommand>) => {

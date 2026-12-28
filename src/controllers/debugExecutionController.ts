@@ -632,7 +632,7 @@ function idleGoalClient() {
 export async function prepareHardwareGoal(revision: number) {
   const client = idleGoalClient();
   if (!client || client.nativeSession || !Number.isSafeInteger(revision) || revision < 0 ||
-      client.getSession()?.activeTransport?.arch === 'ARM_CORTEX_M' ||
+      client.getSession()?.activeTransport?.arch !== 'RISCV_RV32' ||
       !client.supportsCapture('runTo')) return;
   const { breakpoints, watchpoints, snapshot, liveRunningWatch } = useDebugStore.getState();
   if (breakpoints.length || watchpoints.length) return;

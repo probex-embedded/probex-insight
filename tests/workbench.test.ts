@@ -4300,8 +4300,9 @@ test('MCP prepares an empty passive RV session once and leaves busy targets alon
     Object.assign(telemetryBus, { probexClient });
   });
   let updates = 0, armed = false;
+  let activeTransport: { arch: string } | undefined;
   const client = {
-    getSession: () => ({ link: 'tauri-usb' }),
+    getSession: () => ({ link: 'tauri-usb', activeTransport }),
     hasRvTriggers: () => armed,
     supportsCapture: () => true,
     nativeSession: undefined as object | undefined,
@@ -4317,6 +4318,10 @@ test('MCP prepares an empty passive RV session once and leaves busy targets alon
   useDebugStore.setState({ status: 'running', breakpoints: [], watchpoints: [] });
   await prepareHardwareGoal(17);
   useDebugStore.setState({ status: 'halted' });
+  await prepareHardwareGoal(17);
+  activeTransport = { arch: 'ARM_CORTEX_M' };
+  await prepareHardwareGoal(17);
+  activeTransport = { arch: 'RISCV_RV32' };
   armed = true;
   await prepareHardwareGoal(17);
   armed = false;

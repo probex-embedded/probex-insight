@@ -390,7 +390,7 @@ mod tests {
         let original = "D:/old/project/src/main.c";
         let relocated = files.relocated_source(original, id, &[]).unwrap();
         assert_eq!(
-            Path::new(&relocated.path),
+            Path::new(&relocated.path).canonicalize().unwrap(),
             moved.join("main.c").canonicalize().unwrap()
         );
         assert!(files

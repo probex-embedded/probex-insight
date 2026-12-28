@@ -79,8 +79,61 @@ pub enum Command {
     Disconnect,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DebugRoute {
+    pub ap: u8,
+    pub port: probex_cortex::apv2::Route,
+}
+
+impl DebugRoute {
+    // The backend exposes the DFP link hook for configuring an Arm adapter.
+    // Only emit the validated address. Never replay a pack's setup hooks.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn link_script(self) -> Result<probex_cortex::Script, String> {
+        probex_cortex::Script::parse(&format!(
+            "int DfpConfigureLink(void) {{ PROBEX_DFP_DefaultApV2({}ULL); return 0; }}",
+            self.port.base
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn check(self, ap: u8, swd: bool, base: Option<u64>) -> Result<u64, String> {
+        if self.ap != ap || !swd || base.is_some_and(|b| b != self.port.base) {
+            return Err("Debug command does not match attached SWD core".into());
+        }
+        Ok(self.port.base)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn bind(self, arm: &mut Arm<'_>) -> Result<(), String> {
+        arm.hook(
+            Some(&self.link_script()?),
+            "DfpConfigureLink",
+            &mut None,
+            &mut |_| {},
+        )
+    }
+}
+
+pub(crate) fn bundled_debug(
+    name: &str,
+    vendor: &str,
+    core: &str,
+    processor: Option<&str>,
+    ap: u8,
+) -> Result<Profile, String> {
+    Profile::bundled_debug(name, vendor, core, processor, ap).or_else(|error| {
+        // Additional logical selectors need not have their own Flash bank.
+        let profile = Profile::load_target(name, Some(vendor), Some(core), processor, None, None)?;
+        if profile.device().debug_route(ap)?.is_none() {
+            return Err(error);
+        }
+        Ok::<_, String>(profile)
+    })
+}
+
 impl DebugTarget {
-    fn settings(self, pack: Option<&Path>) -> Result<Settings, String> {
+    fn settings(self, pack: Option<&Path>) -> Result<(Settings, Option<DebugRoute>), String> {
         if self.pack_id.is_some() != pack.is_some() {
             return Err("DFP pack unavailable".into());
         }
@@ -89,7 +142,7 @@ impl DebugTarget {
                 if self.image_path.is_some() || self.support_path.is_some() {
                     return Err("Built-in scripts cannot load external files".into());
                 }
-                Profile::bundled_debug(
+                bundled_debug(
                     &self.device_name,
                     &self.vendor,
                     &self.core,
@@ -121,8 +174,47 @@ impl DebugTarget {
             },
             _ => return Err("Invalid Cortex debug link".into()),
         };
+        let route = d
+            .debug_route(self.ap)?
+            .map(|port| {
+                let port = port.validate(
+                    matches!(link, ArmLink::Swd),
+                    matches!(self.security_state.as_deref(), None | Some("secure"))
+                        || (self.security_state.as_deref() == Some("disabled")
+                            && crate::cortex_core::core_profile(&d.core).trust_zone
+                                == crate::cortex_core::FeatureSupport::No),
+                )?;
+                Ok::<_, String>(DebugRoute { ap: self.ap, port })
+            })
+            .transpose()?;
+        let script = if d.ap != self.ap {
+            let selected = route.ok_or("Missing debug selector")?;
+            // Only a trusted multi-port description can share a processor profile.
+            // Preserve the generated setup/reset hooks, changing just the default AP.
+            if !matches!(d.apv2, Some(probex_cortex::apv2::Mapping::Board)) {
+                return Err("Missing processor-specific debug profile".into());
+            }
+            let primary = d.debug_route(d.ap)?.ok_or("Missing default route")?;
+            let source = d
+                .script
+                .as_ref()
+                .and_then(|s| s.as_ref().ok())
+                .ok_or("Missing DFP script")?;
+            let select = |base| format!("PROBEX_DFP_DefaultApV2({base}ULL);");
+            let original = select(primary.base);
+            if source.matches(&original).count() != 1 {
+                return Err("Ambiguous DFP route".into());
+            }
+            Some(probex_cortex::Script::parse(&source.replacen(
+                &original,
+                &select(selected.port.base),
+                1,
+            ))?)
+        } else {
+            None
+        };
         let mut settings =
-            profile.settings("ProbeX".into(), self.clock_hz, link, Some(self.ap), None)?;
+            profile.settings("ProbeX".into(), self.clock_hz, link, Some(self.ap), script)?;
         if let Some(state) = self.security_state.as_deref() {
             crate::cortex_program::validate_security_state(
                 &d.name,
@@ -143,18 +235,31 @@ impl DebugTarget {
             self.image_path,
             self.support_path,
         )?;
-        Ok(settings)
+        Ok((settings, route))
     }
 }
 
 pub(crate) struct Lifecycle {
-    arm: Arm<'static>,
+    pub(crate) route: Option<DebugRoute>,
+    pub(crate) arm: Arm<'static>,
     settings: Settings,
     globals: Option<BTreeMap<String, i64>>,
     halt_reported: bool,
 }
 
 impl Lifecycle {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn debug_port(&self) -> (u8, crate::breakpoints::PointTransport) {
+        (
+            self.route.map_or(self.settings.ap, |r| r.ap),
+            crate::breakpoints::PointTransport {
+                clock_hz: self.settings.clock_hz,
+                link: self.settings.link,
+                route: self.route,
+            },
+        )
+    }
+
     fn hook(&mut self, name: &str, report: &mut dyn FnMut(Progress)) -> Result<(), String> {
         self.arm.hook(
             self.settings.script.as_ref(),
@@ -175,18 +280,7 @@ impl Lifecycle {
             if state.is_some() {
                 return Err("Cortex script already attached".into());
             }
-            let bus = target
-                .pack_id
-                .is_none()
-                .then(|| {
-                    probex_cortex::catalog::Catalog::bundled_shared()
-                        .devices
-                        .iter()
-                        .find(|d| d.name == target.device_name)
-                        .and_then(|d| d.banks.iter().find_map(|b| b.bus_session()))
-                })
-                .flatten();
-            let mut settings = target.settings(pack)?;
+            let (mut settings, route) = target.settings(pack)?;
             let mut arm = Arm::from_wire(
                 exchange(),
                 settings.clock_hz,
@@ -207,8 +301,10 @@ impl Lifecycle {
             };
             // A responsive debug port alone is insufficient. Verify the MEM-AP
             // after SetupTarget and before publishing a new core to either UI.
-            let select = if let Some(bus) = bus {
-                arm.select_bus(id, bus)
+            let select = if let Some(route) = route {
+                route
+                    .port
+                    .verify(Some(id), |addr| arm.word(addr), str::to_owned)
             } else {
                 Ok(())
             };
@@ -221,6 +317,7 @@ impl Lifecycle {
                     .map(|_| id);
             }
             *state = Some(Self {
+                route,
                 arm,
                 settings,
                 globals,
@@ -305,4 +402,31 @@ impl Lifecycle {
             }
         })
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn descriptor_routes_are_bound_to_the_selected_processor() {
+    let target = |ap, link: &str, view: &str| {
+        serde_json::from_value::<DebugTarget>(serde_json::json!({
+            "vendor":"RaspberryPi","deviceName":"Pico2-RP2350","core":"Cortex-M33",
+            "ap":ap,"clockHz":10000000,"link":link,"securityState":view
+        }))
+        .unwrap()
+    };
+    for (ap, base) in [(0, 0x2000), (1, 0x4000)] {
+        let (settings, route) = target(ap, "swd", "secure").settings(None).unwrap();
+        let route = route.unwrap();
+        assert_eq!(settings.ap, ap);
+        assert_eq!(route.check(ap, true, None).unwrap(), base);
+        assert!(route.check(1 - ap, true, None).is_err());
+        assert!(route.check(ap, true, Some(base + 4096)).is_err());
+        assert!(route.check(ap, false, None).is_err());
+    }
+    assert!(target(2, "swd", "secure").settings(None).is_err());
+    assert!(target(0, "jtag", "secure").settings(None).is_err());
+    assert!(target(0, "swd", "non-secure").settings(None).is_err());
+    let mut external = target(0, "swd", "secure");
+    external.pack_id = Some("external".into());
+    assert!(external.settings(None).is_err());
 }

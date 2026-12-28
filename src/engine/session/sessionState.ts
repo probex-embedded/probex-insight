@@ -48,7 +48,7 @@ export abstract class SessionState extends RequestQueue {
   protected abstract supportsPast(): boolean;
 
   protected activeCoreIndex = 0;
-  private readonly webScript = new WebScript();
+  protected readonly webScript = new WebScript();
   protected scriptTarget?: string;
   private scriptHalted = false;
 

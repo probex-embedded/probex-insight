@@ -2,7 +2,6 @@
 <!-- SPDX-License-Identifier: BSD-3-Clause -->
 <meta charset="utf-8">
 <title>Raw scope recording</title>
-<img hidden src="/scope-wait" alt="">
 <output>Pending</output>
 <script type="module">
 import { ScopeRecording } from '../src/engine/scopeRecording';
@@ -48,6 +47,5 @@ try {
   throw error;
 } finally {
   recording.dispose();
-  await fetch('/scope-done');
 }
 </script>

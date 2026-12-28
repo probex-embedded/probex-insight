@@ -3,12 +3,13 @@ import type { CortexCatalogDevice, CortexPendingQuery, CortexProgramProgress, Co
 
 export interface WireRequest { tunnel: number; opcode: number; body: Uint8Array; timeout: number }
 export type WebCortexExchange = (frame: WireRequest) => Promise<{ status: number; body: Uint8Array }>;
+type DebugPort = { ap: number; kind: 'apv1' | 'apv2' };
 export type WorkerEvent =
   | { kind: 'catalog'; devices: CortexCatalogDevice[] }
   | { kind: 'progress'; value: CortexProgramProgress }
   | { kind: 'query'; question: CortexPendingQuery }
   | { kind: 'exchange'; frame: WireRequest }
-  | { kind: 'done'; error?: string; value?: number };
+  | { kind: 'done'; error?: string; value?: unknown; port?: DebugPort };
 export type WorkerCommand =
   | { kind: 'start'; module: WebAssembly.Module; request?: CortexProgramRequest | ScriptRequest }
   | { kind: 'cancel' }
@@ -16,6 +17,7 @@ export type WorkerCommand =
 
 export type PatchRequest = { device: string; journal: import('./cortexFlashPoints').Journal; restore: boolean; preflight: boolean };
 export type ScriptRequest =
+  | { action: 'debug'; operation: string; ap: number }
   | { action: 'thumbStore'; ap: number; patch: { part: number; address: number; data: number[] }; clockHz: number; jtag: boolean }
   | { action: 'debugPatch'; ap: number; patch: PatchRequest; clockHz: number; jtag: boolean }
   | { action: 'attach'; target: { vendor: string; deviceName: string; core: string; processor: string | null;
@@ -65,7 +67,32 @@ export async function webCortex(options?: {
 
 export class WebScript {
   private worker?: Worker;
+  private port?: DebugPort;
+
+  get requiresExtendedAddress() { return this.port?.kind === 'apv2'; }
+
+  // The worker that owns the Arm must also own displaced execution and cleanup.
+  // Other APv1 operations retain the existing firmware command path.
+  handles(operation: string) {
+    return this.requiresExtendedAddress || (!!this.port &&
+      ['install_breakpoint', 'remove_breakpoint', 'clear_breakpoints', 'step', 'resume'].includes(operation));
+  }
+
   private cancel?: () => void;
+  async debug<T>(operation: string, ap: number, args: Record<string, unknown>, exchange: WebCortexExchange): Promise<T> {
+    if (!this.worker || this.port?.ap !== ap) throw Error('Missing or changed Cortex-M port');
+    const request = { ...args, action: 'debug' as const, operation, ap };
+    if (this.cancel) throw Error('Cortex-M script busy');
+    const cancelled = new Promise<never>((_, reject) => {
+      this.cancel = () => reject(Error('Cortex-M script session closed'));
+    });
+    try {
+      const module = await Promise.race([prepareWebCortex(true), cancelled]);
+      return await Promise.race([runWorker(this.worker, module, request, { exchange }), cancelled]) as T;
+    } finally {
+      this.cancel = undefined;
+    }
+  }
   async run(request: ScriptRequest, exchange: WebCortexExchange,
     query?: (q: CortexPendingQuery) => Promise<number | null>): Promise<number> {
     const cancelled = new Promise<never>((_, reject) => {
@@ -73,12 +100,28 @@ export class WebScript {
     });
     const module = await Promise.race([prepareWebCortex(true), cancelled]);
     this.worker ??= new Worker(new URL('./webCortexWorker.ts', import.meta.url), { type: 'module' });
-    const result = await Promise.race([runWorker(this.worker, module, request, { exchange, query }), cancelled]);
-    this.cancel = undefined;
-    if (typeof result !== 'number') throw Error('Missing Cortex-M script response');
-    return result;
+    let reported: DebugPort | undefined;
+    try {
+      const result = await Promise.race([runWorker(this.worker, module, request, {
+        exchange, query, route: port => { reported = port; },
+      }), cancelled]);
+      if (typeof result !== 'number') throw Error('Missing Cortex-M script response');
+      if (request.action === 'attach') {
+        if (!reported || reported.ap !== request.target.ap || !['apv1', 'apv2'].includes(reported.kind))
+          throw Error('Missing or mismatched Cortex-M port');
+        this.port = reported;
+      } else if (request.action === 'disconnect') {
+        this.port = undefined;
+      } else if (this.port && (reported?.ap !== this.port.ap || reported.kind !== this.port.kind)) {
+        throw Error('Cortex-M port changed. Reattach first.');
+      }
+      return result;
+    } finally {
+      this.cancel = undefined;
+    }
   }
   close() {
+    this.port = undefined;
     this.cancel?.();
     this.cancel = undefined;
     this.worker?.terminate();
@@ -87,10 +130,10 @@ export class WebScript {
 }
 
 function runWorker(worker: Worker, module: WebAssembly.Module, request?: CortexProgramRequest | ScriptRequest,
-  options?: { exchange: WebCortexExchange; progress?: (value: CortexProgramProgress) => void;
+  options?: { exchange: WebCortexExchange; route?: (port?: DebugPort) => void; progress?: (value: CortexProgramProgress) => void;
     query?: (question: CortexPendingQuery) => Promise<number | null> }) {
   let failure: unknown;
-  return new Promise<CortexCatalogDevice[] | number>((resolve, reject) => {
+  return new Promise<unknown>((resolve, reject) => {
     worker.onerror = e => reject(Error(e.message || 'Cortex-M worker failed'));
     worker.onmessageerror = () => reject(Error('Invalid Cortex-M worker response'));
     const send = (message: WorkerCommand) => worker.postMessage(message);
@@ -99,7 +142,7 @@ function runWorker(worker: Worker, module: WebAssembly.Module, request?: CortexP
         case 'catalog': resolve(data.devices); break;
         case 'done':
           if (failure || data.error) reject(failure ?? Error(data.error));
-          else resolve(data.value ?? []);
+          else { options?.route?.(data.port); resolve(data.value ?? []); }
           break;
         case 'progress': options?.progress?.(data.value); break;
         case 'query': {

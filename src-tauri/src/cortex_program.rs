@@ -316,12 +316,21 @@ pub(crate) fn catalog_devices_response(
         if d.core.starts_with("Cortex-M")
             && (!d.banks.is_empty() || matches!(d.script, Some(Ok(_))))
         {
-            cores
-                .entry((&d.vendor, &d.name))
-                .or_default()
-                .entry(d.ap)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(d));
+            let group = cores.entry((&d.vendor, &d.name)).or_default();
+            let mut add = |ap| {
+                group
+                    .entry(ap)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(d));
+            };
+            add(d.ap);
+            if matches!(d.apv2, Some(probex_cortex::apv2::Mapping::Board)) {
+                for ap in 0..=u8::MAX {
+                    if ap != d.ap && matches!(d.debug_route(ap), Ok(Some(_))) {
+                        add(ap);
+                    }
+                }
+            }
         }
     }
     catalog
@@ -339,13 +348,13 @@ pub(crate) fn catalog_devices_response(
             debug_cores: cores
                 .get(&(&device.vendor, &device.name))
                 .into_iter()
-                .flat_map(|group| group.values().flatten())
-                .filter(|d| d.ap != device.ap)
-                .map(|d| DebugCore {
+                .flat_map(|group| group.iter().filter_map(|(&ap, d)| d.map(|d| (ap, d))))
+                .filter(|(ap, _)| *ap != device.ap)
+                .map(|(ap, d)| DebugCore {
                     core_profile: core_profile(&d.core),
                     core: d.core.clone(),
                     processor: d.processor.clone(),
-                    ap: d.ap,
+                    ap,
                     has_script: d.script.is_some(),
                     can_skip_script_on_passive_attach: pack_id.is_none()
                         && permits_passive_attach(d),
@@ -1047,7 +1056,7 @@ mod tests {
                     .iter()
                     .map(|d| (&d.core, &d.processor, d.ap, d.has_script)),
             ) {
-                let debug = Profile::bundled_debug(
+                let debug = crate::cortex_lifecycle::bundled_debug(
                     &target.name,
                     &target.vendor,
                     core,

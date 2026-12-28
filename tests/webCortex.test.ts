@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { CortexCatalogDevice, CortexProgramRequest } from '../src/engine/cortexEngine';
-import { automaticBanks, BUILTIN_CORTEX, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { automaticBanks, BUILTIN_CORTEX, buildImportedCores, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { planFlash } from '../src/engine/flashMap';
 import { pickerDirectory } from '../src/engine/pickerDirectory';
 import { buildPickerIndex, pickerCatalog, pickerGroups, searchRow } from '../src/engine/targetPickerCatalog';
@@ -104,7 +104,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     },
   } });
   const wasm = instance.exports as unknown as {
-    memory: WebAssembly.Memory; reserve_input(size: number): number; catalog(): void; program(): void; patch(): void;
+    memory: WebAssembly.Memory; reserve_input(size: number): number; catalog(): void; program(): void; patch(): void; debug(): void; lifecycle(): void;
   };
   wasm.catalog();
   const catalog = result as CortexCatalogDevice[];
@@ -155,6 +155,21 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   }
   assert.equal(catalog.length, 7193);
   const pico = catalog.find(d => d.name === 'Pico2-RP2350')!;
+  await t.test('APv2 selectors come from the catalog and reject unbound debug requests before I/O', () => {
+    assert.deepEqual(buildImportedCores(pico, []).map(([ap]) => ap), [0, 1]);
+    assert.equal(pico.debugCores?.[0]?.hasScript, true);
+    const request = (call: 'debug' | 'lifecycle', body: unknown) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(body));
+      const ptr = wasm.reserve_input(bytes.length);
+      new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+      wasm[call]();
+      return result as { error?: string };
+    };
+    assert.match(request('debug', { ap: 1, operation: 'resume' }).error ?? '', /detached/);
+    const target = { deviceName: pico.name, vendor: pico.vendor, core: pico.core, clockHz: 10000000, link: 'swd' };
+    assert.ok(request('lifecycle', { action: 'attach', target: { ...target, ap: 2 } }).error);
+    assert.match(request('lifecycle', { action: 'attach', target: { ...target, ap: 1, link: 'jtag' } }).error ?? '', /transport|SWD|swd/);
+  });
   assert.equal(pico.ap, 0);
   assert.deepEqual(pico.banks[0]!.securityStates, ['secure']);
   await t.test('Cortex-M33 simulates MOV and executes LDR from RAM with Flash points armed', async t => {
@@ -873,4 +888,165 @@ test('SWO never sends START when advertised RATES is invalid or excludes the req
     rateTable(10_000, max, 0, 20_000, max), rateTable(10_000, max, 10_000, 10_000, max),
     rateTable(10_000, max, 0, ...Array.from({ length: 33 }, (_, i) => i === 32 ? max : 10_000 + i)),
   ]) await reject(invalid, /RATES/);
+});
+
+for (const device of [
+  { vendor: 'RaspberryPi', deviceName: 'Pico2-RP2350', core: 'Cortex-M33', ap: 1, cpuid: 0x411fd210, base: 0x4000n },
+  { vendor: 'STMicroelectronics', deviceName: 'STM32F103ZE', core: 'Cortex-M3', ap: 0, cpuid: 0x411fc231, base: undefined },
+]) test(`WebUSB ${device.deviceName} breakpoint ownership and displaced execution`, () => {
+  const { base, cpuid, ...descriptor } = device;
+  const target = { ...descriptor, clockHz: 10000000, link: 'swd' };
+  const { ap } = target;
+  const module = new WebAssembly.Module(readFileSync(new URL('../public/probex-cortex.wasm', import.meta.url)));
+  const ctrl = 0xe0002000, slot = ctrl + 8, code = base ? 0x10000100 : 0x08000100;
+  const dhcsr = 0xe000edf0, dfsr = 0xe000ed30;
+  const memory = new Map<number, number>([
+    [0x40000000, 0x30004927], [0xe000ed00, cpuid], [0xd0000000, 1],
+    [ctrl, 0x10000020], [dhcsr, 0x130003], [dfsr, 2],
+  ]);
+  let pc = code;
+  let caps = base !== undefined;
+  let dropWrite = false;
+  let result: { value?: unknown; error?: string; port?: {ap: number; kind: string} };
+  const writes: number[] = [];
+  function write(addr: number, value: number) {
+    writes.push(addr);
+    if (addr === slot && dropWrite) {
+      dropWrite = false;
+      return;
+    }
+    if (addr === ctrl) memory.set(ctrl, 0x10000020 | (value & 1));
+    else if (addr === dhcsr + 4) memory.set(dhcsr + 8, value === 15 ? pc : 0);
+    else if (addr === dfsr) memory.set(dfsr, (memory.get(dfsr) ?? 0) & ~value);
+    else if (addr === dhcsr) {
+      if (value & 4) {
+        assert.equal(memory.get(slot), 0);
+        pc += 2;
+        memory.set(dfsr, 1);
+      }
+      memory.set(dhcsr, value & 6 ? 0x130003 : 0x110001);
+    } else memory.set(addr, value);
+  }
+  function exchange(op: number, body: Buffer): Buffer {
+    if (op === 1) return Buffer.from([0, 1, 0, 0, 0, 0x77, 0x34, 1, 0x4c]);
+    if (op === 10 && !caps) return Buffer.of(1); // UnsupportedOpcode
+    if (op === 10) return Buffer.from([0, 1, 16, 0, 0, 0xdb, 0x3b, 0xf5, 0x3e, 32, 78, 0, 0]);
+    if (op === 2) return body[4]! & 2 ? Buffer.from([0, 1, 0, 0, 0, 0, 0, 0, 0xf0]) : Buffer.from([0, 1]);
+    if (!base) {
+      if (op === 9) {
+        assert.equal(body[4], ap);
+        const n = body[5]!;
+        const reply = Buffer.alloc(2 + n * 5);
+        reply[1] = n;
+        for (let i = 0; i < n; i++) {
+          assert.equal(body[6 + 6 * i], 0);
+          reply.writeUInt32LE(body[7 + 6 * i] === 15 ? pc : 0, 3 + i * 5);
+        }
+        return reply;
+      }
+      assert.equal(body[10], ap);
+      assert.equal(body.readUInt16LE(8), 1);
+      const addr = body.readUInt32LE(4);
+      if (op === 3) {
+        const reply = Buffer.alloc(5);
+        reply.writeUInt32LE(memory.get(addr) ?? 0, 1);
+        return reply;
+      }
+      assert.equal(op, 4);
+      write(addr, body.readUInt32LE(12));
+      return Buffer.of(0);
+    }
+    assert.equal(op, 11);
+    const count = body.readUInt16LE(6);
+    const reply = Buffer.alloc(9 + count * 12);
+    reply.writeUInt16LE(count, 1);
+    reply.writeUInt16LE(0xffff, 3);
+    for (let i = 0; i < count; i++) {
+      const at = 8 + i * 30;
+      assert.equal(body[at], 9, body.toString('hex'));
+      assert.equal(body[at + 2], 6);
+      assert.equal(body.readBigUInt64LE(at + 6), base);
+      const addr = body.readUInt32LE(at + 14);
+      const value = body.readUInt32LE(at + 22);
+      reply[9 + i * 12] = 1;
+      if (body[at + 4]) {
+        reply.writeUInt32LE(memory.get(addr) ?? 0, 13 + i * 12);
+      } else {
+        write(addr, value);
+      }
+    }
+    return reply;
+  }
+  const wasm = new WebAssembly.Instance(module, { env: {
+    now_ms: () => performance.now(), cancelled: () => 0, wait_ms: () => {}, query: () => -1,
+    exchange(tunnel: number, op: number, p: number, n: number, _: number, out: number) {
+      const data = Buffer.from(wasm.memory.buffer);
+      const reply = tunnel === 0 && op === 0x23 ? Buffer.of(0) : exchange(op, data.subarray(p, p + n));
+      data.set(reply, out);
+      return reply.length;
+    },
+    notify(p: number, n: number) {
+      result = JSON.parse(Buffer.from(wasm.memory.buffer, p, n).toString());
+    },
+  } }).exports as unknown as {
+    memory: WebAssembly.Memory; reserve_input(n: number): number; debug(): void; lifecycle(): void;
+  };
+  function call(fn: 'debug' | 'lifecycle', body: object) {
+    const input = Buffer.from(JSON.stringify(body));
+    const p = wasm.reserve_input(input.length);
+    new Uint8Array(wasm.memory.buffer, p, input.length).set(input);
+    wasm[fn]();
+    return result;
+  }
+  const debug = (operation: string, args = {}) => call('debug', { operation, ap, token: 7, address: code, ...args });
+  const attach = () => call('lifecycle', { action: 'attach', target });
+  assert.deepEqual(attach().port, { ap, kind: base ? 'apv2' : 'apv1' });
+  const before = writes.length;
+  assert.match(debug('install_breakpoint', { ap: 1 - ap }).error ?? '', /selector/);
+  assert.equal(writes.length, before);
+  dropWrite = true;
+  assert.match(debug('install_breakpoint', { allowSram: true }).error ?? '', /readback/);
+  assert.equal(writes.filter(a => a === slot).length, 1);
+  assert.ok(!writes.includes(code));
+  assert.equal(debug('install_breakpoint').error, null);
+  assert.equal(memory.get(slot), code + 1);
+  assert.equal(memory.get(ctrl), 0x10000021);
+  assert.deepEqual(debug('step').value, { dfsr: 1, pc: code + 2 });
+  assert.equal(memory.get(slot), code + 1);
+  assert.equal(debug('clear_breakpoints').error, null);
+  assert.equal(memory.get(slot), 0);
+  assert.equal(memory.get(ctrl), 0x10000020);
+
+  pc = code;
+  memory.set(dfsr, 2);
+  assert.equal(debug('install_breakpoint').error, null);
+  assert.equal(debug('install_breakpoint', { token: 8, address: code + 4 }).error, null);
+  assert.match(debug('install_breakpoint', { token: 9, address: code + 8 }).error ?? '', /No FPB/);
+  assert.match(call('lifecycle', { action: 'resetHalt' }).error ?? '', /Clear breakpoints/);
+  assert.match(call('lifecycle', { action: 'disconnect' }).error ?? '', /Clear breakpoints/);
+  assert.deepEqual(debug('resume').value, { halted: false });
+  assert.equal(pc, code + 2);
+  assert.equal(memory.get(slot), code + 1);
+  assert.equal(debug('remove_breakpoint').error, null);
+  assert.equal(memory.get(ctrl), 0x10000021);
+  memory.set(slot + 4, 0x1235);
+  assert.match(debug('clear_breakpoints').error ?? '', /ownership/);
+  assert.equal(memory.get(slot + 4), 0x1235);
+  memory.set(slot + 4, code + 5);
+  assert.equal(debug('clear_breakpoints').error, null);
+  assert.equal(memory.get(ctrl), 0x10000020);
+  assert.equal(memory.get(slot + 4), 0);
+
+  // Preserve a comparator and enable bit already owned by another debugger.
+  memory.set(ctrl, 0x10000021);
+  memory.set(slot, 0x5679);
+  assert.equal(debug('install_breakpoint').error, null);
+  assert.equal(debug('clear_breakpoints').error, null);
+  assert.equal(memory.get(slot), 0x5679);
+  assert.equal(memory.get(ctrl), 0x10000021);
+  assert.equal(call('lifecycle', { action: 'disconnect' }).error, null);
+  if (!base) return;
+  caps = false;
+  assert.match(attach().error ?? '', /batch|DFP/);
+  assert.match(debug('install_breakpoint').error ?? '', /detached/);
 });
