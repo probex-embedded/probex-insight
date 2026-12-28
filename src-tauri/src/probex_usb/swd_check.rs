@@ -86,63 +86,73 @@ impl ProbeXUsbState {
 }
 
 #[tokio::test]
-#[ignore = "requires PROBEX_TCP pointing to an idle 64-operation SWD probe"]
-async fn swd_link_hil() {
-    let (state, session, h, id, hz) = hil_probe().await;
-    let caps = ArmDfpCapabilities::decode_body(&state.swd_frame(&h, 10, &[]).await.unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(caps.max_operations, 64);
-    *state.active.lock().await = Some(h);
-    let check = SwdCheck::new(513).unwrap();
-    for round in 0..12 {
-        for pos in 0..3 {
-            let width = [16, 64, 0][(pos + round) % 3];
-            let start = std::time::Instant::now();
-            let report = if width == 0 {
-                state.swd_check(session, None, hz, check).await.unwrap()
-            } else {
-                let guard = state.active.lock().await;
-                let handle = guard.as_ref().unwrap();
-                let mut caps = ArmDfpCapabilities::decode_body(
-                    &state.swd_frame(handle, 10, &[]).await.unwrap(),
-                )
-                .unwrap()
-                .unwrap();
-                caps.max_operations = width;
-                let packets = check.packets(caps, hz, 4092).unwrap();
-                let mut items = Vec::new();
-                for packet in &packets {
-                    let reply = state.swd_frame(handle, 11, packet).await.unwrap();
-                    items.extend(SwdCheck::decode(packet, &reply).unwrap());
+#[ignore = "requires an idle SWD probe with DAP batching via PROBEX_TCP or PROBEX_HIL_PROBE"]
+async fn swd_link_hil() -> Result<(), String> {
+    with_probe(async |state, session, id, hz| {
+        let caps = {
+            let guard = state.active.lock().await;
+            let handle = guard.as_ref().ok_or("Probe disconnected")?;
+            ArmDfpCapabilities::decode_body(&state.swd_frame(handle, 10, &[]).await?)
+                .map_err(|e| e.to_string())?
+                .ok_or("DAP batching unavailable")?
+        };
+        let widths = hil_widths(caps.max_operations)?;
+        let check = SwdCheck::new(513)?;
+        for round in 0..12 {
+            for pos in 0..3 {
+                let width = widths[(pos + round) % 3];
+                let start = std::time::Instant::now();
+                let report = if width == 0 {
+                    state.swd_check(session, None, hz, check).await?
+                } else {
+                    let guard = state.active.lock().await;
+                    let handle = guard.as_ref().ok_or("Probe disconnected")?;
+                    let mut caps = caps;
+                    caps.max_operations = width;
+                    let packets = check.packets(caps, hz, 4092).map_err(|e| e.to_string())?;
+                    let mut items = Vec::new();
+                    for packet in &packets {
+                        let reply = state.swd_frame(handle, 11, packet).await?;
+                        items.extend(SwdCheck::decode(packet, &reply)?);
+                    }
+                    check.report(&items, packets.len())?
+                };
+                let elapsed = start.elapsed().as_micros();
+                if !report.starts_with(&format!("DPIDR={id:#010x} samples=513 ")) {
+                    return Err(report);
                 }
-                check.report(&items, packets.len()).unwrap()
-            };
-            let elapsed = start.elapsed().as_micros();
-            assert!(report.starts_with(&format!("DPIDR={id:#010x} samples=513 ")));
-            println!("Insight {round} {width} {elapsed} {report}");
+                println!("Insight {round} {width} {elapsed} {report}");
+            }
         }
-    }
-    let (_, lease) = state.claim_gdb(session, Some((0, 0))).await.unwrap();
-    assert!(state.swd_check(session, None, hz, check).await.is_err());
-    drop(lease);
-    let mut handle = state.active.lock().await.take().unwrap();
-    state
-        .exchange(&mut handle, 0, 0x23, 0, &[], 3000)
-        .await
-        .unwrap();
-    handle.reader.abort();
+        let (_, lease) = state.claim_gdb(session, Some((0, 0))).await?;
+        if state.swd_check(session, None, hz, check).await.is_ok() {
+            return Err("SWD check ignored GDB ownership".into());
+        }
+        drop(lease);
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]
-async fn hil_probe() -> (ProbeXUsbState, u32, ActiveUsbHandle, u32, u32) {
-    let endpoint = probe_link::endpoint().expect("PROBEX_TCP=ip:port");
+async fn with_probe(
+    run: impl AsyncFnOnce(Arc<ProbeXUsbState>, u32, u32, u32) -> Result<(), String>,
+) -> Result<(), String> {
+    let endpoint = probe_link::endpoint()
+        .or_else(|| {
+            std::env::var("PROBEX_HIL_PROBE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .ok_or("Specify PROBEX_TCP or PROBEX_HIL_PROBE")?;
+    let hz = match std::env::var("PROBEX_HIL_HZ") {
+        Ok(value) => value.parse::<u32>().map_err(|e| e.to_string())?,
+        Err(_) => 20_000_000,
+    };
     let (_, bulk, mut stream) =
-        probe_link::open(0x34b7, 0x8003, Some(endpoint), &Default::default())
-            .await
-            .unwrap();
-    let state = ProbeXUsbState::default();
-    let session = state.order().unwrap().open().unwrap();
+        probe_link::open(0x34b7, 0x8003, Some(endpoint), &Default::default()).await?;
+    let state = Arc::new(ProbeXUsbState::default());
+    let session = state.order()?.open()?;
     let (rx_broadcast, _) = tokio::sync::broadcast::channel(128);
     let tx = rx_broadcast.clone();
     let reader = tauri::async_runtime::spawn(async move {
@@ -151,104 +161,59 @@ async fn hil_probe() -> (ProbeXUsbState, u32, ActiveUsbHandle, u32, u32) {
         }
     });
     let mut h = ActiveUsbHandle::new(bulk, reader, rx_broadcast);
-    state
+    if let Err(error) = state
         .exchange(&mut h, 0, 1, 0, &[2, 2, 0, 0xfc, 0x0f], 3000)
         .await
-        .unwrap();
-    let hz = 20_000_000u32;
-    let probe = state.swd_frame(&h, 1, &hz.to_le_bytes()).await.unwrap();
-    let id = u32::from_le_bytes(probe[4..8].try_into().unwrap());
-    (state, session, h, id, hz)
-}
-
-#[tokio::test]
-#[ignore = "requires PROBEX_TCP pointing to a powered Pico 2 on AP1, run alone"]
-async fn rp2350_memory_hil() {
-    let (state, _, mut h, id, hz) = hil_probe().await;
-    assert_eq!(id, 0x4c013477);
-    let request = |address: u32, words: u16| {
-        let mut body = hz.to_le_bytes().to_vec();
-        body.extend(address.to_le_bytes());
-        body.extend(words.to_le_bytes());
-        body.extend([1, 0]);
-        body
-    };
-    let mut expected = None;
-    for i in 0..12 {
-        for pipelined in [i % 2 == 0, i % 2 != 0] {
-            let start = std::time::Instant::now();
-            let mut data = vec![];
-            let words = if pipelined { 2040 } else { 1020 };
-            for offset in (0..4080).step_by(words) {
-                let body = request(0x10000000 + offset as u32 * 4, words as u16);
-                data.extend(state.exchange(&mut h, 3, 3, 0, &body, 3000).await.unwrap());
-            }
-            let elapsed = start.elapsed().as_micros();
-            assert_eq!(data.len(), 16320);
-            assert_eq!(expected.get_or_insert_with(|| data.clone()), &data);
-            println!("xip{} {elapsed}", u8::from(pipelined));
-        }
+    {
+        h.reader.abort();
+        return Err(error);
     }
-    state.exchange(&mut h, 0, 0x23, 0, &[], 3000).await.unwrap();
-    h.reader.abort();
-}
-
-#[tokio::test]
-#[ignore = "requires a halted Pico 2 on AP1 with reserved scratch RAM, run alone"]
-async fn rp2350_write_hil() {
-    let (state, _, mut h, id, hz) = hil_probe().await;
-    assert_eq!(id, 0x4c013477);
-    let address = u32::from_str_radix(&std::env::var("PROBEX_SCRATCH").unwrap(), 16).unwrap();
-    assert!(address.is_multiple_of(4) && (0x20000000..=0x20080000 - 8160).contains(&address));
-    let request = |address: u32, words: u16| {
-        let mut body = hz.to_le_bytes().to_vec();
-        body.extend(address.to_le_bytes());
-        body.extend(words.to_le_bytes());
-        body.extend([1, 0]);
-        body
+    let probe = state.swd_frame(&h, 1, &hz.to_le_bytes()).await;
+    *state.active.lock().await = Some(h);
+    let result = match probe.and_then(hil_dpidr) {
+        Ok(id) => run(state.clone(), session, id, hz).await,
+        Err(error) => Err(error),
     };
-    let word = |data: Vec<u8>| u32::from_le_bytes(data.try_into().unwrap());
-    assert_eq!(
-        word(
-            state
-                .swd_frame(&h, 3, &request(0xe000ed00, 1))
-                .await
-                .unwrap()
-        ),
-        0x411fd210
-    );
-    assert_ne!(
-        word(
-            state
-                .swd_frame(&h, 3, &request(0xe000edf0, 1))
-                .await
-                .unwrap()
-        ) & (1 << 17),
-        0
-    );
-    let read = request(address, 2040);
-    let backup = state.exchange(&mut h, 3, 3, 0, &read, 3000).await.unwrap();
-    assert_eq!(backup.len(), 8160);
-    let mut write = read.clone();
-    write.extend(
-        backup
-            .iter()
-            .enumerate()
-            .map(|(i, b)| b ^ ((i % 255 + 1) as u8)),
-    );
-    let result = async {
-        state.exchange(&mut h, 3, 4, 0, &write, 3000).await?;
-        state.exchange(&mut h, 3, 3, 0, &read, 3000).await
-    }
-    .await;
-    let mut restore = read.clone();
-    restore.extend_from_slice(&backup);
-    state
-        .exchange(&mut h, 3, 4, 0, &restore, 3000)
+    let mut handle = state
+        .active
+        .lock()
         .await
-        .unwrap();
-    assert!(state.exchange(&mut h, 3, 3, 0, &read, 3000).await.unwrap() == backup);
-    state.exchange(&mut h, 0, 0x23, 0, &[], 3000).await.unwrap();
-    h.reader.abort();
-    assert!(result.unwrap() == write[12..]);
+        .take()
+        .ok_or("Probe disconnected")?;
+    let release = state.exchange(&mut handle, 0, 0x23, 0, &[], 3000).await;
+    handle.reader.abort();
+    match (result, release) {
+        (Err(test), Err(error)) => Err(format!("{test}. Release failed: {error}")),
+        (_, Err(error)) => Err(error),
+        (result, _) => result,
+    }
 }
+
+#[cfg(test)]
+fn hil_dpidr(reply: Vec<u8>) -> Result<u32, String> {
+    match reply.as_slice() {
+        [1, _, _, _, a, b, c, d, ..] => Ok(u32::from_le_bytes([*a, *b, *c, *d])),
+        _ => Err(format!("Invalid SWD probe reply {reply:02x?}")),
+    }
+}
+
+#[cfg(test)]
+fn hil_widths(limit: u8) -> Result<[u8; 3], String> {
+    if limit == 0 {
+        return Err("Probe does not support DAP batches".into());
+    }
+    Ok([(limit / 2).clamp(1, 16), limit, 0])
+}
+
+#[test]
+fn hil_batches_stay_within_the_advertised_limit() {
+    assert!(hil_dpidr(vec![1; 7]).is_err());
+    assert!(hil_dpidr(vec![0; 8]).is_err());
+    assert!(hil_widths(0).is_err());
+    assert_eq!(hil_widths(1).unwrap(), [1, 1, 0]);
+    assert_eq!(hil_widths(16).unwrap(), [8, 16, 0]);
+    assert_eq!(hil_widths(64).unwrap(), [16, 64, 0]);
+}
+
+#[cfg(test)]
+mod memory_hil;
