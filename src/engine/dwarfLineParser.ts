@@ -340,9 +340,8 @@ export function parseDwarfLineSection(
   }
 
   const r = new DwarfReader(debugLineBytes, littleEndian);
-  const maxRecords = 250_000;
 
-  while (r.offset + 10 <= r.length && addressToLine.size < maxRecords) {
+  while (r.offset + 10 <= r.length) {
     const unitStart = r.offset;
     let unitLength = r.u32();
     let is64BitDwarf = false;
@@ -506,7 +505,7 @@ export function parseDwarfLineSection(
       opIndex = total % maxOpsPerInst;
     };
 
-    while (r.offset < unitEnd && addressToLine.size < maxRecords) {
+    while (r.offset < unitEnd) {
       const opcode = r.u8();
 
       if (opcode === 0) {

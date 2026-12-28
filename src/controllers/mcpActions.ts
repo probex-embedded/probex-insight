@@ -241,9 +241,8 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     const result = await restoreRam(
       before.target,
       before.stopId,
-      name === 'insight_download' ? args.image : fingerprint(fw.elf),
+      name === 'insight_download' ? args.image : undefined,
       enabled,
-      name === 'insight_restart',
     );
     clearTraces();
     clearQueryPreview();

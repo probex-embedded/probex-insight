@@ -495,7 +495,7 @@ function expandDimIndex(dimIndex: string, count: number, ownerName: string): str
     if (numRange) {
       const start = Number.parseInt(numRange[1]!, 10);
       const end = Number.parseInt(numRange[2]!, 10);
-      if (end < start || end - start + 1 > 65536) {
+      if (!Number.isSafeInteger(end) || end < start || end - start + 1 > count - labels.length) {
         throw Error('SVD dimIndex 范围无效: ' + ownerName);
       }
       for (let i = start; i <= end; i++) labels.push(String(i));
@@ -692,12 +692,14 @@ function parseFieldsOfRegister(
 // Cluster and register offsets are relative to their immediate parent.
 function* expandRegisters(
   parent: XmlNodeLike,
-  budget: { left: number },
+  ancestors: Set<XmlNodeLike>,
   clusterNodes: Map<string, XmlNodeLike>,
   prefix = '',
   base = 0,
   reserved = false,
 ): Generator<{ rEl: XmlNodeLike; rName: string; offset: number; reserved: boolean }> {
+  if (ancestors.has(parent)) throw Error('SVD cluster 循环引用');
+  ancestors.add(parent);
   for (const node of parent.children) {
     if (node.tagName !== 'cluster' && node.tagName !== 'register') continue;
     const name = textOf(node, 'name');
@@ -705,7 +707,7 @@ function* expandRegisters(
     const dim = textOf(node, 'dim');
     const count = dim ? addressNumber(dim) : 1;
     const stride = dim ? addressNumber(textOf(node, 'dimIncrement')) : 0;
-    if (!count || count > budget.left) throw Error('SVD 数组大小无效: ' + name);
+    if (!count || (count > 1 && !stride) || offset + (count - 1) * stride > 0xffffffff) throw Error('SVD 数组大小无效: ' + name);
     const labels = dim ? expandDimIndex(textOf(node, 'dimIndex'), count, name) : [''];
 
     if (node.tagName === 'cluster') {
@@ -713,7 +715,6 @@ function* expandRegisters(
     }
 
     for (let i = 0; i < count; i++) {
-      if (--budget.left < 0) throw Error('SVD 展开数量过大');
       const label = labels[i]!;
       const rName =
         prefix +
@@ -729,12 +730,13 @@ function* expandRegisters(
           !hasLocalChildren && derivedClusterName
             ? clusterNodes.get(derivedClusterName) ?? node
             : node;
-        yield* expandRegisters(targetCluster, budget, clusterNodes, rName + '.', relative, skip);
+        yield* expandRegisters(targetCluster, ancestors, clusterNodes, rName + '.', relative, skip);
       } else {
         yield { rEl: node, rName, offset: relative, reserved: skip };
       }
     }
   }
+  ancestors.delete(parent);
 }
 
 function parseInterrupts(pEl: XmlNodeLike): PeripheralInterrupt[] | undefined {
@@ -775,7 +777,6 @@ export function parseCmsisSvdXml(xmlText: string): ParsedSvdDevice {
   const peripheralsContainer = childOf(deviceEl, 'peripherals');
   const periphEls = peripheralsContainer ? childrenOf(peripheralsContainer, 'peripheral') : [];
 
-  const budget = { left: 100000 };
   const elByName = new Map<string, XmlNodeLike>();
   const orderedNames: string[] = [];
   for (const pEl of periphEls) {
@@ -802,7 +803,7 @@ export function parseCmsisSvdXml(xmlText: string): ParsedSvdDevice {
     const registers: PeripheralRegister[] = [];
     const localRegByName = new Map<string, PeripheralRegister>();
 
-    for (const { rEl, rName, offset, reserved } of expandRegisters(regEls, budget, clusterRegistry)) {
+    for (const { rEl, rName, offset, reserved } of expandRegisters(regEls, new Set(), clusterRegistry)) {
       if (baseAddress + offset > 0xffffffff) throw Error('SVD 地址溢出: ' + rName);
       const rDerived = rEl.getAttribute('derivedFrom');
       const baseReg = rDerived
@@ -894,8 +895,7 @@ export function parseCmsisSvdXml(xmlText: string): ParsedSvdDevice {
 
     if (derivedFrom) {
       parentDef = resolvePeripheral(derivedFrom);
-      budget.left -= parentDef.registers.length;
-      if (budget.left < 0 || parentDef.registers.some((r) => baseAddress + r.offset > 0xffffffff)) {
+      if (parentDef.registers.some((r) => baseAddress + r.offset > 0xffffffff)) {
         throw Error('SVD 外设范围无效: ' + name);
       }
       registers = parentDef.registers.map((r) => cloneRegister(r, baseAddress));

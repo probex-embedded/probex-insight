@@ -2,11 +2,6 @@
 
 const SHF_COMPRESSED = 0x800;
 const ELFCOMPRESS_ZLIB = 1;
-// A single debug section may not expand beyond this many uncompressed bytes.
-// The header's declared size is enforced as the per-section streaming cap, so
-// a zlib payload that lies about its size cannot grow memory without bound.
-export const MAX_DEBUG_SECTION_BYTES = 64 * 1024 * 1024;
-
 function readCString(bytes: Uint8Array, offset: number): string {
   if (offset < 0 || offset >= bytes.length) return '';
   let end = offset;
@@ -42,6 +37,7 @@ async function inflateZlib(compressed: Uint8Array, limit: number): Promise<Uint8
       }
     }
     await writePromise;
+    if (total !== limit) return null;
     const out = new Uint8Array(total);
     let offset = 0;
     for (const chunk of chunks) {
@@ -88,7 +84,7 @@ export async function decompressElfDebugSections(
   const shEntSize = elfClass === 32 ? readU16(46) : readU16(58);
   const shNum = elfClass === 32 ? readU16(48) : readU16(60);
   const shStrNdx = elfClass === 32 ? readU16(50) : readU16(62);
-  if (!shOff || !shEntSize || !shNum || shStrNdx >= shNum) return result;
+  if (!shOff || shEntSize < (elfClass === 32 ? 40 : 64) || !shNum || shStrNdx >= shNum) return result;
 
   const strBase = shOff + shStrNdx * shEntSize;
   if (strBase + shEntSize > rawBytes.byteLength) return result;
@@ -126,10 +122,8 @@ export async function decompressElfDebugSections(
       const declared =
         elfClass === 32
           ? dv.getUint32(4, littleEndian)
-          : dv.getBigUint64(8, littleEndian) > BigInt(MAX_DEBUG_SECTION_BYTES)
-            ? -1
-            : Number(dv.getBigUint64(8, littleEndian));
-      if (declared <= 0 || declared > MAX_DEBUG_SECTION_BYTES) continue;
+          : Number(dv.getBigUint64(8, littleEndian));
+      if (!Number.isSafeInteger(declared) || declared <= 0) continue;
       const payload = data.subarray(chdrSize);
       jobs.push(
         inflateZlib(payload, declared).then((inflated) => {
@@ -149,7 +143,7 @@ export async function decompressElfDebugSections(
       }
       const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
       const declaredRaw = dv.getBigUint64(4, false);
-      if (declaredRaw === 0n || declaredRaw > BigInt(MAX_DEBUG_SECTION_BYTES)) continue;
+      if (declaredRaw === 0n || declaredRaw > BigInt(Number.MAX_SAFE_INTEGER)) continue;
       const declared = Number(declaredRaw);
       const targetName = '.debug_' + name.slice('.zdebug_'.length);
       const payload = data.subarray(12);

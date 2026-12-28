@@ -93,9 +93,6 @@ export async function extractZipEntry(
   zipBytes: Uint8Array,
   entry: ZipEntryMeta
 ): Promise<Uint8Array> {
-  if (entry.uncompressedSize > 64 * 1024 * 1024) {
-    throw new Error(`ZIP 条目 ${entry.name} 超过 64MB 安全限制。`);
-  }
   const dv = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
   const lh = entry.localHeaderOffset;
   if (lh + 30 > zipBytes.byteLength || dv.getUint32(lh, true) !== 0x04034b50) {
@@ -104,9 +101,14 @@ export async function extractZipEntry(
   const nameLen = dv.getUint16(lh + 26, true);
   const extraLen = dv.getUint16(lh + 28, true);
   const dataStart = lh + 30 + nameLen + extraLen;
+  if (dataStart + entry.compressedSize > zipBytes.byteLength) {
+    throw new Error(`ZIP 条目越界: ${entry.name}`);
+  }
+  const invalidSize = () => new Error(`ZIP 条目长度不匹配: ${entry.name}`);
   const compSlice = zipBytes.subarray(dataStart, dataStart + entry.compressedSize);
 
   if (entry.compressionMethod === 0) {
+    if (compSlice.length !== entry.uncompressedSize) throw invalidSize();
     return new Uint8Array(compSlice);
   }
   if (entry.compressionMethod === 8) {
@@ -117,7 +119,18 @@ export async function extractZipEntry(
     const copy = new Uint8Array(compSlice.byteLength);
     copy.set(compSlice);
     const stream = new Blob([copy]).stream().pipeThrough(ds);
-    const ab = await new Response(stream).arrayBuffer();
+    let size = 0;
+    const checked = stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        size += chunk.length;
+        if (size > entry.uncompressedSize) throw invalidSize();
+        controller.enqueue(chunk);
+      },
+      flush() {
+        if (size !== entry.uncompressedSize) throw invalidSize();
+      },
+    }));
+    const ab = await new Response(checked).arrayBuffer();
     return new Uint8Array(ab);
   }
   throw new Error(`不支持的 ZIP 压缩算法 (${entry.compressionMethod}): ${entry.name}`);

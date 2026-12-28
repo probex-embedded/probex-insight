@@ -15,7 +15,7 @@ import {
 import { parseDwarfLineSection } from '../src/engine/dwarfLineParser';
 import { deflateSync } from 'node:zlib';
 import { parseElfAsync } from '../src/engine/elfAsyncLoader';
-import { decompressElfDebugSections, MAX_DEBUG_SECTION_BYTES } from '../src/engine/elfDecompress';
+import { decompressElfDebugSections } from '../src/engine/elfDecompress';
 import { sourceCandidates } from '../src/engine/sourcePaths';
 import { dwarfSourceAccess } from '../src/engine/workspaceFiles';
 
@@ -131,11 +131,12 @@ test('browserSourceFs lazy FileList index resolves without 300-file truncation a
   const files = [
     makeRelFile('/* app a */', 'workspace/app_a/main.c'),
     makeRelFile('/* app b */', 'workspace/app_b/main.c'),
-    makeRelFile('/* unique driver */', 'workspace/drivers/gpio.c'),
+    ...Array.from({ length: 301 }, (_, i) => makeRelFile('', `workspace/src/${i}.c`)),
+    makeRelFile(' '.repeat(2 * 1024 * 1024 + 1), 'workspace/drivers/gpio.c'),
   ];
   const root = registerBrowserFileList(files);
   assert.ok(root);
-  assert.equal(root.fileCount, 3);
+  assert.equal(root.fileCount, files.length);
 
   const hitB = await readBrowserDwarfSource('/remote/workspace/app_b/main.c', ['/remote/workspace/app_b/main.c'], false);
   assert.ok(hitB);
@@ -148,7 +149,7 @@ test('browserSourceFs lazy FileList index resolves without 300-file truncation a
   // Unique filename resolves cleanly
   const uniqueHit = await readBrowserDwarfSource('/ci/src/gpio.c', ['/ci/src/gpio.c'], true);
   assert.ok(uniqueHit);
-  assert.equal(await uniqueHit.text(), '/* unique driver */');
+  assert.equal(uniqueHit.size, 2 * 1024 * 1024 + 1);
 
   clearBrowserSourceRoots();
 });
@@ -252,15 +253,15 @@ function compressedDebugElf(declared: number, payload: Uint8Array): Uint8Array {
   return out;
 }
 
-test('browser ELF decompression enforces declared and global section size limits', async () => {
+test('browser ELF decompression requires the exact declared section size', async () => {
   const content = Buffer.from('hello debug section');
   const valid = await decompressElfDebugSections(
     compressedDebugElf(content.length, deflateSync(content)),
   );
   assert.deepEqual(Buffer.from(valid['.debug_line']!), content);
-  // Header declares a section larger than the global cap: skipped before inflating.
+  // A truncated section is invalid even when decompression succeeds.
   const oversized = await decompressElfDebugSections(
-    compressedDebugElf(MAX_DEBUG_SECTION_BYTES + 1, deflateSync(content)),
+    compressedDebugElf(content.length + 1, deflateSync(content)),
   );
   assert.deepEqual(Object.keys(oversized), []);
   // Header lies about the inflated size: streamed output is cut off at the declared bound.
@@ -268,4 +269,12 @@ test('browser ELF decompression enforces declared and global section size limits
     compressedDebugElf(4, deflateSync(Buffer.alloc(4096))),
   );
   assert.deepEqual(Object.keys(bomb), []);
+});
+
+test('browser ELF accepts a valid debug section above 64 MiB', async () => {
+  const size = 64 * 1024 * 1024 + 1;
+  const compressed = deflateSync(Buffer.alloc(size, 42), { level: 1 });
+  const sections = await decompressElfDebugSections(compressedDebugElf(size, compressed));
+  assert.equal(sections['.debug_line']?.length, size);
+  assert.equal(sections['.debug_line']?.at(-1), 42);
 });

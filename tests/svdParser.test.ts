@@ -221,3 +221,15 @@ test('parseCmsisSvdXml parses real HPM5151_svd.xml with full comments and decode
     ?.fields?.find((f) => f.name === 'WRTRANCNT');
   assert.ok((wrCnt?.description?.length ?? 0) > 200, 'full multi-line SPI comment must be preserved');
 });
+
+test('SVD register expansion follows declared dimensions and rejects address overflow', () => {
+  const array = (count: number, stride: number) => parseCmsisSvdXml(`
+    <device><name>Device</name><peripherals><peripheral><name>P</name><baseAddress>0</baseAddress>
+    <registers><register><name>R%s</name><addressOffset>0</addressOffset><dim>${count}</dim>
+    <dimIndex>0-${count - 1}</dimIndex><dimIncrement>${stride}</dimIncrement></register></registers>
+    </peripheral></peripherals></device>`);
+  const registers = array(100001, 4).peripherals[0]!.registers;
+  assert.equal(registers.length, 100001);
+  assert.equal(registers.at(-1)?.address, 400000);
+  assert.throws(() => array(3, 0x80000000), /SVD/);
+});

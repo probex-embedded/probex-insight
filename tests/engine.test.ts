@@ -195,6 +195,9 @@ test('Offline Crash Dump (.probex-dump) serializes and restores registers, fault
   const elf = buildCortexM4DemoElf();
   const sim = new McuSimulator(elf);
   const snap = sim.getSnapshot();
+  const data = new Uint8Array(65537);
+  data[65536] = 42;
+  snap.memoryRegions[0]!.data = data;
   const bundle = buildCrashDumpBundle({
     elfFileName: elf.fileName,
     architecture: elf.header.architecture,
@@ -214,6 +217,7 @@ test('Offline Crash Dump (.probex-dump) serializes and restores registers, fault
   assert.equal(parsed.bundle.elfFileName, elf.fileName);
   assert.equal(parsed.bundle.pc, snap.pc);
   assert.equal(parsed.memoryRegions.length, snap.memoryRegions.length);
+  assert.deepEqual(parsed.memoryRegions[0]!.data, data);
   assert.equal(parsed.memoryRegions[0]!.baseAddr, snap.memoryRegions[0]!.baseAddr);
 });
 
@@ -270,6 +274,8 @@ test('Pure-TS CMSIS-Pack ZIP directory reader parses and extracts Store (method=
   const entries = listZipEntries(zip);
   assert.equal(entries.length, 1);
   assert.equal(entries[0]!.name, 'Demo.pdsc');
+  await assert.rejects(extractZipEntry(zip, { ...entries[0]!, uncompressedSize: 1 }), /长度/);
+  await assert.rejects(extractZipEntry(zip, { ...entries[0]!, compressedSize: zip.length }), /越界/);
   const extracted = await extractZipEntry(zip, entries[0]!);
   assert.equal(new TextDecoder().decode(extracted), '<package><name>DemoDFP</name></package>');
 });
@@ -422,6 +428,10 @@ test('CMSIS .FLM variable sector resolution & E2E RAM Target-Algorithm execution
   ]);
   assert.deepEqual(touched, [0x08000000, 0x08004000, 0x08008000, 0x0800c000, 0x08010000]);
 
+  const large = { ...flm, devAdr: 0xf0000000, szDev: 0x10000000, sectors: [{ addrOffset: 0, size: 4096 }] };
+  const last = { address: 0xffffffff, data: new Uint8Array(1), name: '.text' };
+  assert.deepEqual(resolveTouchedFlmSectors(large, [last]), [0xfffff000]);
+  assert.throws(() => resolveTouchedFlmSectors(large, [{ ...last, data: new Uint8Array(2) }]), /outside/);
   const ws = buildFlmRamWorkspace(flm);
   assert.equal(ws.trampolineAddr, 0x20000000);
   assert.ok(ws.codeBaseAddr > ws.trampolineAddr);

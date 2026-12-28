@@ -829,17 +829,7 @@ pub async fn probex_session_update(
     let mut desired = BTreeMap::new();
     let mut ids = std::collections::HashSet::new();
     for p in &mut config.points {
-        if !ids.insert(p.id.clone())
-            || p.id.is_empty()
-            || [
-                p.condition.as_ref(),
-                p.log_message.as_ref(),
-                p.hit_condition.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|s| s.len() > 1024)
-        {
+        if !ids.insert(p.id.clone()) || p.id.is_empty() {
             return Err("Invalid breakpoint".into());
         }
         if p.enabled {

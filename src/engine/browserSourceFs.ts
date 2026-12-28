@@ -173,7 +173,6 @@ export function registerBrowserFileList(
     if (!rel) continue;
     const parts = rel.split('/');
     if (parts.some((seg) => IGNORED_SEGMENTS.has(seg))) continue;
-    if (file.size > 2 * 1024 * 1024) continue;
     if (!ALLOWED_SOURCE_EXT.test(file.name) && file.name !== 'Makefile' && file.name !== 'CMakeLists.txt') {
       continue;
     }
@@ -369,19 +368,19 @@ export async function readBrowserDwarfSource(
  */
 export async function collectSampleFilesFromDirectory(
   rootId: string,
-  maxFiles = 200,
+  maxFiles = Infinity,
 ): Promise<Array<File & { virtualPath?: string }>> {
   const root = roots.find((r) => r.id === rootId);
   if (!root || root.kind !== 'directory' || !root.handle.values) return [];
   const out: Array<File & { virtualPath?: string }> = [];
 
-  const walk = async (dir: BrowserDirectoryHandleLike, prefix: string, depth: number) => {
-    if (depth > 10 || out.length >= maxFiles || !dir.values) return;
+  const walk = async (dir: BrowserDirectoryHandleLike, prefix: string) => {
+    if (out.length >= maxFiles || !dir.values) return;
     for await (const entry of dir.values()) {
       if (out.length >= maxFiles) break;
       if (IGNORED_SEGMENTS.has(entry.name)) continue;
       if (entry.kind === 'directory') {
-        await walk(entry as BrowserDirectoryHandleLike, `${prefix}/${entry.name}`, depth + 1);
+        await walk(entry as BrowserDirectoryHandleLike, `${prefix}/${entry.name}`);
       } else if (
         entry.kind === 'file' &&
         (ALLOWED_SOURCE_EXT.test(entry.name) ||
@@ -390,10 +389,8 @@ export async function collectSampleFilesFromDirectory(
       ) {
         try {
           const file = await (entry as BrowserFileHandleLike).getFile();
-          if (file.size <= 512 * 1024) {
-            const relPath = `${prefix}/${entry.name}`;
-            out.push(Object.assign(file, { virtualPath: relPath }));
-          }
+          const relPath = `${prefix}/${entry.name}`;
+          out.push(Object.assign(file, { virtualPath: relPath }));
         } catch {
           // ignore unreadable files
         }
@@ -401,6 +398,6 @@ export async function collectSampleFilesFromDirectory(
     }
   };
 
-  await walk(root.handle, root.name, 0);
+  await walk(root.handle, root.name);
   return out;
 }

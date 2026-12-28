@@ -2603,6 +2603,12 @@ test('MCP pins an independent RAM image and excludes Flash, pending rebuilds and
     const original = elf.rawBytes[0];
     elf.rawBytes[0]! ^= 1;
     assert.equal(useRamImages.getState().images[0]!.bytes[0], original);
+    for (let i = 1; i <= 4; i++) {
+      elf.rawBytes[0] = original! + i;
+      elf.workspaceKey = await workspaceKey(elf.fileName, elf.rawBytes);
+      pinRam();
+    }
+    assert.equal(approvedImages(xpiReferenceTarget).length, 5);
     clearRamImages();
     assert.deepEqual(approvedImages(xpiReferenceTarget), []);
   } finally {
