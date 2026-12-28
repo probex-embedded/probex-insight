@@ -45,7 +45,7 @@ async function start(module: WebAssembly.Module, request?: Extract<WorkerCommand
     notify(p: number, n: number) {
       const value = read(p, n);
       if (!request) post({kind: 'catalog', devices: value});
-      else if (value.complete) post({kind: 'done', error: value.error, value: value.value, routed: value.routed});
+      else if (value.complete) post({kind: 'done', error: value.error, value: value.value, port: value.port ?? undefined});
       else post({kind: 'progress', value});
     },
   }});

@@ -59,3 +59,17 @@ node scripts/snapshot-bridge.mjs --gdb
 在没有窗口管理器的 Xvfb 中，建议用 `--headless=new --disable-popup-blocking` 启动独立的 Chrome 测试实例。否则打开第一个子窗口后，即使主窗口已获得焦点，Chrome 仍可能暂停主窗口的动画帧，使 Dockview 无法激活下一个标签。Desktop 仍用 Xvfb 中的 WebKitWebDriver。
 
 测试先在 Desktop 再在 WebUI 分离全部 13 类面板，确认原标签移出、独立窗口加载、回挂后只恢复一个标签。另测最大化和还原、多实例内存地址、直接关窗、同时收回两个窗口和存在分离面板时重载工作台。真实探针操作需另做 HIL 验证。
+
+## Cortex-M 断点与端口寻址
+
+连接时由设备描述和所选处理器决定调试端口。Worker 保存连接时的 Arm 实例，只向前端返回端口类型和逻辑编号。调试请求不能指定或覆盖物理基址。切核先清理原端口的断点，再断开和重新绑定。
+
+| 会话 | 断点执行者 | 访问方式 |
+| --- | --- | --- |
+| Desktop 或已绑定 Worker 的 APv1 | 共享 Rust 断点模块 | 通过已选 AP 读写内存和寄存器 |
+| Desktop 或已绑定 Worker 的 APv2 | 同一 Rust 断点模块 | 由后端通过设备描述解析的完整基址访问 |
+| 未建立脚本会话的传统 WebUSB APv1 | 原有固件命令路径 | 按事务令牌查询结果和清理，保留旧固件兼容性 |
+
+Cortex-M 断点模块只处理 FPB、受限的 SRAM 软件断点和带断点执行。安装、移除、清理、单步及继续执行使用同一个所有者。写入和恢复时核对比较器，发现其他调试器已改写槽位便报告冲突。寄存器更新结果不确定时阻止继续执行。缺少必要的扩展 DAP 能力时，APv2 连接失败，禁止截断地址或尝试 APSEL。
+
+运行 `npm run test:web` 会用模拟传输调用实际 WASM，分别验证 APv1 和 APv2 的断点生命周期。`npm test` 覆盖 Worker 分派、旧固件回执和切核。Windows Rust 用例 `descriptor_routes_breakpoints_without_a_flash_bank_or_board_identity` 覆盖外部 DFP、非连续逻辑编号和高于 32 位的基址。浏览器使用内置目录，外部包安装由桌面端提供。

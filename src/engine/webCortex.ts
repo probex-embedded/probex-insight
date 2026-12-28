@@ -3,12 +3,13 @@ import type { CortexCatalogDevice, CortexPendingQuery, CortexProgramProgress, Co
 
 export interface WireRequest { tunnel: number; opcode: number; body: Uint8Array; timeout: number }
 export type WebCortexExchange = (frame: WireRequest) => Promise<{ status: number; body: Uint8Array }>;
+type DebugPort = { ap: number; kind: 'apv1' | 'apv2' };
 export type WorkerEvent =
   | { kind: 'catalog'; devices: CortexCatalogDevice[] }
   | { kind: 'progress'; value: CortexProgramProgress }
   | { kind: 'query'; question: CortexPendingQuery }
   | { kind: 'exchange'; frame: WireRequest }
-  | { kind: 'done'; error?: string; value?: unknown; routed?: boolean };
+  | { kind: 'done'; error?: string; value?: unknown; port?: DebugPort };
 export type WorkerCommand =
   | { kind: 'start'; module: WebAssembly.Module; request?: CortexProgramRequest | ScriptRequest }
   | { kind: 'cancel' }
@@ -66,10 +67,20 @@ export async function webCortex(options?: {
 
 export class WebScript {
   private worker?: Worker;
-  routed = false;
+  private port?: DebugPort;
+
+  get requiresExtendedAddress() { return this.port?.kind === 'apv2'; }
+
+  // The worker that owns the Arm must also own displaced execution and cleanup.
+  // Other APv1 operations retain the existing firmware command path.
+  handles(operation: string) {
+    return this.requiresExtendedAddress || (!!this.port &&
+      ['install_breakpoint', 'remove_breakpoint', 'clear_breakpoints', 'step', 'resume'].includes(operation));
+  }
+
   private cancel?: () => void;
   async debug<T>(operation: string, ap: number, args: Record<string, unknown>, exchange: WebCortexExchange): Promise<T> {
-    if (!this.routed || !this.worker) throw Error('Missing APv2 session');
+    if (!this.worker || this.port?.ap !== ap) throw Error('Missing or changed Cortex-M port');
     const request = { ...args, action: 'debug' as const, operation, ap };
     if (this.cancel) throw Error('Cortex-M script busy');
     const cancelled = new Promise<never>((_, reject) => {
@@ -89,13 +100,28 @@ export class WebScript {
     });
     const module = await Promise.race([prepareWebCortex(true), cancelled]);
     this.worker ??= new Worker(new URL('./webCortexWorker.ts', import.meta.url), { type: 'module' });
-    const result = await Promise.race([runWorker(this.worker, module, request, { exchange, query, route: routed => { this.routed = routed; } }), cancelled]);
-    this.cancel = undefined;
-    if (typeof result !== 'number') throw Error('Missing Cortex-M script response');
-    return result;
+    let reported: DebugPort | undefined;
+    try {
+      const result = await Promise.race([runWorker(this.worker, module, request, {
+        exchange, query, route: port => { reported = port; },
+      }), cancelled]);
+      if (typeof result !== 'number') throw Error('Missing Cortex-M script response');
+      if (request.action === 'attach') {
+        if (!reported || reported.ap !== request.target.ap || !['apv1', 'apv2'].includes(reported.kind))
+          throw Error('Missing or mismatched Cortex-M port');
+        this.port = reported;
+      } else if (request.action === 'disconnect') {
+        this.port = undefined;
+      } else if (this.port && (reported?.ap !== this.port.ap || reported.kind !== this.port.kind)) {
+        throw Error('Cortex-M port changed. Reattach first.');
+      }
+      return result;
+    } finally {
+      this.cancel = undefined;
+    }
   }
   close() {
-    this.routed = false;
+    this.port = undefined;
     this.cancel?.();
     this.cancel = undefined;
     this.worker?.terminate();
@@ -104,7 +130,7 @@ export class WebScript {
 }
 
 function runWorker(worker: Worker, module: WebAssembly.Module, request?: CortexProgramRequest | ScriptRequest,
-  options?: { exchange: WebCortexExchange; route?: (routed: boolean) => void; progress?: (value: CortexProgramProgress) => void;
+  options?: { exchange: WebCortexExchange; route?: (port?: DebugPort) => void; progress?: (value: CortexProgramProgress) => void;
     query?: (question: CortexPendingQuery) => Promise<number | null> }) {
   let failure: unknown;
   return new Promise<unknown>((resolve, reject) => {
@@ -116,7 +142,7 @@ function runWorker(worker: Worker, module: WebAssembly.Module, request?: CortexP
         case 'catalog': resolve(data.devices); break;
         case 'done':
           if (failure || data.error) reject(failure ?? Error(data.error));
-          else { options?.route?.(!!data.routed); resolve(data.value ?? []); }
+          else { options?.route?.(data.port); resolve(data.value ?? []); }
           break;
         case 'progress': options?.progress?.(data.value); break;
         case 'query': {

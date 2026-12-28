@@ -79,6 +79,18 @@ function mockCortexSession(kind = Link.ArmSwd, swdTargetSel?: number, builtin = 
     setStreaming(value) { streamDepth.push(value); },
   };
   class TestSession extends ProbeXSessionClient {
+    bindWebPort(kind: 'apv1' | 'apv2', calls: string[]) {
+      this.scriptTarget = this.targetId;
+      Object.assign(this.webScript, {
+        port: { kind, ap: this.armAp() },
+        run: async (request: { action: string }) => { calls.push(request.action); return 0; },
+        debug: async (op: string, ap: number) => {
+          assert.equal(ap, this.armAp());
+          calls.push(op);
+          return { pc: 0x08000002, halted: false };
+        },
+      });
+    }
     loseLink() { this.transport.isOpen = () => false; }
     selectChip(id: string) { this.callbacks.targetChipId = () => id; }
     setDetached() {
@@ -488,6 +500,24 @@ test('Cortex-M Scope discards ownership on peripheral and wire session resets', 
   assert.deepEqual(errors, ['ProbeX SESSION_FAULT (LENGTH_MISMATCH). Disconnect and reconnect.']);
   assert.equal(streamDepth.at(-1), false);
 });
+for (const kind of ['apv1', 'apv2'] as const) {
+  test(`bound ${kind} WebUSB session keeps breakpoint ownership and execution together`, async () => {
+    const { client, sent } = mockCortexSession();
+    const calls: string[] = [];
+    client.bindWebPort(kind, calls);
+    await client.installBreakpoint(0x08000000, 3);
+    assert.equal((await client.step()).pc, 0x08000002);
+    await client.resume();
+    await client.removeBreakpoint(3);
+    await client.clearCortexDebugPoints();
+    assert.deepEqual(calls, ['install_breakpoint', 'beforeGo', 'step', 'afterHalt',
+      'beforeGo', 'resume', 'remove_breakpoint', 'clear_breakpoints']);
+    client.selectChip('another-target');
+    await assert.rejects(client.installBreakpoint(0x08000000), /target changed/);
+    assert.equal(sent.length, 0);
+  });
+}
+
 test('WebUSB restores owned breakpoints before DP SELECT', async () => {
   const { client, sent, reply } = mockCortexSession();
   const receipt = (action: number) => {
@@ -1087,9 +1117,20 @@ test('Desktop and WebUSB use the same Cortex script transitions and roll back a 
   if (!Reflect.has(WebAssembly, 'promising')) override(WebAssembly, 'promising', () => {});
   override(globalThis, 'Worker', class {
     onmessage!: (event: {data: unknown}) => void;
+    private ap?: number;
     postMessage({request}: {request: Request}) {
-      try { this.onmessage({data: {kind: 'done', value: execute(request)}}); }
-      catch (error) { this.onmessage({data: {kind: 'done', error: String(error)}}); }
+      try {
+        if (request.action === 'debug') {
+          assert.equal(request.ap, this.ap);
+          assert.ok(['clear_breakpoints', 'step', 'resume'].includes(request.operation));
+          this.onmessage({data: {kind: 'done', value: { pc: 256, halted: request.operation !== 'resume' }}});
+          return;
+        }
+        const value = execute(request);
+        if (request.action === 'attach') this.ap = request.target.ap;
+        const port = request.action === 'disconnect' ? undefined : { kind: 'apv1', ap: this.ap };
+        this.onmessage({data: {kind: 'done', value, port}});
+      } catch (error) { this.onmessage({data: {kind: 'done', error: String(error)}}); }
     }
     terminate() {}
   });
