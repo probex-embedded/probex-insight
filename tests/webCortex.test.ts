@@ -928,6 +928,8 @@ for (const device of [
   memory.set(0xe000efb8, 0xff);
   let pc = code;
   let registers = true;
+  const blocks: number[] = [];
+  const nativeOps: number[] = [];
   let caps = base !== undefined;
   let dropWrite = false;
   let failStatus = false;
@@ -954,8 +956,52 @@ for (const device of [
   }
   function exchange(op: number, body: Buffer): Buffer {
     if (op === 1) return Buffer.from([0, 1, 0, 0, 0, 0x77, 0x34, 1, 0x4c]);
+    if (base && !registers && op === 9) {
+      assert.equal(body.readBigUInt64LE(18), base);
+      return Buffer.from([0, 2, 13, 0, 0, 0, 0, 0, 0xab, 0, 0, 0]);
+    }
+    if (base && !registers && op === 14) {
+      nativeOps.push(body[0] === 0 ? 0 : body[1]!);
+      if (body[0] === 0) return Buffer.from([0, 1, 8, 16, 20, 254, 223, 1, 0]);
+      assert.equal(body[0], 11);
+      assert.equal(body.readBigUInt64LE(16), base);
+      const reply = Buffer.alloc(33);
+      reply[1] = body[1]!;
+      reply[4] = 4;
+      reply.writeUInt32LE(body.readUInt32LE(8), 5);
+      if (body[1] === 5) {
+        reply[2] = 5;
+        reply.writeUInt32LE(1 << 25, 17);
+      } else {
+        assert.equal(body[1], 16);
+        assert.equal(body.readUInt32LE(12), 2);
+        reply.writeUInt32LE(1 << 17, 17);
+        // No free comparators. No point to remove.
+      }
+      return reply;
+    }
+    if (op === 14) {
+      assert.deepEqual([...body], [0]);
+      return Buffer.of(1); // Legacy firmware has no native debug actions.
+    }
     if (op === 10 && !caps) return Buffer.of(1); // UnsupportedOpcode
-    if (op === 10) return Buffer.from([0, 1, 16, 0, 0, 0xfb, registers ? 0x3b : 0x39, 0xf5, 0x3e, 32, 78, 0, 0]);
+    if (op === 10) {
+      if (body.length) {
+        assert.deepEqual([...body], [2]);
+        blocks.push(10);
+      }
+      return Buffer.from([0, body.length ? 2 : 1, 16, body.length ? 3 : 0, 0, 0xfb, registers ? 0xbb : 0xb9, 0xf5, 0x3e, 32, 78, 0, 0]);
+    }
+    if (base && (op === 3 || op === 4)) {
+      blocks.push(op);
+      assert.equal(body.readBigUInt64LE(12), base);
+      assert.equal(body.readUInt16LE(10), 0x100);
+      assert.equal(body.readUInt32LE(4), 0x20000000);
+      assert.equal(body.readUInt16LE(8), 2);
+      if (op === 3) return Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+      assert.deepEqual([...body.subarray(20)], [1, 2, 3, 4, 5, 6, 7, 8]);
+      return Buffer.of(0);
+    }
     if (op === 2) return body[4]! & 2 ? Buffer.from([0, 1, 0, 0, 0, 0, 0, 0, 0xf0]) : Buffer.from([0, 1]);
     if (!base) {
       if (op === 9) {
@@ -1059,6 +1105,13 @@ for (const device of [
     csw = 0x43800042;
     views.length = 0;
     assert.deepEqual(attach().port, { ap, kind: 'apv2', base: Number(base) });
+    const address = 0x20000000;
+    for (let i = 0; i < 2; i++) {
+      const data = debug('read_memory', { address, length: 8 }).value;
+      assert.deepEqual(data, [1, 2, 3, 4, 5, 6, 7, 8]);
+      assert.equal(debug('write_memory', { address, data }).error, null);
+    }
+    assert.deepEqual(blocks, [3, 10, 4, 3, 4]);
   }
   const before = writes.length;
   assert.match(debug('install_breakpoint', { ap: 1 - ap }).error ?? '', /selector/);
@@ -1112,6 +1165,20 @@ for (const device of [
   // Extended memory was available before direct AP register operations.
   registers = false;
   assert.deepEqual(attach().port, { ap, kind: 'apv2', base: Number(base) });
+  const apv2Base = Number(base);
+  assert.match(debug('native_profile', { apv2Base: apv2Base + 4096 }).error ?? '', /component/);
+  assert.deepEqual(debug('native_profile', { apv2Base }).value, {
+    actions: 0x1dffe, trackedPoints: 16, maxWaitMs: 20, maxGroup: 16,
+    apv2: true, apv2Extensions: true, fpbFull: true, waitEvent: true,
+  });
+  const batch = debug('register_batch', { apv2Base, registerOps: [{ Read: 34 }, { Read: 36 }] });
+  assert.equal((batch.value as { items: {value: number}[] }).items[1]?.value, 0xab);
+  const pointOp = { InstallGroup: { count: 2, addresses: [0, 2, ...Array<number>(14).fill(0)] } };
+  const full = debug('native_point', { apv2Base, pointOp });
+  assert.equal((full.value as { fpbFull: boolean }).fpbFull, true);
+  const wait = debug('apv2', { apv2Base, apv2Action: { wait: { after: 0, wait_ms: 1 } } });
+  assert.equal((wait.value as { core: { reset_sticky: boolean } }).core.reset_sticky, true);
+  assert.deepEqual(nativeOps, [0, 16, 5]);
   assert.equal(call('lifecycle', { action: 'disconnect' }).error, null);
   assert.equal(views.length, 2);
   caps = false;

@@ -392,7 +392,12 @@ impl Lifecycle {
             state,
             command,
             pack,
-            || Box::new(CortexWireBridge::new(exchange())),
+            || {
+                let bridge = CortexWireBridge::new(exchange());
+                #[cfg(target_arch = "wasm32")]
+                let bridge = bridge.with_native(Default::default());
+                Box::new(bridge)
+            },
             &mut |p| match p {
                 Progress::Message(message) => {
                     if messages.len() == 16 {
