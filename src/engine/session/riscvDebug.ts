@@ -106,6 +106,7 @@ export abstract class RiscvDebug extends SessionState {
   private async webArmCommand(action: 1 | 2 | 3 | 4 | 7 | 8, argument = 0, descriptor = 0x00020001) {
     const active = this.session?.activeTransport;
     if (!active) throw Error('No active Cortex-M transport');
+    if (this.webScript.routed) throw Error('APSEL command is unavailable for an APv2 target');
     const ap = this.armAp();
     const clockHz = active.clockHz;
     const token = action === 1 ? 0 : ++this.operationId;
@@ -252,6 +253,13 @@ export abstract class RiscvDebug extends SessionState {
 
   protected desktopCortexDebug<T>(action: string, args: Record<string, unknown> = {}): Promise<T> | undefined {
     if (this.session?.reconnectRequired) throw Error('Disconnect and reconnect before continuing');
+    if (this.webScript.routed) {
+      if (!this.scriptTarget || this.scriptTarget !== this.targetId || this.programmingLoader)
+        throw Error('APv2 target changed. Reattach first.');
+      if (action === 'clear_breakpoints') return undefined;
+      this.assertScriptIdle();
+      return this.withScriptWire(exchange => this.webScript.debug<T>(action, this.armAp(), args, exchange));
+    }
     if (!(this.transport instanceof ProbeXTauriUsbTransport)) return undefined;
     const sessionId = this.transport.usbSessionId;
     const active = this.session?.activeTransport;

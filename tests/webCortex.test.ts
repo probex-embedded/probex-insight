@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { CortexCatalogDevice, CortexProgramRequest } from '../src/engine/cortexEngine';
-import { automaticBanks, BUILTIN_CORTEX, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { automaticBanks, BUILTIN_CORTEX, buildImportedCores, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { planFlash } from '../src/engine/flashMap';
 import { pickerDirectory } from '../src/engine/pickerDirectory';
 import { buildPickerIndex, pickerCatalog, pickerGroups, searchRow } from '../src/engine/targetPickerCatalog';
@@ -104,7 +104,7 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     },
   } });
   const wasm = instance.exports as unknown as {
-    memory: WebAssembly.Memory; reserve_input(size: number): number; catalog(): void; program(): void; patch(): void;
+    memory: WebAssembly.Memory; reserve_input(size: number): number; catalog(): void; program(): void; patch(): void; debug(): void; lifecycle(): void;
   };
   wasm.catalog();
   const catalog = result as CortexCatalogDevice[];
@@ -155,6 +155,21 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
   }
   assert.equal(catalog.length, 7193);
   const pico = catalog.find(d => d.name === 'Pico2-RP2350')!;
+  await t.test('APv2 selectors come from the catalog and reject unbound debug requests before I/O', () => {
+    assert.deepEqual(buildImportedCores(pico, []).map(([ap]) => ap), [0, 1]);
+    assert.equal(pico.debugCores?.[0]?.hasScript, true);
+    const request = (call: 'debug' | 'lifecycle', body: unknown) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(body));
+      const ptr = wasm.reserve_input(bytes.length);
+      new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+      wasm[call]();
+      return result as { error?: string };
+    };
+    assert.match(request('debug', { ap: 1, operation: 'resume' }).error ?? '', /detached/);
+    const target = { deviceName: pico.name, vendor: pico.vendor, core: pico.core, clockHz: 10000000, link: 'swd' };
+    assert.ok(request('lifecycle', { action: 'attach', target: { ...target, ap: 2 } }).error);
+    assert.match(request('lifecycle', { action: 'attach', target: { ...target, ap: 1, link: 'jtag' } }).error ?? '', /transport|SWD|swd/);
+  });
   assert.equal(pico.ap, 0);
   assert.deepEqual(pico.banks[0]!.securityStates, ['secure']);
   await t.test('Cortex-M33 simulates MOV and executes LDR from RAM with Flash points armed', async t => {

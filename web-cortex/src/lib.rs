@@ -12,6 +12,7 @@ pub(crate) use probex_cortex::cortex_patch;
 mod cortex_lifecycle;
 #[path = "../../src-tauri/src/cortex_program.rs"]
 mod cortex_program;
+mod debug;
 
 use cortex_bridge::{ArmExchange, ExchangeReply};
 use probex_cortex::{
@@ -255,7 +256,10 @@ pub extern "C" fn lifecycle() {
                 cortex_lifecycle::Lifecycle::execute(state, command, None, || WebUsb, ask)
             })
         });
-    emit(&json!({"complete":true,"value":result.as_ref().ok(),"error":result.as_ref().err()}));
+    let routed = DEBUG.with_borrow(|s| s.as_ref().is_some_and(|session| session.route.is_some()));
+    emit(
+        &json!({"complete":true,"value":result.as_ref().ok(),"routed":routed,"error":result.as_ref().err()}),
+    );
 }
 
 #[no_mangle]

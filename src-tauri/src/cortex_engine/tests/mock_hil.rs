@@ -9,6 +9,11 @@ use crate::cortex_bridge::{ArmExchange, ExchangeReply};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+const TEST_TRANSPORT: PointTransport = PointTransport {
+    clock_hz: 1_000_000,
+    link: ArmLink::Swd,
+    route: None,
+};
 const FLASH_START: u32 = 0x0800_0000;
 const FLASH_SIZE: usize = 0x80000;
 const CPUID_M4: u32 = 0x410f_c241;
@@ -45,6 +50,7 @@ struct LoaderShape {
 }
 
 struct MockState {
+    extended_ports: Vec<u64>,
     flash: Vec<u8>,
     flash_base: u32,
     ram: HashMap<u32, u8>,
@@ -105,6 +111,7 @@ impl Default for MockState {
             dfsr: 0,
             code_base: None,
             dauthstatus: 0,
+            extended_ports: Vec::new(),
             ap_idr: 0x0477_0035,
             select: 0,
             tar: 0,
@@ -157,6 +164,7 @@ impl MockState {
             dfsr: 0,
             code_base: None,
             dauthstatus: 0,
+            extended_ports: Vec::new(),
             ap_idr: 0x0477_0035,
             select: 0,
             tar: 0,
@@ -619,6 +627,20 @@ impl ArmExchange for MockFirmware {
                     let record = &body[at + 2..at + 2 + length];
                     at += 2 + length;
                     match kind {
+                        9 => {
+                            assert_eq!(&record[..2], &[6, 32]);
+                            state
+                                .extended_ports
+                                .push(u64::from_le_bytes(record[4..12].try_into().unwrap()));
+                            let addr = le32(record, 12);
+                            let value = if record[2] == 1 {
+                                le32(&state.read_memory(addr, 4), 0)
+                            } else {
+                                state.write_memory(addr, &record[20..24]);
+                                0
+                            };
+                            items.push((u64::from(value), 0));
+                        }
                         6 => {
                             let flags = record[0];
                             let ap = record[1];
@@ -1087,7 +1109,7 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         None,
     );
     // A Flash alias in the SRAM address block must never be patched.
-    assert!(arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000, false).is_err());
+    assert!(arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, TEST_TRANSPORT, false).is_err());
     assert_eq!(
         state.lock().unwrap().read_ram(0x2000_0100, 2),
         vec![0x34, 0x12]
@@ -1099,7 +1121,7 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
             .unwrap()
             .write_ram(0xe000_ed14, &(1u32 << bit).to_le_bytes());
         assert!(
-            arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000, true)
+            arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, TEST_TRANSPORT, true)
                 .unwrap_err()
                 .contains("disabled Cortex-M caches")
         );
@@ -1114,7 +1136,7 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         .unwrap()
         .write_ram(0xe000_ed14, &0u32.to_le_bytes());
     let installed =
-        arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, 1_000_000, true).unwrap();
+        arm_breakpoint_install(&mut arm, 9, 0, 7, 0x2000_0100, TEST_TRANSPORT, true).unwrap();
     assert_eq!(installed["software"], true);
     assert_eq!(
         state.lock().unwrap().read_ram(0x2000_0100, 2),
@@ -1132,7 +1154,7 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         vec![0, 0xbe]
     );
     state.lock().unwrap().write_ram(0x2000_0100, &[0x55, 0xaa]);
-    arm_breakpoint_install(&mut arm, 9, 0, 12, 0x2000_0102, 1_000_000, true).unwrap();
+    arm_breakpoint_install(&mut arm, 9, 0, 12, 0x2000_0102, TEST_TRANSPORT, true).unwrap();
     assert!(arm_breakpoints_clear(&mut arm, 9, 0).is_err());
     assert_eq!(arm_points(9).len(), 1);
     assert_eq!(
@@ -1154,7 +1176,7 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         state.write_ram(0xe000_2008, &0u32.to_le_bytes());
     }
     let installed =
-        arm_breakpoint_install(&mut arm, 9, 0, 8, 0x0800_0100, 1_000_000, true).unwrap();
+        arm_breakpoint_install(&mut arm, 9, 0, 8, 0x0800_0100, TEST_TRANSPORT, true).unwrap();
     assert_eq!(installed["software"], false);
     let encoded = u32::from_le_bytes(
         state
@@ -1178,8 +1200,8 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
         state.write_ram(0xe000_2008, &0u32.to_le_bytes());
         state.write_ram(0xe000_200c, &0u32.to_le_bytes());
     }
-    arm_breakpoint_install(&mut arm, 9, 0, 10, 0x0800_0100, 1_000_000, true).unwrap();
-    arm_breakpoint_install(&mut arm, 9, 0, 11, 0x0800_0200, 1_000_000, true).unwrap();
+    arm_breakpoint_install(&mut arm, 9, 0, 10, 0x0800_0100, TEST_TRANSPORT, true).unwrap();
+    arm_breakpoint_install(&mut arm, 9, 0, 11, 0x0800_0200, TEST_TRANSPORT, true).unwrap();
     arm_breakpoint_remove(&mut arm, 9, 0, 10).unwrap();
     let state = state.lock().unwrap();
     assert_eq!(state.read_ram(0xe000_2008, 4), vec![0, 0, 0, 0]);
@@ -1195,7 +1217,7 @@ fn mock_hil_arm_breakpoints_fall_back_to_bkpt_and_restore_original_bytes() {
     assert!(arm_points(9).is_empty());
     assert_eq!(arm.word(0xe000_2000).unwrap() & 1, 0);
     arm.write_word(0xe000_2000, 3).unwrap();
-    arm_breakpoint_install(&mut arm, 9, 0, 12, 0x0800_0100, 1_000_000, true).unwrap();
+    arm_breakpoint_install(&mut arm, 9, 0, 12, 0x0800_0100, TEST_TRANSPORT, true).unwrap();
     arm_breakpoints_clear(&mut arm, 9, 0).unwrap();
     assert_eq!(arm.word(0xe000_2000).unwrap() & 1, 1);
 }
@@ -1815,7 +1837,7 @@ fn thumb_step_preserves_fpb_and_sram_and_never_replays_a_failed_commit() {
             }
         }
         assert_eq!(
-            arm_breakpoint_install(&mut arm, session, 0, 11, pc, 1_000_000, true).unwrap()
+            arm_breakpoint_install(&mut arm, session, 0, 11, pc, TEST_TRANSPORT, true).unwrap()
                 ["software"],
             !fpb
         );
@@ -3579,4 +3601,73 @@ fn psoc6_reset_reconnects_before_polling_ap2_without_replaying_reset() {
     .unwrap();
     assert_eq!(pc, 0x1000_0100);
     assert_eq!(state.lock().unwrap().read_ram(0xe000_edfc, 4), vec![0; 4]);
+}
+
+#[test]
+fn descriptor_routes_breakpoints_without_a_flash_bank_or_board_identity() {
+    use crate::cortex_lifecycle::Lifecycle;
+    use serde_json::json;
+
+    let dir = std::env::temp_dir().join(format!("probex-fpb-route-{}", std::process::id()));
+    let pdsc = r#"<package><vendor>Example</vendor><name>Ports</name>
+    <devices><family Dfamily="Test" Dvendor="Example:1"><device Dname="Dual">
+    <processor Dcore="Cortex-M4" Dclock="1000000"/>
+    <accessportV2 __apid="2" address="0x9000"/>
+    <accessportV2 __apid="99" address="0x100003000"/>
+    <debug __apid="99" __ap="7"/>
+    </device></family></devices></package>"#;
+    let pack = install_pack_into(
+        &dir,
+        "ports.pack".into(),
+        pack_fixture::pack_with_pdsc(pdsc),
+    )
+    .unwrap();
+    let path = dir.join(format!("{}.pack", pack.id));
+    let state = Arc::new(Mutex::new(MockState::default()));
+    state
+        .lock()
+        .unwrap()
+        .write_ram(0xe000_2000, &0x10u32.to_le_bytes());
+    let mut session = None;
+    Lifecycle::execute(
+        &mut session,
+        serde_json::from_value(json!({"action":"attach","target":{
+            "deviceName":"Dual","vendor":"Example","core":"Cortex-M4","ap":7,
+            "securityState":"disabled","clockHz":1000000,"link":"swd","packId":pack.id
+        }}))
+        .unwrap(),
+        Some(&path),
+        || MockFirmware {
+            state: state.clone(),
+        },
+        |_| panic!("unexpected query"),
+    )
+    .unwrap();
+    let route = session.as_ref().unwrap().route;
+    let transport = PointTransport {
+        route,
+        ..TEST_TRANSPORT
+    };
+    let arm = &mut session.as_mut().unwrap().arm;
+    assert_eq!(arm.active_ap(), 7);
+    arm_breakpoint_install(arm, 7007, 7, 3, 0x0800_0102, transport, false).unwrap();
+    assert_eq!(arm.word(0xe000_2008).unwrap(), 0x8800_0101);
+    let point = arm_points(7007)[0].1;
+    let exchange = || MockFirmware {
+        state: state.clone(),
+    };
+    let calls = state.lock().unwrap().extended_ports.len();
+    assert!(recover_point(exchange(), 7007, 3, point, None).is_err());
+    assert_eq!(state.lock().unwrap().extended_ports.len(), calls);
+    assert_eq!(arm_points(7007).len(), 1);
+    recover_point(exchange(), 7007, 3, point, route).unwrap();
+    assert!(arm_points(7007).is_empty());
+    assert_eq!(arm.word(0xe000_2008).unwrap(), 0);
+    let state = state.lock().unwrap();
+    assert!(!state.extended_ports.is_empty());
+    assert!(state
+        .extended_ports
+        .iter()
+        .all(|&port| port == 0x1_0000_3000));
+    fs::remove_dir_all(dir).unwrap();
 }
