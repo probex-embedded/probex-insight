@@ -359,7 +359,7 @@ pub async fn cortex_debug_arm(
     use probex_core::Apv2Action::*;
     let extension = matches!(
         action.as_str(),
-        "register_batch" | "native_point" | "native_caps"
+        "register_batch" | "native_point" | "native_caps" | "native_profile"
     );
     if extension && apv2_base.is_some_and(|base| base & 4095 != 0 || base >> 52 != 0) {
         return Err("Invalid ADIv6 MEM-AP component base".into());
@@ -429,7 +429,7 @@ pub async fn cortex_debug_arm(
                 use crate::debug_engine::Target;
                 if let Some((state, base, op)) = native {
                     let stop = apv2::execute(state, exchange, clock_hz, base, op)?;
-                    let target = if stop.core.halted { Target::Halted } else { Target::Running };
+                    let target = if stop.core.reset_sticky || stop.core.lockup { Target::Uncertain } else if stop.core.halted { Target::Halted } else { Target::Running };
                     return Ok((serde_json::json!(stop), Some(target)));
                 }
                 let mut bridge = CortexWireBridge::borrowed(exchange);

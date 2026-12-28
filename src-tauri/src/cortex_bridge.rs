@@ -104,12 +104,73 @@ pub trait ArmExchange: Send {
     ) -> Result<ExchangeReply, String>;
 }
 
-pub(crate) type SharedNative = std::sync::Arc<std::sync::Mutex<probex_core::ArmNativeState>>;
+// A Tauri operation borrows a fresh bridge. Keep negotiated firmware facts
+// with the USB connection, never with a device name or the selected AP.
+#[derive(Default)]
+pub(crate) struct NativeSession {
+    native: probex_core::ArmNativeState,
+    dfp: Option<Option<ArmDfpCapabilities>>,
+    flags: Option<u16>,
+}
+pub(crate) type SharedNative = std::sync::Arc<std::sync::Mutex<NativeSession>>;
 
+pub(crate) fn validate_register_batch(ops: &[ArmCoreRegOp]) -> Result<(), String> {
+    use probex_core::ArmCoreRegOp as Reg;
+    if ops.is_empty()
+        || ops.len() > 16
+        || ops.iter().any(|op| {
+            let (Reg::Read(sel) | Reg::Write(sel, _)) = *op;
+            !matches!(sel,0..=0x12|0x14|0x18..=0x1f|0x21..=0x24|0x40..=0x5f)
+        })
+    {
+        return Err("Invalid Cortex-M register batch".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn native_profile(
+    caps: Option<probex_core::ArmNativeCapabilities>,
+    clock: u32,
+    apv2: bool,
+) -> serde_json::Value {
+    let Some(c) = caps else {
+        return serde_json::Value::Null;
+    };
+    let limit = (1..=16)
+        .rev()
+        .find(|&n| c.supports_group(clock, apv2, n))
+        .unwrap_or(0);
+    serde_json::json!({"actions":c.actions,"maxWaitMs":c.max_wait_ms,"trackedPoints":c.tracked_points,
+    "maxGroup":limit,"apv2":c.supports_apv2_core(),"apv2Extensions":c.supports_apv2_extensions(),
+    "fpbFull":c.supports_fpb_full(),"waitEvent":c.supports_wait_event()})
+}
+
+pub(crate) fn point_reply(
+    op: probex_core::ArmNativeOp,
+    r: probex_core::ArmNativeReceipt,
+    caps: Option<probex_core::ArmNativeCapabilities>,
+) -> serde_json::Value {
+    use probex_core::{ArmNativeOp as Op, ArmPointKind};
+    let installed = matches!(op, Op::InstallGroup { .. }).then_some(r.detail);
+    let full = match op {
+        Op::Install {
+            kind: ArmPointKind::Execute,
+            ..
+        } => caps.is_some_and(|c| r.fpb_full(c)),
+        Op::InstallGroup { count, .. } => {
+            r.status == FirmwareStatus::Ok
+                && r.cleanup == FirmwareStatus::Ok
+                && r.detail < u32::from(count)
+        }
+        _ => false,
+    };
+    serde_json::json!({"primary":r.status as u8,"cleanup":r.cleanup as u8,"token":r.token,"detail":r.detail,"matches":r.observed_dwt_matches(),"slot":r.point_slot(),"installed":installed,"fpbFull":full})
+}
 pub struct CortexWireBridge<E: ArmExchange> {
     native: Option<SharedNative>,
     exchange: E,
     owns_transport: bool,
+    block_flags: Option<u16>,
     dfp_capabilities: Option<Option<ArmDfpCapabilities>>,
 }
 
@@ -119,6 +180,7 @@ impl<E: ArmExchange> CortexWireBridge<E> {
             exchange,
             owns_transport: true,
             native: None,
+            block_flags: None,
             dfp_capabilities: None,
         }
     }
@@ -290,7 +352,9 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         let mut state = state
             .lock()
             .map_err(|_| protocol("ARM session unavailable"))?;
-        state.capabilities(|frame| self.native_exchange(frame))
+        state
+            .native
+            .capabilities(|frame| self.native_exchange(frame))
     }
     fn arm_native_command(
         &mut self,
@@ -305,7 +369,9 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         let mut state = state
             .lock()
             .map_err(|_| protocol("ARM session unavailable"))?;
-        state.command(clock, ap, op, |frame| self.native_exchange(frame))
+        state
+            .native
+            .command(clock, ap, op, |frame| self.native_exchange(frame))
     }
     fn arm_apv2_point(
         &mut self,
@@ -320,7 +386,9 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         let mut state = state
             .lock()
             .map_err(|_| protocol("ARM session unavailable"))?;
-        state.apv2_point(clock, base, op, |frame| self.native_exchange(frame))
+        state
+            .native
+            .apv2_point(clock, base, op, |frame| self.native_exchange(frame))
     }
 
     fn arm_apv2_registers_batch(
@@ -335,7 +403,9 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         let mut state = state
             .lock()
             .map_err(|_| protocol("ARM session unavailable"))?;
-        state.try_apv2_registers(clock, base, ops, 4092, |frame| self.native_exchange(frame))
+        state
+            .native
+            .try_apv2_registers(clock, base, ops, 4092, |frame| self.native_exchange(frame))
     }
 
     fn arm_step_registers(
@@ -349,7 +419,9 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         let mut state = state
             .lock()
             .map_err(|_| protocol("ARM session unavailable"))?;
-        let stop = state.step_snapshot(clock, ap, 0, 4092, |frame| self.native_exchange(frame))?;
+        let stop = state
+            .native
+            .step_snapshot(clock, ap, 0, 4092, |frame| self.native_exchange(frame))?;
         Ok(stop.map(|(receipt, regs)| (receipt.core.expect("validated step"), regs)))
     }
 
@@ -365,18 +437,71 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         let mut state = state
             .lock()
             .map_err(|_| protocol("ARM session unavailable"))?;
-        state.try_apv2_core(clock, base, op, 8180, |frame| self.native_exchange(frame))
+        state
+            .native
+            .try_apv2_core(clock, base, op, 8180, |frame| self.native_exchange(frame))
     }
 
-    // ProbeX firmware advertises native wire batches and direct SWJ pin
-    // control on the ARM tunnel. Query it once; old firmware can still use
-    // the individual-transfer fallback.
+    fn arm_apv2_mem_read(
+        &mut self,
+        clock: u32,
+        base: u64,
+        address: u32,
+        words: u32,
+    ) -> Result<Option<Vec<u8>>, ProberError> {
+        let Some(caps) = self.arm_dfp_capabilities()? else {
+            return Ok(None);
+        };
+        caps.read_swd_block(8180, clock, base, address, words, |frame| {
+            self.native_exchange(frame)
+        })
+    }
+
+    fn arm_apv2_mem_write(
+        &mut self,
+        clock: u32,
+        base: u64,
+        address: u32,
+        data: &[u8],
+    ) -> Result<Option<()>, ProberError> {
+        let Some(caps) = self.arm_dfp_capabilities()? else {
+            return Ok(None);
+        };
+        let shared = self.native.clone();
+        let mut session = shared
+            .as_ref()
+            .map(|s| s.lock().map_err(|_| protocol("ARM session unavailable")))
+            .transpose()?;
+        let mut flags = session.as_ref().map_or(self.block_flags, |s| s.flags);
+        let result = caps.write_swd_block(&mut flags, 8180, clock, base, address, data, |frame| {
+            self.native_exchange(frame)
+        });
+        if let Some(s) = session.as_mut() {
+            s.flags = flags
+        } else {
+            self.block_flags = flags
+        }
+        result
+    }
+
     fn arm_dfp_capabilities(&mut self) -> Result<Option<ArmDfpCapabilities>, ProberError> {
         if let Some(capabilities) = self.dfp_capabilities {
             return Ok(capabilities);
         }
+        let shared = self.native.clone();
+        let mut session = shared
+            .as_ref()
+            .map(|s| s.lock().map_err(|_| protocol("ARM session unavailable")))
+            .transpose()?;
+        if let Some(cached) = session.as_ref().and_then(|s| s.dfp) {
+            self.dfp_capabilities = Some(cached);
+            return Ok(cached);
+        }
         let reply = self.raw_arm(OP_GET_DFP_CAPS, &[], FRAME_TIMEOUT_MS)?;
         if reply.status == FirmwareStatus::UnsupportedOpcode as u8 {
+            if let Some(s) = session.as_mut() {
+                s.dfp = Some(None)
+            }
             self.dfp_capabilities = Some(None);
             return Ok(None);
         }
@@ -387,6 +512,9 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
             )));
         }
         let caps = ArmDfpCapabilities::decode_body(&reply.body)?;
+        if let Some(s) = session.as_mut() {
+            s.dfp = Some(caps)
+        }
         self.dfp_capabilities = Some(caps);
         Ok(caps)
     }
@@ -1027,6 +1155,61 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("timed out"));
+    }
+
+    #[test]
+    fn apv2_capabilities_follow_the_connection_not_the_bridge() {
+        let base = 0x1_0000_4000;
+        for modern in [true, false] {
+            let owner = SharedNative::default();
+            for first in [true, false] {
+                let mut replies = vec![];
+                if first {
+                    replies.push(ok(vec![1, 16, 0, 0, 0xfb, 0xbb, 0xf5, 0x3e, 32, 78, 0, 0]));
+                }
+                replies.push(ok(vec![4; 8]));
+                if first {
+                    replies.push(if modern {
+                        ok(vec![2, 16, 3, 0, 0xfb, 0xbb, 0xf5, 0x3e, 32, 78, 0, 0])
+                    } else {
+                        ExchangeReply {
+                            status: 9,
+                            body: vec![],
+                        }
+                    });
+                }
+                if modern {
+                    replies.push(ok(vec![]));
+                }
+                let mut b = CortexWireBridge::borrowed(Fake {
+                    seen: vec![],
+                    replies,
+                })
+                .with_native(owner.clone());
+                assert_eq!(
+                    b.arm_apv2_mem_read(10000000, base, 0x20000000, 2).unwrap(),
+                    Some(vec![4; 8])
+                );
+                assert_eq!(
+                    b.arm_apv2_mem_write(10000000, base, 0x20000000, &[3; 8])
+                        .unwrap(),
+                    modern.then_some(())
+                );
+                let mut expected = if first { vec![10, 3, 10] } else { vec![3] };
+                if modern {
+                    expected.push(4)
+                }
+                assert_eq!(
+                    b.exchange.seen.iter().map(|f| f.1).collect::<Vec<_>>(),
+                    expected
+                );
+                for (_, op, body) in b.exchange.seen {
+                    if matches!(op, 3 | 4) {
+                        assert_eq!(&body[12..20], &base.to_le_bytes());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

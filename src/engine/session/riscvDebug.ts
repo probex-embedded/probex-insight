@@ -53,8 +53,8 @@ import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
 import { SessionState } from './sessionState';
 import { ProbeXResponseError, ProbeXTimeout } from './requestQueue';
 
-type NativePointReply = { primary: number; cleanup: number; token: number; detail: number; slot: number | null; matches: number };
-type NativePointOp = 'Inventory' | { Install: { kind: 'Execute' | 'Read' | 'Write' | 'Access'; address: number; size: number } } | { Remove: { point_id: number } };
+type NativePointReply = { installed?: number | null; fpbFull?: boolean; primary: number; cleanup: number; token: number; detail: number; slot: number | null; matches: number };
+type NativePointOp = 'Inventory' | { InstallGroup: { addresses: number[]; count: number } } | { Install: { kind: 'Execute' | 'Read' | 'Write' | 'Access'; address: number; size: number } } | { Remove: { point_id: number } };
 type RegisterOp = { Read: number } | { Write: [number, number] };
 
 export class TriggerBankFull extends Error {}
@@ -246,6 +246,14 @@ export abstract class RiscvDebug extends SessionState {
     await this.releaseWatchTrace();
   }
 
+  async armNativeProfile(apv2Base?: number) {
+    const profile = this.desktopCortexDebug<{
+      actions: number; maxWaitMs: number; trackedPoints: number; maxGroup: number;
+      apv2: boolean; apv2Extensions: boolean; fpbFull: boolean; waitEvent: boolean;
+    } | null>('native_profile', { apv2Base });
+    return profile ?? null;
+  }
+
   /** ADIv6 component base is independent of the APSEL used by legacy commands. */
   async armApv2(base: number, operation: 'status' | 'halt' | 'resume' | 'step' | 'registers' | 'step_registers'
     | { wait: { after: number; wait_ms: number } }) {
@@ -256,10 +264,10 @@ export abstract class RiscvDebug extends SessionState {
     const request = this.desktopCortexDebug<{
       receipt: { token: number; stop_id: number | null; pc: number | null };
       observation?: { stop_id: number | null; pc: number | null };
-      core: { halted: boolean; dhcsr: number; dfsr: number };
+      core: { halted: boolean; dhcsr: number; dfsr: number; lockup: boolean; reset_sticky: boolean };
       registers: number[] | null;
     }>('apv2', { apv2Base: base, apv2Action: operation });
-    if (!request) throw Error('APv2 requires a desktop Cortex-M USB session');
+    if (!request) throw Error('APv2 requires a desktop or WebUSB Cortex-M debug engine');
     return request;
   }
 
@@ -270,14 +278,31 @@ export abstract class RiscvDebug extends SessionState {
       cleanup_status: string | null;
       items: Array<{ selector: number; write: boolean; status: string | null; value: number }>;
     }>('register_batch', { registerOps, apv2Base });
-    if (!request) throw Error('Register batches require a desktop Cortex-M USB session');
+    if (!request) throw Error('Register batches require a desktop or WebUSB Cortex-M debug engine');
     return request;
+  }
+
+  // Raw native handles belong to this debug route. The caller owns even a
+  // retained prefix on a failed install, independently of UI breakpoint IDs.
+  async armNativeGroup(addresses: number[], apv2Base?: number) {
+    const count = addresses.length;
+    if (!count || count > 16 || new Set(addresses).size !== count ||
+        addresses.some(pc => !Number.isInteger(pc) || pc < 0 || pc > 0xffffffff || pc % 2))
+      throw Error('Expected 1..16 distinct halfword-aligned addresses');
+    const reply = await this.armNativePoint({ InstallGroup: {
+      count, addresses: addresses.concat(Array<number>(16 - count).fill(0)),
+    } }, apv2Base);
+    const n = reply.installed;
+    if (n == null || !Number.isInteger(n) || n < 0 || n > count ||
+        !Number.isInteger(reply.token) || reply.token < 1 || reply.token + count - 1 > 0xffffffff)
+      throw Error('Unconfirmed native breakpoint group');
+    return { ...reply, handles: Array.from({ length: n }, (_, i) => reply.token + i) };
   }
 
   async armNativePoint(pointOp: NativePointOp, apv2Base?: number) {
     if (pointOp !== 'Inventory') this.assertSwoTargetIdle();
     const request = this.desktopCortexDebug<NativePointReply>('native_point', { pointOp, apv2Base });
-    if (!request) throw Error('Native points require a desktop Cortex-M USB session');
+    if (!request) throw Error('Native points require a desktop or WebUSB Cortex-M debug engine');
     return request;
   }
 

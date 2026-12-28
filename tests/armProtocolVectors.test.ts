@@ -1919,3 +1919,20 @@ test('a changed debug port blocks rollback to an unrelated target', async () => 
   assert.equal(client.getSession()?.reconnectRequired, true);
   assert.equal(sent.length, 0);
 });
+
+test('native groups retain only confirmed handles on the original component', async () => {
+  const { client } = mockCortexSession();
+  let requests = 0;
+  Object.assign(client, { desktopCortexDebug: async (action: string, args: { apv2Base: number; pointOp: { InstallGroup: { count: number; addresses: number[] } } }) => {
+    requests++;
+    assert.equal(action, 'native_point');
+    assert.equal(args.apv2Base, 0x100004000);
+    assert.equal(args.pointOp.InstallGroup.count, 3);
+    assert.deepEqual(args.pointOp.InstallGroup.addresses.slice(0, 3), [0, 2, 4]);
+    return { primary: 5, cleanup: 5, token: 42, installed: 2 };
+  } });
+  await assert.rejects(client.armNativeGroup([2, 2]));
+  await assert.rejects(client.armNativeGroup([3]));
+  assert.deepEqual((await client.armNativeGroup([0, 2, 4], 0x100004000)).handles, [42, 43]);
+  assert.equal(requests, 1);
+});

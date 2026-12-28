@@ -19,6 +19,29 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Operation {
+    NativeCaps,
+    NativeProfile {
+        #[serde(rename = "apv2Base")]
+        base: Option<u64>,
+    },
+    Apv2 {
+        #[serde(rename = "apv2Base")]
+        base: u64,
+        #[serde(rename = "apv2Action")]
+        action: probex_core::Apv2Action,
+    },
+    RegisterBatch {
+        #[serde(rename = "apv2Base")]
+        base: Option<u64>,
+        #[serde(rename = "registerOps")]
+        ops: Vec<Reg>,
+    },
+    NativePoint {
+        #[serde(rename = "pointOp")]
+        op: probex_core::ArmNativeOp,
+        #[serde(rename = "apv2Base")]
+        base: Option<u64>,
+    },
     InstallBreakpoint {
         token: u32,
         address: u32,
@@ -78,9 +101,72 @@ fn execute(request: Request) -> Result<Value, String> {
         if ap != request.ap || session.arm.active_ap() != ap {
             return Err("Debug selector changed".into());
         }
+        let selected = session.route.map(|r| r.port.base);
+        let check = |base: Option<u64>| {
+            if base.is_some() && base != selected {
+                Err("Debug component changed")
+            } else {
+                Ok(())
+            }
+        };
         let arm = &mut session.arm;
         use Operation::*;
         Ok(match request.operation {
+            NativeProfile { base } => {
+                check(base)?;
+                crate::cortex_bridge::native_profile(
+                    arm.native_capabilities()?,
+                    transport.clock_hz,
+                    selected.is_some(),
+                )
+            }
+            Apv2 { base, action } => {
+                use probex_core::Apv2Action as A;
+                check(Some(base))?;
+                if matches!(action, A::Step | A::StepRegisters | A::Resume)
+                    && !arm_points(SESSION).is_empty()
+                {
+                    return Err("Use managed run control with installed breakpoints".into());
+                }
+                if action == A::Resume {
+                    let run = arm.native_apv2_resume()?;
+                    let core = run
+                        .observation
+                        .unwrap_or(run.command)
+                        .core
+                        .ok_or("Missing ARM observation")?;
+                    json!({
+                        "receipt": run.command, "observation": run.observation,
+                        "core": core, "registers": null
+                    })
+                } else {
+                    json!(arm
+                        .apv2_core(action)?
+                        .ok_or("Native APv2 command unavailable")?)
+                }
+            }
+            RegisterBatch { base, ops } => {
+                check(base)?;
+                crate::cortex_bridge::validate_register_batch(&ops)?;
+                json!(arm.native_apv2_batch(&ops)?)
+            }
+            NativeCaps => json!(arm.native_capabilities()?.map_or(0, |c| c.actions)),
+            NativePoint { op, base } => {
+                use probex_core::ArmNativeOp as Op;
+                if !matches!(
+                    op,
+                    Op::Install { .. }
+                        | Op::InstallGroup { .. }
+                        | Op::Remove { .. }
+                        | Op::Inventory
+                ) || base.is_some_and(|b| Some(b) != session.route.map(|r| r.port.base))
+                {
+                    return Err("Invalid native point route or operation".into());
+                }
+                let caps = arm.native_capabilities()?;
+                let receipt = arm.native_point(op)?;
+                crate::cortex_bridge::point_reply(op, receipt, caps)
+            }
             InstallBreakpoint {
                 token,
                 address,
