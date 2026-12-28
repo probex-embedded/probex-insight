@@ -71,6 +71,7 @@ struct MockState {
     reset_st: bool,
     hold_reset: bool,
     fail_dfsr: bool,
+    reject_dfsr: bool,
     jtag_flags: u16,
     register_batches: Vec<usize>,
     change_flash_on_read: Option<u32>,
@@ -122,6 +123,7 @@ impl Default for MockState {
             reset_st: false,
             hold_reset: false,
             fail_dfsr: false,
+            reject_dfsr: false,
             jtag_flags: 0x3ef5,
             register_batches: Vec::new(),
             change_flash_on_read: None,
@@ -175,6 +177,7 @@ impl MockState {
             reset_st: false,
             hold_reset: false,
             fail_dfsr: false,
+            reject_dfsr: false,
             jtag_flags: 0x3ef5,
             register_batches: Vec::new(),
             change_flash_on_read: None,
@@ -240,7 +243,7 @@ impl MockState {
                 dhcsr |= 1;
             }
             if self.halted {
-                dhcsr |= (1 << 17) | (1 << 16);
+                dhcsr |= (1 << 17) | (1 << 16) | 2;
             }
             if self.reset_st {
                 dhcsr |= 1 << 25;
@@ -589,6 +592,12 @@ impl ArmExchange for MockFirmware {
                 if address == DFSR && state.fail_dfsr {
                     return Err("DFSR unavailable".into());
                 }
+                if address == DFSR && state.reject_dfsr {
+                    return Ok(ExchangeReply {
+                        status: probex_core::FirmwareStatus::IoFault as u8,
+                        body: vec![],
+                    });
+                }
                 state.write_memory(address, &body[12..12 + len]);
             }
             0x05 => out.push(u8::from(body[0] == 1)),
@@ -709,6 +718,13 @@ impl ArmExchange for MockFirmware {
     }
 }
 
+fn secure_mock(loader: &probex_cortex::flm::Loader) -> MockState {
+    let mut state = MockState::new(loader);
+    state.cpuid = 0x410f_d210;
+    state.write_ram(0xe000_ed44, &0x210u32.to_le_bytes());
+    state
+}
+
 #[test]
 fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
     let dir = std::env::temp_dir().join(format!(
@@ -719,18 +735,22 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
             .unwrap()
             .as_nanos(),
     ));
-    let record =
-        install_pack_into(&dir, "mock.pack".into(), pack_fixture::mock_pack_bytes()).unwrap();
+    let record = install_pack_into(
+        &dir,
+        "mock.pack".into(),
+        pack_fixture::mock_pack_for("MOCKM33", "Cortex-M33"),
+    )
+    .unwrap();
     let pack_path = dir.join(format!("{}.pack", record.id));
-    let profile = Profile::load("MOCKM4", Some("Example"), None, Some(&pack_path)).unwrap();
-    assert_eq!(profile.device().core, "Cortex-M4");
+    let profile = Profile::load("MOCKM33", Some("Example"), None, Some(&pack_path)).unwrap();
+    assert_eq!(profile.device().core, "Cortex-M33");
     let mut settings = profile
         .settings("Mock".into(), 1_000_000, ArmLink::Swd, None, None)
         .unwrap();
     let method = profile
         .flash_method(&mut settings, Some(FLASH_START))
         .unwrap();
-    let FlashMethod::Flm(loader, bank) = method else {
+    let FlashMethod::Flm(loader, mut bank) = method else {
         panic!("mock pack should select the FLM method");
     };
     let image: Vec<u8> = (0..700u32).map(|index| (index * 7 + 3) as u8).collect();
@@ -738,8 +758,9 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
         region: Range::new(FLASH_START, image.len() as u32).unwrap(),
         bytes: image.clone(),
     }];
+    bank.ownership = probex_cortex::FlashOwnership::Secure;
     settings.security_state = Some(CortexSecurityState::Secure);
-    let state = Arc::new(Mutex::new(MockState::new(&loader)));
+    let state = Arc::new(Mutex::new(secure_mock(&loader)));
     {
         let mut mock = state.lock().unwrap();
         mock.dauthstatus = (1 << 4) | (1 << 5);
@@ -805,7 +826,12 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
             .flash_method(&mut denied, Some(FLASH_START))
             .unwrap();
         denied.security_state = Some(security);
-        let denied_state = Arc::new(Mutex::new(MockState::new(&loader)));
+        bank.ownership = match security {
+            CortexSecurityState::Secure => probex_cortex::FlashOwnership::Secure,
+            CortexSecurityState::NonSecure => probex_cortex::FlashOwnership::NonSecure,
+            _ => unreachable!(),
+        };
+        let denied_state = Arc::new(Mutex::new(secure_mock(&loader)));
         denied_state.lock().unwrap().dauthstatus = status;
         let error = program(
             Box::new(CortexWireBridge::new(MockFirmware {
@@ -829,7 +855,8 @@ fn mock_hil_imports_a_pack_and_programs_its_flash_through_the_engine() {
         .flash_method(&mut nonsecure, Some(FLASH_START))
         .unwrap();
     nonsecure.security_state = Some(CortexSecurityState::NonSecure);
-    let nonsecure_state = Arc::new(Mutex::new(MockState::new(&loader)));
+    bank.ownership = probex_cortex::FlashOwnership::NonSecure;
+    let nonsecure_state = Arc::new(Mutex::new(secure_mock(&loader)));
     nonsecure_state.lock().unwrap().dauthstatus = 3;
     nonsecure_state.lock().unwrap().csw = 0x2300_0052;
     program(
@@ -897,6 +924,7 @@ fn mock_hil_runs_dfp_dynamic_sequence_with_selected_algorithm() {
         let mut state = state.lock().unwrap();
         state.dauthstatus = (1 << 4) | (1 << 5);
         state.cpuid = 0x410f_d210;
+        state.write_ram(0xe000_ed44, &0x210u32.to_le_bytes());
         state.regs[0x21] = 0x2000_0000;
         state.regs[0x40] = 0x3f80_0000;
     }
@@ -1018,6 +1046,10 @@ fn mock_hil_accepts_m42_and_star_cpuid_identities() {
         }];
         let state = Arc::new(Mutex::new(MockState::new(&loader)));
         state.lock().unwrap().cpuid = cpuid;
+        state
+            .lock()
+            .unwrap()
+            .write_ram(0xe000_ed44, &0x200u32.to_le_bytes());
         program(
             Box::new(CortexWireBridge::new(MockFirmware {
                 state: state.clone(),
@@ -1065,7 +1097,7 @@ fn mock_hil_reset_halt_requires_reset_evidence_and_restores_demcr() {
     drop(arm);
 
     let state = bind_state();
-    state.lock().unwrap().fail_dfsr = true;
+    state.lock().unwrap().reject_dfsr = true;
     state
         .lock()
         .unwrap()
@@ -1866,7 +1898,7 @@ fn thumb_step_preserves_fpb_and_sram_and_never_replays_a_failed_commit() {
         {
             let mut m = state.lock().unwrap();
             m.dfsr = if session == 821 { 0 } else { 2 };
-            m.fail_dfsr = session == 813;
+            m.reject_dfsr = session == 813;
         }
         if session == 814 {
             state.lock().unwrap().change_flash_on_read = Some(FLASH_START + 4);

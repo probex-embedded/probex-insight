@@ -1428,6 +1428,10 @@ pub(crate) mod pack_fixture {
     use std::io::{Cursor, Write};
 
     pub fn mock_pack_bytes() -> Vec<u8> {
+        mock_pack_for("MOCKM4", "Cortex-M4")
+    }
+
+    pub fn mock_pack_for(device: &str, core: &str) -> Vec<u8> {
         let pdsc = r#"<package>
           <vendor>Example</vendor><name>MockDFP</name><description>Mock DFP</description>
           <devices><family Dfamily="MOCK" Dvendor="Example:1">
@@ -1440,7 +1444,7 @@ pub(crate) mod pack_fixture {
             </device>
           </family></devices>
         </package>"#;
-        pack_with_pdsc(pdsc)
+        pack_with_pdsc(&pdsc.replace("MOCKM4", device).replace("Cortex-M4", core))
     }
 
     pub fn pack_with_pdsc(pdsc: &str) -> Vec<u8> {
