@@ -97,7 +97,7 @@ fn register(name: &str) -> Option<usize> {
     })
 }
 fn tokens(mut s: &str) -> Result<Vec<&str>> {
-    if s.len() > 1024 || !s.is_ascii() {
+    if !s.is_ascii() {
         return Err("Invalid expression".into());
     }
     let mut ts = vec![];
@@ -120,9 +120,6 @@ fn tokens(mut s: &str) -> Result<Vec<&str>> {
         };
         ts.push(&s[..n]);
         s = &s[n..];
-        if ts.len() > 192 {
-            return Err("Expression too complex".into());
-        }
     }
     Ok(ts)
 }
@@ -578,6 +575,8 @@ mod tests {
         ] {
             assert!(ctx.eval(expr).is_err(), "{expr}")
         }
+        let long = vec!["1"; 260].join(" + ");
+        assert_eq!(ctx.eval(&long).unwrap()["value"].as_f64(), Some(260.0));
         assert!(ctx.eval(&"(".repeat(200)).is_err());
     }
     #[test]

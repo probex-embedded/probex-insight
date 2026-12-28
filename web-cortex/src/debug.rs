@@ -62,7 +62,7 @@ fn transfer(
     read: bool,
 ) -> Result<Value, String> {
     if bytes.is_empty()
-        || bytes.len() > 16 * 1024 * 1024
+        || u32::try_from(bytes.len()).is_err()
         || address.checked_add(bytes.len() as u32 - 1).is_none()
     {
         return Err("Invalid Cortex-M transfer".into());
@@ -134,10 +134,15 @@ fn execute(request: Request) -> Result<Value, String> {
                 json!(arm.regs(&ops)?)
             }
             ReadMemory { address, length } => {
-                if length > 16 * 1024 * 1024 {
-                    return Err("Cortex-M read too large".into());
+                if length == 0 || address.checked_add(length - 1).is_none() {
+                    return Err("Invalid Cortex-M read range".into());
                 }
-                transfer(arm, address, &mut vec![0; length as usize], true)?
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(length as usize)
+                    .map_err(|e| e.to_string())?;
+                bytes.resize(length as usize, 0);
+                transfer(arm, address, &mut bytes, true)?
             }
             WriteMemory { address, mut data } => transfer(arm, address, &mut data, false)?,
         })

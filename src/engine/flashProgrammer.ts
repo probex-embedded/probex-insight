@@ -582,11 +582,11 @@ export function parseCmsisFlm(rawBytes: Uint8Array, fileName: string): ParsedFlm
     const parsedAdr = dv.getUint32(132, true);
     const parsedSz = dv.getUint32(136, true);
     const parsedPage = dv.getUint32(140, true);
-    if (parsedSz > 0 && parsedSz <= 0x10000000) {
+    if (parsedSz > 0 && parsedAdr + parsedSz <= 0x1_0000_0000) {
       devAdr = parsedAdr >>> 0;
       szDev = parsedSz >>> 0;
     }
-    if (parsedPage >= 16 && parsedPage <= 65536) {
+    if (parsedPage > 0 && parsedPage <= szDev) {
       szPage = parsedPage >>> 0;
     }
     valEmpty = descBuf[148]!;
@@ -597,11 +597,11 @@ export function parseCmsisFlm(rawBytes: Uint8Array, fileName: string): ParsedFlm
   const sectors: FlmSectorSpec[] = [];
   if (descBuf && descBuf.byteLength >= 168) {
     const dv = new DataView(descBuf.buffer, descBuf.byteOffset, descBuf.byteLength);
-    for (let off = 160; off + 8 <= descBuf.byteLength && sectors.length < 64; off += 8) {
+    for (let off = 160; off + 8 <= descBuf.byteLength; off += 8) {
       const szSector = dv.getUint32(off, true) >>> 0;
       const addrOffset = dv.getUint32(off + 4, true) >>> 0;
       if (szSector === 0xffffffff && addrOffset === 0xffffffff) break;
-      if (szSector === 0 || szSector > 0x04000000) break;
+      if (szSector === 0 || szSector > szDev) break;
       sectors.push({ addrOffset, size: szSector });
     }
   }
@@ -637,11 +637,12 @@ export function parseCmsisFlm(rawBytes: Uint8Array, fileName: string): ParsedFlm
  */
 export function buildFlmRamWorkspace(flm: ParsedFlmAlgorithm): FlmRamWorkspace {
   const trampolineAddr = flm.loadRamAddr >>> 0;
-  const codeBaseAddr = (trampolineAddr + 0x20) >>> 0;
-  const alignedCodeEnd = ((codeBaseAddr + flm.codeBlob.byteLength + 0xff) & ~0xff) >>> 0;
+  const codeBaseAddr = trampolineAddr + 0x20;
+  const alignedCodeEnd = Math.ceil((codeBaseAddr + flm.codeBlob.byteLength) / 256) * 256;
   const staticBaseAddr = alignedCodeEnd;
-  const pageBufAddr = (alignedCodeEnd + 0x400) >>> 0;
-  const stackTopAddr = (pageBufAddr + Math.max(4096, flm.szPage * 2)) >>> 0;
+  const pageBufAddr = alignedCodeEnd + 0x400;
+  const stackTopAddr = pageBufAddr + Math.max(4096, flm.szPage * 2);
+  if (stackTopAddr > 0xffff_ffff) throw Error('FLM workspace address overflow');
   return {
     trampolineAddr,
     codeBaseAddr,
@@ -663,42 +664,25 @@ export function resolveTouchedFlmSectors(
 ): number[] {
   const touched = new Set<number>();
   const devBase = flm.devAdr >>> 0;
-  const devEnd = (devBase + Math.max(flm.szDev, 0x1000)) >>> 0;
-
-  // Build concrete sector boundaries from variable-size regions
-  const concreteSectors: Array<{ start: number; end: number }> = [];
-  if (flm.sectors.length > 0) {
-    const sorted = [...flm.sectors].sort((a, b) => a.addrOffset - b.addrOffset);
-    for (let i = 0; i < sorted.length; i++) {
-      const regionStart = (devBase + sorted[i]!.addrOffset) >>> 0;
-      const regionEnd =
-        i + 1 < sorted.length ? (devBase + sorted[i + 1]!.addrOffset) >>> 0 : devEnd;
-      const step = Math.max(256, sorted[i]!.size);
-      for (let addr = regionStart; addr < regionEnd && concreteSectors.length < 4096; addr += step) {
-        concreteSectors.push({ start: addr >>> 0, end: Math.min(regionEnd, addr + step) >>> 0 });
-      }
-    }
-  }
-
-  const fallbackSectorSize = physicalSectorSize ?? Math.max(4096, flm.szPage * 4);
+  const devEnd = devBase + flm.szDev;
+  const regions = flm.sectors.length
+    ? [...flm.sectors].sort((a, b) => a.addrOffset - b.addrOffset)
+    : [{ addrOffset: 0, size: physicalSectorSize ?? Math.max(4096, flm.szPage * 4) }];
+  if (devEnd > 0x1_0000_0000 || regions[0]!.addrOffset !== 0) throw Error('Invalid FLM geometry');
   for (const seg of segments) {
-    if (seg.data.byteLength === 0) continue;
-    const segStart = seg.address >>> 0;
-    const segEnd = (segStart + seg.data.byteLength) >>> 0;
-    if (concreteSectors.length > 0) {
-      let matchedAny = false;
-      for (const sec of concreteSectors) {
-        if (sec.end > segStart && sec.start < segEnd) {
-          touched.add(sec.start);
-          matchedAny = true;
-        }
-      }
-      if (matchedAny) continue;
-    }
-    const startSec = Math.floor(segStart / fallbackSectorSize) * fallbackSectorSize;
-    const endSec = Math.floor((segEnd - 1) / fallbackSectorSize) * fallbackSectorSize;
-    for (let secAddr = startSec; secAddr <= endSec; secAddr += fallbackSectorSize) {
-      touched.add(secAddr >>> 0);
+    if (!seg.data.length) continue;
+    const end = seg.address + seg.data.length;
+    if (seg.address < devBase || end > devEnd) throw Error('Segment outside FLM device');
+    for (const [i, region] of regions.entries()) {
+      const base = devBase + region.addrOffset;
+      const next = devBase + (regions[i + 1]?.addrOffset ?? flm.szDev);
+      if (next <= base || next > devEnd || !Number.isInteger(region.size) || region.size <= 0)
+        throw Error('Invalid FLM sector geometry');
+      const start = Math.max(base, seg.address);
+      const stop = Math.min(end, next);
+      if (start >= stop) continue;
+      const first = base + Math.floor((start - base) / region.size) * region.size;
+      for (let address = first; address < stop; address += region.size) touched.add(address);
     }
   }
 

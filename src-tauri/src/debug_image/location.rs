@@ -45,7 +45,7 @@ impl Storage {
 
     pub fn expression(expr: g::Expression<R>, encoding: g::Encoding, cfa_base: bool) -> Self {
         let bytes = expr.0.slice();
-        if bytes.is_empty() || bytes.len() > 512 || encoding.address_size != 4 {
+        if bytes.is_empty() || encoding.address_size != 4 {
             return Self::Missing;
         }
         Self::Expression {

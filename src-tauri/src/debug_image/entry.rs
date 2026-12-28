@@ -75,9 +75,6 @@ pub(super) fn register(expr: g::Expression<R>, encoding: g::Encoding) -> Option<
 // cannot affect the result. Never treat a breg address as a regval_type.
 pub(super) fn typed_register(expr: g::Expression<R>, unit: &g::Unit<R>) -> Option<g::Register> {
     use g::{Operation as Op, ValueType as T};
-    if expr.0.slice().len() > 512 {
-        return None;
-    }
     let mut ops = expr.operations(unit.encoding());
     let Op::EntryValue { expression } = ops.next().ok()?? else {
         return None;

@@ -21,7 +21,6 @@ impl Region {
         (block.is_power_of_two()
             && base.is_multiple_of(block)
             && size != 0
-            && size <= 32 * 1024 * 1024
             && size.is_multiple_of(block)
             && base.checked_add(size).is_some())
         .then_some(Self { base, size, block })
@@ -241,6 +240,8 @@ mod tests {
 
     #[test]
     fn alternate_address_and_erase_geometry_are_not_board_specific() {
+        assert!(Region::new(0x7000_0000, 128 << 20, 4096).is_some());
+        assert!(Region::new(0xff00_0000, 128 << 20, 4096).is_none());
         let r = Region::new(0x0800_0000, 0x20000, 1024).unwrap();
         let mut stage = Stage::default();
         assert!(stage.stage(r, "vFlashErase:8000000,800", b""));

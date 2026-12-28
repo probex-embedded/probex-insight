@@ -71,10 +71,9 @@ export function buildCrashDumpBundle(params: {
       name: m.name,
       baseAddr: m.baseAddr >>> 0,
       writable: m.writable,
-      // Cap each exported slice at 64 KB to keep dump portable
-      dataBase64: bytesToBase64(m.data.subarray(0, Math.min(65536, m.data.byteLength))),
+      dataBase64: bytesToBase64(m.data),
     })),
-    rttTail: params.rttLogs.slice(-120),
+    rttTail: params.rttLogs.slice(),
     notes: params.notes,
   };
 }
@@ -143,7 +142,7 @@ export function parseCrashDumpJson(source: string): DecodedCrashDump {
     const field = `memorySlices[${i}].dataBase64`;
     let data: Uint8Array;
     try { data = base64ToBytes(m.dataBase64); } catch { throw Error(`Invalid .probex-dump field: ${field}`); }
-    requireField(data.length <= 65536 && m.baseAddr + data.length <= 0x1_0000_0000, field);
+    requireField(m.baseAddr + data.length <= 0x1_0000_0000, field);
     return { name: m.name, baseAddr: m.baseAddr, writable: false, data };
   });
   return { bundle: b, memoryRegions };
