@@ -39,6 +39,7 @@ async fn with_target(
     run: impl FnOnce(&mut Arm<'_>) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     let device = profile.device();
+    let core = device.core.clone();
     let route = device
         .debug_route(ap)?
         .map(|r| r.validate(true, true))
@@ -56,7 +57,8 @@ async fn with_target(
                 DebugRoute { ap, port }.bind(&mut arm)?;
                 port.verify(Some(id), |address| word(&mut arm, address), str::to_owned)?;
             }
-            run(&mut arm)
+            let state = arm.default_debug_view(route.and_then(|port| port.debug_state()))?;
+            arm.with_debug_view(state, &core, run)
         })
         .await
         .map_err(|e| e.to_string())?
