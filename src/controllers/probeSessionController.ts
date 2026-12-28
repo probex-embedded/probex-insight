@@ -380,9 +380,10 @@ async function attachEntry(client: ProbeXSessionClient, mode: 'debug' | 'passive
     if (current()) return client;
   } catch (error) {
     if (!current()) return;
-    client.markTargetLost();
+    const failure = await client.failTargetEntry(error);
+    if (!current()) return;
     useDebugStore.getState().setStatus('uncertain');
-    ui.setErrorBanner(String(error));
+    ui.setErrorBanner(String(failure));
   } finally {
     probeEntryBusy.setState(false);
     if (current()) state.setProbe(prev => ({ ...prev, status: 'connected' }));
@@ -1507,7 +1508,7 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
   const session = useSessionStore.getState();
   if (client.getSession()?.streaming) throw Error('切换内核前请先停止周期采样');
   if (parkedFlash(client)) await releaseParked(client);
-  if (hasFlashRun(client) || telemetryBus.switchingCore || telemetryBus.backgroundPaused || session.isFlashing || session.gdbServerStatus.running)
+  if (probeEntryBusy.getState() || hasFlashRun(client) || telemetryBus.switchingCore || telemetryBus.backgroundPaused || session.isFlashing || session.gdbServerStatus.running)
     throw Error('调试操作进行中，请稍后切换内核');
   telemetryBus.switchingCore = true;
   telemetryBus.controlPending++;
@@ -1522,19 +1523,28 @@ async function switchCore(client: ProbeXSessionClient, index: number) {
     }
     let state: { halted: boolean } | undefined;
     if (arm) {
+      const previous = client.getActiveCoreIndex();
+      const owner = client.getSession()?.activeTransport;
       try {
-        await client.selectTargetCore(index, dbg.status === 'running');
+        await client.selectTargetCore(index, dbg.status === 'running', true);
       } catch (error) {
         if (client === telemetryBus.probexClient && epoch === telemetryBus.controlEpoch) {
           telemetryBus.resetScope();
           resetCoreSnapshot('uncertain');
-          if (!client.getSession()?.reconnectRequired && client.getSession()?.activeTransport) {
-            // A rollback reattaches the previous AP, which can be running.
-            await client.haltForInspection();
-            if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
-            dbg.setStatus('halted');
-            await restoreHardwareDebugResources(client);
-            await syncHardwareSnapshotOnHalt(client);
+          if (client.isConnected() && !client.getSession()?.reconnectRequired &&
+              client.getSession()?.activeTransport === owner && client.getActiveCoreIndex() === previous &&
+              client.targetId === session.selectedChipId) {
+            try {
+              // Only touch the previous AP while it still belongs to this session.
+              await client.haltForInspection();
+              if (client !== telemetryBus.probexClient || epoch !== telemetryBus.controlEpoch) return;
+              dbg.setStatus('halted');
+              await restoreHardwareDebugResources(client);
+              await syncHardwareSnapshotOnHalt(client);
+            } catch (restore) {
+              throw new AggregateError([error, restore], String(error) + ' · AP restore failed: ' + String(restore),
+                { cause: restore });
+            }
           }
         }
         throw error;

@@ -141,11 +141,12 @@ export abstract class RiscvDebug extends SessionState {
 
   // Firmware uses a monotonically increasing transaction token. For INSTALL
   // that token also becomes the point ID, independent of the UI slot.
-  private async webArmCommand(action: 1 | 2 | 3 | 4 | 7 | 8, argument = 0, descriptor = 0x00020001) {
+  private async webArmCommand(action: 1 | 2 | 3 | 4 | 7 | 8, argument = 0, descriptor = 0x00020001, statusAp?: number) {
     const active = this.session?.activeTransport;
     if (!active) throw Error('No active Cortex-M transport');
     if (this.webScript.requiresExtendedAddress) throw Error('APSEL command is unavailable for an APv2 target');
-    const ap = this.armAp();
+    const selected = this.armAp();
+    const ap = action === 1 ? statusAp ?? selected : selected;
     const clockHz = active.clockHz;
     const token = action === 1 ? 0 : ++this.operationId;
     if (token > 0xffffffff) throw Error('ARM operation token exhausted');
@@ -179,7 +180,7 @@ export abstract class RiscvDebug extends SessionState {
       }
       throw error;
     }
-    if (receipt.token !== token || ap !== this.armAp()) throw Error('Mismatched ARM command receipt');
+    if (receipt.token !== token || selected !== this.armAp() || active !== this.session?.activeTransport) throw Error('Mismatched ARM command receipt');
     if (action < 7 && (!(receipt.flags & 4) || ((receipt.dhcsr & (1 << 17)) && !(receipt.flags & 8))))
       throw Error('Missing ARM core or PC evidence');
     // Match programmer::completed_step_control. Keep DFSR and the receipt
@@ -295,7 +296,8 @@ export abstract class RiscvDebug extends SessionState {
       if (!this.scriptTarget || this.scriptTarget !== this.targetId || this.programmingLoader)
         throw Error('Cortex-M target changed. Reattach first.');
       this.assertScriptIdle();
-      return this.withScriptWire(exchange => this.webScript.debug<T>(action, this.armAp(), args, exchange));
+      return this.withScriptWire(exchange => this.webScript.debug<T>(action,
+        action === 'status' && typeof args.ap === 'number' ? args.ap : this.armAp(), args, exchange));
     }
     if (!(this.transport instanceof ProbeXTauriUsbTransport)) return undefined;
     const sessionId = this.transport.usbSessionId;
@@ -1048,6 +1050,17 @@ export abstract class RiscvDebug extends SessionState {
         dv.setUint32(3, cleanVal, true);
         await this.request(ProbeXTunnel.RiscvDebug, ProbeXRiscvOp.WRITE_REGISTER, payload);
       }
+    }
+  }
+
+  // SELECT or a successful script only proves port access. Check the candidate
+  // without publishing its AP, running afterHalt or changing stop ownership.
+  protected async checkArmPort(ap: number) {
+    const status = this.desktopCortexDebug<{ halted: boolean }>('status', { ap });
+    if (!status) {
+      await this.webArmCommand(1, 0, undefined, ap);
+    } else if (typeof (await status)?.halted !== 'boolean') {
+      throw Error('Missing Cortex-M status for AP' + ap);
     }
   }
 

@@ -1144,6 +1144,7 @@ test('Desktop and WebUSB use the same Cortex script transitions and roll back a 
       async sendFrame() { assert.fail('Unexpected generic attach or release'); },
     } : new ProbeXTauriUsbTransport();
     Object.defineProperty(transport, 'usbSessionId', {value: 42});
+    Object.assign(transport, { isOpen: () => true });
     const client = new ProbeXSessionClient(transport, {
       targetChipId: () => target.id, onSessionUpdate() {}, onWireLog() {}, onPeriodicBatch() {},
       onMetricsDelta() {}, onDisconnected() {},
@@ -1778,4 +1779,103 @@ test('Desktop checks the stop cause again before restoring a Cortex core', async
     await client['restoreInspectionHalt']();
     assert.equal(actions.filter(action => action === 'resume').length, dfsr === 1 ? 1 : 0);
   }
+});
+
+for (const kind of ['apv1', 'apv2'] as const) {
+  test(kind + ' does not publish a script AP until its first status succeeds', async () => {
+    for (const rollbackFails of [false, true]) {
+      const { client, sent } = mockCortexSession();
+      const calls: string[] = [];
+      client.bindWebPort(kind, calls);
+      const active = client.getSession()!.activeTransport!;
+      Object.assign(active, { idcodeOrDpidr: 0x2ba01477 });
+      const status = (ap: number) => {
+        calls.push('status ' + ap);
+        assert.equal(client.getActiveCoreIndex(), 0);
+        if (ap === 3) throw Error('DHCSR IoFault ACK 0x07');
+        if (rollbackFails) throw Error('AP0 WAIT');
+        return { halted: false, dhcsr: 0, dfsr: 0 };
+      };
+      Object.assign(client, {
+        scriptAttach: async (_kind: number, _hz: number, ap: number) => {
+          calls.push('attach ' + ap);
+          client.bindWebPort(kind, calls);
+          Object.assign(Reflect.get(client, 'webScript'), {
+            debug: async (op: string, selected: number) => {
+              assert.equal(op, 'status');
+              return status(selected);
+            },
+          });
+          return active.idcodeOrDpidr;
+        },
+        webArmCommand: async (action: number, _arg: number, _desc: number, ap: number) => {
+          assert.equal(action, 1);
+          return status(ap);
+        },
+      });
+      await assert.rejects(client.selectTargetCore(3), rollbackFails ? /ACK 0x07.*AP0 WAIT.*reconnect/ : /ACK 0x07/);
+      assert.deepEqual(calls, ['clear_breakpoints', 'disconnect', 'attach 3', 'status 3',
+        'disconnect', 'attach 0', 'status 0']);
+      assert.equal(client.getActiveCoreIndex(), 0);
+      assert.equal(!!client.getSession()?.reconnectRequired, rollbackFails);
+      assert.equal(sent.length, 0);
+    }
+  });
+}
+
+test('failed target entry reports both the first status fault and the failed view cleanup', async () => {
+  const { client, sent } = mockCortexSession();
+  const calls: string[] = [];
+  client.bindWebPort('apv2', calls);
+  Object.assign(Reflect.get(client, 'webScript'), {
+    run: async (request: {action: string}) => { calls.push(request.action); throw Error('CSW WAIT'); },
+  });
+  const failure = await client.failTargetEntry(Error('DHCSR ACK 0x07'));
+  assert.match(failure.message, /DHCSR ACK 0x07.*CSW WAIT/);
+  assert.equal(client.getSession()?.reconnectRequired, true);
+  await assert.rejects(client.close(), /CSW WAIT/);
+  assert.deepEqual(calls, ['disconnect']);
+  assert.equal(sent.length, 0);
+});
+
+test('WebUSB APSEL verifies the requested core and rolls back on a rejected snapshot', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const failure = assert.rejects(client.selectTargetCore(3, false, true));
+  for (const [i, ap] of [3, 0].entries()) {
+    await new Promise(resolve => setImmediate(resolve));
+    const select = sent[2 * i]!;
+    assert.equal(select.opcode, ProbeXArmOp.TRANSFER_SWD);
+    assert.equal(select.payload[11], ap);
+    reply(select, Uint8Array.of(1, 0, 0, 0));
+    await new Promise(resolve => setImmediate(resolve));
+    const snapshot = sent[2 * i + 1]!;
+    assert.equal(snapshot.opcode, ProbeXArmOp.NATIVE_DEBUG);
+    assert.equal(snapshot.payload[0], 1);
+    assert.equal(snapshot.payload[1], ap);
+    assert.equal(client.getActiveCoreIndex(), 0);
+    const receipt = new Uint8Array(32);
+    receipt[0] = 1;
+    receipt[3] = i === 0 ? 0 : 4;
+    reply(snapshot, receipt);
+  }
+  await failure;
+  assert.equal(sent.length, 4);
+  assert.equal(client.getActiveCoreIndex(), 0);
+  assert.ok(!client.getSession()?.reconnectRequired);
+});
+
+test('a changed debug port blocks rollback to an unrelated target', async () => {
+  const { client, sent } = mockCortexSession();
+  const calls: string[] = [];
+  client.bindWebPort('apv2', calls);
+  Object.assign(client, {
+    scriptAttach: async (_kind: number, _hz: number, ap: number) => {
+      calls.push('attach ' + ap);
+      return 0x2ba01477;
+    },
+  });
+  await assert.rejects(client.selectTargetCore(3), /debug port changed/);
+  assert.deepEqual(calls, ['clear_breakpoints', 'disconnect', 'attach 3']);
+  assert.equal(client.getSession()?.reconnectRequired, true);
+  assert.equal(sent.length, 0);
 });

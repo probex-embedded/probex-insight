@@ -585,6 +585,16 @@ export class ProbeXSessionClient extends RiscvDebug {
     return active;
   }
 
+  public async failTargetEntry(error: unknown): Promise<Error> {
+    this.markTargetLost();
+    try {
+      if (this.lostCleanup) await this.drainLostScript();
+    } catch (cleanup) {
+      return new AggregateError([error, cleanup], String(error) + ' · AP cleanup failed: ' + String(cleanup));
+    }
+    return error instanceof Error ? error : Error(String(error));
+  }
+
   markTargetLost() {
     if (!this.session || this.session.targetLost) return;
     this.cancelMonitor();
@@ -907,7 +917,7 @@ export class ProbeXSessionClient extends RiscvDebug {
    * Switches active CoreSight MEM-AP index (ARM dual-core e.g. AP0 M7 / AP3 M4)
    * or RISC-V Debug Module Hart index (dmcontrol.hartsel).
    */
-  public async selectTargetCore(apOrHartIndex: number, preserveRunning = false) {
+  public async selectTargetCore(apOrHartIndex: number, preserveRunning = false, verifySelection = false) {
     this.assertSwoTargetIdle();
     this.assertScriptIdle();
     const active = this.session?.activeTransport;
@@ -924,53 +934,63 @@ export class ProbeXSessionClient extends RiscvDebug {
     if (active.arch === 'ARM_CORTEX_M') {
       if (this.session?.streaming) throw Error('切换内核前请先停止周期采样');
       const previous = this.armAp();
+      const chip = this.targetId;
+      const current = () => this.session?.activeTransport === active && !this.session.reconnectRequired &&
+        this.targetId === chip && this.isConnected() && this.armAp() === previous;
+      const scripted = !!this.scriptTarget;
+      if (scripted && idx === previous) return;
+      if (!current() || (scripted && this.scriptTarget !== chip)) throw Error('Cortex-M target changed. Reattach first.');
       if (idx !== previous) {
         // A breakpoint can have stopped the outgoing core since the last UI poll.
         if (preserveRunning) await this.haltForInspection();
         await this.clearCortexDebugPoints();
         await this.restoreInspectionHalt();
       }
-      if (this.scriptTarget) {
-        if (idx === previous) return;
-        if (this.scriptTarget !== this.targetId) throw Error('Cortex-M target changed. Reattach first.');
-        const attach = async (ap: number) => {
+      if (!current()) throw Error('Cortex-M session changed before selection');
+      if (scripted) await this.scriptDisconnect();
+      let rawSelect = false;
+      const select = async (ap: number) => {
+        if (!current()) throw Error('Cortex-M session changed during core selection');
+        if (scripted) {
           const result = this.scriptAttach(active.kind, active.clockHz, ap);
           if (!result) throw Error('Missing Cortex-M script profile');
-          const id = await result;
-          if (id !== active.idcodeOrDpidr) throw Error('Cortex-M debug port changed');
-        };
-        await this.scriptDisconnect();
-        try {
-          await attach(idx);
-        } catch (error) {
-          try {
-            if (this.scriptTarget) await this.scriptDisconnect();
-            await attach(previous);
-          } catch (rollback) {
-            throw this.requireReconnect(new AggregateError([error, rollback], 'Core selection rollback failed'));
-          }
-          throw error;
-        }
-      } else {
-        const engine = this.desktopCortexDebug<Record<string, unknown>>('select_ap', { ap: idx });
-        if (engine) {
-          try {
-            await engine;
-            await this.desktopCortexDebug('status', { ap: idx });
-          } catch (error) {
-            try {
-              await this.desktopCortexDebug('select_ap', { ap: previous });
-              await this.desktopCortexDebug('status', { ap: previous });
-            } catch (rollback) {
-              throw this.requireReconnect(new AggregateError([error, rollback], 'Core selection rollback failed'));
-            }
-            throw error;
+          if (await result !== active.idcodeOrDpidr) {
+            if (current()) this.markReconnectRequired('Cortex-M debug port changed. Reattach first.');
+            throw Error('Cortex-M debug port changed');
           }
         } else {
-          const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD,
-            buildArmDpSelectPayload(active.clockHz, idx));
-          checkArmDpWriteReceipt(reply.payload);
+          const engine = this.desktopCortexDebug<Record<string, unknown>>('select_ap', { ap });
+          if (engine) await engine;
+          else {
+            rawSelect = true;
+            const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.TRANSFER_SWD,
+              buildArmDpSelectPayload(active.clockHz, ap));
+            checkArmDpWriteReceipt(reply.payload);
+            if (!verifySelection) return;
+          }
         }
+        if (!current()) throw Error('Cortex-M session changed before status');
+        await this.checkArmPort(ap);
+      };
+      try {
+        await select(idx);
+        if (!current()) throw Error('Cortex-M session changed after selection');
+      } catch (error) {
+        if (!current()) throw error;
+        if (rawSelect && !verifySelection) {
+          // Raw APSEL callers do not request a second wire transaction.
+          throw error;
+        }
+        try {
+          if (this.scriptTarget) await this.scriptDisconnect();
+          await select(previous);
+          if (!current()) throw Error('Cortex-M session changed during rollback', { cause: error });
+        } catch (rollback) {
+          const failure = new AggregateError([error, rollback], 'Core selection rollback failed', { cause: rollback });
+          if (this.session?.activeTransport !== active) throw failure;
+          throw this.requireReconnect(failure);
+        }
+        throw error;
       }
     } else {
       if (this.session?.streaming) throw new Error('切换 hart 前请先停止周期采样');
