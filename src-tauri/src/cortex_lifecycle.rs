@@ -177,13 +177,11 @@ impl DebugTarget {
         let route = d
             .debug_route(self.ap)?
             .map(|port| {
-                let port = port.validate(
-                    matches!(link, ArmLink::Swd),
-                    matches!(self.security_state.as_deref(), None | Some("secure"))
-                        || (self.security_state.as_deref() == Some("disabled")
-                            && crate::cortex_core::core_profile(&d.core).trust_zone
-                                == crate::cortex_core::FeatureSupport::No),
-                )?;
+                // A debug route selects the MEM-AP. The live per-core check
+                // below decides which transaction view it can use.
+                if !matches!(link, ArmLink::Swd) {
+                    return Err("APv2 debug requires SWD".into());
+                }
                 Ok::<_, String>(DebugRoute { ap: self.ap, port })
             })
             .transpose()?;
@@ -443,7 +441,16 @@ fn descriptor_routes_are_bound_to_the_selected_processor() {
     }
     assert!(target(2, "swd", "secure").settings(None).is_err());
     assert!(target(0, "jtag", "secure").settings(None).is_err());
-    assert!(target(0, "swd", "non-secure").settings(None).is_err());
+    for (view, expected) in [
+        ("non-secure", CortexSecurityState::NonSecure),
+        ("disabled", CortexSecurityState::Disabled),
+    ] {
+        let (settings, route) = target(0, "swd", view).settings(None).unwrap();
+        assert_eq!(settings.security_state, Some(expected));
+        assert_eq!(route.unwrap().port.base, 0x2000);
+        assert!(target(0, "jtag", view).settings(None).is_err());
+    }
+    assert!(target(0, "swd", "invalid").settings(None).is_err());
     let mut external = target(0, "swd", "secure");
     external.pack_id = Some("external".into());
     assert!(external.settings(None).is_err());

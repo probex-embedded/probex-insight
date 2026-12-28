@@ -1456,3 +1456,24 @@ test('Cortex loss never sends a stale disconnect to a different target', async (
   await client.close();
   assert.deepEqual(events, ['closed']);
 });
+
+test('Cortex switch drops the previous snapshot even when the new AP cannot halt', async t => {
+  const { selectCore } = await import('../src/controllers/probeSessionController');
+  const { client } = liveScope(t);
+  const active = client.getSession()!.activeTransport!;
+  Object.assign(active, { arch: 'ARM_CORTEX_M', kind: Link.ArmSwd });
+  useDebugStore.setState({ focusAddress: 0x1234, stopLabel: 'old AP' });
+  Object.assign(client, {
+    isConnected: () => true,
+    selectTargetCore: async () => undefined,
+    getActiveCoreIndex: () => 3,
+    haltForInspection: async () => { throw Error('AP status unavailable'); },
+  });
+  await selectCore(3);
+  assert.equal(useUiStore.getState().errorBanner, 'AP status unavailable');
+  assert.equal(useSessionStore.getState().activeCoreIndex, 3);
+  assert.equal(useDebugStore.getState().status, 'uncertain');
+  assert.equal(useDebugStore.getState().focusAddress, null);
+  assert.equal(useDebugStore.getState().stopLabel, null);
+  assert.equal(telemetryBus.switchingCore, false);
+});

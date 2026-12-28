@@ -1680,11 +1680,12 @@ test('Cortex core switch resumes only a temporarily halted outgoing core', async
   for (const halted of [false, true]) {
     const { client, sent, reply } = mockCortexSession();
     const calls: string[] = [];
+    let stopped = halted;
     Object.assign(client, {
-      pollTargetHalted: async () => ({ halted }),
-      halt: async () => calls.push('halt'),
+      pollTargetHalted: async () => ({ halted: stopped, dfsr: 1 }),
+      halt: async () => { stopped = true; calls.push('halt'); },
       clearCortexDebugPoints: async () => calls.push('clear'),
-      resume: async () => calls.push('resume'),
+      resume: async () => { stopped = false; calls.push('resume'); },
     });
     const selecting = client.selectTargetCore(3, true);
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -1692,5 +1693,89 @@ test('Cortex core switch resumes only a temporarily halted outgoing core', async
     reply(sent[0]!, Uint8Array.of(1, 0, 0, 0));
     await selecting;
     assert.equal(client.getActiveCoreIndex(), 3);
+  }
+});
+
+for (const kind of ['apv1', 'apv2'] as const) {
+  test(`${kind} releases only an inspection halt and drains the script even on resume error`, async () => {
+    for (const mode of ['normal', 'prehalted', 'manual', 'breakpoint', 'reset', 'step', 'unknown', 'failed']) {
+      const { client, sent } = mockCortexSession();
+      const calls: string[] = [];
+      client.bindWebPort(kind, calls);
+      let halted = mode === 'prehalted';
+      let dfsr: number | undefined = mode === 'unknown' ? undefined : 1;
+      const command = async (action: string) => {
+        calls.push(action);
+        if (action === 'halt') halted = true;
+        if (action === 'resume') {
+          if (mode === 'failed') throw Error('resume ACK lost');
+          halted = false;
+        }
+        return { halted, dfsr, dhcsr: halted ? 1 << 17 : 0, pc: 256 };
+      };
+      Object.assign(client, {
+        webArmCommand: (action: number) => command(['', 'status', 'halt', 'resume'][action]!),
+      });
+      Object.assign(Reflect.get(client, 'webScript'), { debug: command });
+      await client.haltForInspection();
+      if (mode === 'manual') await client.halt();
+      if (mode === 'breakpoint') dfsr = 2;
+      if (mode === 'step') await client.step();
+      if (mode === 'reset') await client.resetHalt();
+      if (mode === 'failed') await assert.rejects(client.close(), /resume ACK lost/);
+      else await client.close();
+      assert.equal(calls.filter(op => op === 'resume').length, ['normal', 'failed'].includes(mode) ? 1 : 0, mode);
+      assert.equal(calls.at(-1), 'disconnect', mode);
+      assert.equal(halted, mode !== 'normal', mode);
+      if (mode === 'normal') assert.ok(calls.indexOf('clear_breakpoints') < calls.indexOf('resume'));
+      assert.equal(sent.length, 0);
+    }
+  });
+}
+
+test('automatic halt restoration stays with the outgoing AP and is consumed once', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const calls: string[] = [];
+  let halted = false;
+  Object.assign(client, {
+    webArmCommand: async (action: number) => {
+      if (action === 2) halted = true;
+      if (action === 3) { calls.push('resume ' + client.getActiveCoreIndex()); halted = false; }
+      return { dhcsr: halted ? 1 << 17 : 0, dfsr: 1 };
+    },
+    clearCortexDebugPoints: async () => calls.push('clear ' + client.getActiveCoreIndex()),
+  });
+  await client.haltForInspection();
+  const selecting = client.selectTargetCore(3);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['clear 0', 'resume 0']);
+  reply(sent[0]!, Uint8Array.of(1, 0, 0, 0));
+  await selecting;
+  const release = client.releaseTransport();
+  await new Promise(resolve => setImmediate(resolve));
+  reply(sent[1]!);
+  await release;
+  assert.deepEqual(calls, ['clear 0', 'resume 0', 'clear 3']);
+});
+
+test('Desktop checks the stop cause again before restoring a Cortex core', async () => {
+  for (const dfsr of [1, 2, 4, 8, 16]) {
+    const { client } = mockCortexSession();
+    const actions: string[] = [];
+    let halted = false;
+    let cause = 1;
+    Object.assign(client, {
+      desktopCortexDebug: async (action: string) => {
+        actions.push(action);
+        if (action === 'halt') halted = true;
+        if (action === 'resume') halted = false;
+        return { halted, dfsr: cause, pc: 256 };
+      },
+    });
+    await client.haltForInspection();
+    cause = dfsr;
+    await client['restoreInspectionHalt']();
+    await client['restoreInspectionHalt']();
+    assert.equal(actions.filter(action => action === 'resume').length, dfsr === 1 ? 1 : 0);
   }
 });

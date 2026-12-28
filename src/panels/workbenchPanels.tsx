@@ -494,14 +494,16 @@ export const ProbeBridgePanel: React.FC<IDockviewPanelProps> = () => {
   const setSelectedChipId = useSessionStore((s) => s.setSelectedChipId);
   const toggleAutoReconnect = useSessionStore((s) => s.toggleAutoReconnect);
 
+  // Re-registering the same target can replace its AP list without changing its id.
+  const targetRevision = useSessionStore(s => s.targetRevision);
   const coreSlots = useMemo(
     () => computeCoreSlots(elf.header.architecture, selectedChipId),
-    [elf.header.architecture, selectedChipId]
+    [elf.header.architecture, selectedChipId, targetRevision]
   );
   const xpiOverrides = useSessionStore(s => s.xpiFlashOverrides[selectedChipId]);
   const downloadPlan = useMemo(
     () => computeDownloadPlan(elf, selectedChipId, importFailed, isParsingElf, offlineCrashDump, xpiOverrides),
-    [elf, selectedChipId, importFailed, isParsingElf, offlineCrashDump, xpiOverrides]
+    [elf, selectedChipId, targetRevision, importFailed, isParsingElf, offlineCrashDump, xpiOverrides]
   );
   const diskElfPending = useFirmwareStore((s) => s.diskElfPending);
   const canDownload = Boolean(!diskElfPending && downloadPlan?.segments && !isFlashing && !isParsingElf);
