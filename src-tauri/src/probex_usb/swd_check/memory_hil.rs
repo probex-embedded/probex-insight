@@ -39,7 +39,6 @@ async fn with_target(
     run: impl FnOnce(&mut Arm<'_>) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     let device = profile.device();
-    let core = device.core.clone();
     let route = device
         .debug_route(ap)?
         .map(|r| r.validate(true, true))
@@ -55,10 +54,20 @@ async fn with_target(
             let mut arm = Arm::from_wire(Box::new(bridge), hz, ArmLink::Swd, ap, None);
             if let Some(port) = route {
                 DebugRoute { ap, port }.bind(&mut arm)?;
-                port.verify(Some(id), |address| word(&mut arm, address), str::to_owned)?;
             }
-            let state = arm.default_debug_view(route.and_then(|port| port.debug_state()))?;
-            arm.with_debug_view(state, &core, run)
+            arm.with_debug_port(|arm| {
+                use probex_cortex::debug_view::Request;
+                if let Some(port) = route {
+                    port.verify(Some(id), |address| word(arm, address), str::to_owned)?;
+                }
+                let request = if route.and_then(|r| r.debug_state()).is_some() {
+                    Request::PreferredSecure
+                } else {
+                    Request::Preserve
+                };
+                arm.configure_debug_request(request)?;
+                run(arm)
+            })
         })
         .await
         .map_err(|e| e.to_string())?

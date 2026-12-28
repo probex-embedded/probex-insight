@@ -906,6 +906,7 @@ for (const device of [
   ]);
   let csw = 0x43800042;
   const views: number[] = [];
+  memory.set(0xe000ed44, 0x210);
   memory.set(0xe000efb8, 0xff);
   let pc = code;
   let registers = true;

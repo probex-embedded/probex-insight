@@ -145,7 +145,7 @@ async fn with_probe(
                 .filter(|s| !s.trim().is_empty())
         })
         .ok_or("Specify PROBEX_TCP or PROBEX_HIL_PROBE")?;
-    let hz = match std::env::var("PROBEX_HIL_HZ") {
+    let requested = match std::env::var("PROBEX_HIL_HZ") {
         Ok(value) => value.parse::<u32>().map_err(|e| e.to_string())?,
         Err(_) => 20_000_000,
     };
@@ -168,10 +168,17 @@ async fn with_probe(
         h.reader.abort();
         return Err(error);
     }
-    let probe = state.swd_frame(&h, 1, &hz.to_le_bytes()).await;
+    let probe = async {
+        let packet = state.exchange_packet(&mut h, 0, 0x20, 0, &[], 3000).await?;
+        let hz = hil_clock(requested, packet[7], packet[1] & 4 != 0, &packet[8..])?;
+        println!("SWD requested_hz={requested} selected_hz={hz}");
+        let reply = state.swd_frame(&h, 1, &hz.to_le_bytes()).await?;
+        Ok((hil_dpidr(reply)?, hz))
+    }
+    .await;
     *state.active.lock().await = Some(h);
-    let result = match probe.and_then(hil_dpidr) {
-        Ok(id) => run(state.clone(), session, id, hz).await,
+    let result = match probe {
+        Ok((id, hz)) => run(state.clone(), session, id, hz).await,
         Err(error) => Err(error),
     };
     let mut handle = state
@@ -187,6 +194,49 @@ async fn with_probe(
         (_, Err(error)) => Err(error),
         (result, _) => result,
     }
+}
+
+#[cfg(test)]
+fn hil_clock(requested: u32, status: u8, failed: bool, body: &[u8]) -> Result<u32, String> {
+    // Only an explicit UnsupportedOpcode denotes legacy firmware.
+    if status == 1 {
+        return Ok(if requested == 0 { 1_000_000 } else { requested });
+    }
+    if status != 0 || failed {
+        return Err(format!("Transport enumeration failed ({status})"));
+    }
+    let mut reply = vec![0x20, 0];
+    reply.extend_from_slice(body);
+    let caps = probex_core::Session::decode_transport_list(&reply).map_err(|e| e.to_string())?;
+    let swd = caps.arm_swd.ok_or("SWD unavailable")?;
+    swd.frequencies_hz
+        .into_iter()
+        .filter(|&v| requested == 0 || v <= requested)
+        .max()
+        .ok_or_else(|| format!("No supported SWD clock at or below {requested} Hz"))
+}
+
+#[test]
+fn negotiate_hil_swd_clock() {
+    let mut b = vec![0; 28];
+    b[0] = 1;
+    b[4] = 3;
+    b[5] = 1;
+    b[12..].copy_from_slice(&((1u128 << 101) | (1 << 107) | 2).to_le_bytes());
+    for (req, want) in [
+        (0, 1000000),
+        (20000000, 1000000),
+        (800000, 500000),
+        (100000, 100000),
+    ] {
+        assert_eq!(hil_clock(req, 0, false, &b), Ok(want));
+    }
+    assert!(hil_clock(99999, 0, false, &b).is_err());
+    assert!(hil_clock(1000000, 0, false, &b[..27]).is_err());
+    assert!(hil_clock(1000000, 4, true, &[]).is_err());
+    assert_eq!(hil_clock(500000, 1, true, &[]), Ok(500000));
+    b[4] = 1;
+    assert!(hil_clock(1000000, 0, false, &b).is_err());
 }
 
 #[cfg(test)]

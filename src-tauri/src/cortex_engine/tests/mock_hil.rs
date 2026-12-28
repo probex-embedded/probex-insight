@@ -627,6 +627,21 @@ impl ArmExchange for MockFirmware {
                     let record = &body[at + 2..at + 2 + length];
                     at += 2 + length;
                     match kind {
+                        8 => {
+                            let address = u64::from_le_bytes(record[4..12].try_into().unwrap());
+                            let value = match (address & 0xfff, record[0]) {
+                                (0xdfc, 1) => state.ap_idr,
+                                (0xd00, 1) => state.csw,
+                                (0xd00, 0) => {
+                                    let value = le32(record, 12);
+                                    state.csw = value;
+                                    state.csw_writes.push(value);
+                                    0
+                                }
+                                _ => panic!("unexpected APv2 register {record:?}"),
+                            };
+                            items.push((u64::from(value), 0));
+                        }
                         9 => {
                             assert_eq!(&record[..2], &[6, 32]);
                             state
@@ -648,13 +663,13 @@ impl ArmExchange for MockFirmware {
                             let read = flags & 2 != 0;
                             let value = u32::from_le_bytes(record[4..8].try_into().unwrap());
                             let observed = match (ap, offset, read) {
-                                (0, 0xfc, _) => state.ap_idr,
+                                (0 | 1, 0xfc, _) => state.ap_idr,
                                 (0, 0xf8, true) => 0xe00f_e003,
                                 (0 | 1, 0, true) => {
                                     state.select = u32::from(ap) << 24;
                                     state.csw
                                 }
-                                (0, 0, false) => {
+                                (0 | 1, 0, false) => {
                                     state.csw = value;
                                     state.csw_writes.push(value);
                                     0
@@ -1592,7 +1607,10 @@ fn debug_only_pack_preserves_script_globals_and_overrides_reset() {
         run(json!({"action":"disconnect"})).unwrap();
         // The converted stop sequence only runs if SetupTarget's
         // dfp_connected global survived both reset operations.
-        assert_eq!(state.lock().unwrap().csw, 13);
+        let state = state.lock().unwrap();
+        assert!(state
+            .csw_writes
+            .ends_with(&[13, (13 & !0x37) | (100 & 0x37)]));
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1656,6 +1674,10 @@ fn scripted_debug_revalidates_security_view_after_reset() {
         "processor":"cm33_core0","ap":0,"clockHz":1000000,"link":"swd","securityState":"non-secure"
     }});
     assert!(run(attach.clone()).is_err());
+    state
+        .lock()
+        .unwrap()
+        .write_ram(0xe000_ed44, &0x210u32.to_le_bytes());
     state.lock().unwrap().dauthstatus = 3;
     run(attach).unwrap();
     let original = state.lock().unwrap().csw;
