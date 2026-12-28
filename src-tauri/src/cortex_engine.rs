@@ -769,7 +769,6 @@ fn report_progress(app: &AppHandle, progress: Progress) {
     let _ = app.emit("cortex://progress", payload);
 }
 
-
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CortexPackRecord {

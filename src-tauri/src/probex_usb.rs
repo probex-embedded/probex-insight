@@ -1503,7 +1503,9 @@ fn ap_snapshot_request(payload: &[u8], base: Option<u64>) -> bool {
                 && base >> 52 == 0
                 && ops.len() == 36
                 && ops
-                    .chunks_exact(18)
+                    .as_chunks::<18>()
+                    .0
+                    .iter()
                     .zip([0xdfc, 0xd00])
                     .all(|(item, offset)| {
                         item[..6] == [8, 16, 1, 0, 0, 0]
