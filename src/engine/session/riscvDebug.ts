@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { collectArmContext } from '../armExecutionContext';
 import { WebScript } from '../webCortex';
+import { runWebPlan } from '../webPlan';
+import type { TauriInternalsLike } from '../probeTypes';
 import { webStepPlan } from '../webStepPlan';
 import { applicationCode } from '../hpmStep';
 import type { NativeRule } from '../nativeBreakpoint';
@@ -879,9 +881,27 @@ export abstract class RiscvDebug extends SessionState {
     return collectArmContext(flash, reg => reg < 64 ? this.armContextRegister(reg) : this.armWord(reg), check, async () => {
       const active = this.session?.activeTransport;
       if (!active || active.arch !== 'ARM_CORTEX_M') throw Error('No active ARM session');
-      const request = buildArmApSnapshot(active.clockHz, active.kind, check());
-      const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.EXECUTE_DAP_BATCH, request);
-      return parseArmApSnapshot(reply.payload);
+      const ap = check();
+      const caps = active.swdDfpCaps;
+      const request = buildArmApSnapshot(active.clockHz, active.kind, ap, !!caps);
+      try {
+        const reply = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.EXECUTE_DAP_BATCH, request);
+        return parseArmApSnapshot(reply.payload);
+      } catch (error) {
+        // The planner treats a missing snapshot as unknown. Keep the wire evidence
+        // without replaying the access or making this optional read mandatory.
+        if (caps && request[5] && error instanceof ProbeXResponseError && error.frame.payload[5] === 1) {
+          const input = { caps, ap, receipt: [ProbeXArmOp.EXECUTE_DAP_BATCH, error.frame.aux, ...error.frame.payload] };
+          const native = (globalThis as { __TAURI_INTERNALS__?: TauriInternalsLike }).__TAURI_INTERNALS__;
+          const detail = native?.invoke
+            ? native.invoke<string>('describe_ap_fault', { input })
+            : runWebPlan<string>('describe_ap_fault', input);
+          const summary = await detail.catch(e => String(e));
+          check();
+          this.callbacks.onWireLog({ direction: 'SYS', raw: 'DFP', summary });
+        }
+        throw error;
+      }
     });
   }
 

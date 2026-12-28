@@ -44,6 +44,7 @@ export interface ProbeXDiscoveredSession {
     idcodeOrDpidr: number;
     jtagFlags?: number;
     swdFlags?: number;
+    swdDfpCaps?: number[];
     wchTargetId?: string;
     rv?: ReturnType<typeof rvCapabilities>;
   } | null;

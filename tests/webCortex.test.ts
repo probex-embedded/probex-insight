@@ -826,6 +826,18 @@ function rateTable(min: number, max: number, continuous: number, ...discrete: nu
   return body;
 }
 
+test('MEM-AP snapshot failures use the negotiated decoder without target I/O', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(readFileSync('public/probex-cortex.wasm')));
+  const { runWebPlan } = await import('../src/engine/webPlan');
+  const caps = [1, 16, 0, 0, 0xfb, 0xfb, 0xf5, 0xfe, 32, 78, 0, 0];
+  const receipt = [11, 4, 1, 0, 1, 0, 2, 1, 0, 0, 1, 0, 0, 0, 17, 0, 119, 36, 0, 0, 0, 0,
+    1, 0x7b, 14, 2, 7, 4, 0, 1, 255, 0, 0, 0];
+  const describe = () => runWebPlan<string>('describe_ap_fault', { caps, ap: 2, receipt });
+  assert.match(await describe(), /AP 2 CSW.*RDBUFF after CSW.*WAIT retries 7/);
+  caps[4] = 0xdb;
+  await assert.rejects(describe, /invalid SWD diagnostic/);
+});
+
 test('SWO RATES uses the shipped decoder for ranges, gaps and discrete-only receivers', async t => {
   t.mock.method(globalThis, 'fetch', async () => new Response(readFileSync('public/probex-cortex.wasm')));
   const { readSwoCapabilities, swoBaudPresets, swoBaudSupported } = await import('../src/engine/protocol/swo');
@@ -912,6 +924,8 @@ for (const device of [
   let registers = true;
   let caps = base !== undefined;
   let dropWrite = false;
+  let failStatus = false;
+  let failedReads = 0;
   let result: { value?: unknown; error?: string; port?: {ap: number; kind: string} };
   const writes: number[] = [];
   function write(addr: number, value: number) {
@@ -935,7 +949,7 @@ for (const device of [
   function exchange(op: number, body: Buffer): Buffer {
     if (op === 1) return Buffer.from([0, 1, 0, 0, 0, 0x77, 0x34, 1, 0x4c]);
     if (op === 10 && !caps) return Buffer.of(1); // UnsupportedOpcode
-    if (op === 10) return Buffer.from([0, 1, 16, 0, 0, 0xdb, registers ? 0x3b : 0x39, 0xf5, 0x3e, 32, 78, 0, 0]);
+    if (op === 10) return Buffer.from([0, 1, 16, 0, 0, 0xfb, registers ? 0x3b : 0x39, 0xf5, 0x3e, 32, 78, 0, 0]);
     if (op === 2) return body[4]! & 2 ? Buffer.from([0, 1, 0, 0, 0, 0, 0, 0, 0xf0]) : Buffer.from([0, 1]);
     if (!base) {
       if (op === 9) {
@@ -962,6 +976,13 @@ for (const device of [
       return Buffer.of(0);
     }
     assert.equal(op, 11);
+    assert.equal(body[5], 0x80);
+    if (failStatus) {
+      assert.equal(body[8], 9);
+      assert.equal(body.readUInt32LE(22), dhcsr);
+      failedReads++;
+      return Buffer.from([8, 0, 0, 0, 0, 7, 1, 0, 0, 1, 0xab, 14, 7, 0, 8, 255, 0, 255, 0, 0, 0]);
+    }
     const count = body.readUInt16LE(6);
     const reply = Buffer.alloc(9 + count * 12);
     reply.writeUInt16LE(count, 1);
@@ -1019,6 +1040,12 @@ for (const device of [
   const debug = (operation: string, args = {}) => call('debug', { operation, ap, token: 7, address: code, ...args });
   const attach = () => call('lifecycle', { action: 'attach', target });
   assert.deepEqual(attach().port, { ap, kind: base ? 'apv2' : 'apv1' });
+  if (base) {
+    failStatus = true;
+    assert.match(debug('status').error ?? '', /RDBUFF after DRW.*ACK 0x07/);
+    assert.equal(failedReads, 1);
+    failStatus = false;
+  }
   const before = writes.length;
   assert.match(debug('install_breakpoint', { ap: 1 - ap }).error ?? '', /selector/);
   assert.equal(writes.length, before);

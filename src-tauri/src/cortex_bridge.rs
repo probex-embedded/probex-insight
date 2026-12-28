@@ -8,8 +8,8 @@
 
 use probex_core::clock::{sleep, Instant};
 use probex_core::{
-    ArmCoreRegBatchResult, ArmCoreRegItemResult, ArmCoreRegOp, ArmCoreStatus, ArmDapBatchFailure,
-    ArmDapBatchItem, ArmDapBatchOp, ArmDapBatchResult, ArmDapBatchTransport, ArmDapTransferResult,
+    ArmCoreRegBatchResult, ArmCoreRegItemResult, ArmCoreRegOp, ArmCoreStatus, ArmDapBatchOp,
+    ArmDapBatchResult, ArmDapBatchTransport, ArmDapReport, ArmDapTransferResult,
     ArmDfpCapabilities, ArmNresetOp, ArmPowerUpResult, ArmSwdProbeResult, ArmSwjPinCapabilities,
     CortexWire, FirmwareStatus, ProberError,
 };
@@ -47,6 +47,40 @@ const DHCSR_S_RESET_ST: u32 = 1 << 25;
 
 const MAX_WORDS: usize = 2040;
 const FRAME_TIMEOUT_MS: u64 = 3000;
+
+/// The optional execution-context snapshot travels outside CortexWire.
+/// Decode its two fixed reads with the same backend as a managed batch.
+#[derive(serde::Deserialize)]
+pub struct ApSnapshotFault {
+    caps: Vec<u8>,
+    ap: u8,
+    receipt: Vec<u8>,
+}
+
+impl ApSnapshotFault {
+    pub fn describe(self) -> Result<String, String> {
+        let caps = ArmDfpCapabilities::decode_body(&self.caps)
+            .map_err(|e| e.to_string())?
+            .ok_or("Unsupported DFP capabilities")?;
+        let ops = [0xfc, 0].map(|offset| ArmDapBatchOp::Register {
+            ap: Some(self.ap),
+            read: true,
+            offset,
+            value: 0,
+            ignore_fault: false,
+        });
+        let report = caps
+            .decode_batch_report(ArmDapBatchTransport::Swd, &self.receipt, &ops)
+            .map_err(|e| e.to_string())?;
+        let failure = report
+            .result
+            .failure
+            .ok_or("Expected an AP snapshot failure")?;
+        let diag = report.diagnostic.ok_or("Missing SWD diagnostic")?;
+        let register = ["IDR", "CSW"][failure.index];
+        Ok(format!("AP {} {register} read failed. {diag}", self.ap))
+    }
+}
 
 fn protocol(message: impl Into<String>) -> ProberError {
     ProberError::Protocol(message.into())
@@ -523,7 +557,8 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         clock_hz: u32,
         ops: &[ArmDapBatchOp],
     ) -> Result<(), ProberError> {
-        self.encode_dap_batch(capabilities, transport, clock_hz, ops)
+        capabilities
+            .encode_batch_report(transport, clock_hz, ops, 8180)
             .map(|_| ())
     }
 
@@ -534,57 +569,26 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         clock_hz: u32,
         ops: &[ArmDapBatchOp],
     ) -> Result<ArmDapBatchResult, ProberError> {
-        let body = self.encode_dap_batch(capabilities, transport, clock_hz, ops)?;
+        Ok(self
+            .arm_execute_dap_batch_report(capabilities, transport, clock_hz, ops)?
+            .result)
+    }
+
+    fn arm_execute_dap_batch_report(
+        &mut self,
+        capabilities: ArmDfpCapabilities,
+        transport: ArmDapBatchTransport,
+        clock_hz: u32,
+        ops: &[ArmDapBatchOp],
+    ) -> Result<ArmDapReport<ArmDapBatchResult>, ProberError> {
+        let packet = capabilities.encode_batch_report(transport, clock_hz, ops, 8180)?;
         let timeout = u64::from(capabilities.max_batch_us / 1000).saturating_add(1500);
-        let reply = self.raw_arm(OP_EXECUTE_DAP_BATCH, &body, timeout)?;
-        if reply.body.is_empty() {
-            return Err(protocol(format!(
-                "ARM DFP batch was rejected with firmware status 0x{:02x}",
-                reply.status
-            )));
-        }
-        if reply.body.len() < 8 {
-            return Err(protocol("short ARM DFP batch receipt; outcome unknown"));
-        }
-        let body = reply.body;
-        let completed = usize::from(u16::from_le_bytes(
-            body[0..2].try_into().expect("two bytes"),
-        ));
-        let failed = u16::from_le_bytes(body[2..4].try_into().expect("two bytes"));
-        let failed_ack = body[4];
-        let item_bytes = 12usize;
-        if completed > ops.len() || body.len() != 8 + completed * item_bytes {
-            return Err(protocol("invalid ARM DFP batch receipt; outcome unknown"));
-        }
-        let mut items = Vec::with_capacity(completed);
-        for index in 0..completed {
-            let off = 8 + index * item_bytes;
-            let status = FirmwareStatus::from_u8(body[off + 1])
-                .ok_or_else(|| protocol("invalid item status in ARM DFP batch receipt"))?;
-            items.push(ArmDapBatchItem {
-                ack: body[off],
-                status,
-                value: u64::from_le_bytes(body[off + 4..off + 12].try_into().expect("eight bytes")),
-            });
-        }
-        let failure = if reply.status == 0 && completed == ops.len() && failed == u16::MAX {
-            None
-        } else if completed < ops.len() && usize::from(failed) == completed {
-            Some(ArmDapBatchFailure {
-                index: completed,
-                status: FirmwareStatus::from_u8(reply.status)
-                    .unwrap_or(FirmwareStatus::InternalFault),
-                ack: failed_ack,
-            })
-        } else {
-            return Err(protocol(
-                "inconsistent ARM DFP batch receipt; outcome unknown",
-            ));
-        };
-        Ok(ArmDapBatchResult {
-            completed: items,
-            failure,
-        })
+        let reply = self.raw_arm(OP_EXECUTE_DAP_BATCH, &packet[1..], timeout)?;
+        // Desktop and WebUSB split opcode/status from the body. Reassemble
+        // the full receipt for the same strict checks as a native Session.
+        let mut response = vec![OP_EXECUTE_DAP_BATCH, reply.status];
+        response.extend(reply.body);
+        capabilities.decode_batch_report(transport, &response, ops)
     }
 
     fn arm_nreset(&mut self, op: ArmNresetOp) -> Result<bool, ProberError> {
@@ -758,17 +762,6 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
 }
 
 impl<E: ArmExchange> CortexWireBridge<E> {
-    fn encode_dap_batch(
-        &self,
-        capabilities: ArmDfpCapabilities,
-        transport: ArmDapBatchTransport,
-        clock_hz: u32,
-        ops: &[ArmDapBatchOp],
-    ) -> Result<Vec<u8>, ProberError> {
-        let packet = capabilities.encode_batch(transport, clock_hz, ops, 8180)?;
-        Ok(packet[1..].to_vec())
-    }
-
     fn arm_jtag_attach_flags(
         &mut self,
         clock_hz: u32,
@@ -1046,6 +1039,77 @@ mod tests {
             .unwrap();
         assert!(result.failure.is_none());
         assert_eq!(result.completed[0].value, 0x1234_5678);
+    }
+
+    #[test]
+    fn security_snapshot_reports_posted_wait_without_replay() {
+        use crate::cortex_security::{read_security_views, ApPort};
+        for (port, kind) in [(ApPort::AdiV5(2), 6), (ApPort::AdiV6(0x4000), 8)] {
+            let mut bridge = CortexWireBridge::borrowed(Fake {
+                seen: vec![],
+                replies: vec![
+                    ok(vec![1, 16, 0, 0, 0xfb, 0xfb, 0xf5, 0xfe, 32, 78, 0, 0]),
+                    ExchangeReply {
+                        status: 4,
+                        body: vec![
+                            0, 0, 0, 0, 2, 1, 0, 0, 1, 0x5b, 14, 2, 7, 4, 4, 2, 255, 0, 0, 0,
+                        ],
+                    },
+                ],
+            });
+            let error =
+                read_security_views(&mut bridge, ArmDapBatchTransport::Swd, 1_000_000, port)
+                    .unwrap_err();
+            for field in ["RDBUFF after IDR", "WAIT retries 7", "DAPABORT Busy"] {
+                assert!(error.contains(field), "{error}");
+            }
+            let seen = &bridge.exchange.seen;
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[1].1, OP_EXECUTE_DAP_BATCH);
+            assert_eq!(&seen[1].2[5..9], &[0x80, 1, 0, kind]);
+        }
+    }
+
+    #[test]
+    fn failed_extended_memory_receipt_is_bound_to_negotiated_swd() {
+        use ArmDapBatchTransport::{Jtag, Swd};
+        let ops = [ArmDapBatchOp::ExtendedMemAp {
+            architecture: 6,
+            ap: 0x4000,
+            width: 32,
+            read: true,
+            address: 0xe000_edf0,
+            value: 0,
+        }];
+        for (flags, link, truncated) in [
+            (0xfbfb, Swd, false),
+            (0xfbdb, Swd, false),
+            (0xfbfb, Jtag, false),
+            (0xfbfb, Swd, true),
+        ] {
+            let mut body = vec![
+                0, 0, 0, 0, 7, 1, 0, 0, 1, 0xab, 14, 7, 0, 8, 255, 0, 255, 0, 0, 0,
+            ];
+            if truncated {
+                body.pop();
+            }
+            let mut bridge = CortexWireBridge::borrowed(Fake {
+                seen: vec![],
+                replies: vec![ExchangeReply { status: 8, body }],
+            });
+            let caps = ArmDfpCapabilities::from_wire(16, 20000, flags, 0xfef5);
+            let reply = bridge.arm_execute_dap_batch_report(caps, link, 1_000_000, &ops);
+            let enabled = flags == 0xfbfb && link == Swd;
+            assert_eq!(bridge.exchange.seen.len(), 1);
+            assert_eq!(bridge.exchange.seen[0].2[5], if enabled { 128 } else { 0 });
+            if enabled && !truncated {
+                let d = reply.unwrap().diagnostic.unwrap();
+                assert_eq!(d.ack, 7);
+                assert_eq!(d.posted, Some(probex_core::ArmDapStage::Drw));
+            } else {
+                assert!(reply.is_err());
+            }
+        }
     }
 
     #[test]

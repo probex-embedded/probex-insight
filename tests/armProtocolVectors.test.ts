@@ -1199,6 +1199,7 @@ test('MEM-AP snapshot reads IDR and CSW on the same AP and checks both receipts'
   const { buildArmApSnapshot, parseArmApSnapshot } = await import('../src/engine/protocol/arm');
   for (const link of [Link.ArmSwd, Link.ArmJtag]) {
     const body = buildArmApSnapshot(1000000, link, 3);
+    assert.equal(buildArmApSnapshot(1000000, link, 3, true)[5], link === Link.ArmSwd ? 128 : 0);
     assert.deepEqual([...body.slice(4)], [link,0,2,0,6,8,3,3,0xfc,0,0,0,0,0,6,8,3,3,0,0,0,0,0,0]);
   }
   assert.throws(() => buildArmApSnapshot(1000000, Link.ArmSwd, 256));
@@ -1208,7 +1209,7 @@ test('MEM-AP snapshot reads IDR and CSW on the same AP and checks both receipts'
   new DataView(data.buffer).setUint32(12, 0x24770011, true);
   new DataView(data.buffer).setUint32(24, 0x40800042, true);
   assert.deepEqual(parseArmApSnapshot(data), [0x24770011, 0x40800042]);
-  for (const offset of [0, 2, 8, 9, 16, 20, 21, 28]) {
+  for (const offset of [0, 2, 4, 5, 8, 9, 16, 20, 21, 28]) {
     const bad = data.slice();
     bad[offset] = bad[offset]! ^ 1;
     assert.throws(() => parseArmApSnapshot(bad));

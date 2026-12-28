@@ -40,12 +40,12 @@ export function parseSwdTargetSelect(payload: Uint8Array, target: number) {
 
 // Read only the selected ADIv5 MEM-AP IDR and CSW. The AP number is
 // explicit in both operations, with no CSW writes or security view changes.
-export function buildArmApSnapshot(clock: number, transport: number, ap: number) {
+export function buildArmApSnapshot(clock: number, transport: number, ap: number, diagnostics = false) {
   if ((transport !== 3 && transport !== 4) || !Number.isInteger(ap) || ap < 0 || ap > 255)
     throw Error('Invalid MEM-AP selection');
   const body = new Uint8Array(28);
   new DataView(body.buffer).setUint32(0, clock, true);
-  body.set([transport, 0, 2, 0], 4);
+  body.set([transport, transport === 3 && diagnostics ? 0x80 : 0, 2, 0], 4);
   body.set([6, 8, 3, ap, 0xfc], 8);
   body.set([6, 8, 3, ap, 0], 18);
   return body;
@@ -53,7 +53,8 @@ export function buildArmApSnapshot(clock: number, transport: number, ap: number)
 
 export function parseArmApSnapshot(bytes: Uint8Array): [number, number] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes.length !== 32 || view.getUint16(0, true) !== 2 || view.getUint16(2, true) !== 0xffff)
+  if (bytes.length !== 32 || view.getUint16(0, true) !== 2 || view.getUint16(2, true) !== 0xffff ||
+      view.getUint32(4, true) !== 0)
     throw Error('Incomplete MEM-AP snapshot');
   const word = (at: number) => {
     if (bytes[at] !== 1 || bytes[at+1] !== 0 || view.getUint32(at+8, true) !== 0)

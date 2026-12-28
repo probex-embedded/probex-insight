@@ -436,13 +436,17 @@ export class ProbeXSessionClient extends RiscvDebug {
     this.rvCaps = { caps0: 0, caps1: 0 };
     let jtagFlags: number | undefined;
     let swdFlags: number | undefined;
+    let swdDfpCaps: number[] | undefined;
     if (clockHz > 1_000_000 && (kind === ProbeXDebugTransportKind.ArmJtag || kind === ProbeXDebugTransportKind.ArmSwd)) {
       try {
         const { payload } = await this.request(ProbeXTunnel.ArmCoreSight, ProbeXArmOp.GET_DFP_CAPS);
         if (payload.length === 12 && payload[0] === 1 && !payload[2] && !payload[3]) {
           const caps = new DataView(payload.buffer, payload.byteOffset);
-          if (kind === ProbeXDebugTransportKind.ArmSwd) swdFlags = caps.getUint16(4, true);
-          else jtagFlags = caps.getUint16(6, true);
+          if (kind === ProbeXDebugTransportKind.ArmSwd) {
+            swdFlags = caps.getUint16(4, true);
+            if ((swdFlags & 0x60) === 0x60 && payload[1]! >= 2 && caps.getUint32(8, true))
+              swdDfpCaps = Array.from(payload);
+          } else jtagFlags = caps.getUint16(6, true);
         }
       } catch (error) {
         if (!(error instanceof ProbeXResponseError && error.frame.aux === ProbeXStatus.UNSUPPORTED_OPCODE)) throw error;
@@ -514,6 +518,7 @@ export class ProbeXSessionClient extends RiscvDebug {
       idcodeOrDpidr,
       jtagFlags,
       swdFlags,
+      swdDfpCaps,
       ...(wchTargetId && {wchTargetId}),
       rv: meta.arch === 'RISCV_RV32' ? this.features : undefined,
     };

@@ -157,6 +157,11 @@ fn restore_swo_field(
 }
 
 #[tauri::command]
+fn describe_ap_fault(input: cortex_bridge::ApSnapshotFault) -> Result<String, String> {
+    input.describe()
+}
+
+#[tauri::command]
 fn parse_swo_rates(body: Vec<u8>, max_baud: u32) -> Result<probex_core::swo_baud::Rates, String> {
     probex_core::swo_baud::parse_rates(&body, max_baud)
 }
@@ -540,6 +545,7 @@ pub fn run() {
             swo_trace_gate,
             plan_swo_target,
             restore_swo_field,
+            describe_ap_fault,
             parse_swo_rates,
             cortex_engine::cortex_program,
             cortex_engine::cortex_program_progress,

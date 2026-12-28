@@ -130,14 +130,23 @@ fn execute_batch(
             "debugger cannot execute AP batch operation {op:?}"
         )));
     }
-    let result = wire.arm_execute_dap_batch(capabilities, transport, clock, &[op])?;
+    let report = wire.arm_execute_dap_batch_report(capabilities, transport, clock, &[op])?;
+    let result = report.result;
     if let Some(failure) = result.failure {
-        return Err(protocol(format!(
-            "AP register access failed at operation {} ({:?})",
-            failure.index, failure.status
-        )));
+        let mut message = format!(
+            "AP register access failed at operation {} ({:?}, ACK {:#04x}, {clock} Hz)",
+            failure.index, failure.status, failure.ack
+        );
+        if let Some(diag) = report.diagnostic {
+            message.push_str(&format!(". {diag}"));
+        }
+        return Err(protocol(message));
     }
-    Ok(result.completed.first().map(|item| item.value).unwrap_or(0))
+    result
+        .completed
+        .first()
+        .map(|item| item.value)
+        .ok_or_else(|| protocol("Missing AP batch result"))
 }
 
 #[allow(clippy::too_many_arguments)]

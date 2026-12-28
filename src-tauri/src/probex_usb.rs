@@ -1485,7 +1485,8 @@ fn arm_state_is_observed_from_s_halt_not_control_bits() {
 // Only the two fixed IDR/CSW reads are passive. An arbitrary DAP batch
 // can change target state. This does not relax the external USB lease.
 fn ap_snapshot_request(payload: &[u8]) -> bool {
-    matches!(payload, [_,_,_,_,3 | 4,0,2,0,6,8,3,ap,0xfc,0,0,0,0,0,6,8,3,other,0,0,0,0,0,0] if ap==other)
+    matches!(payload, [_,_,_,_,link,flags,2,0,6,8,3,ap,0xfc,0,0,0,0,0,6,8,3,other,0,0,0,0,0,0]
+        if ap == other && matches!((*link, *flags), (3, 0 | 0x80) | (4, 0)))
 }
 
 #[test]
@@ -1494,6 +1495,11 @@ fn ap_snapshot_is_not_a_generic_dap_write_permission() {
         64, 66, 15, 0, 3, 0, 2, 0, 6, 8, 3, 3, 0xfc, 0, 0, 0, 0, 0, 6, 8, 3, 3, 0, 0, 0, 0, 0, 0,
     ];
     assert!(ap_snapshot_request(&body));
+    let mut diagnostic = body;
+    diagnostic[5] = 0x80;
+    assert!(ap_snapshot_request(&diagnostic));
+    diagnostic[4] = 4;
+    assert!(!ap_snapshot_request(&diagnostic));
     for index in [6, 10, 11, 12, 20, 21, 22, 24] {
         let mut changed = body;
         changed[index] ^= 2;
