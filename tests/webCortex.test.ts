@@ -904,7 +904,11 @@ for (const device of [
     [0x40000000, 0x30004927], [0xe000ed00, cpuid], [0xd0000000, 1],
     [ctrl, 0x10000020], [dhcsr, 0x130003], [dfsr, 2],
   ]);
+  let csw = 0x43800042;
+  const views: number[] = [];
+  memory.set(0xe000efb8, 0xff);
   let pc = code;
+  let registers = true;
   let caps = base !== undefined;
   let dropWrite = false;
   let result: { value?: unknown; error?: string; port?: {ap: number; kind: string} };
@@ -930,7 +934,7 @@ for (const device of [
   function exchange(op: number, body: Buffer): Buffer {
     if (op === 1) return Buffer.from([0, 1, 0, 0, 0, 0x77, 0x34, 1, 0x4c]);
     if (op === 10 && !caps) return Buffer.of(1); // UnsupportedOpcode
-    if (op === 10) return Buffer.from([0, 1, 16, 0, 0, 0xdb, 0x3b, 0xf5, 0x3e, 32, 78, 0, 0]);
+    if (op === 10) return Buffer.from([0, 1, 16, 0, 0, 0xdb, registers ? 0x3b : 0x39, 0xf5, 0x3e, 32, 78, 0, 0]);
     if (op === 2) return body[4]! & 2 ? Buffer.from([0, 1, 0, 0, 0, 0, 0, 0, 0xf0]) : Buffer.from([0, 1]);
     if (!base) {
       if (op === 9) {
@@ -963,6 +967,19 @@ for (const device of [
     reply.writeUInt16LE(0xffff, 3);
     for (let i = 0; i < count; i++) {
       const at = 8 + i * 30;
+      if (body[at] === 8) {
+        const offset: number = Number(body.readBigUInt64LE(at + 6) - base);
+        assert.ok(offset === 0xdfc || offset === 0xd00);
+        reply[9 + i * 12] = 1;
+        if (body[at + 2]) {
+          reply.writeUInt32LE(offset === 0xdfc ? 0x34770008 : csw, 13 + i * 12);
+        } else {
+          assert.equal(offset, 0xd00);
+          csw = body.readUInt32LE(at + 14);
+          views.push(csw);
+        }
+        continue;
+      }
       assert.equal(body[at], 9, body.toString('hex'));
       assert.equal(body[at + 2], 6);
       assert.equal(body.readBigUInt64LE(at + 6), base);
@@ -1046,6 +1063,15 @@ for (const device of [
   assert.equal(memory.get(ctrl), 0x10000021);
   assert.equal(call('lifecycle', { action: 'disconnect' }).error, null);
   if (!base) return;
+  assert.deepEqual(views, [0x03800042, 0x43800042]);
+  memory.set(0xe000efb8, 0x2f);
+  assert.match(attach().error ?? '', /DAUTHSTATUS/);
+  assert.equal(views.length, 2);
+  // Extended memory was available before direct AP register operations.
+  registers = false;
+  assert.deepEqual(attach().port, { ap, kind: 'apv2' });
+  assert.equal(call('lifecycle', { action: 'disconnect' }).error, null);
+  assert.equal(views.length, 2);
   caps = false;
   assert.match(attach().error ?? '', /batch|DFP/);
   assert.match(debug('install_breakpoint').error ?? '', /detached/);

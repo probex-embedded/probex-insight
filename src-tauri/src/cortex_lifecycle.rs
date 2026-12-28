@@ -215,6 +215,9 @@ impl DebugTarget {
         };
         let mut settings =
             profile.settings("ProbeX".into(), self.clock_hz, link, Some(self.ap), script)?;
+        // A secondary core may have no flash-bank state of its own.
+        // Resolve its transaction view from its own validated debug route.
+        settings.security_state = route.and_then(|r| r.port.debug_state());
         if let Some(state) = self.security_state.as_deref() {
             crate::cortex_program::validate_security_state(
                 &d.name,
@@ -280,6 +283,7 @@ impl Lifecycle {
             if state.is_some() {
                 return Err("Cortex script already attached".into());
             }
+            let implicit_view = target.security_state.is_none();
             let (mut settings, route) = target.settings(pack)?;
             let mut arm = Arm::from_wire(
                 exchange(),
@@ -309,7 +313,13 @@ impl Lifecycle {
                 Ok(())
             };
             if let Err(error) = select
-                .and_then(|()| arm.configure_debug_view(settings.security_state, &settings.core))
+                .and_then(|()| {
+                    if implicit_view {
+                        settings.security_state =
+                            arm.default_debug_view(settings.security_state)?;
+                    }
+                    arm.configure_debug_view(settings.security_state, &settings.core)
+                })
                 .and_then(|_| arm.check_core(&settings.core))
             {
                 return arm
@@ -415,6 +425,12 @@ fn descriptor_routes_are_bound_to_the_selected_processor() {
         .unwrap()
     };
     for (ap, base) in [(0, 0x2000), (1, 0x4000)] {
+        let mut implicit = target(ap, "swd", "secure");
+        implicit.security_state = None;
+        assert_eq!(
+            implicit.settings(None).unwrap().0.security_state,
+            Some(CortexSecurityState::Secure)
+        );
         let (settings, route) = target(ap, "swd", "secure").settings(None).unwrap();
         let route = route.unwrap();
         assert_eq!(settings.ap, ap);
