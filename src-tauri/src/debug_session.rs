@@ -163,30 +163,72 @@ fn bus_addresses<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::
         .collect()
 }
 
-fn ram_regions(chip: &str) -> Option<&'static [RamRegion]> {
-    type Maps = std::collections::HashMap<String, Vec<RamRegion>>;
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct XpiBank {
+    flash_base: u32,
+    length: u32,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Device {
+    base_part: Option<String>,
+    ram: Vec<RamRegion>,
+    #[serde(default)]
+    xpi_banks: Vec<XpiBank>,
+}
+
+fn device_map(chip: &str) -> Option<&'static Device> {
+    type Maps = std::collections::HashMap<String, Device>;
     static MAPS: std::sync::OnceLock<Maps> = std::sync::OnceLock::new();
     let maps = MAPS.get_or_init(|| {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Device {
-            base_part: Option<String>,
-            ram: Vec<RamRegion>,
-        }
         let parts: std::collections::HashMap<String, Device> =
             serde_json::from_str(include_str!("hpm-catalog.json"))
                 .expect("invalid HPMicro catalog");
         let mut out = Maps::new();
         for (id, d) in parts {
-            if let Some(base) = d.base_part {
+            if let Some(base) = &d.base_part {
                 out.entry(base.to_ascii_lowercase())
-                    .or_insert_with(|| d.ram.clone());
+                    .or_insert_with(|| d.clone());
             }
-            out.insert(id, d.ram);
+            out.insert(id, d);
         }
         out
     });
-    Some(maps.get(chip)?.as_slice())
+    maps.get(chip)
+}
+
+fn ram_regions(chip: &str) -> Option<&'static [RamRegion]> {
+    Some(&device_map(chip)?.ram)
+}
+
+// Only the halted PC's instruction fetch may also use XPI. Keep stack,
+// variable, and watchpoint data checks restricted to the RAM policy.
+pub(super) fn instruction_span(map: &str, hart: u32, base: u32, length: u32) -> bool {
+    if base & 3 != 0 || !matches!(length, 4 | 8) {
+        return false;
+    }
+    cpu_span(map, hart, base, length)
+        || device_map(map).is_some_and(|device| {
+            device.xpi_banks.iter().any(|bank| {
+                base.checked_sub(bank.flash_base)
+                    .and_then(|offset| offset.checked_add(length))
+                    .is_some_and(|end| end <= bank.length)
+            })
+        })
+}
+
+#[test]
+fn xpi_instruction_window_does_not_grant_ram_access() {
+    let map = "hpm5151";
+    assert!(instruction_span(map, 0, 0x8000_9a4c, 8));
+    assert!(!cpu_span(map, 0, 0x8000_9a4c, 8));
+    assert!(!instruction_span(map, 0, 0x81ff_fffc, 8));
+    assert!(!instruction_span(map, 0, 0xffff_fffc, 8));
+    assert!(!instruction_span(map, 0, 0x8000_0002, 4));
+    assert!(!instruction_span(map, 0, 0x8000_0000, 12));
+    assert!(!instruction_span("unknown", 0, 0x8000_9a4c, 8));
 }
 
 pub(crate) fn gdb_ram_ranges(chip: &str) -> impl Iterator<Item = (u32, u32)> {
@@ -379,6 +421,8 @@ impl FieldWalk<'_> {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    // Guard the passive-to-managed transition under the USB lock.
+    attach_revision: Option<u64>,
     #[serde(default)]
     memory: String,
     points: Vec<Point>,
@@ -709,6 +753,56 @@ pub async fn probex_live_watch(
     ))
 }
 
+fn check_passive_attach(
+    config: &Config,
+    engine: &DebugEngine,
+    workbench: &Session,
+    tracing: bool,
+) -> Result<(), String> {
+    if let Some(revision) = config.attach_revision {
+        if !engine.hart_zero_halted()
+            || engine.revision != revision
+            || engine.programming
+            || tracing
+            || workbench.enabled
+            || !workbench.bank.is_empty()
+            || !config.points.is_empty()
+            || config.release
+        {
+            return Err("Passive session changed or comparator bank busy".into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn passive_attach_requires_an_unchanged_idle_stop() {
+    let mut config: Config = serde_json::from_value(serde_json::json!({
+        "points": [], "watches": [], "payload": 128, "attachRevision": 7
+    }))
+    .unwrap();
+    let mut engine = DebugEngine::default();
+    let mut bank = Session::default();
+    engine.revision = 7;
+    assert!(check_passive_attach(&config, &engine, &bank, false).is_err());
+    engine.target = crate::debug_engine::Target::Halted;
+    check_passive_attach(&config, &engine, &bank, false).unwrap();
+    assert!(check_passive_attach(&config, &engine, &bank, true).is_err());
+    engine.programming = true;
+    assert!(check_passive_attach(&config, &engine, &bank, false).is_err());
+    engine.programming = false;
+    bank.enabled = true;
+    assert!(check_passive_attach(&config, &engine, &bank, false).is_err());
+    bank.enabled = false;
+    config.release = true;
+    assert!(check_passive_attach(&config, &engine, &bank, false).is_err());
+    config.release = false;
+    engine.revision += 1;
+    assert!(check_passive_attach(&config, &engine, &bank, false).is_err());
+    config.attach_revision = None;
+    check_passive_attach(&config, &engine, &bank, false).unwrap();
+}
+
 #[tauri::command]
 pub async fn probex_session_update(
     session_id: u32,
@@ -721,6 +815,7 @@ pub async fn probex_session_update(
     if h.engine.gdb_active() || h.engine.temporary {
         return Err("Debug session busy".into());
     }
+    check_passive_attach(&config, &h.engine, &h.workbench, h.trace.is_some())?;
     if config.release {
         clear(&state, h).await?;
         return Ok(h.workbench.view());

@@ -18,6 +18,7 @@ import {
   clearTemporaryBreakpoints,
   controlStep,
   hardwareGoalAvailable,
+  prepareHardwareGoal,
   inspectStoppedTasks,
   isHardwareProbeAttached,
   restoreHardwareDebugResources,
@@ -98,6 +99,24 @@ export async function performMcp(command: Command, enabled: () => boolean) {
     name === 'insight_until'
       ? (args.strategy ?? (useMcp.getState().hardware ? 'auto' : 'step'))
       : undefined;
+  const hardwareRequest =
+    name === 'insight_monitor' || name === 'insight_health_monitor' ||
+    name === 'insight_watchpoint' || name === 'insight_run_until' ||
+    effectiveStrategy === 'auto' || effectiveStrategy === 'hardware';
+  let preparedStop: string | undefined;
+  if (hardwareRequest && !telemetryBus.probexClient?.nativeSession) {
+    const stop = await session(false);
+    const permissions = useMcp.getState();
+    if (enabled() && stop.hart === 0 && fw.elf === useFirmwareStore.getState().elf && stop.stopId && (args.stopId === undefined || args.stopId === stop.stopId) &&
+        permissions.hardware && (command.lan ? permissions.lanControl : permissions.control)) {
+      const client = telemetryBus.probexClient;
+      preparedStop = stop.stopId;
+      await prepareHardwareGoal(Number(stop.stopId.split('/')[2]));
+      if (!enabled() || client !== telemetryBus.probexClient ||
+          fw.elf !== useFirmwareStore.getState().elf)
+        throw Error('Debug session changed during hardware setup');
+    }
+  }
   const plan =
     name === 'insight_until' &&
     effectiveStrategy === 'auto' &&
@@ -120,6 +139,7 @@ export async function performMcp(command: Command, enabled: () => boolean) {
   const info = name === 'insight_session' || name === 'insight_capabilities';
   const before = await session(info || restore || query || inspection || name === 'insight_compare' || name === 'insight_control');
   if (!enabled()) throw Error(text('服务已关闭', 'Service stopped'));
+  if (preparedStop && before.stopId !== preparedStop) throw Error('Stop changed during hardware setup');
   const auth = useMcp.getState();
   const canControl = command.lan ? auth.lanControl : auth.control;
   const ramAllowed = !!(auth.control && auth.ram && !command.lan);
