@@ -217,12 +217,13 @@ export function TargetSelectorDialog({
   // during resolution, and discard stale replies after navigation or close.
   const pending = !showPacks && requested === targetId;
   const catalogError = failure?.id === targetId ? failure.message : undefined;
+  const model = activeTarget?.preview?.name;
   const resolveId = !showPacks && (pending || (activeTarget?.preview?.board && !catalogError)) ? targetId : '';
   useEffect(() => {
     if (requested && !pending) setRequested(undefined);
     if (!resolveId) return;
     let active = true;
-    void bundledCortexTargets().then(devices => {
+    void bundledCortexTargets(model).then(devices => {
       if (!active) return;
       const sameSelection = pending && imported?.packId === BUILTIN_CORTEX && pickerKey(imported.device) === resolveId;
       if (sameSelection) refreshCortexTransport(imported.id, devices);
@@ -250,7 +251,7 @@ export function TargetSelectorDialog({
       setFailure({ id: resolveId, message: String(error) });
     });
     return () => { active = false; };
-  }, [resolveId, pending, activeVendor, value]);
+  }, [resolveId, model, pending, activeVendor, value]);
 
   const confirm = (target: PickerTarget | null = activeTarget) => {
     if (!target || (target.wch && !wchProfile(target.id))) return;

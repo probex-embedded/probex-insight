@@ -1190,9 +1190,15 @@ pub async fn cortex_catalog_search(
 /// Return the complete programmable catalog. Filter and paginate on the client
 /// so a broad family search never hides targets beyond the first 500 matches.
 #[tauri::command]
-pub async fn cortex_bundled_targets() -> Result<Vec<CortexCatalogDevice>, String> {
-    tokio::task::spawn_blocking(|| {
-        crate::cortex_program::bundled_targets(&Catalog::bundled_shared())
+pub async fn cortex_bundled_targets(
+    model: Option<String>,
+) -> Result<Vec<CortexCatalogDevice>, String> {
+    tokio::task::spawn_blocking(move || {
+        let catalog = Catalog::bundled_shared();
+        match model {
+            Some(name) => crate::cortex_program::bundled_model(&catalog, &name),
+            None => crate::cortex_program::bundled_targets(&catalog),
+        }
     })
     .await
     .map_err(|error| error.to_string())
