@@ -4,6 +4,7 @@ import { WebScript } from '../webCortex';
 import { runWebPlan } from '../webPlan';
 import type { TauriInternalsLike } from '../probeTypes';
 import { webStepPlan } from '../webStepPlan';
+import { NativePoll, type PollPlan, type PollResult } from './nativePoll';
 import { applicationCode } from '../hpmStep';
 import type { NativeRule } from '../nativeBreakpoint';
 import { memoryProfile } from '../targetRegions';
@@ -1534,6 +1535,65 @@ export abstract class RiscvDebug extends SessionState {
         throw Error('Cortex-M transfer target changed');
       return ap;
     };
+  }
+
+  public startDesktopPoll(io: PollPlan) {
+    const transport = this.transport;
+    if (!(transport instanceof ProbeXTauriUsbTransport) ||
+        this.session?.activeTransport?.arch !== 'ARM_CORTEX_M') return;
+    const sessionId = transport.usbSessionId;
+    const check = this.pinArmTarget();
+    const ap = check();
+    const clockHz = this.session.activeTransport.clockHz;
+    return new NativePoll(token => {
+      const start = this.desktopCortexDebug('poll_start', { token, io });
+      if (!start) throw Error('Desktop host capture unavailable');
+      return start;
+    }, async (token, stop) => {
+      if (!sessionId || transport.usbSessionId !== sessionId) throw Error('Host capture session changed');
+      const result = await transport.sessionCommand<PollResult>('cortex_debug_arm', {
+        action: stop ? 'poll_stop' : 'poll_read', token, clockHz, ap,
+      });
+      check();
+      return result;
+    });
+  }
+
+  /** A caller declares the complete ordered list up front. Never infer a
+   * future read/write from previous traffic (MMIO may have side effects).
+   * Only read bytes are returned, in request order. */
+  public async memorySequence(operations: readonly (
+    { address: number; length: number } | { address: number; data: Uint8Array }
+  )[]): Promise<Uint8Array[]> {
+    this.assertSwoTargetIdle();
+    if (this.session?.activeTransport?.arch !== 'ARM_CORTEX_M' || this.session.streaming ||
+        this.programmingLoader || !(this.transport instanceof ProbeXTauriUsbTransport))
+      throw Error('Expected idle Cortex-M desktop session');
+    const check = this.pinArmTarget();
+    if (!operations.length || operations.length > 64) throw Error('Invalid memory sequence length');
+    let remaining = 8192;
+    const plan = operations.map(op => {
+      const size = 'data' in op ? op.data.length : op.length;
+      if (!Number.isInteger(size) || size < 1 || size > remaining || !Number.isInteger(op.address) ||
+          op.address < 0 || op.address + size > 0x100000000) throw Error('Invalid memory sequence range');
+      remaining -= size;
+      return 'data' in op ? { address: op.address, data: Array.from(op.data) }
+        : { address: op.address, length: op.length };
+    });
+    const request = this.desktopCortexDebug<number[]>('memory_sequence', { io: { operations: plan } });
+    if (!request) throw Error('Missing desktop memory executor');
+    const bytes = Uint8Array.from(await request);
+    check();
+    const results: Uint8Array[] = [];
+    let offset = 0;
+    for (const op of plan) {
+      if (op.length === undefined) continue;
+      const slice = bytes.subarray(offset, offset + op.length);
+      offset += op.length;
+      results.push(applicationCode(this, op.address, slice));
+    }
+    if (offset !== bytes.length) throw Error('Invalid memory sequence receipt');
+    return results;
   }
 
   public async readMemory(addr: number, byteLen: number): Promise<Uint8Array> {

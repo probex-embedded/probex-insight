@@ -2876,3 +2876,54 @@ test('running Watch uses one exact SBA write at the selected hart alias and neve
     await client.close();
   }
 });
+
+import { NativePoll, type PollResult } from '../src/engine/session/nativePoll';
+
+test('host capture drains exactly once across a concurrent read, replacement and stop', async () => {
+  const calls: string[] = [];
+  const empty: PollResult = { records: [], skipped: 0, error: null };
+  let finish!: (value: PollResult) => void;
+  const inFlight = new Promise<PollResult>(resolve => { finish = resolve; });
+  let owner = 0;
+  const stream = new NativePoll(async token => { owner = token; }, async (token, stop) => {
+    assert.equal(token, owner);
+    calls.push(stop ? 'stop' : 'read');
+    return stop ? empty : inFlight;
+  });
+  await stream.ready();
+  const read = stream.read();
+  assert.equal(stream.read(), read);
+  const stop = stream.stop();
+  assert.equal(stream.stop(), stop);
+  assert.throws(() => stream.read(), /closing/);
+  await Promise.resolve();
+  assert.deepEqual(calls, ['read']);
+  finish(empty);
+  await Promise.all([read, stop]);
+  assert.deepEqual(calls, ['read', 'stop']);
+  const replacement = new NativePoll(async token => { assert.notEqual(token, owner); }, async () => empty);
+  await replacement.stop();
+});
+
+test('desktop RTT drains UTF-8 records in order and does not resubmit a failed read', async () => {
+  const text: string[] = [];
+  let starts = 0, stops = 0;
+  const client = {
+    async startRttAuto(address: number, channel: number, period: number) {
+      assert.deepEqual([address, channel, period], [0x20000000, 1, 50000]);
+      starts++;
+      return new NativePoll(async () => {}, async (_, stop) => {
+        if (stop) stops++;
+        return { records: stop ? [] : [[10, [0xe4, 0xb8]], [20, [0xad]]],
+          skipped: 0, error: stop ? null : 'link lost' };
+      });
+    },
+    async pollRttUp(): Promise<string> { throw Error('must not fall back'); },
+  };
+  const poll = createRttPoll(client, 0x20000000, 1, () => true, value => text.push(value), 50);
+  await poll.tick();
+  poll.stop();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(text, ['中']);
+  assert.deepEqual([starts, stops], [1, 1]);
+});

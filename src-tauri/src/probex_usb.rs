@@ -219,6 +219,7 @@ pub struct ProbeXUsbState {
     progress: tokio::sync::Notify,
     step_slots: tokio::sync::Semaphore,
     worker: std::sync::Mutex<Option<(u32, DebugWorker)>>,
+    pub(crate) io: crate::cortex_engine::session_io::SessionIo,
     pub(crate) cortex_operation: Mutex<()>,
     active: Mutex<Option<ActiveUsbHandle>>,
     order: std::sync::Mutex<CommandOrder>,
@@ -232,6 +233,7 @@ impl Default for ProbeXUsbState {
             progress: Default::default(),
             images: Default::default(),
             step_slots: tokio::sync::Semaphore::new(16),
+            io: Default::default(),
             cortex_operation: Mutex::new(()),
             active: Mutex::new(None),
             worker: Default::default(),
@@ -973,6 +975,23 @@ impl ProbeXUsbState {
         Ok(guard.as_ref().ok_or("USB closed")?.script_route)
     }
 
+    pub(crate) async fn check_poll_target(
+        &self,
+        session: u32,
+        ap: u8,
+        base: Option<u64>,
+    ) -> Result<(), String> {
+        let guard = self.active.lock().await;
+        self.order()?.verify(session)?;
+        let handle = guard.as_ref().ok_or("USB closed")?;
+        if handle.engine.selected_hart() != u32::from(ap)
+            || handle.script_route.map(|route| (route.ap, route.port.base)) != base.map(|b| (ap, b))
+        {
+            return Err("Host capture target changed".into());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn arm_native_state(
         &self,
         session: u32,
@@ -1515,6 +1534,7 @@ pub async fn probex_v2_open(
         prev.reader.abort();
         let _ = prev.reader.await;
     }
+    state.io.close()?;
     state
         .worker
         .lock()
@@ -1539,6 +1559,7 @@ pub async fn probex_v2_open(
             );
         })
         .map_err(|e| format!("Cannot start ProbeX frame dispatcher: {e}"))?;
+    state.io.open(session_id)?;
     *state
         .worker
         .lock()
@@ -2047,6 +2068,7 @@ pub async fn probex_v2_close(
         crate::cortex_engine::abort_queries();
         restore_arm_points(&state, handle, session_id).await?;
     }
+    state.io.close()?;
     state
         .worker
         .lock()

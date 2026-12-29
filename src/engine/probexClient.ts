@@ -813,6 +813,8 @@ export class ProbeXSessionClient extends RiscvDebug {
   public async recordSwo(
     baud: number, ms: number, signal: AbortSignal, receive?: SwoSink, preview?: SwoTargetPreview, memory?: SramWindow,
   ) {
+    const stopped = this.rtt.stopAuto();
+    if (stopped) await stopped;
     const approval = this.swoPreview;
     if (!preview || approval?.display === preview) this.swoPreview = undefined;
     const session = this.idleSwoSession();
@@ -895,7 +897,9 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   public startPeriodicSampling(...args: Parameters<PeriodicCapture['startPeriodicSampling']>) {
-    return this.capture.startPeriodicSampling(...args);
+    const stopped = this.rtt.stopAuto();
+    return stopped ? stopped.then(() => this.capture.startPeriodicSampling(...args))
+      : this.capture.startPeriodicSampling(...args);
   }
 
   public async stopPeriodicSampling(): Promise<void> {
@@ -913,6 +917,10 @@ export class ProbeXSessionClient extends RiscvDebug {
 
   protected rvRttBuffer(...args: Parameters<RttChannel['rvRttBuffer']>) {
     return this.rtt.rvRttBuffer(...args);
+  }
+
+  public startRttAuto(...args: Parameters<RttChannel['startAuto']>) {
+    return this.rtt.startAuto(...args);
   }
 
   public pollRttUp(...args: Parameters<RttChannel['pollRttUp']>) {
@@ -985,6 +993,9 @@ export class ProbeXSessionClient extends RiscvDebug {
       : [profile.cortexEngine?.ap ?? profile.wch?.hart ?? 0];
     if (!Number.isInteger(apOrHartIndex) || apOrHartIndex < 0 || apOrHartIndex > 255 ||
         !allowedCores.includes(apOrHartIndex)) throw Error('Invalid core index');
+    const stopped = this.rtt.stopAuto();
+    if (stopped) await stopped;
+    if (this.session?.activeTransport !== active) throw Error('Core selection session changed');
     const idx = apOrHartIndex;
     let state: ReturnType<typeof parseRiscvHartStatusResponse> | undefined;
 

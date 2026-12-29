@@ -22,11 +22,13 @@ import type {
   IProbeXFrameTransport,
   ProbeXClientCallbacks,
 } from '../probeTypes';
+import { applicationCode } from '../hpmStep';
+import type { NativePoll, PollResult } from './nativePoll';
 import type { ProbeXSessionClient } from '../probexClient';
 import { PicoCapture } from '../protocol/picoCapture';
 import { cortexTargetAp, targetProfile } from '../targetProfile';
 
-type CaptureClient = Pick<ProbeXSessionClient, 'targetId' | 'getActiveCoreIndex' | 'getSession' | 'isWireLoggingEnabled' | 'cancelMonitor' | 'request' | 'readMemory' | 'armMonitorBase'>;
+type CaptureClient = Pick<ProbeXSessionClient, 'targetId' | 'getActiveCoreIndex' | 'getSession' | 'isWireLoggingEnabled' | 'cancelMonitor' | 'request' | 'readMemory' | 'armMonitorBase' | 'startDesktopPoll'>;
 
 type Region = { addr: number; bytes: number };
 
@@ -54,6 +56,7 @@ export class PeriodicCapture {
   private picoError?: string;
   private rv?: { bytes: number; regions: number; received: number; next: number; timer?: number };
   private host?: AbortController;
+  private producer?: NativePoll;
 
   constructor(
     private readonly client: CaptureClient,
@@ -72,6 +75,8 @@ export class PeriodicCapture {
     this.pico = undefined;
     this.picoError = undefined;
     this.burst = undefined;
+    void this.producer?.stop().catch(() => undefined);
+    this.producer = undefined;
     this.host?.abort();
     this.host = undefined;
     this.drained?.();
@@ -275,11 +280,62 @@ export class PeriodicCapture {
     }
     this.client.cancelMonitor();
     if (this.host) {
-      void this.pollHost(this.host.signal, regions, periodUs);
+      const signal = this.host.signal;
+      try {
+        const producer = this.client.startDesktopPoll({
+          periodUs, operations: regions.map(({ addr, bytes }) => ({ address: addr, length: bytes })),
+        });
+        if (producer) {
+          this.producer = producer;
+          await producer.ready();
+          if (!signal.aborted) void this.drainHost(signal, producer, regions);
+        } else {
+          void this.pollHost(signal, regions, periodUs);
+        }
+      } catch (error) {
+        if (!signal.aborted) this.samplingFailed(String(error));
+        throw error;
+      }
       return;
     }
     this.transport.setStreaming?.(true);
     await this.sendCapture(frame);
+  }
+
+  private async drainHost(signal: AbortSignal, producer: NativePoll, regions: Region[]) {
+    const origin = performance.now();
+    const publish = ({ records, skipped, error }: PollResult) => {
+      if (signal.aborted) return;
+      const samples = records.map(([us, bytes]) => {
+        if (bytes.length !== this.armSampleBytes) throw Error('Short host sample');
+        const data = Uint8Array.from(bytes);
+        let offset = 0;
+        for (const region of regions) {
+          applicationCode(this.client, region.addr, data.subarray(offset, offset + region.bytes));
+          offset += region.bytes;
+        }
+        return { timestampMs: origin + us / 1000, data };
+      });
+      if (samples.length) {
+        this.callbacks.onPeriodicBatch({ arch: 'ARM_CORTEX_M', sampleBytes: this.armSampleBytes,
+          timerHz: 1000, gap: skipped > 0, records: samples });
+        if (this.session) this.session = { ...this.session,
+          streamSamplesRx: this.session.streamSamplesRx + samples.length };
+      }
+      if (error) throw Error(error);
+    };
+    try {
+      while (!signal.aborted && !this.drained) {
+        await new Promise(resolve => setTimeout(resolve, 16));
+        if (!signal.aborted && !this.drained) publish(await producer.read());
+      }
+      if (!signal.aborted) publish(await producer.stop());
+    } catch (error) {
+      await producer.stop().catch(() => undefined);
+      if (!signal.aborted) this.samplingFailed(String(error));
+    } finally {
+      if (!signal.aborted) this.finishStream();
+    }
   }
 
   private async pollHost(signal: AbortSignal, regions: Region[], periodUs: number) {

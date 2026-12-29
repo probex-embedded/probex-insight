@@ -14,9 +14,10 @@ import {
 import type { IProbeXFrameTransport, TauriInternalsLike } from '../probeTypes';
 import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
 import type { ProbeXSessionClient } from '../probexClient';
-import { targetProfile, cortexTargetAp } from '../targetProfile';
+import type { NativePoll } from './nativePoll';
+import { cortexTransportTarget, cortexTargetAp } from '../targetProfile';
 
-type RttClient = Pick<ProbeXSessionClient, 'getSession' | 'targetId' | 'getActiveCoreIndex' | 'request' | 'readSba' | 'armMonitorBase'>;
+type RttClient = Pick<ProbeXSessionClient, 'getSession' | 'targetId' | 'getActiveCoreIndex' | 'request' | 'readSba' | 'armMonitorBase' | 'startDesktopPoll'>;
 
 export class RttChannel {
   constructor(
@@ -151,15 +152,47 @@ export class RttChannel {
     return { cpuBuf, ctrlSba, bufSba: bus(cpuBuf, cap), cap };
   }
 
+  private auto?: NativePoll;
+
+  stopAuto() {
+    const poll = this.auto;
+    if (!poll) return;
+    return poll.stop().finally(() => {
+      if (this.auto === poll) this.auto = undefined;
+    });
+  }
+
+  async startAuto(ctrlAddr: number, channel: number, periodUs: number, current: () => boolean) {
+    const active = this.session?.activeTransport;
+    if (!(this.transport instanceof ProbeXTauriUsbTransport) || active?.arch !== 'ARM_CORTEX_M') return;
+    const ap = cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex());
+    const apv2Base = await this.client.armMonitorBase(ap);
+    if (!current() || this.session?.streaming || active !== this.session?.activeTransport ||
+        ap !== cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex()))
+      throw Error('RTT session changed');
+    const payload = buildArmRttPayload({ ctrlAddr, channel, clockHz: active.clockHz,
+      limit: 512, ap, apv2Base });
+    const poll = this.client.startDesktopPoll({ periodUs, rtt: Array.from(payload) });
+    if (!poll) throw Error('Desktop RTT unavailable');
+    this.auto = poll;
+    try {
+      await poll.ready();
+      return poll;
+    } catch (error) {
+      if (this.auto === poll) this.auto = undefined;
+      throw error;
+    }
+  }
+
   public async pollRttUp(ctrlAddr: number, channel = 0, current = () => true, decoder?: TextDecoder): Promise<string> {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
-      const ap = cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex());
+      const ap = cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex());
       const apv2Base = ((active.idcodeOrDpidr >>> 12) & 15) === 3
         ? await this.client.armMonitorBase(ap) : undefined;
       if (active !== this.session?.activeTransport ||
-          ap !== cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex()))
+          ap !== cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex()))
         throw Error('ARM RTT target changed');
       const res = await this.client.request(
         ProbeXTunnel.ArmCoreSight,
@@ -216,11 +249,11 @@ export class RttChannel {
     const active = this.session!.activeTransport!;
     const data = new TextEncoder().encode(raw || text.endsWith('\n') ? text : `${text}\n`);
     if (active.arch === 'ARM_CORTEX_M') {
-      const ap = cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex());
+      const ap = cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex());
       const apv2Base = ((active.idcodeOrDpidr >>> 12) & 15) === 3
         ? await this.client.armMonitorBase(ap) : undefined;
       if (active !== this.session?.activeTransport ||
-          ap !== cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex()))
+          ap !== cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex()))
         throw Error('ARM RTT target changed');
       const res = await this.client.request(
         ProbeXTunnel.ArmCoreSight,

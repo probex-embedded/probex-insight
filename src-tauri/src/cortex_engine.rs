@@ -266,10 +266,10 @@ pub(crate) async fn generic_gdb_reset(
     .map_err(|e| e.to_string())?
 }
 
-// A synchronous Cortex command runs on the blocking pool. Use the existing
-// async runtime for USB completions instead of starting a transport thread
-// and a private runtime for every poll. The caller holds cortex_operation
-// across the whole command, including any read-modify-write sequence.
+// The blocking pool and the session thread share the existing async runtime
+// for USB completions. The caller holds cortex_operation across the whole
+// command, including any read-modify-write sequence.
+#[derive(Clone)]
 struct DebugExchange {
     app: AppHandle,
     session: u32,
@@ -301,6 +301,27 @@ impl crate::cortex_bridge::ArmExchange for DebugExchange {
 }
 
 mod apv2;
+pub(crate) mod session_io;
+
+#[derive(Clone)]
+struct MemoryRoute {
+    exchange: DebugExchange,
+    swd_targetsel: Option<u32>,
+    swd_dpidr: Option<u32>,
+    state: Option<crate::cortex_bridge::SharedNative>,
+}
+
+impl MemoryRoute {
+    fn bridge(self) -> CortexWireBridge<DebugExchange> {
+        let mut bridge = CortexWireBridge::borrowed(self.exchange);
+        bridge.swd_targetsel = self.swd_targetsel;
+        bridge.swd_dpidr = self.swd_dpidr;
+        if let Some(state) = self.state {
+            bridge = bridge.with_native(state);
+        }
+        bridge
+    }
+}
 
 /// Execute one Cortex-M debug operation through the Rust host-tools engine.
 #[allow(clippy::too_many_arguments)]
@@ -329,6 +350,7 @@ pub async fn cortex_debug_arm(
     length: Option<u32>,
     data: Option<Vec<u8>>,
     token: Option<u32>,
+    io: Option<session_io::Plan>,
 ) -> Result<serde_json::Value, String> {
     use probex_core::ArmCoreRegOp;
     use probex_cortex::programmer::Arm;
@@ -349,6 +371,16 @@ pub async fn cortex_debug_arm(
     }
     // Keep multi-frame read/modify/write sequences under one owner.
     let usb = app.state::<ProbeXUsbState>();
+    if matches!(action.as_str(), "poll_read" | "poll_stop") {
+        return usb
+            .io
+            .drain(
+                session_id,
+                token.ok_or("Missing host capture token")?,
+                action == "poll_stop",
+            )
+            .await;
+    }
     let _operation = usb.cortex_operation.lock().await;
     let programming = programming.unwrap_or(false);
     if programming
@@ -425,25 +457,68 @@ pub async fn cortex_debug_arm(
         session: session_id,
         programming,
     };
-    let result = tokio::task::spawn_blocking(
+    let memory_route = MemoryRoute {
+        exchange,
+        swd_targetsel,
+        swd_dpidr: swd_dpidr.filter(|id| {
+            matches!(link, ArmLink::Swd)
+                && *id & 1 != 0
+                && *id != u32::MAX
+                && route.is_none_or(|r| r.port.verify_dp(Some(*id)).is_ok())
+        }),
+        state: control_state,
+    };
+    if action == "poll_start" {
+        let plan = io.ok_or("Missing host capture plan")?;
+        let sample = plan.sampler(memory_route, clock_hz, link, ap, route)?;
+        return usb
+            .io
+            .start(
+                session_id,
+                token.ok_or("Missing capture token")?,
+                sample.0,
+                sample.1,
+            )
+            .await;
+    }
+    let mut sequence = if action == "memory_sequence" {
+        Some(io.ok_or("Missing memory sequence")?.operations)
+    } else {
+        None
+    };
+    let mutated = match &sequence {
+        Some(ops) => session_io::validate(ops, false)?,
+        None => mutated,
+    };
+    // Only a predeclared sequence can advance without another WebView request.
+    // Keep individual reads and writes on the original blocking pool regardless
+    // of transfer size. Host sampling and RTT have their own poll_start path.
+    let use_session_thread = sequence.is_some();
+    let execute =
         move || -> Result<(serde_json::Value, Option<crate::debug_engine::Target>), String> {
             use crate::debug_engine::Target;
             if let Some((state, base, op)) = native {
-                let stop = apv2::execute(state, exchange, clock_hz, base, op)?;
-                let target = if stop.core.reset_sticky || stop.core.lockup { Target::Uncertain } else if stop.core.halted { Target::Halted } else { Target::Running };
+                let stop = apv2::execute(state, memory_route.exchange, clock_hz, base, op)?;
+                let target = if stop.core.reset_sticky || stop.core.lockup {
+                    Target::Uncertain
+                } else if stop.core.halted {
+                    Target::Halted
+                } else {
+                    Target::Running
+                };
                 return Ok((serde_json::json!(stop), Some(target)));
             }
-            let mut bridge = CortexWireBridge::borrowed(exchange);
-            bridge.swd_targetsel = swd_targetsel;
-            bridge.swd_dpidr = swd_dpidr.filter(|id| {
-                matches!(link, ArmLink::Swd) && *id & 1 != 0 && *id != u32::MAX &&
-                route.is_none_or(|r| r.port.verify_dp(Some(*id)).is_ok())
-            });
-            if let Some(state) = control_state {
-                bridge = bridge.with_native(state);
-            }
+            let mut bridge = memory_route.bridge();
             if extension {
-                return apv2::extension(&mut bridge, clock_hz, ap, apv2_base.or_else(||route.map(|r|r.port.base)), &action, register_ops, point_op);
+                return apv2::extension(
+                    &mut bridge,
+                    clock_hz,
+                    ap,
+                    apv2_base.or_else(|| route.map(|r| r.port.base)),
+                    &action,
+                    register_ops,
+                    point_op,
+                );
             }
             let wire = Box::new(bridge);
             let mut arm = Arm::from_wire(wire, clock_hz, link, ap, None);
@@ -462,12 +537,19 @@ pub async fn cortex_debug_arm(
                 }
                 "resume" => {
                     let halted = resume_from_point(&mut arm, session_id, ap)?;
-                    let target = if halted { Target::Halted } else { Target::Running };
+                    let target = if halted {
+                        Target::Halted
+                    } else {
+                        Target::Running
+                    };
                     (serde_json::json!({ "halted": halted }), Some(target))
                 }
                 "step" => {
                     let (dfsr, pc) = step_from_point(&mut arm, session_id, ap)?;
-                    (serde_json::json!({ "pc": pc, "dfsr": dfsr }), Some(Target::Halted))
+                    (
+                        serde_json::json!({ "pc": pc, "dfsr": dfsr }),
+                        Some(Target::Halted),
+                    )
                 }
                 "status" | "halted_status" => {
                     // Both paths need a fresh DFSR, including events from
@@ -475,7 +557,11 @@ pub async fn cortex_debug_arm(
                     let dhcsr = arm.word(0xe000_edf0)?;
                     let dfsr = arm.word(0xe000_ed30)?;
                     let halted = dhcsr & (1 << 17) != 0;
-                    let target = if halted { Target::Halted } else { Target::Running };
+                    let target = if halted {
+                        Target::Halted
+                    } else {
+                        Target::Running
+                    };
                     let reply = if action == "halted_status" {
                         // The idle monitor never consumes PC. Skip the
                         // DCRSR/DCRDR transaction while holding cortex_operation.
@@ -487,35 +573,61 @@ pub async fn cortex_debug_arm(
                     (reply, Some(target))
                 }
                 "registers" => {
-                    let selectors = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x11, 0x12, 0x14];
-                    let ops: Vec<_> = selectors.iter().map(|selector| ArmCoreRegOp::Read(*selector)).collect();
+                    let selectors = [
+                        0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x11, 0x12,
+                        0x14,
+                    ];
+                    let ops: Vec<_> = selectors
+                        .iter()
+                        .map(|selector| ArmCoreRegOp::Read(*selector))
+                        .collect();
                     (serde_json::json!(arm.regs(&ops)?), None)
                 }
                 "thumb_register_batch" => {
                     // Keep the complete snapshot under the session lock. Arm::regs
                     // handles packet limits and transport-specific fallbacks.
                     let ops = register_ops.ok_or("Missing step register batch")?;
-                    if ops.is_empty() || ops.len() > 34 || ops.iter().any(|op| {
-                        let (ArmCoreRegOp::Read(id) | ArmCoreRegOp::Write(id, _)) = *op;
-                        !matches!(id, 0..=16 | 33 | 36 | 64..=95)
-                    }) {
+                    if ops.is_empty()
+                        || ops.len() > 34
+                        || ops.iter().any(|op| {
+                            let (ArmCoreRegOp::Read(id) | ArmCoreRegOp::Write(id, _)) = *op;
+                            !matches!(id, 0..=16 | 33 | 36 | 64..=95)
+                        })
+                    {
                         return Err("Invalid step register batch".into());
                     }
                     (serde_json::json!(arm.regs(&ops)?), None)
                 }
                 "thumb_fp_registers" => {
-                    let ops: Vec<_> = std::iter::once(33).chain(64..96).map(ArmCoreRegOp::Read).collect();
+                    let ops: Vec<_> = std::iter::once(33)
+                        .chain(64..96)
+                        .map(ArmCoreRegOp::Read)
+                        .collect();
                     (serde_json::json!(arm.regs(&ops)?), None)
                 }
                 "read_context_register" => {
                     let selector = selector.filter(|s| matches!(*s, 13..=18 | 20 | 0x18..=0x1f | 0x21..=0x24 | 0x40..=0x5f)).ok_or("Invalid ARM context register")?;
-                    let sp = arm.regs(&[ArmCoreRegOp::Read(selector)])?.first().copied().ok_or("Missing ARM context register")?;
+                    let sp = arm
+                        .regs(&[ArmCoreRegOp::Read(selector)])?
+                        .first()
+                        .copied()
+                        .ok_or("Missing ARM context register")?;
                     (serde_json::json!(sp), None)
                 }
                 "write_register" => {
                     let selector = selector.ok_or("Missing register selector")?;
-                    arm.regs(&[ArmCoreRegOp::Write(selector, value.ok_or("Missing register value")?)])?;
+                    arm.regs(&[ArmCoreRegOp::Write(
+                        selector,
+                        value.ok_or("Missing register value")?,
+                    )])?;
                     (serde_json::json!({}), None)
+                }
+                "memory_sequence" => {
+                    let operations = sequence.as_mut().ok_or("Missing memory sequence")?;
+                    (
+                        serde_json::json!(session_io::transfer(&mut arm, operations)?),
+                        None,
+                    )
                 }
                 "read_memory" => {
                     let address = address.ok_or("Missing memory address")?;
@@ -526,7 +638,11 @@ pub async fn cortex_debug_arm(
                 }
                 "thumb_store" => {
                     let mut bytes = data.ok_or("Missing store data")?;
-                    arm.thumb_store(part.ok_or("Missing Flash bank")?, address.ok_or("Missing store address")?, &mut bytes)?;
+                    arm.thumb_store(
+                        part.ok_or("Missing Flash bank")?,
+                        address.ok_or("Missing store address")?,
+                        &mut bytes,
+                    )?;
                     (serde_json::json!({}), None)
                 }
                 "write_memory" => {
@@ -540,7 +656,11 @@ pub async fn cortex_debug_arm(
                     (serde_json::json!({ "ap": ap }), Some(Target::Uncertain))
                 }
                 "reset_halt" => {
-                    let pc = crate::cortex_lifecycle::reset_halt_with_reconnect(&mut arm, std::time::Duration::from_secs(3), psoc6)?;
+                    let pc = crate::cortex_lifecycle::reset_halt_with_reconnect(
+                        &mut arm,
+                        std::time::Duration::from_secs(3),
+                        psoc6,
+                    )?;
                     (serde_json::json!({ "pc": pc }), Some(Target::Halted))
                 }
                 "install_breakpoint" => {
@@ -553,7 +673,11 @@ pub async fn cortex_debug_arm(
                             ap,
                             token,
                             address,
-                            PointTransport { clock_hz, link, route },
+                            PointTransport {
+                                clock_hz,
+                                link,
+                                route,
+                            },
                             allow_sram.unwrap_or(false),
                         )?,
                         None,
@@ -571,11 +695,14 @@ pub async fn cortex_debug_arm(
                 other => return Err(format!("Unsupported Cortex debug action {other}")),
             };
             Ok(value)
-        },
-    )
-    .await
-    .map_err(|error| format!("Cortex debug engine stopped without a result: {error}"))
-    .and_then(|result| result);
+        };
+    let result = if use_session_thread {
+        usb.io.execute(session_id, execute).await
+    } else {
+        tokio::task::spawn_blocking(execute)
+            .await
+            .map_err(|error| format!("Cortex debug engine stopped without a result: {error}"))?
+    };
     let (value, target) = match result {
         Ok(result) => result,
         Err(error) => {

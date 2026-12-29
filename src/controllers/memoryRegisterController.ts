@@ -106,13 +106,23 @@ export async function writeBytes(
     const active = c.getSession()?.activeTransport;
     const rvProgbuf =
       active?.arch === 'RISCV_RV32' && c.features.progbuf && Boolean(active.rv?.progbufMethod);
-    await (rvProgbuf ? c.writeProgbuf(addr, bytes) : c.writeMemory(addr, bytes));
-    check();
-    if (region?.name === 'ILM') await c.fenceI();
-    check();
-    const got = await (rvProgbuf
-      ? c.readProgbuf(addr, bytes.length)
-      : c.readMemory(addr, bytes.length));
+    let got: Uint8Array;
+    if (region && region.name !== 'ILM' && active?.arch === 'ARM_CORTEX_M' &&
+        bytes.length > 0 && bytes.length <= 4096 && c.getDesktopSessionId?.()) {
+      // Only plain RAM permits a predeclared write/read pair. Keep the
+      // explicit validation boundary for peripherals and instruction fences.
+      const [readback] = await c.memorySequence([
+        { address: addr, data: bytes }, { address: addr, length: bytes.length },
+      ]);
+      if (!readback) throw Error('Missing RAM readback');
+      got = readback;
+    } else {
+      await (rvProgbuf ? c.writeProgbuf(addr, bytes) : c.writeMemory(addr, bytes));
+      check();
+      if (region?.name === 'ILM') await c.fenceI();
+      check();
+      got = await (rvProgbuf ? c.readProgbuf(addr, bytes.length) : c.readMemory(addr, bytes.length));
+    }
     check();
     if (bytes.some((v, i) => got[i] !== v)) throw Error('内存回读不一致');
     await syncHardwareSnapshotOnHalt(c);
