@@ -2698,6 +2698,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "uuid",
  "windows-sys 0.61.2",

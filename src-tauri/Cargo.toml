@@ -19,6 +19,7 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
 tauri = { version = "2", features = [] }
 tauri-plugin-updater = "2.14.1"
 rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }

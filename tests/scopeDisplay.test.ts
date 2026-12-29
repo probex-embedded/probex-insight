@@ -312,3 +312,55 @@ test('clearing a capture releases old channel arrays and starts with clean gap m
   ring.push(1, 1, { current: 1 });
   assert.ok(ring.continuous(1));
 });
+
+test('desktop recording uses returned page keys and keeps a pending export alive through disposal', async () => {
+  const { ScopeRecording } = await import('../src/engine/scopeRecording');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
+  const pages = new Map<number, ArrayBuffer>();
+  const reads: number[] = [];
+  const errors: string[] = [];
+  let closed = 0;
+  const invoke = async (command: string, args: Uint8Array | { rid: number; key: number }) => {
+    if (command === 'scope_pages_open') return 0xfedcba98;
+    if (command === 'scope_pages_append') {
+      assert(args instanceof Uint8Array);
+      assert.equal(new DataView(args.buffer).getUint32(0, true), 0xfedcba98);
+      const key = 42 - pages.size;
+      pages.set(key, args.slice(4).buffer);
+      return key;
+    }
+    assert(!('byteLength' in args));
+    assert.equal(args.rid, 0xfedcba98);
+    if (command === 'scope_pages_read') {
+      assert.equal(closed, 0);
+      reads.push(args.key);
+      return pages.get(args.key);
+    }
+    assert.equal(command, 'scope_pages_close');
+    closed++;
+  };
+  Object.defineProperty(globalThis, '__TAURI_INTERNALS__', { value: { invoke }, configurable: true });
+  try {
+    const rec = new ScopeRecording([{ name: 'word', type: 'u32', address: 0x20040000 }], e => errors.push(e));
+    const data = new Uint8Array(4);
+    const records = Array.from({ length: 256 }, (_, i) => ({ timestampMs: i, ticks: BigInt(i), data }));
+    for (let n = 0; n < 256; n++) {
+      data[0] = n;
+      rec.append({ arch: 'ARM_CORTEX_M', records, timerHz: 1000, sampleBytes: 4 });
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pages.size, 2);
+    const exported = rec.csv();
+    rec.dispose();
+    const rows = (await (await exported).text()).trimEnd().split('\n');
+    assert.equal(rows.length, 65537);
+    assert.deepEqual(reads, [42, 41]);
+    for (let n = 0; n < 256; n++) assert.equal(rows[1 + n * 256]!.split(',')[2], String(n));
+    assert.deepEqual(errors, []);
+    rec.dispose();
+    assert.equal(closed, 1);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', previous);
+    else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
+  }
+});
