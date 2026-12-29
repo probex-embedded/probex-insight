@@ -13,7 +13,7 @@ import { ProbeXSessionClient, ProbeXTauriUsbTransport } from '../src/engine/prob
 import type { IProbeXFrameTransport, ProbeXDiscoveredSession, ProbeXPeriodicSampleBatch } from '../src/engine/probeTypes';
 import {
   decodeProbeXFrame, encodeProbeXFrame, ProbeXArmOp, ProbeXControlOp, ProbeXDebugTransportKind as Link,
-  ProbeXFlags, ProbeXStatus, ProbeXTunnel, ProbeXVoltagePreset, type ProbeXFrame,
+  ProbeXFlags, ProbeXResponseError, ProbeXStatus, ProbeXTunnel, ProbeXVoltagePreset, type ProbeXFrame,
 } from '../src/engine/protocol/frame';
 import {
   buildArmCoreRegBatchPayload,
@@ -44,6 +44,56 @@ test('ARM protocol payloads match the shared firmware vectors', () => {
     hex(buildArmCoreRegBatchPayload(core.clockHz, [{ kind: 0, selector: core.selector }], core.ap)),
     core.hex,
   );
+});
+
+test('ARM word frames reject truncation, implicit padding and address wrap', () => {
+  for (const words of [0, -1, 1.5, NaN, 2043]) {
+    assert.throws(() => buildArmMemReadPayload(1e6, 0, words), /word range/);
+  }
+  for (const bytes of [0, 1, 3, 5, 2043 * 4]) {
+    assert.throws(() => buildArmMemWritePayload(1e6, 0, new Uint8Array(bytes)), /word range/);
+  }
+  for (const addr of [-4, 1, 0xfffffffc, 0x100000000]) {
+    assert.throws(() => buildArmMemReadPayload(1e6, addr, 2));
+    assert.throws(() => buildArmMemWritePayload(1e6, addr, new Uint8Array(8)));
+  }
+  assert.throws(() => buildArmMemReadPayload(1e6, 0, 1, 256));
+  assert.equal(buildArmMemWritePayload(1e6, 0, new Uint8Array(2042 * 4)).length, 8180);
+  assert.equal(hex(buildArmMemReadPayload(1e6, 0xfffffffc, 1, 255)), '40420f00fcffffff0100ff00');
+  assert.throws(() => parseArmCoreRegBatchResponse(new Uint8Array()), /register receipt/);
+});
+
+test('SWD failure messages keep sampled ACK 000 distinct from missing or invalid evidence', () => {
+  const frame = {
+    tunnelId: ProbeXTunnel.ArmCoreSight, flags: ProbeXFlags.RESP_ERROR, tag: 4,
+    opcode: ProbeXArmOp.MEM_READ, aux: ProbeXStatus.IO_FAULT,
+    payload: Uint8Array.of(0x53, 1, 8, 7),
+  };
+  for (const opcode of [ProbeXArmOp.MEM_READ, ProbeXArmOp.MEM_WRITE, ProbeXArmOp.CORE_REGISTER_BATCH]) {
+    for (const ack of [0, 3, 5, 6, 7]) {
+      const payload = Uint8Array.of(0x53, 1, 0x18, ack);
+      const error = new ProbeXResponseError({ ...frame, opcode, payload });
+      assert.ok(error.message.includes(`SWD request 0x18, ACK 0x0${ack}`));
+      assert.equal(error.frame.payload, payload);
+    }
+  }
+  for (const other of [
+    { tunnelId: ProbeXTunnel.Control }, { opcode: ProbeXArmOp.EXECUTE_DAP_BATCH },
+    { aux: ProbeXStatus.TIMEOUT }, { payload: new Uint8Array() },
+    ...[[0x53, 1, 8], [0x53, 1, 8, 7, 0], [0x53, 2, 8, 7], [0x53, 1, 32, 7],
+      [0x53, 1, 8, 1], [0x53, 1, 8, 2], [0x53, 1, 8, 4]].map(bytes => ({ payload: Uint8Array.from(bytes) })),
+  ]) {
+    assert.doesNotMatch(new ProbeXResponseError({ ...frame, ...other }).message, /SWD request/);
+  }
+});
+
+test('a malformed memory write receipt stops the remaining chunks', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const write = client.writeMemory(0x20000000, new Uint8Array(8192));
+  assert.equal(sent[0]!.opcode, ProbeXArmOp.MEM_WRITE);
+  reply(sent[0]!, Uint8Array.of(0));
+  await assert.rejects(write, /write receipt/);
+  assert.equal(sent.length, 1);
 });
 
 test('Cortex-M batches and debug receipts reject incomplete or unsuccessful operations', () => {
@@ -1459,6 +1509,23 @@ test('fast JTAG reads core registers individually, preserves selector order and 
     await failed;
     assert.equal(sent.length, 21);
   }
+});
+
+test('WebUSB APv2 release drains the last status read and renews tokens before reattach', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const calls: string[] = [];
+  client.bindWebPort('apv2', calls);
+  const poll = client.pollTargetHalted();
+  await Promise.all([poll, client.releaseTransport()]);
+  assert.equal(calls[0], 'status');
+  assert.equal(calls.at(-1), 'disconnect');
+  assert.equal(sent.length, 0);
+  client.setDetached();
+  const attach = client.attachTransport(Link.ArmSwd, 1_000_000);
+  assert.equal(sent[0]!.opcode, ProbeXControlOp.HELLO);
+  reply(sent[0]!);
+  await assert.rejects(attach, /HELLO/);
+  assert.equal(sent.length, 1);
 });
 
 test('target loss renews HELLO on the open probe before reattaching without replaying writes', async () => {

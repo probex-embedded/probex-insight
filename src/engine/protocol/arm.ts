@@ -113,30 +113,31 @@ export function checkArmDpWriteReceipt(payload: Uint8Array): void {
   }
 }
 
-export function buildArmMemReadPayload(clockHz: number, addr: number, words: number, ap = 0): Uint8Array {
-  const clampedWords = Math.max(1, Math.min(2042, words));
-  const buf = new Uint8Array(12);
+// Single-frame MEM-AP operations use a 12-byte header. The session layer
+// splits long requests and preserves adjacent bytes on unaligned writes.
+function armMemoryFrame(clockHz: number, addr: number, words: number, ap: number, data?: Uint8Array) {
+  const header = 12;
+  const maxWords = (PROBEX_MAX_PAYLOAD_BYTES - header) / 4;
+  if (!Number.isInteger(words) || words < 1 || words > maxWords ||
+      !Number.isInteger(addr) || addr < 0 || (addr & 3) || addr + words * 4 > 0x100000000)
+    throw Error('Invalid ARM MEM-AP word range');
+  if (!Number.isInteger(ap) || ap < 0 || ap > 255) throw Error('Invalid ARM AP selector');
+  const buf = new Uint8Array(header + (data?.byteLength ?? 0));
   const dv = new DataView(buf.buffer);
-  dv.setUint32(0, clockHz >>> 0, true);
-  dv.setUint32(4, addr >>> 0, true);
-  dv.setUint16(8, clampedWords, true);
+  dv.setUint32(0, clockHz, true);
+  dv.setUint32(4, addr, true);
+  dv.setUint16(8, words, true);
   dv.setUint8(10, ap);
-  dv.setUint8(11, 0);
+  if (data) buf.set(data, header);
   return buf;
 }
 
+export function buildArmMemReadPayload(clockHz: number, addr: number, words: number, ap = 0): Uint8Array {
+  return armMemoryFrame(clockHz, addr, words, ap);
+}
+
 export function buildArmMemWritePayload(clockHz: number, addr: number, data: Uint8Array, ap = 0): Uint8Array {
-  const words = Math.ceil(data.byteLength / 4);
-  const alignedLen = words * 4;
-  const buf = new Uint8Array(12 + alignedLen);
-  const dv = new DataView(buf.buffer);
-  dv.setUint32(0, clockHz >>> 0, true);
-  dv.setUint32(4, addr >>> 0, true);
-  dv.setUint16(8, words, true);
-  dv.setUint8(10, ap);
-  dv.setUint8(11, 0);
-  buf.set(data, 12);
-  return buf;
+  return armMemoryFrame(clockHz, addr, data.byteLength / 4, ap, data);
 }
 
 export interface ArmCoreRegBatchItem {
@@ -169,14 +170,13 @@ export function buildArmCoreRegBatchPayload(
 export function parseArmCoreRegBatchResponse(
   payload: Uint8Array
 ): Array<{ status: number; value: number }> {
-  if (payload.byteLength < 1) return [];
+  if (!payload.byteLength) throw Error('Empty Cortex-M register receipt');
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const count = dv.getUint8(0);
   if (!count || count > 32 || payload.length !== 1 + count * 5) throw Error('Invalid Cortex-M register receipt');
   const results: Array<{ status: number; value: number }> = [];
   for (let i = 0; i < count; i++) {
     const off = 1 + i * 5;
-    if (off + 5 > payload.byteLength) break;
     results.push({
       status: dv.getUint8(off),
       value: dv.getUint32(off + 1, true),

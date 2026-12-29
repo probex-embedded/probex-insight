@@ -431,8 +431,8 @@ export class ProbeXSessionClient extends RiscvDebug {
     if (!this.session?.transports.some((transport) => transport.kind === kind && transport.available)) {
       throw new Error(`ProbeX 不支持 ${meta.name}`);
     }
-    if (this.session.targetLost) await this.renewTargetSession();
-    else if (this.session.activeTransport) await this.releaseTransport();
+    if (this.session.activeTransport) await this.releaseTransport();
+    if (this.session.targetLost || this.renewAfterRelease) await this.renewTargetSession();
     this.activeCoreIndex = meta.arch === 'ARM_CORTEX_M' ? cortexTargetAp(targetProfile(this.targetId)) : 0;
     this.rvCaps = { caps0: 0, caps1: 0 };
     let jtagFlags: number | undefined;
@@ -612,6 +612,11 @@ export class ProbeXSessionClient extends RiscvDebug {
   }
 
   public async releaseTransport(): Promise<void> {
+    if (this.webStatusRead) {
+      const active = this.session?.activeTransport;
+      await this.webStatusRead;
+      if (this.session?.activeTransport !== active) throw Error('Debug session changed during release');
+    }
     this.assertScriptIdle();
     if (this.session?.reconnectRequired) throw Error('Disconnect and reconnect before continuing');
     if (this.transport instanceof ProbeXTauriUsbTransport) await this.transport.drainTemporaryRuns();
@@ -637,8 +642,11 @@ export class ProbeXSessionClient extends RiscvDebug {
     if (this.session?.activeTransport !== active || this.session?.reconnectRequired)
       throw restoreError ?? Error('Debug session changed during release');
     try {
-      if (this.scriptTarget) await this.scriptDisconnect();
-      else await this.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
+      if (this.scriptTarget) {
+        const apv2 = this.webScript.requiresExtendedAddress;
+        await this.scriptDisconnect();
+        if (apv2) this.renewAfterRelease = true;
+      } else await this.request(ProbeXTunnel.Control, ProbeXControlOp.RELEASE);
     } catch (error) {
       if (restoreError) throw new AggregateError([restoreError, error], restoreError.message + ' · ' + String(error), { cause: error });
       throw error;

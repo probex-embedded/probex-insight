@@ -333,7 +333,13 @@ export abstract class RiscvDebug extends SessionState {
       __TAURI_INTERNALS__?: { invoke?: <R>(cmd: string, args?: Record<string, unknown>) => Promise<R> };
     }).__TAURI_INTERNALS__;
     if (!sessionId || !internals?.invoke || active?.arch !== 'ARM_CORTEX_M') return undefined;
-    return internals.invoke<T>('cortex_debug_arm', {
+    // A line reset loses multidrop selection. Do not reattach a default
+    // DP in place of TARGETSEL or bypass device-specific setup scripts.
+    const profile = targetProfile(this.targetId).cortexEngine;
+    const canReselect = active.kind === ProbeXDebugTransportKind.ArmSwd && (!profile?.hasScript || profile.builtin);
+    const request = {
+      swdDpidr: canReselect ? active.idcodeOrDpidr : undefined,
+      swdTargetsel: canReselect ? profile?.swdTargetSel : undefined,
       sessionId,
       clockHz: active.clockHz,
       ap: this.armAp(),
@@ -341,7 +347,8 @@ export abstract class RiscvDebug extends SessionState {
       action,
       programming: this.programmingLoader,
       ...args,
-    });
+    };
+    return internals.invoke<T>('cortex_debug_arm', request);
   }
 
   async thumbStore(part: number, address: number, bytes: Uint8Array) {
@@ -1147,19 +1154,27 @@ export abstract class RiscvDebug extends SessionState {
     }
   }
 
-  public async pollTargetHalted(limit = 1): Promise<RvStop & { dfsr?: number }> {
+  // Release can race the last background status read after the monitor stops.
+  protected webStatusRead?: Promise<unknown>;
+
+  public async pollTargetHalted(limit = 1, current: () => boolean = () => true): Promise<RvStop & { dfsr?: number }> {
     const active = this.session?.activeTransport;
     if (!active) return { halted: false };
 
     if (active.arch === 'ARM_CORTEX_M') {
       const engine = this.desktopCortexDebug<{ halted: boolean; pc: number; dfsr: number }>('status');
       if (engine) {
-        const status = await engine;
+        if (this.webScript.requiresExtendedAddress && !this.webStatusRead) this.webStatusRead = engine;
+        const status = await engine.finally(() => {
+          if (this.webStatusRead === engine) this.webStatusRead = undefined;
+        });
+        if (!current()) return status;
         if (!status.halted || (status.dfsr & ~1)) this.inspectionHalt = undefined;
         return this.observeArmStop({ halted: status.halted, pc: status.pc, dfsr: status.dfsr });
       }
       const receipt = await this.webArmCommand(1);
       const halted = (receipt.dhcsr & (1 << 17)) !== 0; // DHCSR.S_HALT
+      if (!current()) return { halted, pc: receipt.pc, dfsr: receipt.dfsr };
       if (!halted || (receipt.dfsr & ~1)) this.inspectionHalt = undefined;
       return this.observeArmStop({ halted, pc: receipt.pc, dfsr: receipt.dfsr });
     }
@@ -1663,11 +1678,12 @@ export abstract class RiscvDebug extends SessionState {
         bytes.set(current.payload.subarray(0, words * 4));
       }
       bytes.set(data, offset);
-      await this.request(
+      const reply = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.MEM_WRITE,
         buildArmMemWritePayload(active.clockHz, aligned, bytes, checkTarget())
       );
+      if (reply.payload.length) throw Error('Invalid ARM MEM-AP write receipt');
       checkTarget();
       return;
     }
