@@ -1421,11 +1421,83 @@ test('Scope chooses hardware capture by link, window and cadence', () => {
   assert.equal(armScopeSource(Link.ArmJtag, 20000000, [{addr: 0x2000000c, bytes: 8}], 100), 'host');
 });
 
+test('Lite and HSLink Pro budget short SWD APv1 periods independently of APv2 and JTAG', () => {
+  for (const profile of [3, 6]) {
+    const {client} = mockCortexSession();
+    const session = client.getSession()!;
+    session.firmware = parseFirmwareInfoResponse(Uint8Array.of(1, profile, 0, 0, 0));
+    const link = session.activeTransport!;
+    const fastest = () => scopeRatesFor(session, [{addr: 0x20000000, bytes: 4}]).periods.at(-1);
+    link.idcodeOrDpidr = 0x1ba01477;
+    for (const [clock, expected] of [[10e6, 20], [12e6, 10], [15e6, 10], [18e6, 8], [20e6, 6], [30e6, 5]] as const) {
+      link.clockHz = clock;
+      assert.equal(fastest(), expected);
+      if (clock === 20e6 || clock === 30e6) {
+        for (const words of [2, 3, 4]) {
+          const periods = scopeRatesFor(session, [{addr: 0x20000000, bytes: words * 4}]).periods;
+          assert.equal(periods.at(-1), words * expected);
+          assert.ok(!periods.includes(expected));
+        }
+        assert.ok(!scopeRatesFor(session, [{addr: 0x2000000c, bytes: 8}]).periods.includes(expected));
+      }
+    }
+    link.idcodeOrDpidr = 0x4c013477;
+    assert.equal(fastest(), 5);
+    link.idcodeOrDpidr = 0x1ba01477;
+    link.kind = Link.ArmJtag;
+    assert.equal(fastest(), 5);
+  }
+});
+
+test('compact SWD groups keep their requested period, byte width and automatic framing', async () => {
+  for (const [clockHz, tick] of [[20e6, 6], [30e6, 5]] as const) {
+    for (const words of [2, 3, 4]) {
+      const {client, sent} = mockCortexSession();
+      client.getSession()!.activeTransport!.clockHz = clockHz;
+      const period = words * tick;
+      await client.startPeriodicSampling([{addr: 0x20000000, bytes: words * 4}], period, 16, true);
+      const payload = sent[0]!.payload;
+      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      assert.equal(view.getUint16(5, true), Math.floor(100000 / period));
+      assert.equal(view.getUint32(7, true), period);
+      assert.equal(view.getUint16(11, true), 0);
+      assert.equal(view.getUint16(17, true), words * 4);
+    }
+  }
+});
+
+test('strict SWD terminal WAIT is distinct from startup BUSY and never repeats the burst', async () => {
+  const { client, sent, errors } = mockCortexSession();
+  client.getSession()!.activeTransport!.clockHz = 30e6;
+  await client.startPeriodicSampling([{addr: 0x20000000, bytes: 4}], 5, 16, true);
+  client.receive({ ...sent[0]!, flags: ProbeXFlags.STREAM_ERROR, aux: ProbeXStatus.BUSY,
+    payload: Uint8Array.of(0x53, 2, 15, 2, 1, 0, 0, 0) });
+  assert.deepEqual(errors, ['SWD WAIT (group 2, word 1)']);
+  assert.equal(sent.length, 1);
+  assert.equal(client.getSession()?.streaming, false);
+});
+
+test('adaptive short APv1 bursts let the probe size frames without becoming continuous', async () => {
+  for (const [clockHz, periodUs] of [[20_000_000, 6], [30_000_000, 5], [20_000_000, 10], [30_000_000, 8], [20_000_000, 32]] as const) {
+    const { client, sent } = mockCortexSession();
+    client.getSession()!.activeTransport!.clockHz = clockHz;
+    await client.startPeriodicSampling([{addr: 0x20000000, bytes: 4}], periodUs, 16, true);
+    assert.equal(client.getSession()?.sampleSource, 'burst');
+    const { payload } = sent[0]!;
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    assert.equal(view.getUint16(5, true), Math.floor(100_000 / periodUs));
+    assert.equal(view.getUint32(7, true), periodUs);
+    assert.equal(view.getUint16(11, true), 0);
+  }
+});
+
 test('SWD bursts rotate tags and drain the last batch without a continuous STOP', async () => {
   const {client, sent, batches} = mockCortexSession();
   await client.startPeriodicSampling([{addr: 0x20000000, bytes: 4}], 1000, 16, true);
   assert.equal(client.getSession()?.sampleSource, 'burst');
-  assert.equal(new DataView(sent[0]!.payload.slice().buffer).getUint16(5, true), 100);
+  const header = new DataView(sent[0]!.payload.slice().buffer);
+  assert.equal(header.getUint16(5, true), 100);
+  assert.equal(header.getUint16(11, true), 16);
   const payload = new Uint8Array(32);
   const data = new DataView(payload.buffer);
   data.setUint32(0, 1000000, true);

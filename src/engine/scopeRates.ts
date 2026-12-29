@@ -1,15 +1,34 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { picoGridPeriods, picoPeriodFits } from './protocol/picoCapture';
 import type { ProbeXDiscoveredSession } from './probeTypes';
-import { PROBEX_ETHERNET_PROFILE_ID, PROBEX_MAX_PAYLOAD_BYTES, PROBEX_OB_PROFILE_ID, ProbeXDebugTransportKind as Link } from './protocol/frame';
+import {
+  PROBEX_ETHERNET_PROFILE_ID, PROBEX_HSLINK_PRO_PROFILE_ID, PROBEX_LITE_PROFILE_ID,
+  PROBEX_MAX_PAYLOAD_BYTES, PROBEX_OB_PROFILE_ID, ProbeXDebugTransportKind as Link,
+} from './protocol/frame';
 
 // Standard clocks encode whole microseconds. Only Pico supports the additional kHz grid.
 export const scopePeriodsUs = [10_000, 2_000, 1_000, 500, 250, 200, 100, 50, 40, 25, 20, 10, 8, 5] as const;
 
-export const allScopePeriods = [...scopePeriodsUs, ...picoGridPeriods];
+// Same short-period boundary as PROBEX_PACED_SHORT_PERIOD_US in the probe.
+export const ARM_SHORT_PERIOD_US = 32;
+
+// One timer tick per word. Only a single aligned MEM-AP window can
+// use the compact kernel, with BD0..3 for a multi-word group.
+const armTimerTicks = new Map([[20e6, 6], [30e6, 5]]);
+const armGroupPeriods = [...armTimerTicks.values()].flatMap(tick => [1, 2, 3, 4].map(words => tick * words));
+const defaultGrid = [...scopePeriodsUs, ...picoGridPeriods];
+export const allScopePeriods = [...new Set([...defaultGrid, ...armGroupPeriods])].sort((a, b) => b - a);
+
+function compactSwdPeriod(hz: number, regions: readonly {addr?: number; bytes: number}[]) {
+  const tick = armTimerTicks.get(hz);
+  const region = regions[0];
+  if (!tick || regions.length !== 1 || !region || ![4, 8, 12, 16].includes(region.bytes)) return;
+  if (region.bytes > 4 && (region.addr == null || (region.addr & 15) + region.bytes > 16)) return;
+  return tick * (region.bytes / 4);
+}
 
 export function formatScopeRate(hz: number): string {
-  return hz >= 1_000 ? `${hz / 1_000} kHz` : `${hz} Hz`;
+  return hz >= 1_000 ? `${+(hz / 1_000).toFixed(3)} kHz` : `${hz} Hz`;
 }
 
 // riscv_dtm.c adds the clock guard and the adaptive BUSY delay to
@@ -79,9 +98,26 @@ export function scopeRatesFor(
     if (board === 'pico1' || board === 'pico2') {
       const limit = Math.min(PROBEX_MAX_PAYLOAD_BYTES, session.hello?.probePayloadMax ?? Infinity,
         session.limits?.respMax ?? Infinity);
-      return { periods: allScopePeriods.filter(us =>
+      return { periods: defaultGrid.filter(us =>
         us >= words * (kind === Link.ArmSwd ? 46 : 40) * 1e6 / hz &&
         picoPeriodFits(board, hz, regions, us, limit)) };
+    }
+    const profile = session.firmware?.profileId;
+    const apv1 = ((link.idcodeOrDpidr >>> 12) & 15) < 3;
+    if (kind === Link.ArmSwd && apv1 &&
+        (profile === PROBEX_HSLINK_PRO_PROFILE_ID || profile === PROBEX_LITE_PROFILE_ID)) {
+      const compact = compactSwdPeriod(hz, regions);
+      // A timer on a prepared window needs one read per word. Otherwise
+      // each multi-word region also needs TAR, RDBUFF and a final status.
+      const foregroundClocks = 46 * (words + 2 * regions.length + 1);
+      const cyclesPerUs = 360;
+      // Match probex_hpm_swd_post_cycles for the standard DRW packet,
+      // including eight stop idles. The compact tick has a separate budget.
+      const packetCycles = Math.ceil(54 * cyclesPerUs * 1e6 / hz) + 700;
+      const periods = rates.periods.filter(us => words === 1
+        ? us > ARM_SHORT_PERIOD_US || packetCycles * 100 <= cyclesPerUs * us * 65
+        : us >= (compact ?? 0) && us * hz > foregroundClocks * 1e6);
+      return { periods: compact ? [...new Set<number>([...periods, compact])].sort((a, b) => b - a) : periods };
     }
     return rates;
   }

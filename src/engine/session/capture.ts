@@ -25,6 +25,7 @@ import type {
 import { applicationCode } from '../hpmStep';
 import type { NativePoll, PollResult } from './nativePoll';
 import type { ProbeXSessionClient } from '../probexClient';
+import { ARM_SHORT_PERIOD_US } from '../scopeRates';
 import { PicoCapture } from '../protocol/picoCapture';
 import { cortexTargetAp, targetProfile } from '../targetProfile';
 
@@ -44,6 +45,19 @@ export function armScopeSource(kind: ProbeXDebugTransportKind, hz: number, regio
   if (hz === 30000000 && words === 1 && period >= 33 && period <= 100) return 'probe';
   const cost = words === 1 ? 1 : words + regions.length * 2 + 1;
   return period * hz > cost * 46000000 ? 'burst' : 'host';
+}
+
+// A pre-start BUSY has no detail. An accepted stream can terminate on
+// SWD WAIT after returning the last confirmed sample. Never rearm that burst.
+function armStreamError(status: number, payload: Uint8Array) {
+  if ((status !== ProbeXStatus.BUSY && status !== ProbeXStatus.IO_FAULT) ||
+      payload.length !== 8 || payload[0] !== 0x53 || payload[1] !== 2) return statusName(status);
+  const result = payload[3]!;
+  const reason = result === 2 ? 'WAIT' : result === 4 ? 'FAULT' : result === 8 ? 'parity error'
+    : result === 9 ? 'link unavailable' : `invalid ACK 0x${result.toString(16)}`;
+  const issued = payload[4]! | (payload[5]! << 8);
+  const cleanup = payload[6] ? `, cleanup ${statusName(payload[6])}` : '';
+  return `SWD ${reason} (group ${issued + 1}, word ${payload[7]! + 1}${cleanup})`;
 }
 
 export class PeriodicCapture {
@@ -120,7 +134,7 @@ export class PeriodicCapture {
       // The firmware replies to STOP separately and ends the original ARM
       // stream with CANCELLED. That is not a sample failure.
       if (arm && this.stopPending && final && frame.aux === ProbeXStatus.CANCELLED) this.finishStream();
-      else this.samplingFailed(statusName(frame.aux));
+      else this.samplingFailed(arm && !this.pico ? armStreamError(frame.aux, frame.payload) : statusName(frame.aux));
       return;
     }
 
@@ -242,13 +256,19 @@ export class PeriodicCapture {
       : pico ? 'burst' : adaptive && arm
       ? armScopeSource(active.kind, active.clockHz, regions, periodUs) : 'probe';
     const tag = this.allocTag();
+    // Finite bursts can use the probe timer too. A 16-record cap can
+    // rule out its sustained path. For short periods let the probe size
+    // frames against its negotiated payload. Keep the burst length and
+    // tag rotation independent of framing, and honor non-adaptive callers.
+    const autoFrame = (source === 'probe' && (adaptive || extended)) ||
+      (source === 'burst' && adaptive && periodUs <= ARM_SHORT_PERIOD_US);
     const payload = pico?.payload ?? (arm
         ? buildArmStrictDumpPayload({
             clockHz: active.clockHz,
             ap, apv2Base: source === 'probe' ? apv2Base : undefined,
             samples: source === 'burst' ? Math.max(1, Math.floor(100000 / periodUs)) : 0,
             periodUs,
-            samplesPerFrame: (adaptive || extended) && source === 'probe' ? 0 : samplesPerFrame,
+            samplesPerFrame: autoFrame ? 0 : samplesPerFrame,
             regions,
           })
         : buildRiscvPeriodicDumpPayload({

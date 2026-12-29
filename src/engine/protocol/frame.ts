@@ -90,17 +90,19 @@ export function statusName(code: number): string {
   return PROBEX_STATUS_NAMES[code] ?? `ERR_0x${code.toString(16).padStart(2, '0')}`;
 }
 
+export const PROBEX_HSLINK_PRO_PROFILE_ID = 3;
 export const PROBEX_OB_PROFILE_ID = 4;
+export const PROBEX_LITE_PROFILE_ID = 6;
 export const PROBEX_ETHERNET_PROFILE_ID = 7;
 export const PROBEX_PICO1_PROFILE_ID = 8;
 export const PROBEX_PA6_PROFILE_ID = 18;
 export const PROBEX_BOARD_PROFILES: Record<number, string> = {
   1: 'HPM5301EVK Lite',
   2: 'HPM5300EVK',
-  3: 'HSLink Pro v1.2.1',
+  [PROBEX_HSLINK_PRO_PROFILE_ID]: 'HSLink Pro v1.2.1',
   [PROBEX_OB_PROFILE_ID]: 'ProbeX OB',
   5: 'ProbeX PLUS',
-  6: 'ProbeX Lite',
+  [PROBEX_LITE_PROFILE_ID]: 'ProbeX Lite',
   [PROBEX_ETHERNET_PROFILE_ID]: 'ProbeX Ethernet',
   [PROBEX_PICO1_PROFILE_ID]: 'ProbeX Pico 1',
   [PROBEX_PA6_PROFILE_ID]: 'ProbeX MCU-Link PA6',
