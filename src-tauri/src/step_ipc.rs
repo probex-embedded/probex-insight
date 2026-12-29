@@ -23,3 +23,21 @@ impl<R: tauri::Runtime> tauri::plugin::Plugin<R> for StepIpc {
         self.0.clone()
     }
 }
+
+#[cfg(windows)]
+mod receipts;
+
+/// Keep one command table for both the standard and WebView2 responders.
+pub fn handler<F>(commands: F) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync
+where
+    F: Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static,
+{
+    move |invoke| {
+        #[cfg(windows)]
+        if let Some(receipt) = receipts::Receipt::for_message(&invoke.message) {
+            receipt.dispatch(invoke);
+            return true;
+        }
+        commands(invoke)
+    }
+}

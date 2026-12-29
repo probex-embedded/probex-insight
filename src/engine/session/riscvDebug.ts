@@ -9,7 +9,8 @@ import type { NativeRule } from '../nativeBreakpoint';
 import { memoryProfile } from '../targetRegions';
 import { ramPolicy, sbaAddress } from '../targetMemory';
 import { watchSpan } from '../watchTypes';
-import { cortexDebugProfile, cortexTargetAp, targetProfile } from '../targetProfile';
+import { BUILTIN_CORTEX } from '../cortexPackRegistry';
+import { cortexDebugProfile, cortexTargetAp, cortexTransportTarget, targetProfile } from '../targetProfile';
 import {
   buildArmCoreRegBatchPayload,
   buildArmApSnapshot,
@@ -61,7 +62,7 @@ export class TriggerBankFull extends Error {}
 
 export abstract class RiscvDebug extends SessionState {
   protected armAp(): number {
-    return cortexTargetAp(targetProfile(this.targetId), this.activeCoreIndex);
+    return cortexTargetAp(cortexTransportTarget(this.targetId), this.activeCoreIndex);
   }
 
   // This lease is local to one observed running core, never a blanket
@@ -335,14 +336,19 @@ export abstract class RiscvDebug extends SessionState {
     if (!sessionId || !internals?.invoke || active?.arch !== 'ARM_CORTEX_M') return undefined;
     // A line reset loses multidrop selection. Do not reattach a default
     // DP in place of TARGETSEL or bypass device-specific setup scripts.
-    const profile = targetProfile(this.targetId).cortexEngine;
-    const canReselect = active.kind === ProbeXDebugTransportKind.ArmSwd && (!profile?.hasScript || profile.builtin);
+    const target = cortexTransportTarget(this.targetId);
+    const imported = 'device' in target;
+    const requiresScript = imported
+      ? target.device.hasScript && target.packId !== BUILTIN_CORTEX
+      : target.cortexEngine?.hasScript && !target.cortexEngine.builtin;
+    const canReselect = active.kind === ProbeXDebugTransportKind.ArmSwd && !requiresScript;
+    const targetSel = imported ? target.swdTargetSel : target.cortexEngine?.swdTargetSel;
     const request = {
       swdDpidr: canReselect ? active.idcodeOrDpidr : undefined,
-      swdTargetsel: canReselect ? profile?.swdTargetSel : undefined,
+      swdTargetsel: canReselect ? targetSel : undefined,
       sessionId,
       clockHz: active.clockHz,
-      ap: this.armAp(),
+      ap: cortexTargetAp(target, this.activeCoreIndex),
       link: active.kind === ProbeXDebugTransportKind.ArmJtag ? 'jtag' : 'swd',
       action,
       programming: this.programmingLoader,
@@ -1657,9 +1663,14 @@ export abstract class RiscvDebug extends SessionState {
     }
   }
 
-  public async writeMemory(addr: number, data: Uint8Array): Promise<void> {
-    this.assertSwoTargetIdle();
-    return this.writeTargetMemory(addr, data);
+  public writeMemory(addr: number, data: Uint8Array): Promise<void> {
+    // Forward the original transfer promise, including the post-transfer AP check.
+    try {
+      this.assertSwoTargetIdle();
+      return this.writeTargetMemory(addr, data);
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 
   protected async writeSwoWord(address: number, value: number) {

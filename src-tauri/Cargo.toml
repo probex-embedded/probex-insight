@@ -53,4 +53,5 @@ nix = { version = "0.26.4", default-features = false, features = ["term", "net"]
 rustix = { version = "1", features = ["net"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

@@ -1284,6 +1284,124 @@ test('WebView2 transfers restrict actions, correlate replies and cancel on close
   assert.equal(sent.length, 7);
 });
 
+test('WebView2 data receipts handle out-of-order delivery, failed writes and cancelled requests once', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const script = readFileSync(new URL('../src-tauri/src/step_ipc.js', import.meta.url), 'utf8')
+    .replace('__STEP_KEY__', '"fixture"');
+  const sent: Array<{ callback: number; error: number; options?: { headers: Record<string, string> } }> = [];
+  const pending = new Map<number, (value: unknown) => void>();
+  let next = 0;
+  let receive!: (event: { data: { probeReceipt: string; value: unknown } }) => void;
+  const api = {
+    metadata: { currentWindow: { label: 'main' } },
+    transformCallback(cb: (value: unknown) => void) { pending.set(++next, cb); return next; },
+    unregisterCallback(id: number) { pending.delete(id); },
+    probeTransfer: undefined as import('../src/engine/probeTypes').TauriInternalsLike['probeTransfer'],
+  };
+  const win = {
+    __TAURI_INTERNALS__: api, top: {}, crypto: { randomUUID: () => 'ticket-' + (++next) },
+    chrome: { webview: { addEventListener(name: string, callback: typeof receive) {
+      assert.equal(name, 'message');
+      receive = callback;
+    } } },
+    ipc: { postMessage(payload: string) { sent.push(JSON.parse(payload)); } },
+  };
+  win.top = win;
+  runInNewContext(script, { window: win, location: { host: 'tauri.localhost', protocol: 'http:' }, clearTimeout });
+  const send = api.probeTransfer!;
+  const session = new AbortController();
+  const ticket = (i: number) => sent[i]!.options!.headers['x-probex-receipt']!;
+  const reply = (i: number, value: unknown) => receive({ data: { probeReceipt: ticket(i), value } });
+  const read = send('cortex_debug_arm', { action: 'read_memory', length: 4 }, session.signal);
+  const write = send('cortex_debug_arm', { action: 'write_memory', data: [1] }, session.signal);
+  assert.notEqual(ticket(0), ticket(1));
+  receive({ data: { probeReceipt: 'unknown', value: [0] } });
+  reply(1, null);
+  reply(1, 'duplicate');
+  assert.equal(await write, null);
+  reply(0, [1, 2, 3, 4]);
+  assert.deepEqual(await read, [1, 2, 3, 4]);
+  const failed = send('cortex_debug_arm', { action: 'write_memory', data: [2] }, session.signal);
+  pending.get(sent[2]!.error)!('write failed');
+  reply(2, null);
+  await assert.rejects(failed, /write failed/);
+  const fallback = send('cortex_debug_arm', { action: 'halted_status' }, session.signal);
+  pending.get(sent[3]!.callback)!({ halted: true });
+  assert.deepEqual(await fallback, { halted: true });
+  const rtt = send('probex_v2_send', { frame: [3, 0, 1, 0, 0, 0, 8] }, session.signal);
+  assert.equal(sent[4]!.options, undefined);
+  pending.get(sent[4]!.callback)!(null);
+  await rtt;
+  const cancelled = send('cortex_debug_arm', { action: 'read_memory', length: 4 }, session.signal);
+  session.abort();
+  reply(5, [1]);
+  await assert.rejects(cancelled, /session changed/);
+  assert.equal(pending.size, 0);
+  assert.equal(sent.length, 6);
+});
+
+test('desktop memory resolves the current AP without enumerating Flash and rejects a late completion', async () => {
+  const { registerImportedCortexTarget, BUILTIN_CORTEX } = await import('../src/engine/cortexPackRegistry');
+  const device: import('../src/engine/cortexEngine').CortexCatalogDevice = {
+    vendor: 'Example', family: 'Example', name: 'Dynamic', core: 'Cortex-M4', ap: 3,
+    jtagDebug: false, processor: null, hasScript: true, hasDfpFlash: false,
+    coreProfile: { name: 'M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'no',
+      dsp: 'no', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24 },
+    banks: [{ name: 'Main', start: 0x08000000, size: 4096, default: true }],
+  };
+  const select = (pack: string) => registerImportedCortexTarget(
+    pack, device, 'disabled', { swdTargetSel: 7 }, [[3, 'primary'], [0, 'secondary']]);
+  const target = select(BUILTIN_CORTEX);
+  const scripted = select('5'.repeat(64));
+  let selection = target.id;
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const previousInternals = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
+  const calls: Record<string, unknown>[] = [];
+  const transport = new ProbeXTauriUsbTransport();
+  const client = new ProbeXSessionClient(transport, { ...callbacks, targetChipId: () => selection });
+  const activeTransport = { arch: 'ARM_CORTEX_M', kind: ProbeXDebugTransportKind.ArmSwd,
+    clockHz: 10_000_000, idcodeOrDpidr: 0x123 };
+  const internals = {
+    transformCallback: () => 1, unregisterCallback() {},
+    async invoke(cmd: string) {
+      if (cmd === 'probex_v2_open') return ['probe', 42];
+      assert.equal(cmd, 'probex_v2_close');
+    },
+    async probeTransfer(cmd: string, args: Record<string, unknown>) {
+      assert.equal(cmd, 'cortex_debug_arm');
+      calls.push(args);
+      return args.action === 'read_memory' ? [1, 2, 3, 4] : null;
+    },
+  };
+  Object.defineProperty(globalThis, '__TAURI_INTERNALS__', { configurable: true, value: internals });
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: internals } });
+  const originalBanks = target.device.banks;
+  try {
+    await transport.open(() => {}, () => {});
+    Object.assign(client, { session: { activeTransport }, activeCoreIndex: 3 });
+    Object.defineProperty(target.device, 'banks', { configurable: true, get() { throw Error('Flash walk'); } });
+    assert.deepEqual(await client.readMemory(0x20000000, 4), Uint8Array.of(1, 2, 3, 4));
+    const pending = client.writeMemory(0x20000000, Uint8Array.of(4, 3, 2, 1));
+    Object.assign(client, { activeCoreIndex: 0 });
+    await assert.rejects(pending, /transfer target changed/);
+    await client.readMemory(0x20000000, 4);
+    assert.deepEqual(calls.map(c => [c.ap, c.swdDpidr, c.swdTargetsel]),
+      [[3, 0x123, 7], [3, 0x123, 7], [0, 0x123, 7]]);
+    // An external pack with its own setup must not reselect the DP.
+    selection = scripted.id;
+    await client.readMemory(0x20000000, 4);
+    assert.equal(calls[3]!.swdDpidr, undefined);
+    assert.equal(calls[3]!.swdTargetsel, undefined);
+  } finally {
+    Object.defineProperty(target.device, 'banks', { configurable: true, writable: true, value: originalBanks });
+    await transport.close();
+    if (previousInternals) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', previousInternals);
+    else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
 test('Desktop small transfers never resend a rejected write and large transfers keep invoke', async () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const calls: string[] = [];
