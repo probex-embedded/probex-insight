@@ -86,16 +86,6 @@ pub(crate) struct DebugRoute {
 }
 
 impl DebugRoute {
-    // The backend exposes the DFP link hook for configuring an Arm adapter.
-    // Only emit the validated address. Never replay a pack's setup hooks.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn link_script(self) -> Result<probex_cortex::Script, String> {
-        probex_cortex::Script::parse(&format!(
-            "int DfpConfigureLink(void) {{ PROBEX_DFP_DefaultApV2({}ULL); return 0; }}",
-            self.port.base
-        ))
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     pub fn check(self, ap: u8, swd: bool, base: Option<u64>) -> Result<u64, String> {
         if self.ap != ap || !swd || base.is_some_and(|b| b != self.port.base) {
@@ -106,12 +96,9 @@ impl DebugRoute {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn bind(self, arm: &mut Arm<'_>) -> Result<(), String> {
-        arm.hook(
-            Some(&self.link_script()?),
-            "DfpConfigureLink",
-            &mut None,
-            &mut |_| {},
-        )
+        // Attach already resolved this port. Do not generate and parse
+        // DfpConfigureLink on every memory access or status observation.
+        arm.bind_debug_route(self.ap, self.port)
     }
 }
 

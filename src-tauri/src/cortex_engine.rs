@@ -469,17 +469,22 @@ pub async fn cortex_debug_arm(
                     let (dfsr, pc) = step_from_point(&mut arm, session_id, ap)?;
                     (serde_json::json!({ "pc": pc, "dfsr": dfsr }), Some(Target::Halted))
                 }
-                "status" => {
+                "status" | "halted_status" => {
+                    // Both paths need a fresh DFSR, including events from
+                    // an external debugger since the last stop receipt.
                     let dhcsr = arm.word(0xe000_edf0)?;
                     let dfsr = arm.word(0xe000_ed30)?;
                     let halted = dhcsr & (1 << 17) != 0;
-                    let pc = if halted {
-                        arm_pc(&mut arm)?
+                    let target = if halted { Target::Halted } else { Target::Running };
+                    let reply = if action == "halted_status" {
+                        // The idle monitor never consumes PC. Skip the
+                        // DCRSR/DCRDR transaction while holding cortex_operation.
+                        serde_json::json!({ "halted": halted, "dfsr": dfsr })
                     } else {
-                        0
+                        let pc = if halted { arm_pc(&mut arm)? } else { 0 };
+                        serde_json::json!({ "halted": halted, "dhcsr": dhcsr, "dfsr": dfsr, "pc": pc })
                     };
-                    (serde_json::json!({ "halted": halted, "dhcsr": dhcsr, "dfsr": dfsr, "pc": pc }),
-                     Some(if halted { Target::Halted } else { Target::Running }))
+                    (reply, Some(target))
                 }
                 "registers" => {
                     let selectors = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x11, 0x12, 0x14];

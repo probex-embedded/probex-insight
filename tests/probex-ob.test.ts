@@ -1234,6 +1234,90 @@ test('stop message bridge restricts the document and sends exactly one correlate
   }
 });
 
+test('WebView2 transfers restrict actions, correlate replies and cancel on close', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const script = readFileSync(new URL('../src-tauri/src/step_ipc.js', import.meta.url), 'utf8')
+    .replace('__STEP_KEY__', '"fixture"');
+  const sent: Array<{ cmd: string; callback: number; error: number; payload: object }> = [];
+  const pending = new Map<number, (value: unknown) => void>();
+  let next = 0;
+  const api = {
+    metadata: { currentWindow: { label: 'main' } },
+    transformCallback(cb: (value: unknown) => void) { pending.set(++next, cb); return next; },
+    unregisterCallback(id: number) { pending.delete(id); },
+    probeTransfer: undefined as import('../src/engine/probeTypes').TauriInternalsLike['probeTransfer'],
+  };
+  const win = { __TAURI_INTERNALS__: api, top: {}, chrome: { webview: {} },
+    ipc: { postMessage(s: string) { sent.push(JSON.parse(s)); } } };
+  win.top = win;
+  runInNewContext(script, { window: win, location: { host: 'tauri.localhost', protocol: 'http:' }, clearTimeout });
+  const send = api.probeTransfer!;
+  const session = new AbortController();
+  const read = send('cortex_debug_arm', { action: 'read_memory', length: 4 }, session.signal);
+  const write = send('cortex_debug_arm', { action: 'write_memory', data: [31] }, session.signal);
+  assert.equal(sent.length, 2);
+  pending.get(sent[1]!.error)!('write failed');
+  pending.get(sent[0]!.callback)!([1, 2, 3, 4]);
+  assert.deepEqual(await read, [1, 2, 3, 4]);
+  await assert.rejects(write, /write failed/);
+  assert.equal(pending.size, 0);
+  await assert.rejects(send('cortex_debug_arm', {
+    action: 'read_memory', toJSON: () => ({ action: 'resume' }),
+  }, session.signal), /Expected/);
+  await assert.rejects(send('probex_v2_send', { frame: [3, 0, 1, 0, 0, 0, 4, 0] }, session.signal), /Expected/);
+  for (const [tunnel, op] of [[3, 8], [1, 0x31], [1, 0x38]]) {
+    const receipt = send('probex_v2_send', { frame: [tunnel, 0, 1, 0, 0, 0, op, 0] }, session.signal);
+    const last = sent.at(-1)!;
+    assert.equal(last.cmd, 'probex_v2_send');
+    pending.get(last.callback)!(null);
+    assert.equal(await receipt, null);
+  }
+  const observation = send('cortex_debug_arm', { action: 'halted_status' }, session.signal);
+  const reply = { halted: true, dfsr: 1 };
+  pending.get(sent.at(-1)!.callback)!(reply);
+  assert.equal(await observation, reply);
+  await assert.rejects(send('cortex_debug_arm', { action: 'status' }, session.signal), /Expected/);
+  const outstanding = send('cortex_debug_arm', { action: 'read_memory' }, session.signal);
+  session.abort();
+  await assert.rejects(outstanding, /session changed/);
+  assert.equal(pending.size, 0);
+  assert.equal(sent.length, 7);
+});
+
+test('Desktop small transfers never resend a rejected write and large transfers keep invoke', async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const calls: string[] = [];
+  const internals = {
+    transformCallback: () => 1, unregisterCallback() {},
+    async invoke(cmd: string) {
+      calls.push(cmd);
+      if (cmd === 'probex_v2_open') return ['probe', 42];
+      return null;
+    },
+    async probeTransfer(cmd: string) { calls.push('message ' + cmd); throw Error('unknown completion'); },
+  };
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: internals } });
+  const transport = new ProbeXTauriUsbTransport();
+  try {
+    await transport.open(() => {}, () => {});
+    await assert.rejects(transport.tryMemoryMessage({ action: 'write_memory', data: [4] })!, /unknown completion/);
+    assert.equal(transport.tryMemoryMessage({ action: 'read_memory', length: 1025 }), undefined);
+    assert.equal(transport.tryMemoryMessage({ action: 'registers' }), undefined);
+    assert.equal(transport.tryMemoryMessage({ action: 'status' }), undefined);
+    await assert.rejects(transport.tryMemoryMessage({ action: 'halted_status' })!, /unknown completion/);
+    await assert.rejects(transport.sendFrame(bytes('0300 0100 0000 0800')), /unknown completion/);
+    await transport.sendFrame(bytes('0300 0200 0000 0f00'));
+    assert.deepEqual(calls, [
+      'probex_v2_open', 'message cortex_debug_arm', 'message cortex_debug_arm',
+      'message probex_v2_send', 'probex_v2_send',
+    ]);
+  } finally {
+    await transport.close();
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
 test('a failed stop message cannot cause a second capture via invoke', async () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
   let messages = 0, invokes = 0;

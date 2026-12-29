@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! Opt in to Tauri's message responder for steps and run-to stops.
+//! Opt in to Tauri's message responder for stops and selected WebView2 transfers.
 //! Leave the default invoke system intact for all other calls.
 #[derive(Default)]
 pub struct StepIpc(Option<String>);

@@ -4365,7 +4365,8 @@ test('halted monitor leaves the wire to a step and invalidates an older poll', a
     telemetryBus.probexClient = {
       isConnected: () => true,
       getSession: () => ({ activeTransport: {}, link: 'tauri-usb' }),
-      async pollTargetHalted(_limit: number, current: () => boolean) {
+      async pollTargetHalted(_limit: number, current: () => boolean, detail: string) {
+        assert.equal(detail, 'haltedMonitor');
         polls++;
         valid = current;
         return { halted: false };

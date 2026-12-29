@@ -348,7 +348,7 @@ export abstract class RiscvDebug extends SessionState {
       programming: this.programmingLoader,
       ...args,
     };
-    return internals.invoke<T>('cortex_debug_arm', request);
+    return this.transport.tryMemoryMessage<T>(request) ?? internals.invoke<T>('cortex_debug_arm', request);
   }
 
   async thumbStore(part: number, address: number, bytes: Uint8Array) {
@@ -1169,12 +1169,22 @@ export abstract class RiscvDebug extends SessionState {
   // Release can race the last background status read after the monitor stops.
   protected webStatusRead?: Promise<unknown>;
 
-  public async pollTargetHalted(limit = 1, current: () => boolean = () => true): Promise<RvStop & { dfsr?: number }> {
+  public async pollTargetHalted(
+    limit = 1,
+    current: () => boolean = () => true,
+    detail: 'stop' | 'haltedMonitor' = 'stop',
+  ): Promise<RvStop & { dfsr?: number }> {
     const active = this.session?.activeTransport;
     if (!active) return { halted: false };
 
     if (active.arch === 'ARM_CORTEX_M') {
-      const engine = this.desktopCortexDebug<{ halted: boolean; pc: number; dfsr: number }>('status');
+      // Running-to-halted transitions and explicit stop requests need PC.
+      // Keep WebUSB script dispatch and programming leases on their normal path.
+      const monitor = detail === 'haltedMonitor' && !this.programmingLoader &&
+        this.transport instanceof ProbeXTauriUsbTransport;
+      const engine = this.desktopCortexDebug<{ halted: boolean; pc?: number; dfsr: number }>(
+        monitor ? 'halted_status' : 'status',
+      );
       if (engine) {
         if (this.webScript.requiresExtendedAddress && !this.webStatusRead) this.webStatusRead = engine;
         const status = await engine.finally(() => {

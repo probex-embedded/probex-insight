@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import { StepDelivery, type StepReply } from '../stepDelivery';
 import { clearStepTimings, receivedStep } from '../stepTiming';
-import { PROBEX_USB_PID, PROBEX_USB_VID } from '../probexProtocol';
+import { PROBEX_USB_PID, PROBEX_USB_VID, ProbeXArmOp, ProbeXRiscvOp, ProbeXTunnel } from '../probexProtocol';
 import { type RtosTaskInfo } from '../../types/debugger';
 import type {
   ProbeXConnectionLink,
@@ -95,7 +95,7 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
       if (this.callbackId !== id) throw new Error('ProbeX USB 通道已关闭');
       // The development WebUSB bridge only supplies a display name.
       const [product, sessionId] = typeof opened === 'string' ? [opened, undefined] : opened;
-      this.stopChannel = tauri.captureStop ? new AbortController() : undefined;
+      this.messageSession = (tauri.captureStop || tauri.probeTransfer) ? new AbortController() : undefined;
       this.controlReply = onRxFrame;
       this.sessionId = sessionId;
       if (sessionId !== undefined) this.delivery = new StepDelivery(sessionId, () =>
@@ -114,7 +114,7 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
   private externalId?: number;
   private stepId?: number;
   private delivery?: StepDelivery;
-  private stopChannel?: AbortController;
+  private messageSession?: AbortController;
   private revision = 0;
 
   async engineState() {
@@ -145,8 +145,8 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
   }
 
   private unregister(): void {
-    this.stopChannel?.abort();
-    this.stopChannel = undefined;
+    this.messageSession?.abort();
+    this.messageSession = undefined;
     this.delivery?.close();
     this.delivery = undefined;
     clearStepTimings();
@@ -218,7 +218,7 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
         onRunning: id === undefined ? null : `__CHANNEL__:${id}`,
       };
       const ipc = this.internals;
-      const signal = this.stopChannel?.signal;
+      const signal = this.messageSession?.signal;
       const direct = signal && ipc.captureStop;
       let result: ObStepCapture | null;
       if (action === 'step' && this.delivery) {
@@ -263,14 +263,39 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
     }
   }
 
+  // A byte array can expand to four JSON characters per byte. Stay below
+  // Tauri's 8192-byte direct JSON reply limit, with room for the envelope.
+  // Large transfers keep the normal fetch path. Select before submitting:
+  // a lost receipt must never cause a second write or consume RTT twice.
+  private static readonly messageBytes = 1024;
+
+  tryMemoryMessage<T>(args: Record<string, unknown>): Promise<T> | undefined {
+    // The halted monitor has a fixed two-field receipt. Keep the full
+    // foreground status and all state-changing commands on their own paths.
+    const size = args.action === 'halted_status' ? 0
+      : args.action === 'read_memory' ? args.length
+      : args.action === 'write_memory' && Array.isArray(args.data) ? args.data.length : undefined;
+    const signal = this.messageSession?.signal;
+    if (!signal || typeof size !== 'number' || size > ProbeXTauriUsbTransport.messageBytes) return;
+    return this.internals?.probeTransfer?.<T>('cortex_debug_arm', args, signal);
+  }
+
   public async sendFrame(bytes: Uint8Array, prepareSecondary?: boolean): Promise<void> {
     if (!this.internals || !this.openFlag) {
       throw new Error('Tauri USB transport is not open');
     }
     const sessionId = this.sessionId;
-    const reply = await this.internals.invoke<number[] | null>('probex_v2_send', {
+    const args = {
       frame: Array.from(bytes), sessionId, startup: prepareSecondary ? 'rom-park-v1' : undefined, serial: ++this.captureSerial,
-    });
+    };
+    const rtt = (bytes[0] === ProbeXTunnel.ArmCoreSight && bytes[6] === ProbeXArmOp.RTT) ||
+      (bytes[0] === ProbeXTunnel.RiscvDebug &&
+        (bytes[6] === ProbeXRiscvOp.RTT_READ_UP_SBA || bytes[6] === ProbeXRiscvOp.RTT_WRITE_DOWN_SBA));
+    const signal = this.messageSession?.signal;
+    const direct = this.internals.probeTransfer;
+    const reply = rtt && signal && direct && bytes.length <= ProbeXTauriUsbTransport.messageBytes
+      ? await direct<number[] | null>('probex_v2_send', args, signal)
+      : await this.internals.invoke<number[] | null>('probex_v2_send', args);
     if (reply && this.openFlag && sessionId === this.sessionId) this.controlReply?.(new Uint8Array(reply));
   }
 

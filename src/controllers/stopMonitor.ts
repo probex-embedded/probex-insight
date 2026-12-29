@@ -86,7 +86,7 @@ function observeSession() {
         !client.getSession()?.streaming && !hasFlashRun(client) && !flashBusy(client);
       if (current()) {
         try {
-          const stop = await client.pollTargetHalted(1, current);
+          const stop = await client.pollTargetHalted(1, current, 'haltedMonitor');
           if (current() && !stop.halted)
             useDebugStore.getState().setStatus('running');
         } catch (error) {
