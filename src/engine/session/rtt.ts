@@ -16,7 +16,7 @@ import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
 import type { ProbeXSessionClient } from '../probexClient';
 import { targetProfile, cortexTargetAp } from '../targetProfile';
 
-type RttClient = Pick<ProbeXSessionClient, 'getSession' | 'targetId' | 'getActiveCoreIndex' | 'request' | 'readSba'>;
+type RttClient = Pick<ProbeXSessionClient, 'getSession' | 'targetId' | 'getActiveCoreIndex' | 'request' | 'readSba' | 'armMonitorBase'>;
 
 export class RttChannel {
   constructor(
@@ -156,6 +156,11 @@ export class RttChannel {
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
       const ap = cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex());
+      const apv2Base = ((active.idcodeOrDpidr >>> 12) & 15) === 3
+        ? await this.client.armMonitorBase(ap) : undefined;
+      if (active !== this.session?.activeTransport ||
+          ap !== cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex()))
+        throw Error('ARM RTT target changed');
       const res = await this.client.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.RTT,
@@ -165,7 +170,7 @@ export class RttChannel {
           limit: 512,
           channel,
           isDown: false,
-          ap,
+          ap, apv2Base,
         })
       );
       const parsed = parseArmRttResponse(res.payload);
@@ -212,6 +217,11 @@ export class RttChannel {
     const data = new TextEncoder().encode(raw || text.endsWith('\n') ? text : `${text}\n`);
     if (active.arch === 'ARM_CORTEX_M') {
       const ap = cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex());
+      const apv2Base = ((active.idcodeOrDpidr >>> 12) & 15) === 3
+        ? await this.client.armMonitorBase(ap) : undefined;
+      if (active !== this.session?.activeTransport ||
+          ap !== cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex()))
+        throw Error('ARM RTT target changed');
       const res = await this.client.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.RTT,
@@ -222,7 +232,7 @@ export class RttChannel {
           channel,
           isDown: true,
           downData: data,
-          ap,
+          ap, apv2Base,
         })
       );
       const receipt = parseArmRttResponse(res.payload);

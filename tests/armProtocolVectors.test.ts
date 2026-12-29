@@ -16,6 +16,7 @@ import {
   ProbeXFlags, ProbeXResponseError, ProbeXStatus, ProbeXTunnel, ProbeXVoltagePreset, type ProbeXFrame,
 } from '../src/engine/protocol/frame';
 import {
+  buildArmRttPayload, buildArmStrictDumpPayload,
   buildArmCoreRegBatchPayload,
   parseArmNativeDebugResponse,
   parseArmCoreRegBatchResponse,
@@ -2066,4 +2067,21 @@ test('native groups retain only confirmed handles on the original component', as
   await assert.rejects(client.armNativeGroup([3]));
   assert.deepEqual((await client.armNativeGroup([0, 2, 4], 0x100004000)).handles, [42, 43]);
   assert.equal(requests, 1);
+});
+
+test('RTT and paced SWD preserve APSEL and encode a zero or 52-bit APv2 route', () => {
+  const rtt = { ctrlAddr: 0x20000000, clockHz: 10000000, limit: 3, ap: 1, channel: 2,
+    isDown: true, downData: Uint8Array.of(1, 2, 3) };
+  assert.deepEqual([...buildArmRttPayload(rtt).slice(10)], [1, 0x82, 1, 2, 3]);
+  for (const apv2Base of [0, 0x4000, 0x123456789a000]) {
+    const payload = buildArmRttPayload({ ...rtt, apv2Base });
+    assert.deepEqual([...payload.slice(10, 12)], [0, 0xc2]);
+    assert.equal(new DataView(payload.buffer).getBigUint64(12, true), BigInt(apv2Base));
+    assert.deepEqual(payload.slice(20), rtt.downData);
+    const sample = buildArmStrictDumpPayload({ apv2Base, ap: 1, clockHz: 30000000, samples: 128,
+      periodUs: 5, samplesPerFrame: 0, regions: [{ addr: 0x20001000, bytes: 4 }] });
+    assert.equal(sample[4], 0);
+    assert.equal(new DataView(sample.buffer).getBigUint64(19, true), BigInt(apv2Base));
+  }
+  assert.throws(() => buildArmRttPayload({ ...rtt, apv2Base: 1 }));
 });

@@ -340,6 +340,7 @@ export function buildArmRttPayload(params: {
   clockHz: number;
   limit: number;
   ap?: number;
+  apv2Base?: number;
   channel?: number;
   isDown?: boolean;
   downData?: Uint8Array;
@@ -351,16 +352,24 @@ export function buildArmRttPayload(params: {
       !Number.isInteger(channel) || channel < 0 || channel > 15) throw Error('Invalid ARM RTT channel or control block');
   if (!Number.isInteger(limit) || limit < 1 || limit > PROBEX_MAX_PAYLOAD_BYTES - 12 ||
       downLen !== (params.isDown ? limit : 0)) throw Error('Invalid ARM RTT transfer length');
-  const buf = new Uint8Array(12 + downLen);
+  // APv2 uses reserved bit 6 and an LE64 base after the original header.
+  // Old probes reject this bit instead of interpreting AP 0 as an APSEL.
+  const base = params.apv2Base;
+  const header = base === undefined ? 12 : 20;
+  if (base !== undefined && (!Number.isSafeInteger(base) || base < 0 || base >= 2 ** 52 || base % 4096))
+    throw Error('Invalid ARM RTT APv2 base');
+  if (header + downLen > PROBEX_MAX_PAYLOAD_BYTES) throw Error('ARM RTT payload too large');
+  const buf = new Uint8Array(header + downLen);
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, params.ctrlAddr >>> 0, true);
   dv.setUint32(4, params.clockHz >>> 0, true);
   dv.setUint16(8, params.limit & 0xffff, true);
-  dv.setUint8(10, params.ap ?? 0);
+  if (base === undefined) dv.setUint8(10, params.ap ?? 0);
+  else dv.setBigUint64(12, BigInt(base), true);
   const flags = ((params.isDown ? 0x80 : 0x00) | ((params.channel ?? 0) & 0x0f)) & 0xff;
-  dv.setUint8(11, flags);
+  dv.setUint8(11, base === undefined ? flags : flags | 0x40);
   if (downLen > 0 && params.downData) {
-    buf.set(params.downData, 12);
+    buf.set(params.downData, header);
   }
   return buf;
 }

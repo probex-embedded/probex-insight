@@ -914,13 +914,25 @@ export abstract class RiscvDebug extends SessionState {
       () => this.armApSnapshot(check));
   }
 
+  // Cache the resolved component only for this attachment and AP. A core
+  // switch or reconnect must not reuse the previous core's RTT address.
+  private readonly monitorBases = new WeakMap<object, Map<number, number>>();
+
   public async armMonitorBase(ap: number) {
+    const active = this.session?.activeTransport;
+    if (!active || active.arch !== 'ARM_CORTEX_M') throw Error('No ARM session');
+    if (active.kind !== ProbeXDebugTransportKind.ArmSwd || ((active.idcodeOrDpidr >>> 12) & 15) !== 3)
+      return undefined;
     const check = this.pinArmTarget();
     if (check() !== ap) throw Error('ARM monitor AP changed');
+    const bases = this.monitorBases.get(active) ?? new Map<number, number>();
+    if (bases.has(ap)) return bases.get(ap);
     const base = this.webScript.requiresExtendedAddress ? this.webScript.snapshotBase(ap)
       : await this.desktopCortexDebug<number | null>('snapshot_base');
     check();
     if (base == null) throw Error('No APv2 route for the ARM monitor');
+    bases.set(ap, base);
+    this.monitorBases.set(active, bases);
     return base;
   }
 

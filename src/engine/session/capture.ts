@@ -219,18 +219,18 @@ export class PeriodicCapture {
     const board = this.session?.firmware?.board;
     const model = arm && (board === 'pico1' || board === 'pico2') ? board : undefined;
     const ap = arm ? cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex()) : 0;
-    const resolve = arm && active.kind === ProbeXDebugTransportKind.ArmSwd &&
+    const extended = arm && active.kind === ProbeXDebugTransportKind.ArmSwd &&
       ((active.idcodeOrDpidr >>> 12) & 15) === 3;
-    const apv2Base = resolve ? await this.client.armMonitorBase(ap) : undefined;
-    if (resolve && (active !== this.session?.activeTransport || this.activeStreamTag !== null || this.stopPending ||
+    const apv2Base = extended ? await this.client.armMonitorBase(ap) : undefined;
+    if (extended && (active !== this.session?.activeTransport || this.activeStreamTag !== null || this.stopPending ||
         ap !== cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex())))
       throw Error('ARM sampling target changed');
-    const pico = model && !resolve ? new PicoCapture(model, active.clockHz, ap, regions, periodUs,
+    const pico = model && !extended ? new PicoCapture(model, active.clockHz, ap, regions, periodUs,
       Math.min(this.session?.hello?.probePayloadMax ?? Infinity, this.session?.limits?.respMax ?? Infinity)) : undefined;
     if (!pico && (!Number.isInteger(periodUs) || periodUs < 1)) throw Error('Unsupported sampling period');
-    // ADIv6 SWD and JTAG share the timer-qualified banked window.
-    // Never fall back to APSEL for a DPv3 target.
-    const source = resolve
+    // ADIv6 and JTAG use the same timer-qualified banked window. Never
+    // send a legacy APSEL dump to a DPv3 target at an unsupported rate.
+    const source = extended
       ? armScopeSource(ProbeXDebugTransportKind.ArmJtag, active.clockHz, regions, periodUs)
       : pico ? 'burst' : adaptive && arm
       ? armScopeSource(active.kind, active.clockHz, regions, periodUs) : 'probe';
@@ -241,7 +241,7 @@ export class PeriodicCapture {
             ap, apv2Base: source === 'probe' ? apv2Base : undefined,
             samples: source === 'burst' ? Math.max(1, Math.floor(100000 / periodUs)) : 0,
             periodUs,
-            samplesPerFrame: (adaptive || resolve) && source === 'probe' ? 0 : samplesPerFrame,
+            samplesPerFrame: (adaptive || extended) && source === 'probe' ? 0 : samplesPerFrame,
             regions,
           })
         : buildRiscvPeriodicDumpPayload({
