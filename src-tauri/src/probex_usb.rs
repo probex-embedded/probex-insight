@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody, IpcResponse};
 use tauri::{Manager, State};
 use tokio::sync::{broadcast, Mutex};
 
@@ -1347,6 +1347,140 @@ pub async fn probex_v2_list_devices(vid: u16, pid: u16) -> Result<Vec<ProbeXDevi
     Ok(list)
 }
 
+// A batch contains only complete, successful STRICT_DUMP data frames for one
+// tag. Keep terminal frames and STOP receipts on the same ordered IPC channel.
+fn sample_tag(frame: &[u8]) -> Option<[u8; 2]> {
+    match frame {
+        [3, 0x0b, lo, hi, n, m, 0x0f, 0, body @ ..]
+            if frame.len() <= probex_core::transport_wire::MAX_FRAME
+                && body.len() == u16::from_le_bytes([*n, *m]) as usize =>
+        {
+            Some([*lo, *hi])
+        }
+        _ => None,
+    }
+}
+
+fn frame_body(frame: Vec<u8>, binary_streams: bool) -> tauri::Result<InvokeResponseBody> {
+    if binary_streams && sample_tag(&frame).is_some() {
+        return Ok(InvokeResponseBody::Raw(frame));
+    }
+    frame.body()
+}
+
+fn deliver_frames(
+    pending: std::sync::mpsc::Receiver<Vec<u8>>,
+    binary: bool,
+    batch: bool,
+    mut send: impl FnMut(InvokeResponseBody) -> tauri::Result<()>,
+) -> tauri::Result<()> {
+    let mut next = None;
+    while let Some(frame) = next.take().or_else(|| pending.recv().ok()) {
+        let Some(tag) = sample_tag(&frame).filter(|_| batch && binary) else {
+            send(frame_body(frame, binary)?)?;
+            continue;
+        };
+        // Bound time from the first frame, even with a continuous producer.
+        let start = std::time::Instant::now();
+        let mut bytes = frame;
+        for _ in 1..12 {
+            let wait = Duration::from_millis(8).saturating_sub(start.elapsed());
+            let Ok(frame) = pending.recv_timeout(wait) else {
+                break;
+            };
+            if sample_tag(&frame) != Some(tag) {
+                next = Some(frame);
+                break;
+            }
+            bytes.extend_from_slice(&frame);
+        }
+        send(InvokeResponseBody::Raw(bytes))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn binary_sampling_preserves_frames_and_legacy_replies() {
+    let sample = vec![3, 0x0b, 1, 0, 2, 0, 0x0f, 0, 0, 255];
+    assert!(matches!(
+        frame_body(sample.clone(), true).unwrap(),
+        InvokeResponseBody::Raw(bytes) if bytes == sample
+    ));
+    for (frame, enabled) in [
+        (sample, false),
+        (vec![3, 1, 2, 0, 0, 0, 0x0f, 0], true),    // STOP
+        (vec![3, 7, 1, 0, 0, 0, 0x0f, 5], true),    // TIMEOUT
+        (vec![3, 0x0b, 1, 0, 0, 0, 0x10, 0], true), // SAMPLE_STREAM
+    ] {
+        assert!(matches!(
+            frame_body(frame.clone(), enabled).unwrap(),
+            InvokeResponseBody::Json(json) if json == serde_json::to_string(&frame).unwrap()
+        ));
+    }
+}
+
+#[test]
+fn sampling_dispatch_keeps_receipts_and_tags_separate() {
+    let data = vec![3, 0x0b, 1, 0, 1, 0, 0x0f, 0, 42];
+    let other = vec![3, 0x0b, 1, 1, 1, 0, 0x0f, 0, 43];
+    let overflow = vec![3, 7, 1, 1, 0, 0, 0x0f, 12];
+    let stop = vec![3, 1, 2, 0, 0, 0, 0x0f, 0];
+    assert_eq!(sample_tag(&data[..8]), None);
+    for (binary, batch) in [(false, true), (true, false), (true, true)] {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        for frame in [&data, &data, &other, &overflow, &stop, &data] {
+            tx.send(frame.clone()).unwrap();
+        }
+        drop(tx);
+        let mut results = Vec::new();
+        deliver_frames(rx, binary, batch, |body| {
+            results.push(match body {
+                InvokeResponseBody::Raw(bytes) => (true, bytes),
+                InvokeResponseBody::Json(json) => (false, serde_json::from_str(&json).unwrap()),
+            });
+            Ok(())
+        })
+        .unwrap();
+        let mut expected = if binary && batch {
+            vec![(true, data.repeat(2))]
+        } else {
+            vec![(binary, data.clone()); 2]
+        };
+        expected.extend([
+            (binary, other.clone()),
+            (false, overflow.clone()),
+            (false, stop.clone()),
+            (binary, data.clone()),
+        ]);
+        assert_eq!(results, expected);
+    }
+}
+
+#[test]
+fn blocked_dispatcher_drains_a_sample_backlog_in_order() {
+    // Model a blocked UI with a full backlog of 96 USB completions.
+    let (tx, rx) = std::sync::mpsc::sync_channel(256);
+    let mut expected = Vec::new();
+    for index in 0..96 {
+        let mut data = vec![3, 0x0b, 1, 0, 0x10, 0x10, 0x0f, 0];
+        data.resize(4120, index);
+        expected.extend_from_slice(&data);
+        tx.try_send(data).unwrap();
+    }
+    drop(tx);
+    let mut received = Vec::new();
+    deliver_frames(rx, true, true, |body| {
+        let InvokeResponseBody::Raw(bytes) = body else {
+            panic!("expected binary samples")
+        };
+        assert!(bytes.len() <= 12 * 4120);
+        received.extend(bytes);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(received, expected);
+}
+
 #[tauri::command]
 #[expect(
     clippy::too_many_arguments,
@@ -1356,7 +1490,9 @@ pub async fn probex_v2_open(
     vid: u16,
     pid: u16,
     serial_number: Option<String>,
-    on_frame: Channel<Vec<u8>>,
+    on_frame: Channel,
+    binary_streams: Option<bool>,
+    batch_streams: Option<bool>,
     on_external: Option<tauri::ipc::JavaScriptChannelId>,
     packed_steps: Option<bool>,
     webview: tauri::Webview,
@@ -1388,23 +1524,27 @@ pub async fn probex_v2_open(
     let (product_label, bulk, mut rx_queue) =
         probe_link::open(vid, pid, serial_number, &lan).await?;
     let worker = worker::open(packed_steps.unwrap_or(false))?;
+    // WebView2 dispatch can block for much longer than the probe ring.
+    // Never run it on the executor that replenishes USB reads. A full queue
+    // closes the channel instead of dropping arbitrary frames or receipts.
+    let (frames, pending) = std::sync::mpsc::sync_channel(256);
+    std::thread::Builder::new()
+        .name("probex-frame-ipc".into())
+        .spawn(move || {
+            let _ = deliver_frames(
+                pending,
+                binary_streams.unwrap_or(false),
+                batch_streams.unwrap_or(false),
+                |body| on_frame.send(body),
+            );
+        })
+        .map_err(|e| format!("Cannot start ProbeX frame dispatcher: {e}"))?;
     *state
         .worker
         .lock()
         .map_err(|_| "Debug worker unavailable")? = Some((session_id, worker));
     let (rx_broadcast, _) = broadcast::channel::<Vec<u8>>(128);
     let reader_tx = rx_broadcast.clone();
-    // IPC delivery has its own bounded queue. If the consumer disappears or
-    // overflows, close its channel explicitly rather than stalling Bulk IN,
-    // silently losing individual replies, or cancelling native cleanup.
-    let (frames, mut pending) = tokio::sync::mpsc::channel(256);
-    tauri::async_runtime::spawn(async move {
-        while let Some(frame) = pending.recv().await {
-            if on_frame.send(frame).is_err() {
-                break;
-            }
-        }
-    });
     let hello = std::sync::Arc::new(std::sync::Mutex::new(None));
     let cached = hello.clone();
     let reader = tauri::async_runtime::spawn(async move {

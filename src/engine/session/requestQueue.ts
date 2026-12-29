@@ -16,6 +16,7 @@ import {
   formatHexPreview,
   isSessionFaultFrame,
   PROBEX_HEADER_BYTES,
+  PROBEX_MAX_FRAME_BYTES,
   ProbeXArmOp,
   ProbeXControlOp,
   ProbeXFlags,
@@ -275,10 +276,12 @@ export abstract class RequestQueue {
   }
 
   protected handleIncomingBytes(raw: Uint8Array): void {
-    // A Pico worker may send up to five complete 0x10 data frames per USB IN.
+    // Pico worker USB transfers and desktop STRICT_DUMP batches contain
+    // complete wire frames for a single stream tag.
     // Validate the entire transfer before delivering any constituent block.
     if (raw[0] === ProbeXTunnel.ArmCoreSight && raw[1] === ProbeXFlags.STREAM_MORE &&
-        raw[6] === ProbeXArmOp.SAMPLE_STREAM && raw.length >= PROBEX_HEADER_BYTES) {
+        (raw[6] === ProbeXArmOp.SAMPLE_STREAM || raw[6] === ProbeXArmOp.STRICT_DUMP) &&
+        raw.length >= PROBEX_HEADER_BYTES) {
       const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
       const tag = view.getUint16(2, true);
       if (tag !== this.getActiveStreamTag()) return;
@@ -287,7 +290,7 @@ export abstract class RequestQueue {
         if (off + PROBEX_HEADER_BYTES > raw.length || raw[off] !== raw[0] || raw[off+1] !== raw[1] ||
             view.getUint16(off+2, true) !== tag || raw[off+6] !== raw[6] || raw[off+7] !== 0) return;
         const end = off + PROBEX_HEADER_BYTES + view.getUint16(off+4, true);
-        if (end > raw.length) return;
+        if (end > raw.length || end - off > PROBEX_MAX_FRAME_BYTES) return;
         frames.push(raw.subarray(off, end));
         off = end;
       }

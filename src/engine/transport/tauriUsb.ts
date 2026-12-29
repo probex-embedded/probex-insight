@@ -88,6 +88,8 @@ export class ProbeXTauriUsbTransport implements IProbeXFrameTransport {
         onFrame: `__CHANNEL__:${id}`,
         onStep: `__CHANNEL__:${this.stepId}`,
         packedSteps: true,
+        binaryStreams: true,
+        batchStreams: true,
         onExternal: this.externalId === undefined ? null : `__CHANNEL__:${this.externalId}`,
       });
       if (this.callbackId !== id) throw new Error('ProbeX USB 通道已关闭');

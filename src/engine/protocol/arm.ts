@@ -258,6 +258,7 @@ export interface ArmStrictDumpRegion {
 export function buildArmStrictDumpPayload(params: {
   clockHz: number;
   ap?: number;
+  apv2Base?: number;
   samples: number; // 0 = continuous
   periodUs: number;
   samplesPerFrame: number;
@@ -269,10 +270,14 @@ export function buildArmStrictDumpPayload(params: {
     throw Error('Invalid ARM sampling configuration');
   }
   validateArmRegions(regions);
-  const buf = new Uint8Array(13 + regions.length * 6);
+  const base = params.apv2Base;
+  if (base !== undefined && (regions.length !== 1 || !Number.isSafeInteger(base) ||
+      base < 0 || base >= 2 ** 52 || base % 4096)) throw Error('Invalid ARM sampling APv2 window');
+  const buf = new Uint8Array(13 + regions.length * 6 + (base === undefined ? 0 : 8));
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, params.clockHz >>> 0, true);
-  dv.setUint8(4, params.ap ?? 0);
+  if (base === undefined) dv.setUint8(4, params.ap ?? 0);
+  else dv.setBigUint64(19, BigInt(base), true);
   dv.setUint16(5, params.samples & 0xffff, true);
   dv.setUint32(7, params.periodUs >>> 0, true);
   dv.setUint16(11, params.samplesPerFrame & 0xffff, true);
@@ -322,7 +327,9 @@ export function parseArmStrictDumpStream(payload: Uint8Array): DecodedArmStrictD
   for (let i = 0; i < count; i++) {
     const off = 20 + i * stride;
     const timestampTicks = dv.getBigUint64(off, true);
-    const data = payload.slice(off + 8, off + stride);
+    // decodeProbeXFrame owns a fresh payload for each frame. Views keep
+    // that payload alive without allocating a separate buffer per sample.
+    const data = payload.subarray(off + 8, off + stride);
     records.push({ timestampTicks, data });
   }
   return { timerHz, sampleBytes, firstIndex, count, deadlineOrigin, records };

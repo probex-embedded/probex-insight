@@ -427,6 +427,8 @@ test('Tauri Channel orders asynchronous responses and unregisters the callback o
     invoke: async (name: string, data: Record<string, string>) => {
       if (name === 'probex_v2_open') {
         assert.equal(data.serialNumber, 'PXOB-TEST');
+        assert.equal(data.binaryStreams, true);
+        assert.equal(data.batchStreams, true);
         assert.equal(data.onFrame, '__CHANNEL__:45');
         assert.equal(data.onStep, '__CHANNEL__:46');
         deliver = callbacks.get(45)!;

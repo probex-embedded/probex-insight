@@ -55,7 +55,9 @@ pub async fn open(
         ));
     }
     let usb = UsbBulk::open(vid, pid, serial)?;
-    let rx = usb.open_in_queue(8);
+    // WinUSB needs pending reads even when the process is descheduled.
+    // At 200 kS/s, 96 requests × 341 samples cover 164 ms (768 KiB).
+    let rx = usb.open_in_queue(if cfg!(windows) { 96 } else { 8 });
     Ok((usb.label.clone(), Sender::Usb(usb), Receiver::Usb(rx)))
 }
 
