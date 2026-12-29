@@ -25,7 +25,7 @@ import type {
 import { applicationCode } from '../hpmStep';
 import type { NativePoll, PollResult } from './nativePoll';
 import type { ProbeXSessionClient } from '../probexClient';
-import { ARM_SHORT_PERIOD_US } from '../scopeRates';
+import { ARM_SHORT_PERIOD_US, armSwdForegroundClocks } from '../scopeRates';
 import { PicoCapture } from '../protocol/picoCapture';
 import { cortexTargetAp, targetProfile } from '../targetProfile';
 
@@ -43,8 +43,7 @@ export function armScopeSource(kind: ProbeXDebugTransportKind, hz: number, regio
       period / words >= (hz === 30000000 ? 5 : 6) ? 'probe' : 'host';
   }
   if (hz === 30000000 && words === 1 && period >= 33 && period <= 100) return 'probe';
-  const cost = words === 1 ? 1 : words + regions.length * 2 + 1;
-  return period * hz > cost * 46000000 ? 'burst' : 'host';
+  return period * hz > armSwdForegroundClocks(words, regions) * 1e6 ? 'burst' : 'host';
 }
 
 // A pre-start BUSY has no detail. An accepted stream can terminate on

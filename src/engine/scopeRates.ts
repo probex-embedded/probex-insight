@@ -12,6 +12,22 @@ export const scopePeriodsUs = [10_000, 2_000, 1_000, 500, 250, 200, 100, 50, 40,
 // Same short-period boundary as PROBEX_PACED_SHORT_PERIOD_US in the probe.
 export const ARM_SHORT_PERIOD_US = 32;
 
+// Match ARM_DAP_SAMPLE_WINDOW_BYTES and prepare_capture in arm_paced.c.
+// Adjacent watches can merge across a TAR auto-increment boundary. Each
+// physical window needs its own TAR and RDBUFF, then one final CTRL/STAT
+// covers the group. A single fixed address uses one posted DRW instead.
+export function armSwdForegroundClocks(words: number, regions: readonly {addr?: number; bytes: number}[]) {
+  const transferClocks = 46;
+  if (words === 1) return transferClocks;
+  const windowBytes = 1024;
+  let windows = 0;
+  for (const region of regions) {
+    const offset = (region.addr ?? 0) % windowBytes;
+    windows += Math.ceil((offset + region.bytes) / windowBytes);
+  }
+  return transferClocks * (words + 2 * windows + 1);
+}
+
 // One timer tick per word. Only a single aligned MEM-AP window can
 // use the compact kernel, with BD0..3 for a multi-word group.
 const armTimerTicks = new Map([[20e6, 6], [30e6, 5]]);
@@ -107,9 +123,7 @@ export function scopeRatesFor(
     if (kind === Link.ArmSwd && apv1 &&
         (profile === PROBEX_HSLINK_PRO_PROFILE_ID || profile === PROBEX_LITE_PROFILE_ID)) {
       const compact = compactSwdPeriod(hz, regions);
-      // A timer on a prepared window needs one read per word. Otherwise
-      // each multi-word region also needs TAR, RDBUFF and a final status.
-      const foregroundClocks = 46 * (words + 2 * regions.length + 1);
+      const foregroundClocks = armSwdForegroundClocks(words, regions);
       const cyclesPerUs = 360;
       // Match probex_hpm_swd_post_cycles for the standard DRW packet,
       // including eight stop idles. The compact tick has a separate budget.

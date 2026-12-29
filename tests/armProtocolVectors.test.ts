@@ -1449,6 +1449,33 @@ test('Lite and HSLink Pro budget short SWD APv1 periods independently of APv2 an
   }
 });
 
+test('APv1 rate selection and burst routing count each 1 KiB MEM-AP window', () => {
+  const hz = 30_000_000;
+  const crossing = [{addr: 0x200003fc, bytes: 8}];
+  const within = [{addr: 0x2000000c, bytes: 8}];
+  const ending = [{addr: 0x200003f8, bytes: 8}];
+  // A single foreground window costs 5 transfers. Crossing the boundary
+  // adds TAR and RDBUFF, taking 322 clocks instead of 230.
+  assert.equal(armScopeSource(Link.ArmSwd, hz, within, 10), 'burst');
+  assert.equal(armScopeSource(Link.ArmSwd, hz, crossing, 10), 'host');
+  assert.equal(armScopeSource(Link.ArmSwd, hz, crossing, 11), 'burst');
+  assert.equal(armScopeSource(Link.ArmSwd, hz, ending, 10), 'burst');
+  for (const profile of [3, 6]) {
+    const {client} = mockCortexSession();
+    const session = client.getSession()!;
+    session.firmware = parseFirmwareInfoResponse(Uint8Array.of(1, profile, 0, 0, 0));
+    session.activeTransport!.idcodeOrDpidr = 0x1ba01477;
+    session.activeTransport!.clockHz = hz;
+    assert.ok(scopeRatesFor(session, within).periods.includes(10));
+    assert.ok(scopeRatesFor(session, ending).periods.includes(10));
+    assert.equal(scopeRatesFor(session, crossing).periods.at(-1), 20);
+    // A separate third word adds three transfers, taking 460 clocks.
+    const extra = [...crossing, {addr: 0x20000800, bytes: 4}];
+    assert.equal(armScopeSource(Link.ArmSwd, hz, extra, 15), 'host');
+    assert.equal(armScopeSource(Link.ArmSwd, hz, extra, 16), 'burst');
+  }
+});
+
 test('compact SWD groups keep their requested period, byte width and automatic framing', async () => {
   for (const [clockHz, tick] of [[20e6, 6], [30e6, 5]] as const) {
     for (const words of [2, 3, 4]) {
