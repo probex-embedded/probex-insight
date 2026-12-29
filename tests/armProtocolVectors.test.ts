@@ -415,6 +415,67 @@ test('Cortex-M WebUSB AP changes follow the firmware wire format and require a v
   }
 });
 
+test('DPv3 Scope uses the selected APv2 component for continuous captures and reports overflow', async () => {
+  const { client, sent, errors } = mockCortexSession();
+  const regions = [{ addr: 0x20040000, bytes: 4 }];
+  const active = client.getSession()!.activeTransport!;
+  active.idcodeOrDpidr = 0x4c013477;
+  active.clockHz = 30_000_000;
+  client.armMonitorBase = async ap => {
+    assert.equal(ap, 0);
+    return 0x123400002000;
+  };
+  await client.startPeriodicSampling(regions, 5, 4, true);
+  const req = sent[0]!;
+  assert.equal(req.opcode, ProbeXArmOp.STRICT_DUMP);
+  assert.equal(req.payload.length, 27);
+  const data = new DataView(req.payload.buffer, req.payload.byteOffset);
+  assert.equal(data.getUint16(5, true), 0);
+  assert.equal(data.getUint16(11, true), 0);
+  assert.equal(data.getBigUint64(19, true), 0x123400002000n);
+  client.receive({ ...req, flags: ProbeXFlags.STREAM_ERROR, aux: ProbeXStatus.OVERFLOW, payload: new Uint8Array() });
+  assert.deepEqual(errors, ['OVERFLOW']);
+  assert.equal(client.getActiveStreamTag(), null);
+  assert.equal(sent.length, 1);
+  client.armMonitorBase = async () => 0x2345;
+  await assert.rejects(client.startPeriodicSampling(regions, 5), /APv2 window/);
+  client.armMonitorBase = async () => { client.setDetached(); return 0x2000; };
+  await assert.rejects(client.startPeriodicSampling(regions, 5), /target changed/);
+  assert.equal(sent.length, 1);
+});
+
+test('Scope drains batched STRICT_DUMP data before STOP and rejects broken envelopes atomically', async () => {
+  const { client, sent, batches, errors, reply } = mockCortexSession();
+  await client.startPeriodicSampling([{ addr: 0x20000000, bytes: 4 }], 250);
+  const req = sent[0]!;
+  const frame = (index: number) => {
+    const payload = new Uint8Array(32);
+    const view = new DataView(payload.buffer);
+    view.setUint32(0, 1_000_000, true);
+    view.setUint16(4, 4, true);
+    view.setUint16(6, index, true);
+    view.setUint16(8, 1, true);
+    view.setBigUint64(20, BigInt(index + 1), true);
+    view.setUint32(28, index, true);
+    return encodeProbeXFrame({ ...req, flags: ProbeXFlags.STREAM_MORE, payload });
+  };
+  const joined = Uint8Array.of(...frame(0), ...frame(1));
+  client.receiveBulk(joined.subarray(0, joined.length - 1));
+  const mixed = joined.slice();
+  mixed[frame(0).length + 2] = joined[2]! ^ 1;
+  client.receiveBulk(mixed);
+  assert.equal(batches.length, 0);
+  const stop = client.stopPeriodicSampling();
+  await new Promise(resolve => setImmediate(resolve));
+  client.receiveBulk(joined);
+  client.receive({ ...req, flags: ProbeXFlags.STREAM_ERROR, aux: ProbeXStatus.CANCELLED, payload: new Uint8Array() });
+  reply(sent[1]!);
+  await stop;
+  assert.deepEqual(batches.map(b => b.records[0]?.ticks), [1n, 2n]);
+  assert.equal(client.getSession()?.streamSamplesRx, 2);
+  assert.deepEqual(errors, []);
+});
+
 test('Cortex-M Scope pins AP3 and ignores stale data, errors and final frames across restart', async () => {
   const { client, sent, streamDepth, batches, errors, reply } = mockCortexSession();
   const regions = [{ addr: 0x20000000, bytes: 4 }];
@@ -458,7 +519,10 @@ test('Cortex-M Scope pins AP3 and ignores stale data, errors and final frames ac
 
   client.receive({ ...current, flags: ProbeXFlags.STREAM_MORE, payload });
   assert.deepEqual(batches[0]?.records.map(r => r.timestampMs), [0.1, 0.2]);
-  assert.deepEqual(batches[0]?.records.map(r => new DataView(r.data.buffer).getUint32(0, true)), [0x33445566, 0x77889900]);
+  const samples = batches[0]!.records.map(record => record.data);
+  assert.equal(samples[0]!.buffer, samples[1]!.buffer);
+  assert.deepEqual(samples.map(data => new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(0, true)),
+    [0x33445566, 0x77889900]);
   client.receive({ ...current, flags: ProbeXFlags.STREAM, payload: new Uint8Array(0) });
   assert.equal(client.getSession()?.streaming, false);
   assert.equal(client.getSession()?.streamSamplesRx, 2);

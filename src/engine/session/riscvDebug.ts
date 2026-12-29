@@ -907,6 +907,16 @@ export abstract class RiscvDebug extends SessionState {
       () => this.armApSnapshot(check));
   }
 
+  public async armMonitorBase(ap: number) {
+    const check = this.pinArmTarget();
+    if (check() !== ap) throw Error('ARM monitor AP changed');
+    const base = this.webScript.requiresExtendedAddress ? this.webScript.snapshotBase(ap)
+      : await this.desktopCortexDebug<number | null>('snapshot_base');
+    check();
+    if (base == null) throw Error('No APv2 route for the ARM monitor');
+    return base;
+  }
+
   protected async armApSnapshot(check = this.pinArmTarget()) {
     const active = this.session?.activeTransport;
     if (!active || active.arch !== 'ARM_CORTEX_M') throw Error('No active ARM session');

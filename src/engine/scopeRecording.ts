@@ -7,7 +7,34 @@ const PAGE = 512 * 1024;
 const HEADER = 24;
 const hex = Array.from({length: 256}, (_, i) => i.toString(16).padStart(2, '0'));
 type Channel = Pick<WatchVariable, 'name' | 'address' | 'type'>;
-type Page = { data?: ArrayBuffer };
+type Page = { data?: ArrayBuffer; key?: number };
+type Desktop = {
+  invoke<T>(cmd: string, args?: Uint8Array | Record<string, number>): Promise<T>;
+};
+
+// Desktop captures can exceed the WebView storage quota in minutes. Each
+// recording owns one temporary file until its last export finishes. The native
+// key belongs to the page, not to its position in the IPC completion order.
+function desktopStore() {
+  const tauri = (globalThis as { __TAURI_INTERNALS__?: Desktop }).__TAURI_INTERNALS__;
+  if (!tauri?.invoke) return;
+  let file: Promise<number> | undefined;
+  const open = () => file ??= tauri.invoke<number>('scope_pages_open');
+  return {
+    async append(data: ArrayBuffer) {
+      const packet = new Uint8Array(4 + data.byteLength);
+      new DataView(packet.buffer).setUint32(0, await open(), true);
+      packet.set(new Uint8Array(data), 4);
+      return tauri.invoke<number>('scope_pages_append', packet);
+    },
+    async read(key: number) {
+      return tauri.invoke<ArrayBuffer>('scope_pages_read', { rid: await open(), key });
+    },
+    async close() {
+      if (file) await tauri.invoke('scope_pages_close', { rid: await file });
+    },
+  };
+}
 
 // The connection owns this temporary database. Queue deletion immediately:
 // IndexedDB waits for the open connection (and any active export) to close.
@@ -42,13 +69,15 @@ export class ScopeRecording {
   private readonly channels;
   private readonly layout;
   private readonly pages: Page[] = [];
-  private readonly db = temporaryStore();
+  private readonly desktop = desktopStore();
+  private readonly db = this.desktop ? undefined : temporaryStore();
   private readonly buffer = new ArrayBuffer(PAGE);
   private readonly bytes = new Uint8Array(this.buffer);
   private readonly view = new DataView(this.buffer);
   private end = 0;
   private readers = 0;
   private disposed = false;
+  private closed = false;
   private failed = false;
   private resident = 0;
   count = 0;
@@ -64,17 +93,24 @@ export class ScopeRecording {
     this.onError(message);
   }
 
+  private async storePage(page: Page, index: number) {
+    if (this.desktop) {
+      page.key = await this.desktop.append(page.data!);
+    } else {
+      const db = await this.db;
+      if (!db || (this.disposed && !this.readers)) return;
+      await pageIo(db, index, page.data);
+    }
+    page.data = undefined;
+    this.resident--;
+  }
+
   private seal() {
     const page: Page = { data: this.buffer.slice(0, this.end) };
     const index = this.pages.push(page) - 1;
     this.end = 0;
     this.resident++;
-    void this.db.then(async db => {
-      if (!db || (this.disposed && !this.readers)) return;
-      await pageIo(db, index, page.data);
-      page.data = undefined;
-      this.resident--;
-    }).catch(e => this.fail(String(e)));
+    void this.storePage(page, index).catch(e => this.fail(String(e)));
     // Never evict uncommitted data to accommodate more samples. The current
     // command still drains and its remaining frames stay available to export.
     if (this.resident >= 256) this.fail('Scope storage cannot keep up');
@@ -110,7 +146,10 @@ export class ScopeRecording {
 
   dispose() {
     this.disposed = true;
-    if (!this.readers) void this.db.then(db => db?.close());
+    if (this.readers || this.closed) return;
+    this.closed = true;
+    void this.db?.then(db => db?.close());
+    void this.desktop?.close().catch(() => undefined);
   }
 
   async csv() {
@@ -124,7 +163,8 @@ export class ScopeRecording {
         'burst', 'probe_index', 'frame_seq', 'ticks', 'timer_hz', 'gap', 'late', 'raw_le_hex'].join(',') + '\n'];
       let index = 0;
       for (const [key, page] of pages.entries()) {
-        const buffer = page.data ?? (db && await pageIo(db, key));
+        const buffer = page.data ?? (this.desktop && page.key !== undefined
+          ? await this.desktop.read(page.key) : db && await pageIo(db, key));
         if (!buffer) throw Error('Missing raw scope page ' + key);
         const v = new DataView(buffer);
         let lines: string[] = [];

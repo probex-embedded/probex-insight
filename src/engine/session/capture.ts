@@ -26,7 +26,7 @@ import type { ProbeXSessionClient } from '../probexClient';
 import { PicoCapture } from '../protocol/picoCapture';
 import { cortexTargetAp, targetProfile } from '../targetProfile';
 
-type CaptureClient = Pick<ProbeXSessionClient, 'targetId' | 'getActiveCoreIndex' | 'getSession' | 'isWireLoggingEnabled' | 'cancelMonitor' | 'request' | 'readMemory'>;
+type CaptureClient = Pick<ProbeXSessionClient, 'targetId' | 'getActiveCoreIndex' | 'getSession' | 'isWireLoggingEnabled' | 'cancelMonitor' | 'request' | 'readMemory' | 'armMonitorBase'>;
 
 type Region = { addr: number; bytes: number };
 
@@ -219,19 +219,29 @@ export class PeriodicCapture {
     const board = this.session?.firmware?.board;
     const model = arm && (board === 'pico1' || board === 'pico2') ? board : undefined;
     const ap = arm ? cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex()) : 0;
-    const pico = model ? new PicoCapture(model, active.clockHz, ap, regions, periodUs,
+    const resolve = arm && active.kind === ProbeXDebugTransportKind.ArmSwd &&
+      ((active.idcodeOrDpidr >>> 12) & 15) === 3;
+    const apv2Base = resolve ? await this.client.armMonitorBase(ap) : undefined;
+    if (resolve && (active !== this.session?.activeTransport || this.activeStreamTag !== null || this.stopPending ||
+        ap !== cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex())))
+      throw Error('ARM sampling target changed');
+    const pico = model && !resolve ? new PicoCapture(model, active.clockHz, ap, regions, periodUs,
       Math.min(this.session?.hello?.probePayloadMax ?? Infinity, this.session?.limits?.respMax ?? Infinity)) : undefined;
     if (!pico && (!Number.isInteger(periodUs) || periodUs < 1)) throw Error('Unsupported sampling period');
-    const source = pico ? 'burst' : adaptive && arm
+    // ADIv6 SWD and JTAG share the timer-qualified banked window.
+    // Never fall back to APSEL for a DPv3 target.
+    const source = resolve
+      ? armScopeSource(ProbeXDebugTransportKind.ArmJtag, active.clockHz, regions, periodUs)
+      : pico ? 'burst' : adaptive && arm
       ? armScopeSource(active.kind, active.clockHz, regions, periodUs) : 'probe';
     const tag = this.allocTag();
     const payload = pico?.payload ?? (arm
         ? buildArmStrictDumpPayload({
             clockHz: active.clockHz,
-            ap,
+            ap, apv2Base: source === 'probe' ? apv2Base : undefined,
             samples: source === 'burst' ? Math.max(1, Math.floor(100000 / periodUs)) : 0,
             periodUs,
-            samplesPerFrame: adaptive && source === 'probe' ? 0 : samplesPerFrame,
+            samplesPerFrame: (adaptive || resolve) && source === 'probe' ? 0 : samplesPerFrame,
             regions,
           })
         : buildRiscvPeriodicDumpPayload({

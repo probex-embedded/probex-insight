@@ -21,6 +21,7 @@ mod mcp;
 mod probe_link;
 mod probex_usb;
 mod rv32;
+mod scope_pages;
 mod serial;
 mod step_ipc;
 pub(crate) use probex_step::thumb_step;
@@ -506,6 +507,10 @@ pub fn run() {
         .manage(SerialState::default())
         .manage(lan_discovery::LanDiscoveryState::default())
         .invoke_handler(tauri::generate_handler![
+            scope_pages::scope_pages_open,
+            scope_pages::scope_pages_append,
+            scope_pages::scope_pages_read,
+            scope_pages::scope_pages_close,
             updates::check_update,
             updates::download_update,
             updates::install_update,
