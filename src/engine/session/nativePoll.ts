@@ -19,6 +19,12 @@ export class NativePoll {
   private readonly started: Promise<unknown>;
   private pending?: Promise<PollResult>;
   private closing?: Promise<PollResult>;
+  private terminal = false;
+  private closed?: () => void;
+
+  onClosed(release: () => void) {
+    this.closed = release;
+  }
 
   constructor(
     start: (token: number) => Promise<unknown>,
@@ -30,8 +36,14 @@ export class NativePoll {
   async ready() { await this.started; }
 
   read() {
-    if (this.closing) throw Error('Host capture is closing');
+    if (this.closing || this.terminal) throw Error('Host capture is closing');
     return this.pending ??= this.started.then(() => this.drain(this.token, false))
+      .then(result => {
+        // Rust retires this token in the same drain that reports the error.
+        // The reader still owns the last records, including any UTF-8 tail.
+        this.terminal = result.error !== null;
+        return result;
+      })
       .finally(() => { this.pending = undefined; });
   }
 
@@ -40,7 +52,7 @@ export class NativePoll {
   // A sampling or core switch can stop this producer outside the UI effect.
   // Deliver that drain to the same decoder, once, even if start was in flight.
   onFinalDrain(consume: (result: PollResult) => void) {
-    if (this.closing) void this.closing.then(consume, () => undefined);
+    if (this.closing) void this.closing.then(result => { if (!this.terminal) consume(result); }, () => undefined);
     else this.finalDrain = consume;
   }
 
@@ -49,9 +61,10 @@ export class NativePoll {
   stop() {
     return this.closing ??= this.started.then(async () => {
       await this.pending?.catch(() => undefined);
+      if (this.terminal) return { records: [], skipped: 0, error: null };
       const result = await this.drain(this.token, true);
       this.finalDrain?.(result);
       return result;
-    });
+    }).finally(() => this.closed?.());
   }
 }

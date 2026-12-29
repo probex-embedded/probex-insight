@@ -81,6 +81,8 @@ pub enum Command {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DebugRoute {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub swd: bool,
     pub ap: u8,
     pub port: probex_cortex::apv2::Route,
 }
@@ -88,8 +90,8 @@ pub(crate) struct DebugRoute {
 impl DebugRoute {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn check(self, ap: u8, swd: bool, base: Option<u64>) -> Result<u64, String> {
-        if self.ap != ap || !swd || base.is_some_and(|b| b != self.port.base) {
-            return Err("Debug command does not match attached SWD core".into());
+        if self.ap != ap || self.swd != swd || base.is_some_and(|b| b != self.port.base) {
+            return Err("Debug command does not match attached ARM core".into());
         }
         Ok(self.port.base)
     }
@@ -166,10 +168,13 @@ impl DebugTarget {
             .map(|port| {
                 // A debug route selects the MEM-AP. The live per-core check
                 // below decides which transaction view it can use.
-                if !matches!(link, ArmLink::Swd) {
-                    return Err("APv2 debug requires SWD".into());
-                }
-                Ok::<_, String>(DebugRoute { ap: self.ap, port })
+                let swd = matches!(link, ArmLink::Swd);
+                port.validate(swd, true)?;
+                Ok::<_, String>(DebugRoute {
+                    swd,
+                    ap: self.ap,
+                    port,
+                })
             })
             .transpose()?;
         let script = if d.ap != self.ap {

@@ -320,7 +320,13 @@ impl Plan {
             if !self.operations.is_empty() || !matches!(period, 50000 | 100000 | 200000 | 500000) {
                 return Err("Invalid RTT polling plan".into());
             }
-            check_rtt(payload, clock_hz, ap, base)?;
+            check_rtt(
+                payload,
+                clock_hz,
+                ap,
+                base,
+                matches!(link, super::ArmLink::Jtag { .. }),
+            )?;
         } else {
             validate(&self.operations, true)?;
         }
@@ -363,12 +369,18 @@ impl Plan {
 
 // Reuse the firmware's RTT command, including its descriptor validation
 // and ring-offset update. Only a bounded UP read may ever be repeated.
-fn check_rtt(payload: &[u8], clock: u32, ap: u8, base: Option<u64>) -> Result<(), String> {
+fn check_rtt(
+    payload: &[u8],
+    clock: u32,
+    ap: u8,
+    base: Option<u64>,
+    jtag: bool,
+) -> Result<(), String> {
     let valid = match base {
         Some(base) => {
             payload.len() == 20
                 && payload[10] == 0
-                && payload[11] & 0xf0 == 0x40
+                && payload[11] & 0xf0 == if jtag { 0x20 } else { 0x40 }
                 && payload[12..] == base.to_le_bytes()
         }
         None => payload.len() == 12 && payload[10] == ap && payload[11] & 0xf0 == 0,
@@ -415,16 +427,21 @@ mod tests {
         payload[8..10].copy_from_slice(&512u16.to_le_bytes());
         payload[10] = 3;
         payload[11] = 1;
-        assert!(check_rtt(&payload[..12], 8_000_000, 3, None).is_ok());
-        assert!(check_rtt(&payload[..12], 8_000_000, 0, None).is_err());
+        assert!(check_rtt(&payload[..12], 8_000_000, 3, None, false).is_ok());
+        assert!(check_rtt(&payload[..12], 8_000_000, 0, None, false).is_err());
         payload[10] = 0;
         payload[11] |= 0x40;
         payload[12..].copy_from_slice(&0x2000u64.to_le_bytes());
-        assert!(check_rtt(&payload, 8_000_000, 3, Some(0x2000)).is_ok());
-        assert!(check_rtt(&payload, 8_000_000, 3, Some(0x4000)).is_err());
+        assert!(check_rtt(&payload, 8_000_000, 3, Some(0x2000), false).is_ok());
+        assert!(check_rtt(&payload, 8_000_000, 3, Some(0x4000), false).is_err());
+        assert!(check_rtt(&payload, 8_000_000, 3, Some(0x2000), true).is_err());
+        payload[11] = 0x20;
+        assert!(check_rtt(&payload, 8_000_000, 3, Some(0x2000), true).is_ok());
+        assert!(check_rtt(&payload, 8_000_000, 3, Some(0x2000), false).is_err());
+        payload[11] = 0x40;
         payload[11] |= 0x80;
-        assert!(check_rtt(&payload, 8_000_000, 3, Some(0x2000)).is_err());
-        assert!(check_rtt(&[], 8_000_000, 3, None).is_err());
+        assert!(check_rtt(&payload, 8_000_000, 3, Some(0x2000), false).is_err());
+        assert!(check_rtt(&[], 8_000_000, 3, None, false).is_err());
     }
 
     #[tokio::test]

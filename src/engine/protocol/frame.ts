@@ -93,6 +93,7 @@ export function statusName(code: number): string {
 export const PROBEX_OB_PROFILE_ID = 4;
 export const PROBEX_ETHERNET_PROFILE_ID = 7;
 export const PROBEX_PICO1_PROFILE_ID = 8;
+export const PROBEX_PA6_PROFILE_ID = 18;
 export const PROBEX_BOARD_PROFILES: Record<number, string> = {
   1: 'HPM5301EVK Lite',
   2: 'HPM5300EVK',
@@ -102,6 +103,7 @@ export const PROBEX_BOARD_PROFILES: Record<number, string> = {
   6: 'ProbeX Lite',
   [PROBEX_ETHERNET_PROFILE_ID]: 'ProbeX Ethernet',
   [PROBEX_PICO1_PROFILE_ID]: 'ProbeX Pico 1',
+  [PROBEX_PA6_PROFILE_ID]: 'ProbeX MCU-Link PA6',
 };
 
 export enum ProbeXControlOp {

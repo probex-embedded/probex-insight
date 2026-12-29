@@ -13,7 +13,7 @@ import {
   buildTaskWalk, parseTaskWalk, parseRvExact, parseRvWait, parseRvStopSnapshot, buildRvReadv, parseRiscvInterfaceInfoResponse,
   buildRiscvNativePayload, buildRiscvWriteMemoryPayload, decodeProbeXFrame, encodeProbeXFrame,
   ProbeXControlOp, ProbeXFlags, ProbeXStatus,
-  parseRiscvCsrBatchResponse, parseRiscvReadRegBatchResponse, ProbeXDebugTransportKind,
+  parseFirmwareInfoResponse, buildArmRttPayload, parseRiscvCsrBatchResponse, parseRiscvReadRegBatchResponse, ProbeXDebugTransportKind,
   ProbeXRiscvOp, ProbeXTunnel, rv32TriggerArgs, rv32RemovalArgs, rv32StepPastArgs, parseRv32StepPast,
 } from '../src/engine/probexProtocol';
 import { extractElfFlashSegments, programAndVerifyTarget, massEraseTargetChip } from '../src/engine/flashProgrammer';
@@ -2925,7 +2925,7 @@ test('desktop RTT drains UTF-8 records in order and does not resubmit a failed r
   poll.stop();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(text, ['中']);
-  assert.deepEqual([starts, stops], [1, 1]);
+  assert.deepEqual([starts, stops], [1, 0]);
 });
 
 test('RTT delivers the final drain once to the original decoder during sampling handoff', async () => {
@@ -3003,4 +3003,35 @@ test('desktop RTT starts only on a probe advertising the extended route', async 
     assert.deepEqual([queries, starts, warnings.length], supported ? [1, 1, 0] : [1, 0, 1]);
     if (!supported) assert.match(warnings[0]!, /APv2 RTT/);
   }
+});
+
+test('MCU-Link PA6 firmware reports profile 18', () => {
+  const body = Uint8Array.of(1, 18, 5, 7, 0, ...Buffer.from('0.6.12a9630e'));
+  assert.equal(parseFirmwareInfoResponse(body).profileName, 'ProbeX MCU-Link PA6');
+});
+
+test('JTAG APv2 RTT uses a distinct route for both directions', () => {
+  for (const isDown of [true, false]) {
+    const frame = buildArmRttPayload({ clockHz: 1000000, ctrlAddr: 0x20000000,
+      ap: 3, apv2Base: 0x123400004000, jtag: true, limit: 1, channel: 7, isDown,
+      downData: isDown ? Uint8Array.of(65) : undefined });
+    assert.deepEqual([...frame.slice(10, 20)], [0, isDown ? 0xa7 : 0x27, 0, 64, 0, 0, 52, 18, 0, 0]);
+  }
+});
+
+test('a terminal Rust drain owns the last records even when a switch races the read', async () => {
+  let calls = 0;
+  const result: PollResult = { records: [[0, [65]]], skipped: 0, error: 'RTT read failed: 0x03' };
+  const stream = new NativePoll(async () => {}, async (_, stop) => {
+    calls++;
+    assert.equal(stop, false);
+    return result;
+  });
+  stream.onFinalDrain(() => assert.fail('duplicate final records'));
+  const read = stream.read();
+  const stop = stream.stop();
+  assert.equal(await read, result);
+  assert.deepEqual((await stop).records, []);
+  await stream.stop();
+  assert.equal(calls, 1);
 });

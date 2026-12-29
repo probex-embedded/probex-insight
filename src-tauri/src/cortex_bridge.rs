@@ -252,6 +252,27 @@ impl<E: ArmExchange> CortexWireBridge<E> {
         self
     }
 
+    // A temporary adapter borrows the capability cache of its connection.
+    // Retain a local cache for adapters without a shared desktop session.
+    fn with_block_flags<T>(
+        &mut self,
+        op: impl FnOnce(&mut Self, &mut Option<u16>) -> Result<T, ProberError>,
+    ) -> Result<T, ProberError> {
+        let shared = self.native.clone();
+        let mut session = shared
+            .as_ref()
+            .map(|s| s.lock().map_err(|_| protocol("ARM session unavailable")))
+            .transpose()?;
+        let mut flags = session.as_ref().map_or(self.block_flags, |s| s.flags);
+        let result = op(self, &mut flags);
+        if let Some(s) = session.as_mut() {
+            s.flags = flags
+        } else {
+            self.block_flags = flags
+        }
+        result
+    }
+
     // ARM IHI 0031G B4.2.5 p.115 and IHI 0074D B4.2.5 p.123:
     // "then attempt a line reset." Never probe CTRL/STAT on an unsynchronized DP.
     // https://documentation-service.arm.com/static/622222b2e6f58973271ebc21?token=#page=115
@@ -597,21 +618,66 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         let Some(caps) = self.arm_dfp_capabilities()? else {
             return Ok(None);
         };
-        let shared = self.native.clone();
-        let mut session = shared
-            .as_ref()
-            .map(|s| s.lock().map_err(|_| protocol("ARM session unavailable")))
-            .transpose()?;
-        let mut flags = session.as_ref().map_or(self.block_flags, |s| s.flags);
-        let result = caps.write_swd_block(&mut flags, 8180, clock, base, address, data, |frame| {
-            self.native_exchange(frame)
-        });
-        if let Some(s) = session.as_mut() {
-            s.flags = flags
-        } else {
-            self.block_flags = flags
-        }
-        result
+        self.with_block_flags(|wire, flags| {
+            caps.write_apv2_block(
+                ArmDapBatchTransport::Swd,
+                flags,
+                8180,
+                clock,
+                base,
+                address,
+                data,
+                |frame| wire.native_exchange(frame),
+            )
+        })
+    }
+
+    fn arm_jtag_apv2_mem_read(
+        &mut self,
+        clock: u32,
+        base: u64,
+        address: u32,
+        words: u32,
+    ) -> Result<Option<Vec<u8>>, ProberError> {
+        let Some(caps) = self.arm_dfp_capabilities()? else {
+            return Ok(None);
+        };
+        self.with_block_flags(|wire, flags| {
+            caps.read_apv2_block(
+                ArmDapBatchTransport::Jtag,
+                flags,
+                8180,
+                clock,
+                base,
+                address,
+                words,
+                |frame| wire.native_exchange(frame),
+            )
+        })
+    }
+
+    fn arm_jtag_apv2_mem_write(
+        &mut self,
+        clock: u32,
+        base: u64,
+        address: u32,
+        data: &[u8],
+    ) -> Result<Option<()>, ProberError> {
+        let Some(caps) = self.arm_dfp_capabilities()? else {
+            return Ok(None);
+        };
+        self.with_block_flags(|wire, flags| {
+            caps.write_apv2_block(
+                ArmDapBatchTransport::Jtag,
+                flags,
+                8180,
+                clock,
+                base,
+                address,
+                data,
+                |frame| wire.native_exchange(frame),
+            )
+        })
     }
 
     fn arm_dfp_capabilities(&mut self) -> Result<Option<ArmDfpCapabilities>, ProberError> {

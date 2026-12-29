@@ -928,7 +928,9 @@ export abstract class RiscvDebug extends SessionState {
   public async armMonitorBase(ap: number) {
     const active = this.session?.activeTransport;
     if (!active || active.arch !== 'ARM_CORTEX_M') throw Error('No ARM session');
-    if (active.kind !== ProbeXDebugTransportKind.ArmSwd || ((active.idcodeOrDpidr >>> 12) & 15) !== 3)
+    // The version nibble in a SWD DPIDR has no equivalent in a JTAG IDCODE.
+    const jtag = active.kind === ProbeXDebugTransportKind.ArmJtag;
+    if (!jtag && (active.kind !== ProbeXDebugTransportKind.ArmSwd || ((active.idcodeOrDpidr >>> 12) & 15) !== 3))
       return undefined;
     const check = this.pinArmTarget();
     if (check() !== ap) throw Error('ARM monitor AP changed');
@@ -937,6 +939,7 @@ export abstract class RiscvDebug extends SessionState {
     const base = this.webScript.requiresExtendedAddress ? this.webScript.snapshotBase(ap)
       : await this.desktopCortexDebug<number | null>('snapshot_base');
     check();
+    if (base == null && jtag) return undefined;
     if (base == null) throw Error('No APv2 route for the ARM monitor');
     bases.set(ap, base);
     this.monitorBases.set(active, bases);
