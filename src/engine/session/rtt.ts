@@ -7,6 +7,7 @@ import {
   buildRiscvRttSbaPayload,
   parseArmRttResponse,
   parseRiscvRttSbaResponse,
+  ProbeXStatus,
   ProbeXArmOp,
   ProbeXRiscvOp,
   ProbeXTunnel,
@@ -14,6 +15,8 @@ import {
 import type { IProbeXFrameTransport, TauriInternalsLike } from '../probeTypes';
 import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
 import type { ProbeXSessionClient } from '../probexClient';
+import { ProbeXResponseError } from './requestQueue';
+import { RttUnavailable } from '../rttPoll';
 import type { NativePoll } from './nativePoll';
 import { cortexTransportTarget, cortexTargetAp } from '../targetProfile';
 
@@ -152,6 +155,43 @@ export class RttChannel {
     return { cpuBuf, ctrlSba, bufSba: bus(cpuBuf, cap), cap };
   }
 
+  // A DPv3 target says nothing about the connected probe's RTT firmware.
+  // Share the first query between terminal input and output on this attachment.
+  private readonly rttCaps = new WeakMap<object, Promise<boolean>>();
+
+  private async queryRttCaps() {
+    try {
+      const { payload } = await this.client.request(
+        ProbeXTunnel.ArmCoreSight, ProbeXArmOp.GET_DFP_CAPS, Uint8Array.of(2),
+      );
+      if (payload.length !== 12 || payload[0] !== 2 || !payload[1] ||
+          !new DataView(payload.buffer, payload.byteOffset).getUint32(8, true))
+        throw new RttUnavailable('探针返回的 APv2 RTT 能力描述无效，请检查固件版本。');
+      return !!(payload[2]! & 0x20) && !!(payload[5]! & 0x80);
+    } catch (error) {
+      if (error instanceof ProbeXResponseError &&
+          [ProbeXStatus.UNSUPPORTED_OPCODE, ProbeXStatus.LENGTH_MISMATCH,
+            ProbeXStatus.INVALID_ARGUMENT].includes(error.frame.aux)) return false;
+      throw error;
+    }
+  }
+
+  private async rttBase(active: object, ap: number) {
+    const base = await this.client.armMonitorBase(ap);
+    if (active !== this.session?.activeTransport) throw Error('RTT session changed');
+    if (base === undefined) return;
+    let caps = this.rttCaps.get(active);
+    if (!caps) {
+      caps = this.queryRttCaps().catch(error => {
+        this.rttCaps.delete(active);
+        throw error;
+      });
+      this.rttCaps.set(active, caps);
+    }
+    if (!await caps) throw new RttUnavailable('当前探针固件不支持 SWD APv2 RTT，请升级探针固件后重新连接。');
+    return base;
+  }
+
   private auto?: NativePoll;
 
   stopAuto() {
@@ -166,7 +206,7 @@ export class RttChannel {
     const active = this.session?.activeTransport;
     if (!(this.transport instanceof ProbeXTauriUsbTransport) || active?.arch !== 'ARM_CORTEX_M') return;
     const ap = cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex());
-    const apv2Base = await this.client.armMonitorBase(ap);
+    const apv2Base = await this.rttBase(active, ap);
     if (!current() || this.session?.streaming || active !== this.session?.activeTransport ||
         ap !== cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex()))
       throw Error('RTT session changed');
@@ -190,10 +230,11 @@ export class RttChannel {
     if (active.arch === 'ARM_CORTEX_M') {
       const ap = cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex());
       const apv2Base = ((active.idcodeOrDpidr >>> 12) & 15) === 3
-        ? await this.client.armMonitorBase(ap) : undefined;
+        ? await this.rttBase(active, ap) : undefined;
       if (active !== this.session?.activeTransport ||
           ap !== cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex()))
         throw Error('ARM RTT target changed');
+      if (!current()) return '';
       const res = await this.client.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.RTT,
@@ -251,7 +292,7 @@ export class RttChannel {
     if (active.arch === 'ARM_CORTEX_M') {
       const ap = cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex());
       const apv2Base = ((active.idcodeOrDpidr >>> 12) & 15) === 3
-        ? await this.client.armMonitorBase(ap) : undefined;
+        ? await this.rttBase(active, ap) : undefined;
       if (active !== this.session?.activeTransport ||
           ap !== cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex()))
         throw Error('ARM RTT target changed');

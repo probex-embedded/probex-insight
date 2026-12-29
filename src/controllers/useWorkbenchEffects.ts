@@ -205,13 +205,14 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
     if (!client || !client.isConnected() || !probexSession?.activeTransport) return;
 
     const transport = probexSession.activeTransport;
+    const sameOwner = () => client === telemetryBus.probexClient && client.isConnected() &&
+      client.getSession()?.activeTransport === transport && client.getActiveCoreIndex() === activeCore;
     const poll = createRttPoll(client, rttCtrlAddr, terminalChannel, () =>
-      client === telemetryBus.probexClient && client.isConnected() &&
-      client.getSession()?.activeTransport === transport && !client.getSession()?.streaming &&
+      sameOwner() && !client.getSession()?.streaming &&
       !telemetryBus.backgroundPaused && useDebugStore.getState().status === 'running' &&
       !useSessionStore.getState().isFlashing && !useFirmwareStore.getState().offlineCrashDump,
       text => appendRttInfo(text.replace(/\r?\n$/, ''), 'INFO', terminalChannel ? 'RTT1' : 'RTT0', text),
-      terminalPeriod,
+      terminalPeriod, message => appendRttInfo(message, 'WARN'), sameOwner,
     );
     const timer = window.setInterval(asyncCallback(poll.tick), terminalPeriod);
     return () => {
@@ -220,6 +221,7 @@ export function useWorkbenchEffects(activeSourceFiles: SourceFile[]): void {
     };
   }, [
     probexSession?.activeTransport,
+    activeCore,
     rttRead,
     rttAutoPoll,
     rttCtrlAddr,

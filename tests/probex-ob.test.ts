@@ -2927,3 +2927,80 @@ test('desktop RTT drains UTF-8 records in order and does not resubmit a failed r
   assert.deepEqual(text, ['中']);
   assert.deepEqual([starts, stops], [1, 1]);
 });
+
+test('RTT delivers the final drain once to the original decoder during sampling handoff', async () => {
+  for (const changedCore of [false, true]) {
+    const text: string[] = [];
+    const warnings: string[] = [];
+    let running = true, owner = true, stops = 0;
+    const producer = new NativePoll(async () => {}, async (_, stop) => {
+      if (stop) stops++;
+      return { records: [[0, stop ? [0xad, 65] : [0xe4, 0xb8]]], skipped: 0, error: null };
+    });
+    const client = {
+      async startRttAuto() { return producer; },
+      async pollRttUp(): Promise<string> { throw Error('unexpected fallback'); },
+    };
+    const poll = createRttPoll(client, 4, 0, () => running, value => text.push(value), 50,
+      value => warnings.push(value), () => owner);
+    await poll.tick();
+    running = false;
+    owner = !changedCore;
+    const external = producer.stop();
+    poll.stop();
+    await external;
+    assert.equal(stops, 1);
+    assert.deepEqual(text, changedCore ? [] : ['中A']);
+    assert.equal(warnings.length, changedCore ? 1 : 0);
+    if (changedCore) assert.match(warnings[0]!, /2 字节/);
+  }
+});
+
+test('permanent desktop RTT rejection is reported once and stops the producer', async () => {
+  const messages: string[] = [];
+  let starts = 0;
+  const client = {
+    async startRttAuto() {
+      starts++;
+      return new NativePoll(async () => {}, async () => ({
+        records: [], skipped: 0, error: 'RTT read failed: 0x02',
+      }));
+    },
+    async pollRttUp(): Promise<string> { throw Error('unexpected fallback'); },
+  };
+  const poll = createRttPoll(client, 4, 0, () => true, () => {}, 50, text => messages.push(text));
+  for (let i = 0; i < 10; i++) await poll.tick();
+  assert.deepEqual([starts, messages.length], [1, 1]);
+});
+
+test('desktop RTT starts only on a probe advertising the extended route', async () => {
+  for (const supported of [true, false]) {
+    const client = new ProbeXSessionClient(new ProbeXTauriUsbTransport(),
+      { ...callbacks, targetChipId: () => 'stm32f103zet6' });
+    Object.assign(client, { session: {
+      activeTransport: { arch: 'ARM_CORTEX_M', idcodeOrDpidr: 0x3000, clockHz: 1000000 },
+    } });
+    let queries = 0, starts = 0;
+    const warnings: string[] = [];
+    client.armMonitorBase = async () => 0x2000;
+    Object.assign(client, { request: async (_: number, op: number, data: Uint8Array) => {
+      queries++;
+      assert.equal(op, 10);
+      assert.deepEqual(data, Uint8Array.of(2));
+      return { payload: Uint8Array.of(2, 16, supported ? 35 : 3, 0, 0, 128, 0, 0, 32, 78, 0, 0) };
+    } });
+    client.startDesktopPoll = plan => {
+      starts++;
+      assert.ok('rtt' in plan);
+      assert.deepEqual(plan.rtt.slice(10), [0, 0x40, 0, 32, 0, 0, 0, 0, 0, 0]);
+      return new NativePoll(async () => {}, async () => ({ records: [], skipped: 0, error: null }));
+    };
+    const poll = createRttPoll(client, 0x20000000, 0, () => true, () => {}, 50,
+      value => warnings.push(value));
+    await poll.tick();
+    await poll.tick();
+    poll.stop();
+    assert.deepEqual([queries, starts, warnings.length], supported ? [1, 1, 0] : [1, 0, 1]);
+    if (!supported) assert.match(warnings[0]!, /APv2 RTT/);
+  }
+});

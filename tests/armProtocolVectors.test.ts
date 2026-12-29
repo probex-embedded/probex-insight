@@ -2085,3 +2085,38 @@ test('RTT and paced SWD preserve APSEL and encode a zero or 52-bit APv2 route', 
   }
   assert.throws(() => buildArmRttPayload({ ...rtt, apv2Base: 1 }));
 });
+
+test('SWD APv2 RTT negotiates once for both directions and never substitutes APSEL', async () => {
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+  for (const flags of [undefined, 3, 0x23]) {
+    const { client, sent, reply } = mockCortexSession();
+    client.getSession()!.activeTransport!.idcodeOrDpidr = 0x3000;
+    client.armMonitorBase = async () => 0x123400004000;
+    const up = client.pollRttUp(0x20000100, 3);
+    await tick();
+    assert.equal(sent[0]!.opcode, ProbeXArmOp.GET_DFP_CAPS);
+    assert.deepEqual(sent[0]!.payload, Uint8Array.of(2));
+    if (flags === undefined)
+      client.receive({ ...sent[0]!, flags: ProbeXFlags.RESP_ERROR, aux: ProbeXStatus.LENGTH_MISMATCH });
+    else reply(sent[0]!, Uint8Array.of(2, 16, flags, 0, 0, 128, 0, 0, 32, 78, 0, 0));
+    if (flags !== 0x23) {
+      await assert.rejects(up, /APv2 RTT/);
+      await assert.rejects(client.writeRttDown(0x20000100, 'a'), /APv2 RTT/);
+      assert.equal(sent.length, 1);
+      continue;
+    }
+    await tick();
+    const base = [0, 64, 0, 0, 52, 18, 0, 0];
+    assert.deepEqual([...sent[1]!.payload.slice(10)], [0, 0x43, ...base]);
+    const receipt = new Uint8Array(12);
+    receipt[0] = 1;
+    reply(sent[1]!, Uint8Array.of(...receipt, 65));
+    assert.equal(await up, 'A');
+    const down = client.writeRttDown(0x20000100, 'B', 3, true);
+    await tick();
+    assert.deepEqual([...sent[2]!.payload.slice(10)], [0, 0xc3, ...base, 66]);
+    reply(sent[2]!, receipt);
+    await down;
+    assert.equal(sent.length, 3);
+  }
+});

@@ -35,10 +35,23 @@ export class NativePoll {
       .finally(() => { this.pending = undefined; });
   }
 
+  private finalDrain?: (result: PollResult) => void;
+
+  // A sampling or core switch can stop this producer outside the UI effect.
+  // Deliver that drain to the same decoder, once, even if start was in flight.
+  onFinalDrain(consume: (result: PollResult) => void) {
+    if (this.closing) void this.closing.then(consume, () => undefined);
+    else this.finalDrain = consume;
+  }
+
+  get stopping() { return !!this.closing; }
+
   stop() {
     return this.closing ??= this.started.then(async () => {
       await this.pending?.catch(() => undefined);
-      return this.drain(this.token, true);
+      const result = await this.drain(this.token, true);
+      this.finalDrain?.(result);
+      return result;
     });
   }
 }
