@@ -506,7 +506,7 @@ pub fn run() {
         })
         .manage(SerialState::default())
         .manage(lan_discovery::LanDiscoveryState::default())
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(step_ipc::handler(tauri::generate_handler![
             scope_pages::scope_pages_open,
             scope_pages::scope_pages_append,
             scope_pages::scope_pages_read,
@@ -595,7 +595,7 @@ pub fn run() {
             probex_close_panel_window,
             probex_recover_panel_window,
             probex_panel_windows
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("error while running ProbeX Insight Desktop")
         .run(|app, event| {

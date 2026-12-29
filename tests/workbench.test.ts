@@ -4342,3 +4342,56 @@ test('MCP prepares an empty passive RV session once and leaves busy targets alon
   assert.equal(updates, 1);
   assert.equal(hardwareGoalAvailable(), true);
 });
+
+test('halted monitor leaves the wire to a step and invalidates an older poll', async () => {
+  const { startStopMonitor } = await import('../src/controllers/stopMonitor');
+  const { useDebugStore, useFirmwareStore } = await import('../src/stores');
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const debug = useDebugStore.getState(), firmware = useFirmwareStore.getState();
+  const session = useSessionStore.getState();
+  const { probexClient, executingStep, controlEpoch } = telemetryBus;
+  let tick!: () => void;
+  let stop: (() => void) | undefined;
+  let polls = 0;
+  let valid!: () => boolean;
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+      setTimeout(callback: () => void) { tick = callback; return 0; },
+    } });
+    useFirmwareStore.setState({ offlineCrashDump: null });
+    useDebugStore.setState({ status: 'halted' });
+    useSessionStore.setState({ isFlashing: false,
+      gdbServerStatus: { ...session.gdbServerStatus, running: false, clientConnected: false } });
+    telemetryBus.probexClient = {
+      isConnected: () => true,
+      getSession: () => ({ activeTransport: {}, link: 'tauri-usb' }),
+      async pollTargetHalted(_limit: number, current: () => boolean, detail: string) {
+        assert.equal(detail, 'haltedMonitor');
+        polls++;
+        valid = current;
+        return { halted: false };
+      },
+    } as unknown as NonNullable<typeof probexClient>;
+    telemetryBus.executingStep = true;
+    stop = startStopMonitor();
+    tick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(polls, 0);
+    telemetryBus.executingStep = false;
+    tick();
+    assert.equal(polls, 1);
+    assert.equal(valid(), true);
+    telemetryBus.controlEpoch++;
+    assert.equal(valid(), false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(useDebugStore.getState().status, 'halted');
+  } finally {
+    stop?.();
+    Object.assign(telemetryBus, { probexClient, executingStep, controlEpoch });
+    useDebugStore.setState(debug);
+    useFirmwareStore.setState(firmware);
+    useSessionStore.setState(session);
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});

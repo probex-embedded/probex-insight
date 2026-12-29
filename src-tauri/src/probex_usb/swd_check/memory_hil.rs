@@ -53,7 +53,12 @@ async fn with_target(
             bridge.arm_dap_power_up(hz).map_err(|e| e.to_string())?;
             let mut arm = Arm::from_wire(Box::new(bridge), hz, ArmLink::Swd, ap, None);
             if let Some(port) = route {
-                DebugRoute { ap, port }.bind(&mut arm)?;
+                DebugRoute {
+                    swd: true,
+                    ap,
+                    port,
+                }
+                .bind(&mut arm)?;
             }
             arm.with_debug_port(|arm| {
                 use probex_cortex::debug_view::Request;

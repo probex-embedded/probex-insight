@@ -17,6 +17,7 @@ import {
 import {
   automaticBanks,
   bankMatchesSecurity,
+  defaultCortexSecurity,
   BUILTIN_CORTEX,
   buildImportedCores,
   manualImportedCores,
@@ -41,7 +42,8 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
   const [devices, setDevices] = useState<CortexCatalogDevice[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [security, setSecurity] = useState<'' | CortexSecurityState>('');
+  const [manualSecurity, setSecurity] = useState<'' | CortexSecurityState>();
+  const security = manualSecurity ?? (packId === BUILTIN_CORTEX ? defaultCortexSecurity(focused) : '');
   const [supportPath, setSupportPath] = useState('');
   const [imagePath, setImagePath] = useState('');
   const [targetSel, setTargetSel] = useState('');
@@ -81,7 +83,7 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
     setBankDevice(builtin && focused && focused.coreProfile.trustZone !== 'optional' ? focused : undefined);
     setVisible(80);
     setDevices([]);
-    void (builtin ? bundledCortexTargets().then(rows => focused ? [focused] : filterCortexTargets(rows, query))
+    void (builtin ? bundledCortexTargets(focused?.name).then(rows => focused ? [focused] : filterCortexTargets(rows, query))
       : packId === '*' ? searchAllCortexCatalog(query, 500) : searchCortexCatalog(query, 500, packId))
       .then((next) => {
         if (requestSequence.current === sequence) setDevices(next);
@@ -150,7 +152,7 @@ export function CortexPackPicker({ onSelect, initialQuery = '', initialDevice }:
         cores = manualImportedCores(device, manualAps);
       } else {
         try {
-          const siblings = builtin ? await bundledCortexTargets() : await searchCortexCatalog(device.name, 500, targetPackId);
+          const siblings = builtin ? await bundledCortexTargets(device.name) : await searchCortexCatalog(device.name, 500, targetPackId);
           cores = buildImportedCores(device, siblings);
         } catch {
           cores = buildImportedCores(device, []);

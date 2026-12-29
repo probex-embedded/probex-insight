@@ -145,6 +145,54 @@ pub(crate) fn native_profile(
     "fpbFull":c.supports_fpb_full(),"waitEvent":c.supports_wait_event()})
 }
 
+// The firmware resolves SELECT and MEM-AP identity before touching DRW.
+// Later SELECTs in a multi-op batch cannot justify replaying its prefix.
+// In particular, zero completed items alone says nothing about read-clear
+// registers or posted writes. Raw transfers and opaque failures stay fatal.
+fn swd_read_not_started(
+    transport: ArmDapBatchTransport,
+    ops: &[ArmDapBatchOp],
+    report: &ArmDapReport<ArmDapBatchResult>,
+) -> bool {
+    use probex_core::ArmDapStage::{Cfg, Dp, Idr, Select};
+    let (Some(failed), Some(diag)) = (&report.result.failure, report.diagnostic) else {
+        return false;
+    };
+    let safe_setup = match ops.first() {
+        Some(ArmDapBatchOp::ExtendedMemAp { read: true, .. }) => {
+            matches!(diag.stage, Select | Idr | Cfg) || (diag.stage == Dp && diag.request & 15 == 2)
+        }
+        Some(ArmDapBatchOp::MemAp {
+            read: true,
+            ignore_fault: false,
+            ..
+        }) => diag.stage == Select,
+        _ => false,
+    };
+    transport == ArmDapBatchTransport::Swd
+        && safe_setup
+        && ops.iter().all(|op| {
+            matches!(
+                op,
+                ArmDapBatchOp::ExtendedMemAp { read: true, .. }
+                    | ArmDapBatchOp::MemAp {
+                        read: true,
+                        ignore_fault: false,
+                        ..
+                    }
+            )
+        })
+        && failed.index == 0
+        && report.result.completed.is_empty()
+        && failed.status == FirmwareStatus::IoFault
+        && diag.primary_status == FirmwareStatus::IoFault
+        && failed.ack == diag.ack
+        && matches!(diag.ack, 3 | 5 | 6 | 7)
+        && diag.abort.is_none()
+        && diag.restore.is_none()
+        && diag.cleanup_failure.is_none()
+}
+
 pub(crate) fn point_reply(
     op: probex_core::ArmNativeOp,
     r: probex_core::ArmNativeReceipt,
@@ -170,6 +218,8 @@ pub struct CortexWireBridge<E: ArmExchange> {
     native: Option<SharedNative>,
     exchange: E,
     owns_transport: bool,
+    pub(crate) swd_dpidr: Option<u32>,
+    pub(crate) swd_targetsel: Option<u32>,
     block_flags: Option<u16>,
     dfp_capabilities: Option<Option<ArmDfpCapabilities>>,
 }
@@ -179,6 +229,8 @@ impl<E: ArmExchange> CortexWireBridge<E> {
         Self {
             exchange,
             owns_transport: true,
+            swd_dpidr: None,
+            swd_targetsel: None,
             native: None,
             block_flags: None,
             dfp_capabilities: None,
@@ -200,6 +252,76 @@ impl<E: ArmExchange> CortexWireBridge<E> {
         self
     }
 
+    // A temporary adapter borrows the capability cache of its connection.
+    // Retain a local cache for adapters without a shared desktop session.
+    fn with_block_flags<T>(
+        &mut self,
+        op: impl FnOnce(&mut Self, &mut Option<u16>) -> Result<T, ProberError>,
+    ) -> Result<T, ProberError> {
+        let shared = self.native.clone();
+        let mut session = shared
+            .as_ref()
+            .map(|s| s.lock().map_err(|_| protocol("ARM session unavailable")))
+            .transpose()?;
+        let mut flags = session.as_ref().map_or(self.block_flags, |s| s.flags);
+        let result = op(self, &mut flags);
+        if let Some(s) = session.as_mut() {
+            s.flags = flags
+        } else {
+            self.block_flags = flags
+        }
+        result
+    }
+
+    // ARM IHI 0031G B4.2.5 p.115 and IHI 0074D B4.2.5 p.123:
+    // "then attempt a line reset." Never probe CTRL/STAT on an unsynchronized DP.
+    // https://documentation-service.arm.com/static/622222b2e6f58973271ebc21?token=#page=115
+    // https://documentation-service.arm.com/static/62221ef4e6f58973271ebc1d#page=123
+    // The firmware has released the potential data phase. Reattach under
+    // the same lease. A multidrop DP must be selected again before DPIDR.
+    fn resync_swd(&mut self, hz: u32) -> bool {
+        let Some(expected) = self.swd_dpidr else {
+            return false;
+        };
+        if let Some(targetsel) = self.swd_targetsel {
+            // A block transfer may hold the native session mutex. Read the
+            // capabilities directly, without taking that mutex a second time.
+            let Ok(body) = self.arm(OP_GET_DFP_CAPS, &[], FRAME_TIMEOUT_MS) else {
+                return false;
+            };
+            let Ok(Some(caps)) = ArmDfpCapabilities::decode_body(&body) else {
+                return false;
+            };
+            let select = ArmDapBatchOp::SwdTargetSelect {
+                targetsel,
+                wake_from_dormant: false,
+            };
+            let Ok(result) =
+                self.arm_execute_dap_batch(caps, ArmDapBatchTransport::Swd, hz, &[select])
+            else {
+                return false;
+            };
+            let identity = (u64::from(targetsel) << 32) | u64::from(expected);
+            if result.failure.is_some()
+                || !matches!(result.completed.as_slice(), [item] if item.value == identity)
+            {
+                return false;
+            }
+        } else if !self
+            .arm_swd_probe(hz)
+            .is_ok_and(|p| p.ack == 1 && p.dpidr == expected)
+        {
+            return false;
+        }
+        const POWER_ACK: u32 = (1 << 31) | (1 << 29);
+        const STICKY_ERRORS: u32 = (1 << 7) | (1 << 5) | (1 << 4) | (1 << 1);
+        self.arm_dap_transfer(hz, false, true, 4, false, false, 0)
+            .is_ok_and(|r| {
+                r.data
+                    .is_some_and(|v| v & (POWER_ACK | STICKY_ERRORS) == POWER_ACK)
+            })
+    }
+
     fn native_exchange(&mut self, frame: &[u8]) -> Result<Vec<u8>, ProberError> {
         let reply = self.raw_arm(frame[0], &frame[1..], 3000)?;
         let mut response = vec![frame[0], reply.status];
@@ -213,9 +335,27 @@ impl<E: ArmExchange> CortexWireBridge<E> {
         body: &[u8],
         timeout_ms: u64,
     ) -> Result<ExchangeReply, ProberError> {
-        self.exchange
+        let first = self
+            .exchange
             .exchange(TUNNEL_ARM, opcode, body, timeout_ms)
-            .map_err(protocol)
+            .map_err(protocol)?;
+        let Some(error) = ProberError::arm_swd_protocol_error(opcode, first.status, &first.body)
+        else {
+            return Ok(first);
+        };
+        // Only a complete request header identifies a usable SWD clock.
+        // Preserve the original error regardless of the resync result.
+        let header_len = if opcode == OP_CORE_REGISTER_BATCH {
+            6
+        } else {
+            12
+        };
+        if body.len() >= header_len {
+            let hz = u32::from_le_bytes(body[..4].try_into().unwrap());
+            let synchronized = self.resync_swd(hz);
+            eprintln!("{error}, synchronized={synchronized}");
+        }
+        Err(error)
     }
 
     fn arm(&mut self, opcode: u8, body: &[u8], timeout_ms: u64) -> Result<Vec<u8>, ProberError> {
@@ -252,13 +392,18 @@ impl<E: ArmExchange> CortexWireBridge<E> {
                 "ARM MEM-AP read requires a word-aligned address and words > 0",
             ));
         }
-        let mut out = Vec::with_capacity(words as usize * 4);
+        // Validate the whole range before allocating or submitting any chunk.
+        let bytes = words
+            .checked_mul(4)
+            .filter(|bytes| address.checked_add(bytes - 1).is_some())
+            .ok_or_else(|| protocol("ARM MEM-AP read range overflows"))?;
+        let mut out = Vec::with_capacity(bytes as usize);
         let mut cursor = 0u32;
         while cursor < words {
             let chunk = (words - cursor).min(MAX_WORDS as u32) as u16;
             let mut body = Vec::with_capacity(12);
             body.extend_from_slice(&clock.to_le_bytes());
-            body.extend_from_slice(&address.wrapping_add(cursor * 4).to_le_bytes());
+            body.extend_from_slice(&(address + cursor * 4).to_le_bytes());
             body.extend_from_slice(&chunk.to_le_bytes());
             body.extend_from_slice(&[ap, 0]);
             let reply = self.arm(OP_MEM_READ, &body, FRAME_TIMEOUT_MS)?;
@@ -287,7 +432,11 @@ impl<E: ArmExchange> CortexWireBridge<E> {
                 "ARM MEM-AP write requires a word-aligned address and word-multiple data",
             ));
         }
-        let words = (data.len() / 4) as u32;
+        let bytes = u32::try_from(data.len())
+            .ok()
+            .filter(|bytes| address.checked_add(bytes - 1).is_some())
+            .ok_or_else(|| protocol("ARM MEM-AP write range overflows"))?;
+        let words = bytes / 4;
         let mut cursor = 0u32;
         while cursor < words {
             let chunk = (words - cursor).min(MAX_WORDS as u32) as u16;
@@ -295,11 +444,13 @@ impl<E: ArmExchange> CortexWireBridge<E> {
             let byte_len = usize::from(chunk) * 4;
             let mut body = Vec::with_capacity(12 + byte_len);
             body.extend_from_slice(&clock.to_le_bytes());
-            body.extend_from_slice(&address.wrapping_add(byte_offset as u32).to_le_bytes());
+            body.extend_from_slice(&(address + byte_offset as u32).to_le_bytes());
             body.extend_from_slice(&chunk.to_le_bytes());
             body.extend_from_slice(&[ap, 0]);
             body.extend_from_slice(&data[byte_offset..byte_offset + byte_len]);
-            self.arm(OP_MEM_WRITE, &body, FRAME_TIMEOUT_MS)?;
+            if !self.arm(OP_MEM_WRITE, &body, FRAME_TIMEOUT_MS)?.is_empty() {
+                return Err(protocol("invalid ARM MEM-AP write receipt"));
+            }
             cursor += u32::from(chunk);
         }
         Ok(())
@@ -467,21 +618,66 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         let Some(caps) = self.arm_dfp_capabilities()? else {
             return Ok(None);
         };
-        let shared = self.native.clone();
-        let mut session = shared
-            .as_ref()
-            .map(|s| s.lock().map_err(|_| protocol("ARM session unavailable")))
-            .transpose()?;
-        let mut flags = session.as_ref().map_or(self.block_flags, |s| s.flags);
-        let result = caps.write_swd_block(&mut flags, 8180, clock, base, address, data, |frame| {
-            self.native_exchange(frame)
-        });
-        if let Some(s) = session.as_mut() {
-            s.flags = flags
-        } else {
-            self.block_flags = flags
-        }
-        result
+        self.with_block_flags(|wire, flags| {
+            caps.write_apv2_block(
+                ArmDapBatchTransport::Swd,
+                flags,
+                8180,
+                clock,
+                base,
+                address,
+                data,
+                |frame| wire.native_exchange(frame),
+            )
+        })
+    }
+
+    fn arm_jtag_apv2_mem_read(
+        &mut self,
+        clock: u32,
+        base: u64,
+        address: u32,
+        words: u32,
+    ) -> Result<Option<Vec<u8>>, ProberError> {
+        let Some(caps) = self.arm_dfp_capabilities()? else {
+            return Ok(None);
+        };
+        self.with_block_flags(|wire, flags| {
+            caps.read_apv2_block(
+                ArmDapBatchTransport::Jtag,
+                flags,
+                8180,
+                clock,
+                base,
+                address,
+                words,
+                |frame| wire.native_exchange(frame),
+            )
+        })
+    }
+
+    fn arm_jtag_apv2_mem_write(
+        &mut self,
+        clock: u32,
+        base: u64,
+        address: u32,
+        data: &[u8],
+    ) -> Result<Option<()>, ProberError> {
+        let Some(caps) = self.arm_dfp_capabilities()? else {
+            return Ok(None);
+        };
+        self.with_block_flags(|wire, flags| {
+            caps.write_apv2_block(
+                ArmDapBatchTransport::Jtag,
+                flags,
+                8180,
+                clock,
+                base,
+                address,
+                data,
+                |frame| wire.native_exchange(frame),
+            )
+        })
     }
 
     fn arm_dfp_capabilities(&mut self) -> Result<Option<ArmDfpCapabilities>, ProberError> {
@@ -721,11 +917,19 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
         let packet = capabilities.encode_batch_report(transport, clock_hz, ops, 8180)?;
         let timeout = u64::from(capabilities.max_batch_us / 1000).saturating_add(1500);
         let reply = self.raw_arm(OP_EXECUTE_DAP_BATCH, &packet[1..], timeout)?;
-        // Desktop and WebUSB split opcode/status from the body. Reassemble
-        // the full receipt for the same strict checks as a native Session.
         let mut response = vec![OP_EXECUTE_DAP_BATCH, reply.status];
         response.extend(reply.body);
-        capabilities.decode_batch_report(transport, &response, ops)
+        let first = capabilities.decode_batch_report(transport, &response, ops)?;
+        if swd_read_not_started(transport, ops, &first) {
+            // Preserve the first failure even if the DP is accessible again.
+            // SELECT occurs several times while discovering an APv2 bank.
+            let synchronized = self.resync_swd(clock_hz);
+            eprintln!(
+                "SWD at {clock_hz} Hz: {:?}, synchronized={synchronized}, no replay",
+                first.diagnostic
+            );
+        }
+        Ok(first)
     }
 
     fn arm_nreset(&mut self, op: ArmNresetOp) -> Result<bool, ProberError> {
@@ -851,7 +1055,9 @@ impl<E: ArmExchange> CortexWire for CortexWireBridge<E> {
             }
         }
         let reply = self.arm(OP_CORE_REGISTER_BATCH, &body, FRAME_TIMEOUT_MS)?;
-        if reply.is_empty() || usize::from(reply[0]) != ops.len() || reply.len() < 1 + ops.len() * 5
+        if reply.is_empty()
+            || usize::from(reply[0]) != ops.len()
+            || reply.len() != 1 + ops.len() * 5
         {
             return Err(protocol("invalid Cortex-M core register batch reply"));
         }
@@ -1213,6 +1419,43 @@ mod tests {
     }
 
     #[test]
+    fn arm_range_validation_precedes_the_first_usb_frame() {
+        let mut wire = CortexWireBridge::borrowed(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![0; 4]), ok(vec![])],
+        });
+        let clock = 10_000_000;
+        let last_word = u32::MAX - 3;
+        let base = u32::MAX - (MAX_WORDS * 4 - 1) as u32;
+        assert!(wire
+            .arm_mem_read(clock, 0, base, MAX_WORDS as u32 + 1)
+            .is_err());
+        assert!(wire.arm_mem_read(clock, 0, 0, u32::MAX).is_err());
+        assert!(wire
+            .arm_mem_write(clock, 0, base, &[0; 4 * (MAX_WORDS + 1)])
+            .is_err());
+        assert!(wire.exchange.seen.is_empty());
+        wire.arm_mem_read(clock, 0, last_word, 1).unwrap();
+        wire.arm_mem_write(clock, 0, last_word, &[0; 4]).unwrap();
+        assert_eq!(wire.exchange.seen.len(), 2);
+    }
+
+    #[test]
+    fn extra_reply_bytes_stop_a_batch_before_the_next_write() {
+        let mut wire = CortexWireBridge::borrowed(Fake {
+            seen: vec![],
+            replies: vec![ok(vec![1, 0, 0, 0, 0, 0, 0]), ok(vec![0])],
+        });
+        assert!(wire
+            .arm_core_registers_batch(1_000_000, 0, &[ArmCoreRegOp::Read(0)])
+            .is_err());
+        assert!(wire
+            .arm_mem_write(1_000_000, 0, 0, &[0; 4 * (MAX_WORDS + 1)])
+            .is_err());
+        assert_eq!(wire.exchange.seen.len(), 2);
+    }
+
+    #[test]
     fn memory_reads_are_chunked_and_preserve_addresses() {
         let mut bridge = CortexWireBridge::new(Fake {
             seen: vec![],
@@ -1352,6 +1595,231 @@ mod tests {
             assert_eq!(seen.len(), 2);
             assert_eq!(seen[1].1, OP_EXECUTE_DAP_BATCH);
             assert_eq!(&seen[1].2[5..9], &[0x80, 1, 0, kind]);
+        }
+    }
+
+    #[test]
+    fn register_batch_reports_original_failure_and_never_reissues_dcrsr() {
+        let mut wire = CortexWireBridge::borrowed(Fake {
+            seen: vec![],
+            replies: vec![
+                ExchangeReply {
+                    status: 8,
+                    body: vec![0x53, 1, 0x0d, 7],
+                },
+                ok(vec![1, 0, 0, 0, 0x77, 0x34, 0x01, 0x4c]),
+                ok(vec![1, 0, 0, 0, 0, 0, 0, 0xf0]),
+            ],
+        });
+        wire.swd_dpidr = Some(0x4c013477);
+        let mut frame = vec![OP_CORE_REGISTER_BATCH];
+        frame.extend(10_000_000u32.to_le_bytes());
+        frame.extend([0, 0x81, 0, 15, 0, 0, 0, 0]);
+        frame.extend(0x2000u64.to_le_bytes());
+        let error = wire.native_exchange(&frame).unwrap_err();
+        assert!(matches!(error, ProberError::FirmwareError {
+            tunnel: TUNNEL_ARM, opcode: OP_CORE_REGISTER_BATCH,
+            status: FirmwareStatus::IoFault, ref message,
+        } if message.contains("SWD request 0x0d, ACK 0x07")));
+        assert_eq!(wire.exchange.seen.len(), 3);
+    }
+
+    #[test]
+    fn block_resync_preserves_first_failure_even_in_sram() {
+        for (address, ack, count) in [
+            (0x20000000, 7, 3),
+            (0x40000000, 7, 3),
+            (0x21fffffc, 7, 3),
+            (0x20000000, 4, 1),
+            (0x20000000, 0, 3),
+            (0x20000000, 255, 1),
+        ] {
+            let mut wire = CortexWireBridge::borrowed(Fake {
+                seen: vec![],
+                replies: vec![
+                    ExchangeReply {
+                        status: 8,
+                        body: if ack == 255 {
+                            vec![]
+                        } else {
+                            vec![0x53, 1, 15, ack]
+                        },
+                    },
+                    ok(vec![1, 0, 0, 0, 0x77, 0x14, 0xa0, 0x2b]),
+                    ok(vec![1, 0, 0, 0, 0, 0, 0, 0xf0]),
+                ],
+            });
+            wire.swd_dpidr = Some(0x2ba01477);
+            let result = wire.mem_read_words(4_000_000, 0, address, 2);
+            let message = result.unwrap_err().to_string();
+            assert_eq!(
+                message.contains(&format!("SWD request 0x0f, ACK {ack:#04x}")),
+                count == 3
+            );
+            assert_eq!(wire.exchange.seen.len(), count);
+        }
+    }
+
+    #[test]
+    fn multidrop_reselects_the_same_target_and_never_replays_a_write() {
+        let targetsel = 0x11002927u32;
+        let dpidr = 0x2ba02477u32;
+        for selected in [targetsel, targetsel ^ (1 << 28)] {
+            let mut identity = vec![1, 0, 255, 255, 0, 0, 0, 0, 1, 0, 0, 0];
+            identity.extend(dpidr.to_le_bytes());
+            identity.extend(selected.to_le_bytes());
+            let mut wire = CortexWireBridge::borrowed(Fake {
+                seen: vec![],
+                replies: vec![
+                    ExchangeReply {
+                        status: 8,
+                        body: vec![0x53, 1, 13, 7],
+                    },
+                    ok(vec![1, 16, 0, 0, 0xdb, 0x3b, 0xf5, 0x3e, 0x20, 0x4e, 0, 0]),
+                    ok(identity),
+                    ok(vec![1, 0, 0, 0, 0, 0, 0, 0xf0]),
+                ],
+            });
+            wire.swd_dpidr = Some(dpidr);
+            wire.swd_targetsel = Some(targetsel);
+            assert!(wire
+                .arm_mem_write(10_000_000, 0, 0x20000000, &[0; 4])
+                .is_err());
+            let seen = &wire.exchange.seen;
+            assert_eq!(seen.len(), if selected == targetsel { 4 } else { 3 });
+            assert_eq!(seen[0].1, OP_MEM_WRITE);
+            assert_eq!(seen[2].1, OP_EXECUTE_DAP_BATCH);
+            assert_eq!(&seen[2].2[10..14], &targetsel.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn swd_recovery_requires_unissued_read_batch() {
+        use probex_core::{
+            ArmDapBatchTransport::{Jtag, Swd},
+            ArmDapStage::*,
+        };
+        let read = ArmDapBatchOp::MemAp {
+            ap: 3,
+            width: 16,
+            read: true,
+            address: 0x2000_0100,
+            value: 0,
+            ignore_fault: false,
+        };
+        let ext = ArmDapBatchOp::ExtendedMemAp {
+            architecture: 5,
+            ap: 3,
+            width: 32,
+            read: true,
+            address: 0x8000,
+            value: 0,
+        };
+        let write = ArmDapBatchOp::MemAp {
+            ap: 3,
+            width: 32,
+            read: false,
+            address: 0x2000_0104,
+            value: 1,
+            ignore_fault: false,
+        };
+        let mut report = ArmDapReport {
+            result: ArmDapBatchResult {
+                completed: vec![],
+                failure: Some(probex_core::ArmDapBatchFailure {
+                    index: 0,
+                    status: FirmwareStatus::IoFault,
+                    ack: 7,
+                }),
+            },
+            diagnostic: Some(probex_core::ArmDapDiagnostic {
+                stage: Select,
+                posted: None,
+                request: 8,
+                ack: 7,
+                wait_retries: Some(3),
+                primary_status: FirmwareStatus::IoFault,
+                abort: None,
+                second_abort_ok: None,
+                restore: None,
+                cleanup_failure: None,
+            }),
+        };
+        assert!(swd_read_not_started(Swd, &[read, read], &report));
+        assert!(!swd_read_not_started(Jtag, &[read], &report));
+        assert!(!swd_read_not_started(Swd, &[read, write], &report));
+        report.result.failure.as_mut().unwrap().index = 1;
+        assert!(!swd_read_not_started(Swd, &[read, read], &report));
+        report.result.failure.as_mut().unwrap().index = 0;
+        for (stage, request, expected) in [
+            (Dp, 2, true),
+            (Idr, 15, true),
+            (Cfg, 7, true),
+            (Drw, 15, false),
+            (Rdbuff, 14, false),
+            (CtrlStat, 6, false),
+            (Csw, 1, false),
+            (Tar, 5, false),
+        ] {
+            let d = report.diagnostic.as_mut().unwrap();
+            d.stage = stage;
+            d.request = request;
+            assert_eq!(
+                swd_read_not_started(Swd, &[ext], &report),
+                expected,
+                "{stage:?}"
+            );
+        }
+        report.diagnostic.as_mut().unwrap().stage = Select;
+        for ack in [0, 1, 2, 3, 4, 5, 6, 7] {
+            report.diagnostic.as_mut().unwrap().ack = ack;
+            report.result.failure.as_mut().unwrap().ack = ack;
+            assert_eq!(
+                swd_read_not_started(Swd, &[read], &report),
+                matches!(ack, 3 | 5 | 6 | 7)
+            );
+        }
+        report.diagnostic = None;
+        assert!(!swd_read_not_started(Swd, &[read], &report));
+    }
+
+    #[test]
+    fn batch_resync_never_replays_the_failed_read() {
+        let caps = ArmDfpCapabilities::from_wire(16, 20000, 0xfbfb, 0xfef5);
+        for (read, id, count) in [
+            (true, 0x4c013477u32, 3),
+            (false, 0x4c013477, 1),
+            (true, 0x2ba01477, 2),
+        ] {
+            let ops = [ArmDapBatchOp::ExtendedMemAp {
+                architecture: 6,
+                ap: 0x6000,
+                width: 32,
+                read,
+                address: 0x1000_0040,
+                value: 0,
+            }];
+            let fault = || ExchangeReply {
+                status: 8,
+                body: vec![
+                    0, 0, 0, 0, 7, 1, 0, 0, 1, 2, 8, 7, 0, 8, 255, 0, 255, 0, 0, 0,
+                ],
+            };
+            let mut bridge = CortexWireBridge::borrowed(Fake {
+                seen: vec![],
+                replies: vec![
+                    fault(),
+                    ok([1u32.to_le_bytes(), id.to_le_bytes()].concat()),
+                    ok(vec![1, 0, 0, 0, 0, 0, 0, 0xf0]),
+                ],
+            });
+            bridge.swd_dpidr = Some(0x4c013477);
+            let report = bridge
+                .arm_execute_dap_batch_report(caps, ArmDapBatchTransport::Swd, 10_000_000, &ops)
+                .unwrap();
+            assert_eq!(report.diagnostic.unwrap().ack, 7);
+            assert!(report.result.completed.is_empty());
+            assert_eq!(bridge.exchange.seen.len(), count);
         }
     }
 

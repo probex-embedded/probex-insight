@@ -113,30 +113,31 @@ export function checkArmDpWriteReceipt(payload: Uint8Array): void {
   }
 }
 
-export function buildArmMemReadPayload(clockHz: number, addr: number, words: number, ap = 0): Uint8Array {
-  const clampedWords = Math.max(1, Math.min(2042, words));
-  const buf = new Uint8Array(12);
+// Single-frame MEM-AP operations use a 12-byte header. The session layer
+// splits long requests and preserves adjacent bytes on unaligned writes.
+function armMemoryFrame(clockHz: number, addr: number, words: number, ap: number, data?: Uint8Array) {
+  const header = 12;
+  const maxWords = (PROBEX_MAX_PAYLOAD_BYTES - header) / 4;
+  if (!Number.isInteger(words) || words < 1 || words > maxWords ||
+      !Number.isInteger(addr) || addr < 0 || (addr & 3) || addr + words * 4 > 0x100000000)
+    throw Error('Invalid ARM MEM-AP word range');
+  if (!Number.isInteger(ap) || ap < 0 || ap > 255) throw Error('Invalid ARM AP selector');
+  const buf = new Uint8Array(header + (data?.byteLength ?? 0));
   const dv = new DataView(buf.buffer);
-  dv.setUint32(0, clockHz >>> 0, true);
-  dv.setUint32(4, addr >>> 0, true);
-  dv.setUint16(8, clampedWords, true);
+  dv.setUint32(0, clockHz, true);
+  dv.setUint32(4, addr, true);
+  dv.setUint16(8, words, true);
   dv.setUint8(10, ap);
-  dv.setUint8(11, 0);
+  if (data) buf.set(data, header);
   return buf;
 }
 
+export function buildArmMemReadPayload(clockHz: number, addr: number, words: number, ap = 0): Uint8Array {
+  return armMemoryFrame(clockHz, addr, words, ap);
+}
+
 export function buildArmMemWritePayload(clockHz: number, addr: number, data: Uint8Array, ap = 0): Uint8Array {
-  const words = Math.ceil(data.byteLength / 4);
-  const alignedLen = words * 4;
-  const buf = new Uint8Array(12 + alignedLen);
-  const dv = new DataView(buf.buffer);
-  dv.setUint32(0, clockHz >>> 0, true);
-  dv.setUint32(4, addr >>> 0, true);
-  dv.setUint16(8, words, true);
-  dv.setUint8(10, ap);
-  dv.setUint8(11, 0);
-  buf.set(data, 12);
-  return buf;
+  return armMemoryFrame(clockHz, addr, data.byteLength / 4, ap, data);
 }
 
 export interface ArmCoreRegBatchItem {
@@ -169,14 +170,13 @@ export function buildArmCoreRegBatchPayload(
 export function parseArmCoreRegBatchResponse(
   payload: Uint8Array
 ): Array<{ status: number; value: number }> {
-  if (payload.byteLength < 1) return [];
+  if (!payload.byteLength) throw Error('Empty Cortex-M register receipt');
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const count = dv.getUint8(0);
   if (!count || count > 32 || payload.length !== 1 + count * 5) throw Error('Invalid Cortex-M register receipt');
   const results: Array<{ status: number; value: number }> = [];
   for (let i = 0; i < count; i++) {
     const off = 1 + i * 5;
-    if (off + 5 > payload.byteLength) break;
     results.push({
       status: dv.getUint8(off),
       value: dv.getUint32(off + 1, true),
@@ -340,6 +340,8 @@ export function buildArmRttPayload(params: {
   clockHz: number;
   limit: number;
   ap?: number;
+  apv2Base?: number;
+  jtag?: boolean;
   channel?: number;
   isDown?: boolean;
   downData?: Uint8Array;
@@ -351,16 +353,24 @@ export function buildArmRttPayload(params: {
       !Number.isInteger(channel) || channel < 0 || channel > 15) throw Error('Invalid ARM RTT channel or control block');
   if (!Number.isInteger(limit) || limit < 1 || limit > PROBEX_MAX_PAYLOAD_BYTES - 12 ||
       downLen !== (params.isDown ? limit : 0)) throw Error('Invalid ARM RTT transfer length');
-  const buf = new Uint8Array(12 + downLen);
+  // APv2 uses bit 6 (SWD) or bit 5 (JTAG) and an LE64 base after the original header.
+  // Old probes reject this bit instead of interpreting AP 0 as an APSEL.
+  const base = params.apv2Base;
+  const header = base === undefined ? 12 : 20;
+  if (base !== undefined && (!Number.isSafeInteger(base) || base < 0 || base >= 2 ** 52 || base % 4096))
+    throw Error('Invalid ARM RTT APv2 base');
+  if (header + downLen > PROBEX_MAX_PAYLOAD_BYTES) throw Error('ARM RTT payload too large');
+  const buf = new Uint8Array(header + downLen);
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, params.ctrlAddr >>> 0, true);
   dv.setUint32(4, params.clockHz >>> 0, true);
   dv.setUint16(8, params.limit & 0xffff, true);
-  dv.setUint8(10, params.ap ?? 0);
+  if (base === undefined) dv.setUint8(10, params.ap ?? 0);
+  else dv.setBigUint64(12, BigInt(base), true);
   const flags = ((params.isDown ? 0x80 : 0x00) | ((params.channel ?? 0) & 0x0f)) & 0xff;
-  dv.setUint8(11, flags);
+  dv.setUint8(11, base === undefined ? flags : flags | (params.jtag ? 0x20 : 0x40));
   if (downLen > 0 && params.downData) {
-    buf.set(params.downData, 12);
+    buf.set(params.downData, header);
   }
   return buf;
 }

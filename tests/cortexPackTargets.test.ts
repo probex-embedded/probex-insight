@@ -6,7 +6,7 @@ import { resolveProbeLink } from '../src/engine/attachPreference';
 import { refreshCortexTransport, BUILTIN_CORTEX, buildImportedCores, importedCortexTarget, importedCortexTargets, manualImportedCores, pruneImportedCortexTargets, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { armStackLength, armUnwindContext } from '../src/engine/armFaultFrame';
 import { supportedTarget, supportsTransport } from '../src/engine/platform';
-import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, targetProfile } from '../src/engine/targetProfile';
+import { cortexDebugProfile, cortexGdbRamRanges, cortexTargetAp, cortexTransportTarget, targetProfile } from '../src/engine/targetProfile';
 import { filterCortexTargets, type CortexCatalogDevice } from '../src/engine/cortexEngine';
 import { useSessionStore } from '../src/stores/useSessionStore';
 import { cortexGdbFlashProfile, deviceCapabilities } from '../src/engine/deviceCapabilities';
@@ -57,6 +57,7 @@ test('a selected DFP device participates in target lookup and engine routing', (
   const updated = { ...d, jtagDebug: true, jtagBypassIrBits: 5,
     ramRegions: [{ start: 0x20000000, size: 65536 }] };
   assert.equal(refreshCortexTransport(id, [updated]), true);
+  assert.equal(cortexTransportTarget(id), importedCortexTarget(id));
   assert.equal(refreshCortexTransport(id, [updated]), false);
   assert.equal(ramPolicy(id, 0x20002248, 4)?.bus, 0x20002248);
   assert.equal(ramPolicy(id, 0x2000ffff, 2), undefined);
@@ -111,6 +112,7 @@ test('saved board follows current bank capacity, but never a renamed bank or ano
     assert.equal(refreshCortexTransport(id, rows), true);
     assert.equal(supportedTarget(id), undefined);
     assert.equal(targetProfile(id).cortexEngine, undefined);
+    assert.equal('device' in cortexTransportTarget(id), false);
   }
   const next = registerImportedCortexTarget(BUILTIN_CORTEX, { ...raw, board, banks: [{ ...updated, name: 'New.FLM' }] }, 'disabled');
   assert.notEqual(next.id, id);
@@ -269,7 +271,12 @@ test('imported DFP sibling processors are grouped into switchable AP cores', () 
   assert.deepEqual(cores.map(([ap]) => ap), [3, 0]);
   assert.match(cores[0]![1], /CM4.*AP3/);
   const target = registerImportedCortexTarget('e'.repeat(64), sibling, 'disabled', {}, cores);
+  const single = registerImportedCortexTarget('c'.repeat(64), sibling, 'disabled');
+  assert.equal(cortexTargetAp(cortexTransportTarget(single.id), 0), 3);
   const profile = targetProfile(target.id);
+  for (const core of [undefined, 0, 3, 99]) {
+    assert.equal(cortexTargetAp(cortexTransportTarget(target.id), core), cortexTargetAp(profile, core));
+  }
   assert.deepEqual(profile.cores?.map(([ap]) => ap), [3, 0]);
   assert.equal(cortexDebugProfile(target.id, 0)?.name, "Cortex-M7");
   assert.equal(cortexDebugProfile(target.id, 3)?.name, "Cortex-M4");

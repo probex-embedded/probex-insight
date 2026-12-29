@@ -13,9 +13,10 @@ import { ProbeXSessionClient, ProbeXTauriUsbTransport } from '../src/engine/prob
 import type { IProbeXFrameTransport, ProbeXDiscoveredSession, ProbeXPeriodicSampleBatch } from '../src/engine/probeTypes';
 import {
   decodeProbeXFrame, encodeProbeXFrame, ProbeXArmOp, ProbeXControlOp, ProbeXDebugTransportKind as Link,
-  ProbeXFlags, ProbeXStatus, ProbeXTunnel, ProbeXVoltagePreset, type ProbeXFrame,
+  ProbeXFlags, ProbeXResponseError, ProbeXStatus, ProbeXTunnel, ProbeXVoltagePreset, type ProbeXFrame,
 } from '../src/engine/protocol/frame';
 import {
+  buildArmRttPayload, buildArmStrictDumpPayload,
   buildArmCoreRegBatchPayload,
   parseArmNativeDebugResponse,
   parseArmCoreRegBatchResponse,
@@ -44,6 +45,56 @@ test('ARM protocol payloads match the shared firmware vectors', () => {
     hex(buildArmCoreRegBatchPayload(core.clockHz, [{ kind: 0, selector: core.selector }], core.ap)),
     core.hex,
   );
+});
+
+test('ARM word frames reject truncation, implicit padding and address wrap', () => {
+  for (const words of [0, -1, 1.5, NaN, 2043]) {
+    assert.throws(() => buildArmMemReadPayload(1e6, 0, words), /word range/);
+  }
+  for (const bytes of [0, 1, 3, 5, 2043 * 4]) {
+    assert.throws(() => buildArmMemWritePayload(1e6, 0, new Uint8Array(bytes)), /word range/);
+  }
+  for (const addr of [-4, 1, 0xfffffffc, 0x100000000]) {
+    assert.throws(() => buildArmMemReadPayload(1e6, addr, 2));
+    assert.throws(() => buildArmMemWritePayload(1e6, addr, new Uint8Array(8)));
+  }
+  assert.throws(() => buildArmMemReadPayload(1e6, 0, 1, 256));
+  assert.equal(buildArmMemWritePayload(1e6, 0, new Uint8Array(2042 * 4)).length, 8180);
+  assert.equal(hex(buildArmMemReadPayload(1e6, 0xfffffffc, 1, 255)), '40420f00fcffffff0100ff00');
+  assert.throws(() => parseArmCoreRegBatchResponse(new Uint8Array()), /register receipt/);
+});
+
+test('SWD failure messages keep sampled ACK 000 distinct from missing or invalid evidence', () => {
+  const frame = {
+    tunnelId: ProbeXTunnel.ArmCoreSight, flags: ProbeXFlags.RESP_ERROR, tag: 4,
+    opcode: ProbeXArmOp.MEM_READ, aux: ProbeXStatus.IO_FAULT,
+    payload: Uint8Array.of(0x53, 1, 8, 7),
+  };
+  for (const opcode of [ProbeXArmOp.MEM_READ, ProbeXArmOp.MEM_WRITE, ProbeXArmOp.CORE_REGISTER_BATCH]) {
+    for (const ack of [0, 3, 5, 6, 7]) {
+      const payload = Uint8Array.of(0x53, 1, 0x18, ack);
+      const error = new ProbeXResponseError({ ...frame, opcode, payload });
+      assert.ok(error.message.includes(`SWD request 0x18, ACK 0x0${ack}`));
+      assert.equal(error.frame.payload, payload);
+    }
+  }
+  for (const other of [
+    { tunnelId: ProbeXTunnel.Control }, { opcode: ProbeXArmOp.EXECUTE_DAP_BATCH },
+    { aux: ProbeXStatus.TIMEOUT }, { payload: new Uint8Array() },
+    ...[[0x53, 1, 8], [0x53, 1, 8, 7, 0], [0x53, 2, 8, 7], [0x53, 1, 32, 7],
+      [0x53, 1, 8, 1], [0x53, 1, 8, 2], [0x53, 1, 8, 4]].map(bytes => ({ payload: Uint8Array.from(bytes) })),
+  ]) {
+    assert.doesNotMatch(new ProbeXResponseError({ ...frame, ...other }).message, /SWD request/);
+  }
+});
+
+test('a malformed memory write receipt stops the remaining chunks', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const write = client.writeMemory(0x20000000, new Uint8Array(8192));
+  assert.equal(sent[0]!.opcode, ProbeXArmOp.MEM_WRITE);
+  reply(sent[0]!, Uint8Array.of(0));
+  await assert.rejects(write, /write receipt/);
+  assert.equal(sent.length, 1);
 });
 
 test('Cortex-M batches and debug receipts reject incomplete or unsuccessful operations', () => {
@@ -1370,11 +1421,110 @@ test('Scope chooses hardware capture by link, window and cadence', () => {
   assert.equal(armScopeSource(Link.ArmJtag, 20000000, [{addr: 0x2000000c, bytes: 8}], 100), 'host');
 });
 
+test('Lite and HSLink Pro budget short SWD APv1 periods independently of APv2 and JTAG', () => {
+  for (const profile of [3, 6]) {
+    const {client} = mockCortexSession();
+    const session = client.getSession()!;
+    session.firmware = parseFirmwareInfoResponse(Uint8Array.of(1, profile, 0, 0, 0));
+    const link = session.activeTransport!;
+    const fastest = () => scopeRatesFor(session, [{addr: 0x20000000, bytes: 4}]).periods.at(-1);
+    link.idcodeOrDpidr = 0x1ba01477;
+    for (const [clock, expected] of [[10e6, 20], [12e6, 10], [15e6, 10], [18e6, 8], [20e6, 6], [30e6, 5]] as const) {
+      link.clockHz = clock;
+      assert.equal(fastest(), expected);
+      if (clock === 20e6 || clock === 30e6) {
+        for (const words of [2, 3, 4]) {
+          const periods = scopeRatesFor(session, [{addr: 0x20000000, bytes: words * 4}]).periods;
+          assert.equal(periods.at(-1), words * expected);
+          assert.ok(!periods.includes(expected));
+        }
+        assert.ok(!scopeRatesFor(session, [{addr: 0x2000000c, bytes: 8}]).periods.includes(expected));
+      }
+    }
+    link.idcodeOrDpidr = 0x4c013477;
+    assert.equal(fastest(), 5);
+    link.idcodeOrDpidr = 0x1ba01477;
+    link.kind = Link.ArmJtag;
+    assert.equal(fastest(), 5);
+  }
+});
+
+test('APv1 rate selection and burst routing count each 1 KiB MEM-AP window', () => {
+  const hz = 30_000_000;
+  const crossing = [{addr: 0x200003fc, bytes: 8}];
+  const within = [{addr: 0x2000000c, bytes: 8}];
+  const ending = [{addr: 0x200003f8, bytes: 8}];
+  // A single foreground window costs 5 transfers. Crossing the boundary
+  // adds TAR and RDBUFF, taking 322 clocks instead of 230.
+  assert.equal(armScopeSource(Link.ArmSwd, hz, within, 10), 'burst');
+  assert.equal(armScopeSource(Link.ArmSwd, hz, crossing, 10), 'host');
+  assert.equal(armScopeSource(Link.ArmSwd, hz, crossing, 11), 'burst');
+  assert.equal(armScopeSource(Link.ArmSwd, hz, ending, 10), 'burst');
+  for (const profile of [3, 6]) {
+    const {client} = mockCortexSession();
+    const session = client.getSession()!;
+    session.firmware = parseFirmwareInfoResponse(Uint8Array.of(1, profile, 0, 0, 0));
+    session.activeTransport!.idcodeOrDpidr = 0x1ba01477;
+    session.activeTransport!.clockHz = hz;
+    assert.ok(scopeRatesFor(session, within).periods.includes(10));
+    assert.ok(scopeRatesFor(session, ending).periods.includes(10));
+    assert.equal(scopeRatesFor(session, crossing).periods.at(-1), 20);
+    // A separate third word adds three transfers, taking 460 clocks.
+    const extra = [...crossing, {addr: 0x20000800, bytes: 4}];
+    assert.equal(armScopeSource(Link.ArmSwd, hz, extra, 15), 'host');
+    assert.equal(armScopeSource(Link.ArmSwd, hz, extra, 16), 'burst');
+  }
+});
+
+test('compact SWD groups keep their requested period, byte width and automatic framing', async () => {
+  for (const [clockHz, tick] of [[20e6, 6], [30e6, 5]] as const) {
+    for (const words of [2, 3, 4]) {
+      const {client, sent} = mockCortexSession();
+      client.getSession()!.activeTransport!.clockHz = clockHz;
+      const period = words * tick;
+      await client.startPeriodicSampling([{addr: 0x20000000, bytes: words * 4}], period, 16, true);
+      const payload = sent[0]!.payload;
+      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      assert.equal(view.getUint16(5, true), Math.floor(100000 / period));
+      assert.equal(view.getUint32(7, true), period);
+      assert.equal(view.getUint16(11, true), 0);
+      assert.equal(view.getUint16(17, true), words * 4);
+    }
+  }
+});
+
+test('strict SWD terminal WAIT is distinct from startup BUSY and never repeats the burst', async () => {
+  const { client, sent, errors } = mockCortexSession();
+  client.getSession()!.activeTransport!.clockHz = 30e6;
+  await client.startPeriodicSampling([{addr: 0x20000000, bytes: 4}], 5, 16, true);
+  client.receive({ ...sent[0]!, flags: ProbeXFlags.STREAM_ERROR, aux: ProbeXStatus.BUSY,
+    payload: Uint8Array.of(0x53, 2, 15, 2, 1, 0, 0, 0) });
+  assert.deepEqual(errors, ['SWD WAIT (group 2, word 1)']);
+  assert.equal(sent.length, 1);
+  assert.equal(client.getSession()?.streaming, false);
+});
+
+test('adaptive short APv1 bursts let the probe size frames without becoming continuous', async () => {
+  for (const [clockHz, periodUs] of [[20_000_000, 6], [30_000_000, 5], [20_000_000, 10], [30_000_000, 8], [20_000_000, 32]] as const) {
+    const { client, sent } = mockCortexSession();
+    client.getSession()!.activeTransport!.clockHz = clockHz;
+    await client.startPeriodicSampling([{addr: 0x20000000, bytes: 4}], periodUs, 16, true);
+    assert.equal(client.getSession()?.sampleSource, 'burst');
+    const { payload } = sent[0]!;
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    assert.equal(view.getUint16(5, true), Math.floor(100_000 / periodUs));
+    assert.equal(view.getUint32(7, true), periodUs);
+    assert.equal(view.getUint16(11, true), 0);
+  }
+});
+
 test('SWD bursts rotate tags and drain the last batch without a continuous STOP', async () => {
   const {client, sent, batches} = mockCortexSession();
   await client.startPeriodicSampling([{addr: 0x20000000, bytes: 4}], 1000, 16, true);
   assert.equal(client.getSession()?.sampleSource, 'burst');
-  assert.equal(new DataView(sent[0]!.payload.slice().buffer).getUint16(5, true), 100);
+  const header = new DataView(sent[0]!.payload.slice().buffer);
+  assert.equal(header.getUint16(5, true), 100);
+  assert.equal(header.getUint16(11, true), 16);
   const payload = new Uint8Array(32);
   const data = new DataView(payload.buffer);
   data.setUint32(0, 1000000, true);
@@ -1459,6 +1609,23 @@ test('fast JTAG reads core registers individually, preserves selector order and 
     await failed;
     assert.equal(sent.length, 21);
   }
+});
+
+test('WebUSB APv2 release drains the last status read and renews tokens before reattach', async () => {
+  const { client, sent, reply } = mockCortexSession();
+  const calls: string[] = [];
+  client.bindWebPort('apv2', calls);
+  const poll = client.pollTargetHalted();
+  await Promise.all([poll, client.releaseTransport()]);
+  assert.equal(calls[0], 'status');
+  assert.equal(calls.at(-1), 'disconnect');
+  assert.equal(sent.length, 0);
+  client.setDetached();
+  const attach = client.attachTransport(Link.ArmSwd, 1_000_000);
+  assert.equal(sent[0]!.opcode, ProbeXControlOp.HELLO);
+  reply(sent[0]!);
+  await assert.rejects(attach, /HELLO/);
+  assert.equal(sent.length, 1);
 });
 
 test('target loss renews HELLO on the open probe before reattaching without replaying writes', async () => {
@@ -1999,4 +2166,56 @@ test('native groups retain only confirmed handles on the original component', as
   await assert.rejects(client.armNativeGroup([3]));
   assert.deepEqual((await client.armNativeGroup([0, 2, 4], 0x100004000)).handles, [42, 43]);
   assert.equal(requests, 1);
+});
+
+test('RTT and paced SWD preserve APSEL and encode a zero or 52-bit APv2 route', () => {
+  const rtt = { ctrlAddr: 0x20000000, clockHz: 10000000, limit: 3, ap: 1, channel: 2,
+    isDown: true, downData: Uint8Array.of(1, 2, 3) };
+  assert.deepEqual([...buildArmRttPayload(rtt).slice(10)], [1, 0x82, 1, 2, 3]);
+  for (const apv2Base of [0, 0x4000, 0x123456789a000]) {
+    const payload = buildArmRttPayload({ ...rtt, apv2Base });
+    assert.deepEqual([...payload.slice(10, 12)], [0, 0xc2]);
+    assert.equal(new DataView(payload.buffer).getBigUint64(12, true), BigInt(apv2Base));
+    assert.deepEqual(payload.slice(20), rtt.downData);
+    const sample = buildArmStrictDumpPayload({ apv2Base, ap: 1, clockHz: 30000000, samples: 128,
+      periodUs: 5, samplesPerFrame: 0, regions: [{ addr: 0x20001000, bytes: 4 }] });
+    assert.equal(sample[4], 0);
+    assert.equal(new DataView(sample.buffer).getBigUint64(19, true), BigInt(apv2Base));
+  }
+  assert.throws(() => buildArmRttPayload({ ...rtt, apv2Base: 1 }));
+});
+
+test('SWD APv2 RTT negotiates once for both directions and never substitutes APSEL', async () => {
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+  for (const flags of [undefined, 3, 0x23]) {
+    const { client, sent, reply } = mockCortexSession();
+    client.getSession()!.activeTransport!.idcodeOrDpidr = 0x3000;
+    client.armMonitorBase = async () => 0x123400004000;
+    const up = client.pollRttUp(0x20000100, 3);
+    await tick();
+    assert.equal(sent[0]!.opcode, ProbeXArmOp.GET_DFP_CAPS);
+    assert.deepEqual(sent[0]!.payload, Uint8Array.of(2));
+    if (flags === undefined)
+      client.receive({ ...sent[0]!, flags: ProbeXFlags.RESP_ERROR, aux: ProbeXStatus.LENGTH_MISMATCH });
+    else reply(sent[0]!, Uint8Array.of(2, 16, flags, 0, 0, 128, 0, 0, 32, 78, 0, 0));
+    if (flags !== 0x23) {
+      await assert.rejects(up, /APv2 RTT/);
+      await assert.rejects(client.writeRttDown(0x20000100, 'a'), /APv2 RTT/);
+      assert.equal(sent.length, 1);
+      continue;
+    }
+    await tick();
+    const base = [0, 64, 0, 0, 52, 18, 0, 0];
+    assert.deepEqual([...sent[1]!.payload.slice(10)], [0, 0x43, ...base]);
+    const receipt = new Uint8Array(12);
+    receipt[0] = 1;
+    reply(sent[1]!, Uint8Array.of(...receipt, 65));
+    assert.equal(await up, 'A');
+    const down = client.writeRttDown(0x20000100, 'B', 3, true);
+    await tick();
+    assert.deepEqual([...sent[2]!.payload.slice(10)], [0, 0xc3, ...base, 66]);
+    reply(sent[2]!, receipt);
+    await down;
+    assert.equal(sent.length, 3);
+  }
 });

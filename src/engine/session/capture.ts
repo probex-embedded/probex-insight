@@ -22,11 +22,14 @@ import type {
   IProbeXFrameTransport,
   ProbeXClientCallbacks,
 } from '../probeTypes';
+import { applicationCode } from '../hpmStep';
+import type { NativePoll, PollResult } from './nativePoll';
 import type { ProbeXSessionClient } from '../probexClient';
+import { ARM_SHORT_PERIOD_US, armSwdForegroundClocks } from '../scopeRates';
 import { PicoCapture } from '../protocol/picoCapture';
 import { cortexTargetAp, targetProfile } from '../targetProfile';
 
-type CaptureClient = Pick<ProbeXSessionClient, 'targetId' | 'getActiveCoreIndex' | 'getSession' | 'isWireLoggingEnabled' | 'cancelMonitor' | 'request' | 'readMemory' | 'armMonitorBase'>;
+type CaptureClient = Pick<ProbeXSessionClient, 'targetId' | 'getActiveCoreIndex' | 'getSession' | 'isWireLoggingEnabled' | 'cancelMonitor' | 'request' | 'readMemory' | 'armMonitorBase' | 'startDesktopPoll'>;
 
 type Region = { addr: number; bytes: number };
 
@@ -40,8 +43,20 @@ export function armScopeSource(kind: ProbeXDebugTransportKind, hz: number, regio
       period / words >= (hz === 30000000 ? 5 : 6) ? 'probe' : 'host';
   }
   if (hz === 30000000 && words === 1 && period >= 33 && period <= 100) return 'probe';
-  const cost = words === 1 ? 1 : words + regions.length * 2 + 1;
-  return period * hz > cost * 46000000 ? 'burst' : 'host';
+  return period * hz > armSwdForegroundClocks(words, regions) * 1e6 ? 'burst' : 'host';
+}
+
+// A pre-start BUSY has no detail. An accepted stream can terminate on
+// SWD WAIT after returning the last confirmed sample. Never rearm that burst.
+function armStreamError(status: number, payload: Uint8Array) {
+  if ((status !== ProbeXStatus.BUSY && status !== ProbeXStatus.IO_FAULT) ||
+      payload.length !== 8 || payload[0] !== 0x53 || payload[1] !== 2) return statusName(status);
+  const result = payload[3]!;
+  const reason = result === 2 ? 'WAIT' : result === 4 ? 'FAULT' : result === 8 ? 'parity error'
+    : result === 9 ? 'link unavailable' : `invalid ACK 0x${result.toString(16)}`;
+  const issued = payload[4]! | (payload[5]! << 8);
+  const cleanup = payload[6] ? `, cleanup ${statusName(payload[6])}` : '';
+  return `SWD ${reason} (group ${issued + 1}, word ${payload[7]! + 1}${cleanup})`;
 }
 
 export class PeriodicCapture {
@@ -54,6 +69,7 @@ export class PeriodicCapture {
   private picoError?: string;
   private rv?: { bytes: number; regions: number; received: number; next: number; timer?: number };
   private host?: AbortController;
+  private producer?: NativePoll;
 
   constructor(
     private readonly client: CaptureClient,
@@ -72,6 +88,8 @@ export class PeriodicCapture {
     this.pico = undefined;
     this.picoError = undefined;
     this.burst = undefined;
+    void this.producer?.stop().catch(() => undefined);
+    this.producer = undefined;
     this.host?.abort();
     this.host = undefined;
     this.drained?.();
@@ -115,7 +133,7 @@ export class PeriodicCapture {
       // The firmware replies to STOP separately and ends the original ARM
       // stream with CANCELLED. That is not a sample failure.
       if (arm && this.stopPending && final && frame.aux === ProbeXStatus.CANCELLED) this.finishStream();
-      else this.samplingFailed(statusName(frame.aux));
+      else this.samplingFailed(arm && !this.pico ? armStreamError(frame.aux, frame.payload) : statusName(frame.aux));
       return;
     }
 
@@ -219,29 +237,37 @@ export class PeriodicCapture {
     const board = this.session?.firmware?.board;
     const model = arm && (board === 'pico1' || board === 'pico2') ? board : undefined;
     const ap = arm ? cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex()) : 0;
-    const resolve = arm && active.kind === ProbeXDebugTransportKind.ArmSwd &&
-      ((active.idcodeOrDpidr >>> 12) & 15) === 3;
+    const jtag = arm && active.kind === ProbeXDebugTransportKind.ArmJtag;
+    const resolve = jtag || (arm && active.kind === ProbeXDebugTransportKind.ArmSwd &&
+      ((active.idcodeOrDpidr >>> 12) & 15) === 3);
     const apv2Base = resolve ? await this.client.armMonitorBase(ap) : undefined;
+    const extended = apv2Base !== undefined;
     if (resolve && (active !== this.session?.activeTransport || this.activeStreamTag !== null || this.stopPending ||
         ap !== cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex())))
       throw Error('ARM sampling target changed');
-    const pico = model && !resolve ? new PicoCapture(model, active.clockHz, ap, regions, periodUs,
+    const pico = model && !extended ? new PicoCapture(model, active.clockHz, ap, regions, periodUs,
       Math.min(this.session?.hello?.probePayloadMax ?? Infinity, this.session?.limits?.respMax ?? Infinity)) : undefined;
     if (!pico && (!Number.isInteger(periodUs) || periodUs < 1)) throw Error('Unsupported sampling period');
-    // ADIv6 SWD and JTAG share the timer-qualified banked window.
-    // Never fall back to APSEL for a DPv3 target.
-    const source = resolve
+    // ADIv6 and JTAG use the same timer-qualified banked window. Never
+    // send a legacy APSEL dump to a DPv3 target at an unsupported rate.
+    const source = extended && jtag ? 'host' : extended
       ? armScopeSource(ProbeXDebugTransportKind.ArmJtag, active.clockHz, regions, periodUs)
       : pico ? 'burst' : adaptive && arm
       ? armScopeSource(active.kind, active.clockHz, regions, periodUs) : 'probe';
     const tag = this.allocTag();
+    // Finite bursts can use the probe timer too. A 16-record cap can
+    // rule out its sustained path. For short periods let the probe size
+    // frames against its negotiated payload. Keep the burst length and
+    // tag rotation independent of framing, and honor non-adaptive callers.
+    const autoFrame = (source === 'probe' && (adaptive || extended)) ||
+      (source === 'burst' && adaptive && periodUs <= ARM_SHORT_PERIOD_US);
     const payload = pico?.payload ?? (arm
         ? buildArmStrictDumpPayload({
             clockHz: active.clockHz,
             ap, apv2Base: source === 'probe' ? apv2Base : undefined,
             samples: source === 'burst' ? Math.max(1, Math.floor(100000 / periodUs)) : 0,
             periodUs,
-            samplesPerFrame: (adaptive || resolve) && source === 'probe' ? 0 : samplesPerFrame,
+            samplesPerFrame: autoFrame ? 0 : samplesPerFrame,
             regions,
           })
         : buildRiscvPeriodicDumpPayload({
@@ -275,11 +301,62 @@ export class PeriodicCapture {
     }
     this.client.cancelMonitor();
     if (this.host) {
-      void this.pollHost(this.host.signal, regions, periodUs);
+      const signal = this.host.signal;
+      try {
+        const producer = this.client.startDesktopPoll({
+          periodUs, operations: regions.map(({ addr, bytes }) => ({ address: addr, length: bytes })),
+        });
+        if (producer) {
+          this.producer = producer;
+          await producer.ready();
+          if (!signal.aborted) void this.drainHost(signal, producer, regions);
+        } else {
+          void this.pollHost(signal, regions, periodUs);
+        }
+      } catch (error) {
+        if (!signal.aborted) this.samplingFailed(String(error));
+        throw error;
+      }
       return;
     }
     this.transport.setStreaming?.(true);
     await this.sendCapture(frame);
+  }
+
+  private async drainHost(signal: AbortSignal, producer: NativePoll, regions: Region[]) {
+    const origin = performance.now();
+    const publish = ({ records, skipped, error }: PollResult) => {
+      if (signal.aborted) return;
+      const samples = records.map(([us, bytes]) => {
+        if (bytes.length !== this.armSampleBytes) throw Error('Short host sample');
+        const data = Uint8Array.from(bytes);
+        let offset = 0;
+        for (const region of regions) {
+          applicationCode(this.client, region.addr, data.subarray(offset, offset + region.bytes));
+          offset += region.bytes;
+        }
+        return { timestampMs: origin + us / 1000, data };
+      });
+      if (samples.length) {
+        this.callbacks.onPeriodicBatch({ arch: 'ARM_CORTEX_M', sampleBytes: this.armSampleBytes,
+          timerHz: 1000, gap: skipped > 0, records: samples });
+        if (this.session) this.session = { ...this.session,
+          streamSamplesRx: this.session.streamSamplesRx + samples.length };
+      }
+      if (error) throw Error(error);
+    };
+    try {
+      while (!signal.aborted && !this.drained) {
+        await new Promise(resolve => setTimeout(resolve, 16));
+        if (!signal.aborted && !this.drained) publish(await producer.read());
+      }
+      if (!signal.aborted) publish(await producer.stop());
+    } catch (error) {
+      await producer.stop().catch(() => undefined);
+      if (!signal.aborted) this.samplingFailed(String(error));
+    } finally {
+      if (!signal.aborted) this.finishStream();
+    }
   }
 
   private async pollHost(signal: AbortSignal, regions: Region[], periodUs: number) {

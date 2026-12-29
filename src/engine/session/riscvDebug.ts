@@ -4,12 +4,14 @@ import { WebScript } from '../webCortex';
 import { runWebPlan } from '../webPlan';
 import type { TauriInternalsLike } from '../probeTypes';
 import { webStepPlan } from '../webStepPlan';
+import { NativePoll, type PollPlan, type PollResult } from './nativePoll';
 import { applicationCode } from '../hpmStep';
 import type { NativeRule } from '../nativeBreakpoint';
 import { memoryProfile } from '../targetRegions';
 import { ramPolicy, sbaAddress } from '../targetMemory';
 import { watchSpan } from '../watchTypes';
-import { cortexDebugProfile, cortexTargetAp, targetProfile } from '../targetProfile';
+import { BUILTIN_CORTEX } from '../cortexPackRegistry';
+import { cortexDebugProfile, cortexTargetAp, cortexTransportTarget, targetProfile } from '../targetProfile';
 import {
   buildArmCoreRegBatchPayload,
   buildArmApSnapshot,
@@ -61,7 +63,7 @@ export class TriggerBankFull extends Error {}
 
 export abstract class RiscvDebug extends SessionState {
   protected armAp(): number {
-    return cortexTargetAp(targetProfile(this.targetId), this.activeCoreIndex);
+    return cortexTargetAp(cortexTransportTarget(this.targetId), this.activeCoreIndex);
   }
 
   // This lease is local to one observed running core, never a blanket
@@ -333,15 +335,27 @@ export abstract class RiscvDebug extends SessionState {
       __TAURI_INTERNALS__?: { invoke?: <R>(cmd: string, args?: Record<string, unknown>) => Promise<R> };
     }).__TAURI_INTERNALS__;
     if (!sessionId || !internals?.invoke || active?.arch !== 'ARM_CORTEX_M') return undefined;
-    return internals.invoke<T>('cortex_debug_arm', {
+    // A line reset loses multidrop selection. Do not reattach a default
+    // DP in place of TARGETSEL or bypass device-specific setup scripts.
+    const target = cortexTransportTarget(this.targetId);
+    const imported = 'device' in target;
+    const requiresScript = imported
+      ? target.device.hasScript && target.packId !== BUILTIN_CORTEX
+      : target.cortexEngine?.hasScript && !target.cortexEngine.builtin;
+    const canReselect = active.kind === ProbeXDebugTransportKind.ArmSwd && !requiresScript;
+    const targetSel = imported ? target.swdTargetSel : target.cortexEngine?.swdTargetSel;
+    const request = {
+      swdDpidr: canReselect ? active.idcodeOrDpidr : undefined,
+      swdTargetsel: canReselect ? targetSel : undefined,
       sessionId,
       clockHz: active.clockHz,
-      ap: this.armAp(),
+      ap: cortexTargetAp(target, this.activeCoreIndex),
       link: active.kind === ProbeXDebugTransportKind.ArmJtag ? 'jtag' : 'swd',
       action,
       programming: this.programmingLoader,
       ...args,
-    });
+    };
+    return this.transport.tryMemoryMessage<T>(request) ?? internals.invoke<T>('cortex_debug_arm', request);
   }
 
   async thumbStore(part: number, address: number, bytes: Uint8Array) {
@@ -907,13 +921,28 @@ export abstract class RiscvDebug extends SessionState {
       () => this.armApSnapshot(check));
   }
 
+  // Cache the resolved component only for this attachment and AP. A core
+  // switch or reconnect must not reuse the previous core's RTT address.
+  private readonly monitorBases = new WeakMap<object, Map<number, number>>();
+
   public async armMonitorBase(ap: number) {
+    const active = this.session?.activeTransport;
+    if (!active || active.arch !== 'ARM_CORTEX_M') throw Error('No ARM session');
+    // The version nibble in a SWD DPIDR has no equivalent in a JTAG IDCODE.
+    const jtag = active.kind === ProbeXDebugTransportKind.ArmJtag;
+    if (!jtag && (active.kind !== ProbeXDebugTransportKind.ArmSwd || ((active.idcodeOrDpidr >>> 12) & 15) !== 3))
+      return undefined;
     const check = this.pinArmTarget();
     if (check() !== ap) throw Error('ARM monitor AP changed');
+    const bases = this.monitorBases.get(active) ?? new Map<number, number>();
+    if (bases.has(ap)) return bases.get(ap);
     const base = this.webScript.requiresExtendedAddress ? this.webScript.snapshotBase(ap)
       : await this.desktopCortexDebug<number | null>('snapshot_base');
     check();
+    if (base == null && jtag) return undefined;
     if (base == null) throw Error('No APv2 route for the ARM monitor');
+    bases.set(ap, base);
+    this.monitorBases.set(active, bases);
     return base;
   }
 
@@ -1147,19 +1176,37 @@ export abstract class RiscvDebug extends SessionState {
     }
   }
 
-  public async pollTargetHalted(limit = 1): Promise<RvStop & { dfsr?: number }> {
+  // Release can race the last background status read after the monitor stops.
+  protected webStatusRead?: Promise<unknown>;
+
+  public async pollTargetHalted(
+    limit = 1,
+    current: () => boolean = () => true,
+    detail: 'stop' | 'haltedMonitor' = 'stop',
+  ): Promise<RvStop & { dfsr?: number }> {
     const active = this.session?.activeTransport;
     if (!active) return { halted: false };
 
     if (active.arch === 'ARM_CORTEX_M') {
-      const engine = this.desktopCortexDebug<{ halted: boolean; pc: number; dfsr: number }>('status');
+      // Running-to-halted transitions and explicit stop requests need PC.
+      // Keep WebUSB script dispatch and programming leases on their normal path.
+      const monitor = detail === 'haltedMonitor' && !this.programmingLoader &&
+        this.transport instanceof ProbeXTauriUsbTransport;
+      const engine = this.desktopCortexDebug<{ halted: boolean; pc?: number; dfsr: number }>(
+        monitor ? 'halted_status' : 'status',
+      );
       if (engine) {
-        const status = await engine;
+        if (this.webScript.requiresExtendedAddress && !this.webStatusRead) this.webStatusRead = engine;
+        const status = await engine.finally(() => {
+          if (this.webStatusRead === engine) this.webStatusRead = undefined;
+        });
+        if (!current()) return status;
         if (!status.halted || (status.dfsr & ~1)) this.inspectionHalt = undefined;
         return this.observeArmStop({ halted: status.halted, pc: status.pc, dfsr: status.dfsr });
       }
       const receipt = await this.webArmCommand(1);
       const halted = (receipt.dhcsr & (1 << 17)) !== 0; // DHCSR.S_HALT
+      if (!current()) return { halted, pc: receipt.pc, dfsr: receipt.dfsr };
       if (!halted || (receipt.dfsr & ~1)) this.inspectionHalt = undefined;
       return this.observeArmStop({ halted, pc: receipt.pc, dfsr: receipt.dfsr });
     }
@@ -1493,6 +1540,65 @@ export abstract class RiscvDebug extends SessionState {
     };
   }
 
+  public startDesktopPoll(io: PollPlan) {
+    const transport = this.transport;
+    if (!(transport instanceof ProbeXTauriUsbTransport) ||
+        this.session?.activeTransport?.arch !== 'ARM_CORTEX_M') return;
+    const sessionId = transport.usbSessionId;
+    const check = this.pinArmTarget();
+    const ap = check();
+    const clockHz = this.session.activeTransport.clockHz;
+    return new NativePoll(token => {
+      const start = this.desktopCortexDebug('poll_start', { token, io });
+      if (!start) throw Error('Desktop host capture unavailable');
+      return start;
+    }, async (token, stop) => {
+      if (!sessionId || transport.usbSessionId !== sessionId) throw Error('Host capture session changed');
+      const result = await transport.sessionCommand<PollResult>('cortex_debug_arm', {
+        action: stop ? 'poll_stop' : 'poll_read', token, clockHz, ap,
+      });
+      check();
+      return result;
+    });
+  }
+
+  /** A caller declares the complete ordered list up front. Never infer a
+   * future read/write from previous traffic (MMIO may have side effects).
+   * Only read bytes are returned, in request order. */
+  public async memorySequence(operations: readonly (
+    { address: number; length: number } | { address: number; data: Uint8Array }
+  )[]): Promise<Uint8Array[]> {
+    this.assertSwoTargetIdle();
+    if (this.session?.activeTransport?.arch !== 'ARM_CORTEX_M' || this.session.streaming ||
+        this.programmingLoader || !(this.transport instanceof ProbeXTauriUsbTransport))
+      throw Error('Expected idle Cortex-M desktop session');
+    const check = this.pinArmTarget();
+    if (!operations.length || operations.length > 64) throw Error('Invalid memory sequence length');
+    let remaining = 8192;
+    const plan = operations.map(op => {
+      const size = 'data' in op ? op.data.length : op.length;
+      if (!Number.isInteger(size) || size < 1 || size > remaining || !Number.isInteger(op.address) ||
+          op.address < 0 || op.address + size > 0x100000000) throw Error('Invalid memory sequence range');
+      remaining -= size;
+      return 'data' in op ? { address: op.address, data: Array.from(op.data) }
+        : { address: op.address, length: op.length };
+    });
+    const request = this.desktopCortexDebug<number[]>('memory_sequence', { io: { operations: plan } });
+    if (!request) throw Error('Missing desktop memory executor');
+    const bytes = Uint8Array.from(await request);
+    check();
+    const results: Uint8Array[] = [];
+    let offset = 0;
+    for (const op of plan) {
+      if (op.length === undefined) continue;
+      const slice = bytes.subarray(offset, offset + op.length);
+      offset += op.length;
+      results.push(applicationCode(this, op.address, slice));
+    }
+    if (offset !== bytes.length) throw Error('Invalid memory sequence receipt');
+    return results;
+  }
+
   public async readMemory(addr: number, byteLen: number): Promise<Uint8Array> {
     return applicationCode(this, addr, await this.readPhysicalMemory(addr, byteLen));
   }
@@ -1620,9 +1726,14 @@ export abstract class RiscvDebug extends SessionState {
     }
   }
 
-  public async writeMemory(addr: number, data: Uint8Array): Promise<void> {
-    this.assertSwoTargetIdle();
-    return this.writeTargetMemory(addr, data);
+  public writeMemory(addr: number, data: Uint8Array): Promise<void> {
+    // Forward the original transfer promise, including the post-transfer AP check.
+    try {
+      this.assertSwoTargetIdle();
+      return this.writeTargetMemory(addr, data);
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 
   protected async writeSwoWord(address: number, value: number) {
@@ -1663,11 +1774,12 @@ export abstract class RiscvDebug extends SessionState {
         bytes.set(current.payload.subarray(0, words * 4));
       }
       bytes.set(data, offset);
-      await this.request(
+      const reply = await this.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.MEM_WRITE,
         buildArmMemWritePayload(active.clockHz, aligned, bytes, checkTarget())
       );
+      if (reply.payload.length) throw Error('Invalid ARM MEM-AP write receipt');
       checkTarget();
       return;
     }

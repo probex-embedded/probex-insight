@@ -81,37 +81,26 @@ pub enum Command {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DebugRoute {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub swd: bool,
     pub ap: u8,
     pub port: probex_cortex::apv2::Route,
 }
 
 impl DebugRoute {
-    // The backend exposes the DFP link hook for configuring an Arm adapter.
-    // Only emit the validated address. Never replay a pack's setup hooks.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn link_script(self) -> Result<probex_cortex::Script, String> {
-        probex_cortex::Script::parse(&format!(
-            "int DfpConfigureLink(void) {{ PROBEX_DFP_DefaultApV2({}ULL); return 0; }}",
-            self.port.base
-        ))
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     pub fn check(self, ap: u8, swd: bool, base: Option<u64>) -> Result<u64, String> {
-        if self.ap != ap || !swd || base.is_some_and(|b| b != self.port.base) {
-            return Err("Debug command does not match attached SWD core".into());
+        if self.ap != ap || self.swd != swd || base.is_some_and(|b| b != self.port.base) {
+            return Err("Debug command does not match attached ARM core".into());
         }
         Ok(self.port.base)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn bind(self, arm: &mut Arm<'_>) -> Result<(), String> {
-        arm.hook(
-            Some(&self.link_script()?),
-            "DfpConfigureLink",
-            &mut None,
-            &mut |_| {},
-        )
+        // Attach already resolved this port. Do not generate and parse
+        // DfpConfigureLink on every memory access or status observation.
+        arm.bind_debug_route(self.ap, self.port)
     }
 }
 
@@ -179,10 +168,13 @@ impl DebugTarget {
             .map(|port| {
                 // A debug route selects the MEM-AP. The live per-core check
                 // below decides which transaction view it can use.
-                if !matches!(link, ArmLink::Swd) {
-                    return Err("APv2 debug requires SWD".into());
-                }
-                Ok::<_, String>(DebugRoute { ap: self.ap, port })
+                let swd = matches!(link, ArmLink::Swd);
+                port.validate(swd, true)?;
+                Ok::<_, String>(DebugRoute {
+                    swd,
+                    ap: self.ap,
+                    port,
+                })
             })
             .transpose()?;
         let script = if d.ap != self.ap {

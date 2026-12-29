@@ -85,6 +85,7 @@ export interface IProbeXFrameTransport {
 }
 
 export interface TauriInternalsLike {
+  probeTransfer?: <T>(cmd: 'cortex_debug_arm' | 'probex_v2_send', payload: Record<string, unknown>, signal: AbortSignal) => Promise<T>;
   captureStop?: (payload: Record<string, unknown>, signal: AbortSignal) => Promise<StepReply>;
   invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   transformCallback?: (cb: (payload: unknown) => void, once?: boolean) => number;

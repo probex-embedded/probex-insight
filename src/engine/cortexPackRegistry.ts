@@ -7,6 +7,14 @@ export const BUILTIN_CORTEX = 'builtin';
 
 export type CortexSecurityState = 'disabled' | 'secure' | 'non-secure';
 
+// The built-in Pico 2 Boot ROM algorithm requires the Secure MEM-AP view.
+export function defaultCortexSecurity(device?: CortexCatalogDevice): CortexSecurityState | '' {
+  if (device?.vendor !== 'RaspberryPi' || device.name !== 'Pico2-RP2350' ||
+      device.coreProfile.trustZone !== 'optional' || device.banks.length !== 1) return '';
+  const states = device.banks[0]?.securityStates;
+  return states?.length === 1 && states[0] === 'secure' ? 'secure' : '';
+}
+
 export interface ImportedCortexTarget {
   id: string;
   packId: string;

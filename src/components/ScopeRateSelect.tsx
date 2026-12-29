@@ -38,7 +38,7 @@ export function ScopeRateSelect({ rates, showPeriod = false }: { rates: ReturnTy
       title={rates.warning ?? undefined}
       onChange={e => selectScopePeriod(+e.target.value)}
     >
-      {allScopePeriods.filter(us => us >= 5 || rates.periods.includes(us) || rates.period === us).map(us => {
+      {allScopePeriods.filter(us => (scopePeriodsUs as readonly number[]).includes(us) || rates.periods.includes(us) || rates.period === us).map(us => {
         const label = formatScopeRate(1e6 / us);
         return (
           <option key={us} value={us} disabled={!rates.periods.includes(us)}>

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import { refreshCortexTransport } from './cortexPackRegistry';
+import { importedCortexTarget, refreshCortexTransport } from './cortexPackRegistry';
 import type { TauriInternalsLike } from './probeTypes';
 import { webCortex, cancelWebCortex, type WebCortexExchange } from './webCortex';
 import type { FlashProgress } from './flashProgrammer';
@@ -130,7 +130,16 @@ export const hasNativeCortex = () =>
   typeof (globalThis as { __TAURI_INTERNALS__?: TauriInternalsLike }).__TAURI_INTERNALS__?.invoke === 'function';
 
 let builtins: Promise<CortexCatalogDevice[]> | undefined;
-export function bundledCortexTargets() {
+const models = new Map<string, Promise<CortexCatalogDevice[]>>();
+export function bundledCortexTargets(model?: string) {
+  if (model && hasNativeCortex() && !builtins) {
+    const cached = models.get(model);
+    if (cached) return cached;
+    const rows = invoke<CortexCatalogDevice[]>('cortex_bundled_targets', { model })
+      .catch(error => { models.delete(model); throw error; });
+    models.set(model, rows);
+    return rows;
+  }
   return builtins ??= (hasNativeCortex() ? invoke<CortexCatalogDevice[]>('cortex_bundled_targets', {}) : webCortex())
     .catch(error => { builtins = undefined; throw error; });
 }
@@ -138,7 +147,7 @@ export function bundledCortexTargets() {
 // The toolbar, hardware panel and reconnect path can race on the same persisted
 // target. Every caller must see the refreshed capability, even if another won.
 export async function syncBuiltinTransport(id: string) {
-  const rows = await bundledCortexTargets();
+  const rows = await bundledCortexTargets(importedCortexTarget(id)?.device.name);
   refreshCortexTransport(id, rows);
 }
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { CortexCatalogDevice, CortexProgramRequest } from '../src/engine/cortexEngine';
-import { automaticBanks, BUILTIN_CORTEX, buildImportedCores, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
+import { defaultCortexSecurity, automaticBanks, BUILTIN_CORTEX, buildImportedCores, registerImportedCortexTarget } from '../src/engine/cortexPackRegistry';
 import { planFlash } from '../src/engine/flashMap';
 import { pickerDirectory } from '../src/engine/pickerDirectory';
 import { buildPickerIndex, pickerCatalog, pickerGroups, searchRow } from '../src/engine/targetPickerCatalog';
@@ -171,6 +171,11 @@ test('the shipped Wasm catalog round-trips every target and rejects invalid writ
     assert.match(request('lifecycle', { action: 'attach', target: { ...target, ap: 1, link: 'jtag' } }).error ?? '', /transport|SWD|swd/);
   });
   assert.equal(pico.ap, 0);
+  assert.equal(defaultCortexSecurity(pico), 'secure');
+  assert.equal(defaultCortexSecurity({ ...pico, vendor: 'Other' }), '');
+  assert.equal(defaultCortexSecurity({ ...pico, banks: [
+    { ...pico.banks[0]!, securityStates: ['secure', 'non-secure'] },
+  ] }), '');
   assert.deepEqual(pico.banks[0]!.securityStates, ['secure']);
   await t.test('Cortex-M33 simulates MOV and executes LDR from RAM with Flash points armed', async t => {
     const { CortexFlashRun } = await import('../src/engine/cortexFlashPoints');

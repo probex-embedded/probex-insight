@@ -3,7 +3,7 @@ import { wchProfile, type WchDebugProfile } from './wch';
 import capabilities from '../../src-tauri/vendor/probex-backend/crates/probex-cortex/debug-capabilities.json';
 import catalog from '../../src-tauri/src/hpm-catalog.json';
 import { findChipById, LEGACY_CHIP_ALIASES } from './chipDatabase';
-import { automaticBanks, BUILTIN_CORTEX, importedCortexTarget } from './cortexPackRegistry';
+import { automaticBanks, BUILTIN_CORTEX, importedCortexTarget, type ImportedCortexTarget } from './cortexPackRegistry';
 
 export const xpiReferenceTarget = 'hpm5100evk';
 export type XpiBankConfig = {
@@ -218,13 +218,23 @@ export function cortexDebugProfile(chip: string, ap: number) {
   return target.debugCores?.find(core => core.ap === ap)?.coreProfile;
 }
 
-/** Resolve the CoreSight AP for the active core slot or imported device. */
-export function cortexTargetAp(profile: TargetProfile, activeCoreIndex?: number): number {
-  if (profile.cores?.length) {
-    return activeCoreIndex !== undefined && profile.cores.some(([id]) => id === activeCoreIndex)
-      ? activeCoreIndex
-      : profile.cores[0]![0];
+/** A transfer checks the AP before and after await. Read the current selection
+ * on both sides without rebuilding the target's Flash windows and bank lists.
+ * A catalog refresh can replace device on the same registry entry. */
+export function cortexTransportTarget(chip: string) {
+  return importedCortexTarget(chip) ?? targetProfile(chip);
+}
+
+export function cortexTargetAp(profile: TargetProfile | ImportedCortexTarget, activeCoreIndex?: number): number {
+  const cores = profile.cores;
+  if (cores?.length) {
+    for (let index = 0; index < cores.length; index++) {
+      if (cores[index]![0] === activeCoreIndex) return activeCoreIndex;
+    }
+    return cores[0]![0];
   }
+  // A single imported core may have a non-zero AP and no explicit core list.
+  if ('device' in profile) return profile.device.ap;
   return profile.cortexEngine?.ap ?? activeCoreIndex ?? 0;
 }
 

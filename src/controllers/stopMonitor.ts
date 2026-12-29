@@ -67,7 +67,7 @@ function observeSession() {
   const lost = (error: unknown) => {
     if (cancelled || client !== telemetryBus.probexClient || !client.isConnected() ||
         client.getSession()?.activeTransport !== sess?.activeTransport || useSessionStore.getState().isFlashing ||
-        telemetryBus.controlPending || telemetryBus.switchingCore || hasFlashRun(client)) return;
+        telemetryBus.backgroundPaused || telemetryBus.switchingCore || hasFlashRun(client)) return;
     cancelled = true;
     useUiStore.getState().setConfirmDownload(null);
     useDebugStore.setState({status: 'uncertain', disconnectedSnapshot: useDebugStore.getState().snapshot});
@@ -78,11 +78,16 @@ function observeSession() {
     if (gdbServerRunning) return;
     const check = async () => {
       const epoch = telemetryBus.controlEpoch;
-      if (!cancelled && !client.getSession()?.streaming && !telemetryBus.controlPending &&
-          !telemetryBus.switchingCore && !hasFlashRun(client) && !flashBusy(client)) {
+      // A step keeps the UI halted while beforeGo/afterHalt own the wire.
+      // Check again after USB completion: an earlier poll must not start an
+      // afterHalt script for a stop that the foreground has already consumed.
+      const current = () => !cancelled && epoch === telemetryBus.controlEpoch &&
+        !telemetryBus.backgroundPaused && !telemetryBus.switchingCore &&
+        !client.getSession()?.streaming && !hasFlashRun(client) && !flashBusy(client);
+      if (current()) {
         try {
-          const stop = await client.pollTargetHalted();
-          if (!cancelled && epoch === telemetryBus.controlEpoch && !stop.halted)
+          const stop = await client.pollTargetHalted(1, current, 'haltedMonitor');
+          if (current() && !stop.halted)
             useDebugStore.getState().setStatus('running');
         } catch (error) {
           if (epoch === telemetryBus.controlEpoch) lost(error);

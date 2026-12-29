@@ -90,18 +90,22 @@ export function statusName(code: number): string {
   return PROBEX_STATUS_NAMES[code] ?? `ERR_0x${code.toString(16).padStart(2, '0')}`;
 }
 
+export const PROBEX_HSLINK_PRO_PROFILE_ID = 3;
 export const PROBEX_OB_PROFILE_ID = 4;
+export const PROBEX_LITE_PROFILE_ID = 6;
 export const PROBEX_ETHERNET_PROFILE_ID = 7;
 export const PROBEX_PICO1_PROFILE_ID = 8;
+export const PROBEX_PA6_PROFILE_ID = 18;
 export const PROBEX_BOARD_PROFILES: Record<number, string> = {
   1: 'HPM5301EVK Lite',
   2: 'HPM5300EVK',
-  3: 'HSLink Pro v1.2.1',
+  [PROBEX_HSLINK_PRO_PROFILE_ID]: 'HSLink Pro v1.2.1',
   [PROBEX_OB_PROFILE_ID]: 'ProbeX OB',
   5: 'ProbeX PLUS',
-  6: 'ProbeX Lite',
+  [PROBEX_LITE_PROFILE_ID]: 'ProbeX Lite',
   [PROBEX_ETHERNET_PROFILE_ID]: 'ProbeX Ethernet',
   [PROBEX_PICO1_PROFILE_ID]: 'ProbeX Pico 1',
+  [PROBEX_PA6_PROFILE_ID]: 'ProbeX MCU-Link PA6',
 };
 
 export enum ProbeXControlOp {
@@ -256,9 +260,23 @@ export interface ProbeXFrame {
   payload: Uint8Array;
 }
 
+// The error-only SWD extension shares opcodes with ordinary memory and
+// register replies. An empty body or an older reply cannot prove ACK 000.
+function swdFailureDetail(frame: ProbeXFrame): string {
+  const { tunnelId, opcode, aux, payload } = frame;
+  if (tunnelId !== ProbeXTunnel.ArmCoreSight || aux !== ProbeXStatus.IO_FAULT ||
+      (opcode !== ProbeXArmOp.MEM_READ && opcode !== ProbeXArmOp.MEM_WRITE &&
+       opcode !== ProbeXArmOp.CORE_REGISTER_BATCH)) return '';
+  if (payload.length !== 4 || payload[0] !== 0x53 || payload[1] !== 1) return '';
+  const request = payload[2]!, ack = payload[3]!;
+  if (request > 0x1f || ![0, 3, 5, 6, 7].includes(ack)) return '';
+  const hex = (value: number) => '0x' + value.toString(16).padStart(2, '0');
+  return ` · SWD request ${hex(request)}, ACK ${hex(ack)}`;
+}
+
 export class ProbeXResponseError extends Error {
   constructor(readonly frame: ProbeXFrame) {
-    super(`ProbeX error ${statusName(frame.aux)} (tunnel=0x${frame.tunnelId.toString(16)} op=0x${frame.opcode.toString(16)})`);
+    super(`ProbeX error ${statusName(frame.aux)} (tunnel=0x${frame.tunnelId.toString(16)} op=0x${frame.opcode.toString(16)})${swdFailureDetail(frame)}`);
   }
 }
 

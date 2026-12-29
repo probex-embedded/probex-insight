@@ -356,7 +356,9 @@ async function attachEntry(client: ProbeXSessionClient, mode: 'debug' | 'passive
     if (!attach || !supportsLink(session.transports, attach)) throw Error('Unsupported target interface or clock');
     if (mode === 'passive' && (attach.kind === ProbeXDebugTransportKind.WchSdi || attach.kind === ProbeXDebugTransportKind.WchRvswd))
       throw Error('Passive attach is unavailable for this interface');
-    await recoverFlashRun(client, state.selectedProbeSerial, true);
+    // A verified restore needs the selected AP and a halted executor.
+    // Passive and run-on-attach modes must never write a pending journal.
+    if (mode !== 'halt') await recoverFlashRun(client, state.selectedProbeSerial, true);
     if (!current()) return;
     useDebugStore.getState().setStatus('uncertain');
     await client.attachTransport(attach.kind, attach.clockHz, mode === 'halt' ? 'debug' : mode);
@@ -374,6 +376,11 @@ async function attachEntry(client: ProbeXSessionClient, mode: 'debug' | 'passive
       stop = await client.pollTargetHalted();
       if (!current()) return;
       if (!stop.halted) throw Error('Target did not halt');
+    }
+    if (mode === 'halt') {
+      if (!stop.halted) throw Error('Cannot restore Flash before confirming halt');
+      await recoverFlashRun(client, state.selectedProbeSerial);
+      if (!current()) return;
     }
     useDebugStore.setState({ disconnectedSnapshot: null, status: stop.halted ? 'halted' : 'running' });
     if (stop.halted) await syncHardwareSnapshotOnHalt(client, stop.pc);

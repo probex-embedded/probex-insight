@@ -316,15 +316,20 @@ export abstract class SessionState extends RequestQueue {
     return hello;
   }
 
+  // WebUSB APv2 mutation tokens restart with the Wasm worker. RELEASE alone
+  // leaves the probe's previous tokens live, so renew before the next attach.
+  protected renewAfterRelease = false;
+
   // Losing VTref can reset the firmware protocol while USB remains open.
   // HELLO releases the previous debug transport. Never issue it on a live target.
   protected async renewTargetSession() {
     const previous = this.session;
     if (this.lostCleanup) await this.drainLostScript();
     if (previous !== this.session) throw Error('Probe connection changed');
-    if (!previous?.targetLost || previous.activeTransport || previous.streaming || previous.reconnectRequired)
+    if (!previous || (!previous.targetLost && !this.renewAfterRelease) || previous.activeTransport || previous.streaming || previous.reconnectRequired)
       throw Error('Cannot renew this probe session');
     const hello = await this.negotiateHello();
+    this.renewAfterRelease = false;
     if (this.session !== previous || !this.isConnected()) throw Error('Probe connection changed');
     this.session = { ...previous, hello };
   }
@@ -353,6 +358,7 @@ export abstract class SessionState extends RequestQueue {
 
     // §4 Mandatory V2.0 startup sequence: HELLO -> ENUM_TUNNELS -> GET_LIMITS -> GET_FIRMWARE_INFO -> ENUM_DEBUG_TRANSPORTS -> ELECTRICAL -> NATIVE_CAPS
     const hello = await this.negotiateHello();
+    this.renewAfterRelease = false;
 
     const tunnelsFrame = await this.request(ProbeXTunnel.Control, ProbeXControlOp.ENUM_TUNNELS);
     const tunnels = parseEnumTunnelsResponse(tunnelsFrame.payload);

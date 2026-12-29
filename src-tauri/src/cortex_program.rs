@@ -133,6 +133,13 @@ pub(crate) fn bundled_targets(catalog: &Catalog) -> Vec<CortexCatalogDevice> {
     catalog_devices_response(catalog, "", usize::MAX, None, true)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn bundled_model(catalog: &Catalog, name: &str) -> Vec<CortexCatalogDevice> {
+    let mut rows = catalog_devices_response(catalog, name, usize::MAX, None, true);
+    rows.retain(|row| row.name == name);
+    rows
+}
+
 // Batch 09 qualifies exactly one internal main bank per device. Resolve the
 // work area just as the programmer does before advertising the entire family.
 fn usable_main_flash(catalog: &Catalog, device: &probex_cortex::catalog::Device) -> bool {
@@ -737,6 +744,21 @@ mod tests {
     use super::*;
     use probex_cortex::programmer::ArmLink;
     use std::collections::HashSet;
+
+    #[test]
+    fn bundled_model_matches_full_catalog() {
+        let catalog = Catalog::bundled_shared();
+        let all = bundled_targets(&catalog);
+        for name in ["Pico2-RP2350", "STM32F103ZE", "AT32F437ZMT7"] {
+            let expected: Vec<_> = all.iter().filter(|row| row.name == name).collect();
+            assert!(!expected.is_empty(), "{name}");
+            assert_eq!(
+                serde_json::to_value(bundled_model(&catalog, name)).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+        assert!(bundled_model(&catalog, "Pico2-RP").is_empty());
+    }
 
     #[test]
     fn incomplete_at32_family_is_hidden_before_search() {

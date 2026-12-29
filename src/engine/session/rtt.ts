@@ -7,6 +7,8 @@ import {
   buildRiscvRttSbaPayload,
   parseArmRttResponse,
   parseRiscvRttSbaResponse,
+  ProbeXDebugTransportKind,
+  ProbeXStatus,
   ProbeXArmOp,
   ProbeXRiscvOp,
   ProbeXTunnel,
@@ -14,9 +16,12 @@ import {
 import type { IProbeXFrameTransport, TauriInternalsLike } from '../probeTypes';
 import { ProbeXTauriUsbTransport } from '../transport/tauriUsb';
 import type { ProbeXSessionClient } from '../probexClient';
-import { targetProfile, cortexTargetAp } from '../targetProfile';
+import { ProbeXResponseError } from './requestQueue';
+import { RttUnavailable } from '../rttPoll';
+import type { NativePoll } from './nativePoll';
+import { cortexTransportTarget, cortexTargetAp } from '../targetProfile';
 
-type RttClient = Pick<ProbeXSessionClient, 'getSession' | 'targetId' | 'getActiveCoreIndex' | 'request' | 'readSba'>;
+type RttClient = Pick<ProbeXSessionClient, 'getSession' | 'targetId' | 'getActiveCoreIndex' | 'request' | 'readSba' | 'armMonitorBase' | 'startDesktopPoll'>;
 
 export class RttChannel {
   constructor(
@@ -151,11 +156,91 @@ export class RttChannel {
     return { cpuBuf, ctrlSba, bufSba: bus(cpuBuf, cap), cap };
   }
 
+  // A DPv3 target says nothing about the connected probe's RTT firmware.
+  // Share the first query between terminal input and output on this attachment.
+  private readonly rttCaps = new WeakMap<object, Promise<boolean>>();
+
+  private async queryRttCaps(jtag: boolean) {
+    try {
+      const { payload } = await this.client.request(
+        ProbeXTunnel.ArmCoreSight, ProbeXArmOp.GET_DFP_CAPS, Uint8Array.of(2),
+      );
+      if (payload.length !== 12 || payload[0] !== 2 || !payload[1] ||
+          !new DataView(payload.buffer, payload.byteOffset).getUint32(8, true))
+        throw new RttUnavailable('探针返回的 APv2 RTT 能力描述无效，请检查固件版本。');
+      if (jtag) return !!(payload[2]! & 0x40) && !!(payload[7]! & 0x02);
+      return !!(payload[2]! & 0x20) && !!(payload[5]! & 0x80);
+    } catch (error) {
+      if (error instanceof ProbeXResponseError &&
+          [ProbeXStatus.UNSUPPORTED_OPCODE, ProbeXStatus.LENGTH_MISMATCH,
+            ProbeXStatus.INVALID_ARGUMENT].includes(error.frame.aux)) return false;
+      throw error;
+    }
+  }
+
+  private async rttBase(active: { kind: ProbeXDebugTransportKind }, ap: number) {
+    const base = await this.client.armMonitorBase(ap);
+    if (active !== this.session?.activeTransport) throw Error('RTT session changed');
+    if (base === undefined) return;
+    const jtag = active.kind === ProbeXDebugTransportKind.ArmJtag;
+    let caps = this.rttCaps.get(active);
+    if (!caps) {
+      caps = this.queryRttCaps(jtag).catch(error => {
+        this.rttCaps.delete(active);
+        throw error;
+      });
+      this.rttCaps.set(active, caps);
+    }
+    if (!await caps) throw new RttUnavailable(`当前探针固件不支持 ${jtag ? 'JTAG' : 'SWD'} APv2 RTT，请升级探针固件后重新连接。`);
+    return base;
+  }
+
+  private auto?: NativePoll;
+
+  stopAuto() {
+    const poll = this.auto;
+    if (!poll) return;
+    return poll.stop().finally(() => {
+      if (this.auto === poll) this.auto = undefined;
+    });
+  }
+
+  async startAuto(ctrlAddr: number, channel: number, periodUs: number, current: () => boolean) {
+    const active = this.session?.activeTransport;
+    if (!(this.transport instanceof ProbeXTauriUsbTransport) || active?.arch !== 'ARM_CORTEX_M') return;
+    const ap = cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex());
+    const apv2Base = await this.rttBase(active, ap);
+    if (!current() || this.session?.streaming || active !== this.session?.activeTransport ||
+        ap !== cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex()))
+      throw Error('RTT session changed');
+    const payload = buildArmRttPayload({ ctrlAddr, channel, clockHz: active.clockHz,
+      limit: 512, ap, apv2Base, jtag: active.kind === ProbeXDebugTransportKind.ArmJtag });
+    const poll = this.client.startDesktopPoll({ periodUs, rtt: Array.from(payload) });
+    if (!poll) throw Error('Desktop RTT unavailable');
+    this.auto = poll;
+    poll.onClosed(() => {
+      if (this.auto === poll) this.auto = undefined;
+    });
+    try {
+      await poll.ready();
+      return poll;
+    } catch (error) {
+      if (this.auto === poll) this.auto = undefined;
+      throw error;
+    }
+  }
+
   public async pollRttUp(ctrlAddr: number, channel = 0, current = () => true, decoder?: TextDecoder): Promise<string> {
     const active = this.session?.activeTransport;
     if (!active) throw new Error('请先 Attach 一个调试通道。');
     if (active.arch === 'ARM_CORTEX_M') {
-      const ap = cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex());
+      const ap = cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex());
+      const apv2Base = active.kind === ProbeXDebugTransportKind.ArmJtag || ((active.idcodeOrDpidr >>> 12) & 15) === 3
+        ? await this.rttBase(active, ap) : undefined;
+      if (active !== this.session?.activeTransport ||
+          ap !== cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex()))
+        throw Error('ARM RTT target changed');
+      if (!current()) return '';
       const res = await this.client.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.RTT,
@@ -165,7 +250,7 @@ export class RttChannel {
           limit: 512,
           channel,
           isDown: false,
-          ap,
+          ap, apv2Base, jtag: active.kind === ProbeXDebugTransportKind.ArmJtag,
         })
       );
       const parsed = parseArmRttResponse(res.payload);
@@ -211,7 +296,12 @@ export class RttChannel {
     const active = this.session!.activeTransport!;
     const data = new TextEncoder().encode(raw || text.endsWith('\n') ? text : `${text}\n`);
     if (active.arch === 'ARM_CORTEX_M') {
-      const ap = cortexTargetAp(targetProfile(this.client.targetId), this.client.getActiveCoreIndex());
+      const ap = cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex());
+      const apv2Base = active.kind === ProbeXDebugTransportKind.ArmJtag || ((active.idcodeOrDpidr >>> 12) & 15) === 3
+        ? await this.rttBase(active, ap) : undefined;
+      if (active !== this.session?.activeTransport ||
+          ap !== cortexTargetAp(cortexTransportTarget(this.client.targetId), this.client.getActiveCoreIndex()))
+        throw Error('ARM RTT target changed');
       const res = await this.client.request(
         ProbeXTunnel.ArmCoreSight,
         ProbeXArmOp.RTT,
@@ -222,7 +312,7 @@ export class RttChannel {
           channel,
           isDown: true,
           downData: data,
-          ap,
+          ap, apv2Base, jtag: active.kind === ProbeXDebugTransportKind.ArmJtag,
         })
       );
       const receipt = parseArmRttResponse(res.payload);

@@ -13,7 +13,7 @@ import {
   buildTaskWalk, parseTaskWalk, parseRvExact, parseRvWait, parseRvStopSnapshot, buildRvReadv, parseRiscvInterfaceInfoResponse,
   buildRiscvNativePayload, buildRiscvWriteMemoryPayload, decodeProbeXFrame, encodeProbeXFrame,
   ProbeXControlOp, ProbeXFlags, ProbeXStatus,
-  parseRiscvCsrBatchResponse, parseRiscvReadRegBatchResponse, ProbeXDebugTransportKind,
+  parseFirmwareInfoResponse, buildArmRttPayload, parseRiscvCsrBatchResponse, parseRiscvReadRegBatchResponse, ProbeXDebugTransportKind,
   ProbeXRiscvOp, ProbeXTunnel, rv32TriggerArgs, rv32RemovalArgs, rv32StepPastArgs, parseRv32StepPast,
 } from '../src/engine/probexProtocol';
 import { extractElfFlashSegments, programAndVerifyTarget, massEraseTargetChip } from '../src/engine/flashProgrammer';
@@ -1231,6 +1231,208 @@ test('stop message bridge restricts the document and sends exactly one correlate
       assert.equal(messages.length, 0);
     }
     assert.equal(timers, before);
+  }
+});
+
+test('WebView2 transfers restrict actions, correlate replies and cancel on close', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const script = readFileSync(new URL('../src-tauri/src/step_ipc.js', import.meta.url), 'utf8')
+    .replace('__STEP_KEY__', '"fixture"');
+  const sent: Array<{ cmd: string; callback: number; error: number; payload: object }> = [];
+  const pending = new Map<number, (value: unknown) => void>();
+  let next = 0;
+  const api = {
+    metadata: { currentWindow: { label: 'main' } },
+    transformCallback(cb: (value: unknown) => void) { pending.set(++next, cb); return next; },
+    unregisterCallback(id: number) { pending.delete(id); },
+    probeTransfer: undefined as import('../src/engine/probeTypes').TauriInternalsLike['probeTransfer'],
+  };
+  const win = { __TAURI_INTERNALS__: api, top: {}, chrome: { webview: {} },
+    ipc: { postMessage(s: string) { sent.push(JSON.parse(s)); } } };
+  win.top = win;
+  runInNewContext(script, { window: win, location: { host: 'tauri.localhost', protocol: 'http:' }, clearTimeout });
+  const send = api.probeTransfer!;
+  const session = new AbortController();
+  const read = send('cortex_debug_arm', { action: 'read_memory', length: 4 }, session.signal);
+  const write = send('cortex_debug_arm', { action: 'write_memory', data: [31] }, session.signal);
+  assert.equal(sent.length, 2);
+  pending.get(sent[1]!.error)!('write failed');
+  pending.get(sent[0]!.callback)!([1, 2, 3, 4]);
+  assert.deepEqual(await read, [1, 2, 3, 4]);
+  await assert.rejects(write, /write failed/);
+  assert.equal(pending.size, 0);
+  await assert.rejects(send('cortex_debug_arm', {
+    action: 'read_memory', toJSON: () => ({ action: 'resume' }),
+  }, session.signal), /Expected/);
+  await assert.rejects(send('probex_v2_send', { frame: [3, 0, 1, 0, 0, 0, 4, 0] }, session.signal), /Expected/);
+  for (const [tunnel, op] of [[3, 8], [1, 0x31], [1, 0x38]]) {
+    const receipt = send('probex_v2_send', { frame: [tunnel, 0, 1, 0, 0, 0, op, 0] }, session.signal);
+    const last = sent.at(-1)!;
+    assert.equal(last.cmd, 'probex_v2_send');
+    pending.get(last.callback)!(null);
+    assert.equal(await receipt, null);
+  }
+  const observation = send('cortex_debug_arm', { action: 'halted_status' }, session.signal);
+  const reply = { halted: true, dfsr: 1 };
+  pending.get(sent.at(-1)!.callback)!(reply);
+  assert.equal(await observation, reply);
+  await assert.rejects(send('cortex_debug_arm', { action: 'status' }, session.signal), /Expected/);
+  const outstanding = send('cortex_debug_arm', { action: 'read_memory' }, session.signal);
+  session.abort();
+  await assert.rejects(outstanding, /session changed/);
+  assert.equal(pending.size, 0);
+  assert.equal(sent.length, 7);
+});
+
+test('WebView2 data receipts handle out-of-order delivery, failed writes and cancelled requests once', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const script = readFileSync(new URL('../src-tauri/src/step_ipc.js', import.meta.url), 'utf8')
+    .replace('__STEP_KEY__', '"fixture"');
+  const sent: Array<{ callback: number; error: number; options?: { headers: Record<string, string> } }> = [];
+  const pending = new Map<number, (value: unknown) => void>();
+  let next = 0;
+  let receive!: (event: { data: { probeReceipt: string; value: unknown } }) => void;
+  const api = {
+    metadata: { currentWindow: { label: 'main' } },
+    transformCallback(cb: (value: unknown) => void) { pending.set(++next, cb); return next; },
+    unregisterCallback(id: number) { pending.delete(id); },
+    probeTransfer: undefined as import('../src/engine/probeTypes').TauriInternalsLike['probeTransfer'],
+  };
+  const win = {
+    __TAURI_INTERNALS__: api, top: {}, crypto: { randomUUID: () => 'ticket-' + (++next) },
+    chrome: { webview: { addEventListener(name: string, callback: typeof receive) {
+      assert.equal(name, 'message');
+      receive = callback;
+    } } },
+    ipc: { postMessage(payload: string) { sent.push(JSON.parse(payload)); } },
+  };
+  win.top = win;
+  runInNewContext(script, { window: win, location: { host: 'tauri.localhost', protocol: 'http:' }, clearTimeout });
+  const send = api.probeTransfer!;
+  const session = new AbortController();
+  const ticket = (i: number) => sent[i]!.options!.headers['x-probex-receipt']!;
+  const reply = (i: number, value: unknown) => receive({ data: { probeReceipt: ticket(i), value } });
+  const read = send('cortex_debug_arm', { action: 'read_memory', length: 4 }, session.signal);
+  const write = send('cortex_debug_arm', { action: 'write_memory', data: [1] }, session.signal);
+  assert.notEqual(ticket(0), ticket(1));
+  receive({ data: { probeReceipt: 'unknown', value: [0] } });
+  reply(1, null);
+  reply(1, 'duplicate');
+  assert.equal(await write, null);
+  reply(0, [1, 2, 3, 4]);
+  assert.deepEqual(await read, [1, 2, 3, 4]);
+  const failed = send('cortex_debug_arm', { action: 'write_memory', data: [2] }, session.signal);
+  pending.get(sent[2]!.error)!('write failed');
+  reply(2, null);
+  await assert.rejects(failed, /write failed/);
+  const fallback = send('cortex_debug_arm', { action: 'halted_status' }, session.signal);
+  pending.get(sent[3]!.callback)!({ halted: true });
+  assert.deepEqual(await fallback, { halted: true });
+  const rtt = send('probex_v2_send', { frame: [3, 0, 1, 0, 0, 0, 8] }, session.signal);
+  assert.equal(sent[4]!.options, undefined);
+  pending.get(sent[4]!.callback)!(null);
+  await rtt;
+  const cancelled = send('cortex_debug_arm', { action: 'read_memory', length: 4 }, session.signal);
+  session.abort();
+  reply(5, [1]);
+  await assert.rejects(cancelled, /session changed/);
+  assert.equal(pending.size, 0);
+  assert.equal(sent.length, 6);
+});
+
+test('desktop memory resolves the current AP without enumerating Flash and rejects a late completion', async () => {
+  const { registerImportedCortexTarget, BUILTIN_CORTEX } = await import('../src/engine/cortexPackRegistry');
+  const device: import('../src/engine/cortexEngine').CortexCatalogDevice = {
+    vendor: 'Example', family: 'Example', name: 'Dynamic', core: 'Cortex-M4', ap: 3,
+    jtagDebug: false, processor: null, hasScript: true, hasDfpFlash: false,
+    coreProfile: { name: 'M4', architecture: 'armv7-m', trustZone: 'no', fpu: 'no',
+      dsp: 'no', helium: 'no', cache: 'no', dataWatchpoints: 'full', cpuidPart: 0xc24 },
+    banks: [{ name: 'Main', start: 0x08000000, size: 4096, default: true }],
+  };
+  const select = (pack: string) => registerImportedCortexTarget(
+    pack, device, 'disabled', { swdTargetSel: 7 }, [[3, 'primary'], [0, 'secondary']]);
+  const target = select(BUILTIN_CORTEX);
+  const scripted = select('5'.repeat(64));
+  let selection = target.id;
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const previousInternals = Object.getOwnPropertyDescriptor(globalThis, '__TAURI_INTERNALS__');
+  const calls: Record<string, unknown>[] = [];
+  const transport = new ProbeXTauriUsbTransport();
+  const client = new ProbeXSessionClient(transport, { ...callbacks, targetChipId: () => selection });
+  const activeTransport = { arch: 'ARM_CORTEX_M', kind: ProbeXDebugTransportKind.ArmSwd,
+    clockHz: 10_000_000, idcodeOrDpidr: 0x123 };
+  const internals = {
+    transformCallback: () => 1, unregisterCallback() {},
+    async invoke(cmd: string) {
+      if (cmd === 'probex_v2_open') return ['probe', 42];
+      assert.equal(cmd, 'probex_v2_close');
+    },
+    async probeTransfer(cmd: string, args: Record<string, unknown>) {
+      assert.equal(cmd, 'cortex_debug_arm');
+      calls.push(args);
+      return args.action === 'read_memory' ? [1, 2, 3, 4] : null;
+    },
+  };
+  Object.defineProperty(globalThis, '__TAURI_INTERNALS__', { configurable: true, value: internals });
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: internals } });
+  const originalBanks = target.device.banks;
+  try {
+    await transport.open(() => {}, () => {});
+    Object.assign(client, { session: { activeTransport }, activeCoreIndex: 3 });
+    Object.defineProperty(target.device, 'banks', { configurable: true, get() { throw Error('Flash walk'); } });
+    assert.deepEqual(await client.readMemory(0x20000000, 4), Uint8Array.of(1, 2, 3, 4));
+    const pending = client.writeMemory(0x20000000, Uint8Array.of(4, 3, 2, 1));
+    Object.assign(client, { activeCoreIndex: 0 });
+    await assert.rejects(pending, /transfer target changed/);
+    await client.readMemory(0x20000000, 4);
+    assert.deepEqual(calls.map(c => [c.ap, c.swdDpidr, c.swdTargetsel]),
+      [[3, 0x123, 7], [3, 0x123, 7], [0, 0x123, 7]]);
+    // An external pack with its own setup must not reselect the DP.
+    selection = scripted.id;
+    await client.readMemory(0x20000000, 4);
+    assert.equal(calls[3]!.swdDpidr, undefined);
+    assert.equal(calls[3]!.swdTargetsel, undefined);
+  } finally {
+    Object.defineProperty(target.device, 'banks', { configurable: true, writable: true, value: originalBanks });
+    await transport.close();
+    if (previousInternals) Object.defineProperty(globalThis, '__TAURI_INTERNALS__', previousInternals);
+    else Reflect.deleteProperty(globalThis, '__TAURI_INTERNALS__');
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('Desktop small transfers never resend a rejected write and large transfers keep invoke', async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const calls: string[] = [];
+  const internals = {
+    transformCallback: () => 1, unregisterCallback() {},
+    async invoke(cmd: string) {
+      calls.push(cmd);
+      if (cmd === 'probex_v2_open') return ['probe', 42];
+      return null;
+    },
+    async probeTransfer(cmd: string) { calls.push('message ' + cmd); throw Error('unknown completion'); },
+  };
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: internals } });
+  const transport = new ProbeXTauriUsbTransport();
+  try {
+    await transport.open(() => {}, () => {});
+    await assert.rejects(transport.tryMemoryMessage({ action: 'write_memory', data: [4] })!, /unknown completion/);
+    assert.equal(transport.tryMemoryMessage({ action: 'read_memory', length: 1025 }), undefined);
+    assert.equal(transport.tryMemoryMessage({ action: 'registers' }), undefined);
+    assert.equal(transport.tryMemoryMessage({ action: 'status' }), undefined);
+    await assert.rejects(transport.tryMemoryMessage({ action: 'halted_status' })!, /unknown completion/);
+    await assert.rejects(transport.sendFrame(bytes('0300 0100 0000 0800')), /unknown completion/);
+    await transport.sendFrame(bytes('0300 0200 0000 0f00'));
+    assert.deepEqual(calls, [
+      'probex_v2_open', 'message cortex_debug_arm', 'message cortex_debug_arm',
+      'message probex_v2_send', 'probex_v2_send',
+    ]);
+  } finally {
+    await transport.close();
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
   }
 });
 
@@ -2673,4 +2875,163 @@ test('running Watch uses one exact SBA write at the selected hart alias and neve
     client.request = request;
     await client.close();
   }
+});
+
+import { NativePoll, type PollResult } from '../src/engine/session/nativePoll';
+
+test('host capture drains exactly once across a concurrent read, replacement and stop', async () => {
+  const calls: string[] = [];
+  const empty: PollResult = { records: [], skipped: 0, error: null };
+  let finish!: (value: PollResult) => void;
+  const inFlight = new Promise<PollResult>(resolve => { finish = resolve; });
+  let owner = 0;
+  const stream = new NativePoll(async token => { owner = token; }, async (token, stop) => {
+    assert.equal(token, owner);
+    calls.push(stop ? 'stop' : 'read');
+    return stop ? empty : inFlight;
+  });
+  await stream.ready();
+  const read = stream.read();
+  assert.equal(stream.read(), read);
+  const stop = stream.stop();
+  assert.equal(stream.stop(), stop);
+  assert.throws(() => stream.read(), /closing/);
+  await Promise.resolve();
+  assert.deepEqual(calls, ['read']);
+  finish(empty);
+  await Promise.all([read, stop]);
+  assert.deepEqual(calls, ['read', 'stop']);
+  const replacement = new NativePoll(async token => { assert.notEqual(token, owner); }, async () => empty);
+  await replacement.stop();
+});
+
+test('desktop RTT drains UTF-8 records in order and does not resubmit a failed read', async () => {
+  const text: string[] = [];
+  let starts = 0, stops = 0;
+  const client = {
+    async startRttAuto(address: number, channel: number, period: number) {
+      assert.deepEqual([address, channel, period], [0x20000000, 1, 50000]);
+      starts++;
+      return new NativePoll(async () => {}, async (_, stop) => {
+        if (stop) stops++;
+        return { records: stop ? [] : [[10, [0xe4, 0xb8]], [20, [0xad]]],
+          skipped: 0, error: stop ? null : 'link lost' };
+      });
+    },
+    async pollRttUp(): Promise<string> { throw Error('must not fall back'); },
+  };
+  const poll = createRttPoll(client, 0x20000000, 1, () => true, value => text.push(value), 50);
+  await poll.tick();
+  poll.stop();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(text, ['中']);
+  assert.deepEqual([starts, stops], [1, 0]);
+});
+
+test('RTT delivers the final drain once to the original decoder during sampling handoff', async () => {
+  for (const changedCore of [false, true]) {
+    const text: string[] = [];
+    const warnings: string[] = [];
+    let running = true, owner = true, stops = 0;
+    const producer = new NativePoll(async () => {}, async (_, stop) => {
+      if (stop) stops++;
+      return { records: [[0, stop ? [0xad, 65] : [0xe4, 0xb8]]], skipped: 0, error: null };
+    });
+    const client = {
+      async startRttAuto() { return producer; },
+      async pollRttUp(): Promise<string> { throw Error('unexpected fallback'); },
+    };
+    const poll = createRttPoll(client, 4, 0, () => running, value => text.push(value), 50,
+      value => warnings.push(value), () => owner);
+    await poll.tick();
+    running = false;
+    owner = !changedCore;
+    const external = producer.stop();
+    poll.stop();
+    await external;
+    assert.equal(stops, 1);
+    assert.deepEqual(text, changedCore ? [] : ['中A']);
+    assert.equal(warnings.length, changedCore ? 1 : 0);
+    if (changedCore) assert.match(warnings[0]!, /2 字节/);
+  }
+});
+
+test('permanent desktop RTT rejection is reported once and stops the producer', async () => {
+  const messages: string[] = [];
+  let starts = 0;
+  const client = {
+    async startRttAuto() {
+      starts++;
+      return new NativePoll(async () => {}, async () => ({
+        records: [], skipped: 0, error: 'RTT read failed: 0x02',
+      }));
+    },
+    async pollRttUp(): Promise<string> { throw Error('unexpected fallback'); },
+  };
+  const poll = createRttPoll(client, 4, 0, () => true, () => {}, 50, text => messages.push(text));
+  for (let i = 0; i < 10; i++) await poll.tick();
+  assert.deepEqual([starts, messages.length], [1, 1]);
+});
+
+test('desktop RTT starts only on a probe advertising the extended route', async () => {
+  for (const supported of [true, false]) {
+    const client = new ProbeXSessionClient(new ProbeXTauriUsbTransport(),
+      { ...callbacks, targetChipId: () => 'stm32f103zet6' });
+    Object.assign(client, { session: {
+      activeTransport: { arch: 'ARM_CORTEX_M', idcodeOrDpidr: 0x3000, clockHz: 1000000 },
+    } });
+    let queries = 0, starts = 0;
+    const warnings: string[] = [];
+    client.armMonitorBase = async () => 0x2000;
+    Object.assign(client, { request: async (_: number, op: number, data: Uint8Array) => {
+      queries++;
+      assert.equal(op, 10);
+      assert.deepEqual(data, Uint8Array.of(2));
+      return { payload: Uint8Array.of(2, 16, supported ? 35 : 3, 0, 0, 128, 0, 0, 32, 78, 0, 0) };
+    } });
+    client.startDesktopPoll = plan => {
+      starts++;
+      assert.ok('rtt' in plan);
+      assert.deepEqual(plan.rtt.slice(10), [0, 0x40, 0, 32, 0, 0, 0, 0, 0, 0]);
+      return new NativePoll(async () => {}, async () => ({ records: [], skipped: 0, error: null }));
+    };
+    const poll = createRttPoll(client, 0x20000000, 0, () => true, () => {}, 50,
+      value => warnings.push(value));
+    await poll.tick();
+    await poll.tick();
+    poll.stop();
+    assert.deepEqual([queries, starts, warnings.length], supported ? [1, 1, 0] : [1, 0, 1]);
+    if (!supported) assert.match(warnings[0]!, /APv2 RTT/);
+  }
+});
+
+test('MCU-Link PA6 firmware reports profile 18', () => {
+  const body = Uint8Array.of(1, 18, 5, 7, 0, ...Buffer.from('0.6.12a9630e'));
+  assert.equal(parseFirmwareInfoResponse(body).profileName, 'ProbeX MCU-Link PA6');
+});
+
+test('JTAG APv2 RTT uses a distinct route for both directions', () => {
+  for (const isDown of [true, false]) {
+    const frame = buildArmRttPayload({ clockHz: 1000000, ctrlAddr: 0x20000000,
+      ap: 3, apv2Base: 0x123400004000, jtag: true, limit: 1, channel: 7, isDown,
+      downData: isDown ? Uint8Array.of(65) : undefined });
+    assert.deepEqual([...frame.slice(10, 20)], [0, isDown ? 0xa7 : 0x27, 0, 64, 0, 0, 52, 18, 0, 0]);
+  }
+});
+
+test('a terminal Rust drain owns the last records even when a switch races the read', async () => {
+  let calls = 0;
+  const result: PollResult = { records: [[0, [65]]], skipped: 0, error: 'RTT read failed: 0x03' };
+  const stream = new NativePoll(async () => {}, async (_, stop) => {
+    calls++;
+    assert.equal(stop, false);
+    return result;
+  });
+  stream.onFinalDrain(() => assert.fail('duplicate final records'));
+  const read = stream.read();
+  const stop = stream.stop();
+  assert.equal(await read, result);
+  assert.deepEqual((await stop).records, []);
+  await stream.stop();
+  assert.equal(calls, 1);
 });
